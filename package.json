@@ -1,0 +1,25 @@
+{
+  "name": "marque",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Portable optimizer that removes page weight from approved public HTML pages for user-initiated AI readers.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "exports": {
+    ".": "./core/index.mjs",
+    "./core": "./core/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "core/*.mjs",
+    "!core/*.test.mjs",
+    "core/README.md"
+  ],
+  "scripts": {
+    "demo": "node integration/demo.mjs",
+    "test": "node core/scripts/run-tests.mjs"
+  }
+}

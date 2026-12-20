@@ -1,0 +1,470 @@
+// Marque AWS Wave 2 build and package. Local only: Node 22+ and /usr/bin/zip. No AWS
+// credentials, no SAM CLI, no network.
+//
+//   cd adapters/aws && npm run build          # or: npm run package (same thing)
+//   npm run build -- --public-paths '["/pricing"]' [--out /some/dir]
+//
+// Writes (default adapters/aws/dist/):
+//   cloudfront-viewer-request.js   generated cloudfront-js-2.0 code (<= 10,240 bytes)
+//   lambda/                        handler.mjs, package.json, LICENSE, core/*.mjs  (SAM CodeUri ./lambda)
+//   marque-lambda.zip              the same files at the zip root (Handler: handler.handler)
+//   template.yaml                  self-contained template rendered from ONE public-path list:
+//                                  PublicPaths parameter, one exact-path CacheBehavior per
+//                                  path, and the generated function code in FunctionCode
+//
+// Also exports buildAwsPackage(options) for tests.
+
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join, posix, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { realpathSync } from "node:fs";
+
+import {
+  DEFAULT_LAMBDA_ORIGIN_ID,
+  DEFAULT_PUBLIC_PATHS,
+  MAX_CLOUDFRONT_FUNCTION_BYTES,
+  compileCloudFrontViewerRequest,
+  generateCloudFrontViewerRequestCode,
+} from "../cloudfront-viewer-request.mjs";
+
+export const ADAPTER_DIR = fileURLToPath(new URL("..", import.meta.url));
+export const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
+export const CORE_DIR = join(REPO_ROOT, "core");
+export const REPO_LICENSE = join(REPO_ROOT, "LICENSE");
+export const SOURCE_TEMPLATE = join(ADAPTER_DIR, "template.yaml");
+export const DEFAULT_OUT_DIR = join(ADAPTER_DIR, "dist");
+export const FUNCTION_CODE_PLACEHOLDER = "__MARQUE_CLOUDFRONT_FUNCTION_CODE__";
+export const PUBLIC_PATHS_PLACEHOLDER = "__MARQUE_PUBLIC_PATHS_JSON__";
+export const PUBLIC_PATH_PLACEHOLDER = "__MARQUE_PUBLIC_PATH__";
+export const BEHAVIOR_BEGIN_MARKER = "# @marque-enrolled-behavior";
+export const BEHAVIOR_END_MARKER = "# @end-marque-enrolled-behavior";
+export const ZIP_NAME = "marque-lambda.zip";
+export const ZIP_BIN = "/usr/bin/zip";
+/** Fixed mtime for staged files so the zip is byte-for-byte reproducible. */
+export const STAGED_MTIME = new Date("2026-01-01T00:00:00Z");
+
+/** package.json written into the Lambda bundle (zip root). */
+export const LAMBDA_PACKAGE_JSON = Object.freeze({
+  name: "@marque/adapter-aws-lambda",
+  private: true,
+  license: "AGPL-3.0-only",
+  type: "module",
+  engines: { node: ">=22.0.0" },
+  imports: {
+    "#marque/core": "./core/index.mjs",
+    "#marque/core/policy": "./core/policy.mjs",
+  },
+});
+
+/**
+ * handler.mjs falls back to ../../core/ only when "#marque/core" fails to resolve (repo
+ * checkout). In the bundle the imports map always resolves, so these are unreachable there;
+ * the build proves the map targets exist and the e2e test proves nothing outside the
+ * extracted directory is loaded.
+ */
+export const HANDLER_CHECKOUT_FALLBACKS = Object.freeze(["../../core/index.mjs", "../../core/policy.mjs"]);
+
+const IMPORT_RE = [
+  /\bimport\s+[^"'`;()]*?\bfrom\s*["']([^"']+)["']/g, // import x from "y"
+  /\bexport\s+[^"'`;()]*?\bfrom\s*["']([^"']+)["']/g, // export { x } from "y"
+  /\bimport\s*["']([^"']+)["']/g, // import "y"
+];
+const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+
+function stripComments(source) {
+  // Good enough for this repo's own modules: drop // line comments and /* */ blocks that
+  // start at line beginnings, so prose such as "import ... from" in comments is ignored.
+  return source
+    .replace(/^\s*\/\*[\s\S]*?\*\//gm, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+}
+
+/** Static and dynamic import specifiers of an ESM source string. */
+export function importSpecifiers(source) {
+  const code = stripComments(source);
+  const found = { static: new Set(), dynamic: new Set() };
+  for (const re of IMPORT_RE) for (const m of code.matchAll(re)) found.static.add(m[1]);
+  for (const m of code.matchAll(DYNAMIC_IMPORT_RE)) found.dynamic.add(m[1]);
+  return { static: [...found.static], dynamic: [...found.dynamic] };
+}
+
+/** Runtime core files reachable from core/index.mjs plus core/policy.mjs (relative names). */
+export function coreRuntimeClosure(coreDir = CORE_DIR) {
+  const seen = new Set();
+  const queue = ["index.mjs", "policy.mjs"];
+  while (queue.length) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    if (name.endsWith(".test.mjs") || name.includes("/")) throw new Error(`core closure reached a non-runtime file: ${name}`);
+    const file = join(coreDir, name);
+    if (!existsSync(file)) throw new Error(`core file missing: ${file}`);
+    seen.add(name);
+    const specs = importSpecifiers(readFileSync(file, "utf8"));
+    for (const spec of [...specs.static, ...specs.dynamic]) {
+      if (spec.startsWith("node:")) continue;
+      if (!spec.startsWith("./")) throw new Error(`core/${name} imports ${spec}: only ./ siblings and node:* are allowed`);
+      queue.push(posix.normalize(spec));
+    }
+  }
+  return [...seen].sort();
+}
+
+function within(root, target) {
+  const rel = relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel));
+}
+
+function listFiles(dir, base = dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFiles(p, base));
+    else out.push(relative(base, p).split(sep).join("/"));
+  }
+  return out.sort();
+}
+
+/**
+ * Prove that every module in the staged bundle resolves inside it. Throws on any escape.
+ * @returns {{ files: string[], checkedImports: number, unreachableFallbacks: string[] }}
+ */
+export function verifySelfContained(lambdaDir) {
+  const pkg = JSON.parse(readFileSync(join(lambdaDir, "package.json"), "utf8"));
+  const files = listFiles(lambdaDir);
+  let checked = 0;
+  const unreachableFallbacks = [];
+  for (const file of files.filter((f) => f.endsWith(".mjs") || f.endsWith(".js"))) {
+    if (/\.test\.m?js$/.test(file)) throw new Error(`test file staged: ${file}`);
+    const abs = join(lambdaDir, file);
+    const specs = importSpecifiers(readFileSync(abs, "utf8"));
+    const all = [...specs.static.map((s) => [s, "static"]), ...specs.dynamic.map((s) => [s, "dynamic"])];
+    for (const [spec, kind] of all) {
+      checked++;
+      if (spec.startsWith("node:")) continue;
+      if (spec.startsWith("#")) {
+        const target = pkg.imports?.[spec];
+        if (typeof target !== "string" || !target.startsWith("./")) throw new Error(`${file}: ${spec} is not mapped to ./ in the bundle package.json imports`);
+        const resolved = resolve(lambdaDir, target);
+        if (!within(lambdaDir, resolved) || !existsSync(resolved)) throw new Error(`${file}: ${spec} -> ${target} does not resolve inside the bundle`);
+        continue;
+      }
+      if (spec.startsWith("./") || spec.startsWith("../")) {
+        const resolved = resolve(dirname(abs), spec);
+        if (within(lambdaDir, resolved)) {
+          if (!existsSync(resolved)) throw new Error(`${file}: ${spec} resolves inside the bundle but the file is missing`);
+          continue;
+        }
+        if (file === "handler.mjs" && kind === "dynamic" && HANDLER_CHECKOUT_FALLBACKS.includes(spec)) {
+          unreachableFallbacks.push(`${file}: import("${spec}")`);
+          continue;
+        }
+        throw new Error(`${file}: ${kind} import ${spec} escapes the bundle`);
+      }
+      throw new Error(`${file}: bare import ${spec} is not allowed (zero dependencies)`);
+    }
+  }
+  if (unreachableFallbacks.length) {
+    // The fallbacks run only if "#marque/core" fails to resolve; require that it cannot.
+    for (const spec of ["#marque/core", "#marque/core/policy"]) {
+      if (!pkg.imports?.[spec] || !existsSync(resolve(lambdaDir, pkg.imports[spec]))) {
+        throw new Error(`handler.mjs checkout fallback is reachable: ${spec} is not resolvable in the bundle`);
+      }
+    }
+  }
+  return { files, checkedImports: checked, unreachableFallbacks };
+}
+
+/** Indent `code` as the body of a YAML literal block that sits at `indent`. */
+export function toYamlLiteralBody(code, indent) {
+  if (!code.endsWith("\n") || code.endsWith("\n\n")) throw new Error("function code must end with exactly one newline (YAML `|` clip)");
+  if (/\r/.test(code)) throw new Error("function code must not contain CR");
+  const lines = code.slice(0, -1).split("\n");
+  if (/^[ \t]/.test(lines[0])) throw new Error("function code must not start with whitespace (YAML indentation indicator)");
+  return lines.map((l) => (l.length ? indent + l : "")).join("\n");
+}
+
+/**
+ * Read back the literal block under `FunctionCode: |` from a rendered template. Inverse of
+ * the renderer, used by the build self-check and by the tests.
+ */
+export function extractFunctionCode(templateText) {
+  const lines = templateText.split("\n");
+  const start = lines.findIndex((l) => /^\s*FunctionCode:\s*\|\s*$/.test(l));
+  if (start === -1) throw new Error("FunctionCode: | not found");
+  if (lines.findIndex((l, i) => i > start && /^\s*FunctionCode:/.test(l)) !== -1) throw new Error("more than one FunctionCode");
+  const keyIndent = lines[start].match(/^\s*/)[0].length;
+  const body = [];
+  let indent = null;
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === "") { body.push(""); continue; }
+    const ind = line.match(/^ */)[0].length;
+    if (indent === null) indent = ind;
+    if (ind <= keyIndent || ind < indent) break;
+    body.push(line.slice(indent));
+  }
+  while (body.length && body[body.length - 1] === "") body.pop();
+  return body.join("\n") + "\n";
+}
+
+/** CloudFront's maximum PathPattern length. */
+export const MAX_PATH_PATTERN_LENGTH = 255;
+
+/**
+ * Build-time public-path validation: the union of cloudfront-viewer-request.mjs and
+ * handler.mjs rules, plus CloudFront PathPattern constraints. Throws TypeError.
+ */
+export function validateBuildPublicPaths(publicPaths) {
+  if (!Array.isArray(publicPaths) || publicPaths.length === 0) throw new TypeError("publicPaths must be a non-empty array");
+  const seen = new Set();
+  for (const p of publicPaths) {
+    const show = JSON.stringify(p);
+    if (typeof p !== "string" || p.length === 0) throw new TypeError("each public path must be a non-empty string");
+    if (p[0] !== "/") throw new TypeError(`public path ${show} must start with "/"`);
+    if (p.length > MAX_PATH_PATTERN_LENGTH) throw new TypeError(`public path ${show.slice(0, 40)}... is ${p.length} characters (CloudFront PathPattern max ${MAX_PATH_PATTERN_LENGTH})`);
+    if (p.includes("//")) throw new TypeError(`public path ${show} must not contain "//"`);
+    if (p.includes("*")) throw new TypeError(`public path ${show} contains "*", a CloudFront path-pattern wildcard: enroll exact paths only`);
+    if (p.includes("\\")) throw new TypeError(`public path ${show} must not contain a backslash`);
+    if (/[?#%\s]/.test(p)) throw new TypeError(`public path ${show} must not contain ?, #, % or whitespace`);
+    if (/[\u0000-\u001f\u007f]/.test(p)) throw new TypeError(`public path ${show} must not contain control characters`);
+    if (p.split("/").some((seg) => seg === "." || seg === "..")) throw new TypeError(`public path ${show} must not contain dot segments`);
+    if (seen.has(p)) throw new TypeError(`duplicate public path ${show}`);
+    seen.add(p);
+  }
+  return [...publicPaths];
+}
+
+/** YAML single-quoted scalar. */
+export function yamlSingleQuoted(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/** PathPattern values under Distribution CacheBehaviors (single-quoted or plain). */
+export function templatePathPatterns(templateText) {
+  return [...templateText.matchAll(/^\s*-\s*PathPattern:\s*(?:'((?:[^']|'')*)'|([^'"\s#]+))\s*$/gm)]
+    .map((m) => (m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2]));
+}
+
+/** PublicPaths parameter Default and AllowedValues from the template. */
+export function templatePublicPathsParameter(templateText) {
+  const m = templateText.match(/^  PublicPaths:\n((?:    .*\n|      .*\n)+)/m);
+  if (!m) throw new Error("Parameters.PublicPaths not found in template");
+  const block = m[1];
+  const unq = (s) => s.trim().replace(/^'(.*)'$/, "$1").replace(/''/g, "'");
+  const def = block.match(/^    Default:\s*(.+)$/m);
+  const allowed = [...block.matchAll(/^      -\s*(.+)$/gm)].map((x) => unq(x[1]));
+  return { default: def ? unq(def[1]) : null, allowedValues: allowed };
+}
+
+/**
+ * Render the source template for one list of public paths (pure; no I/O).
+ * Replaces the PublicPaths placeholders, repeats the marked enrolled-behavior entry once
+ * per path, and inlines the function code as a YAML literal block. Throws on any leftover
+ * placeholder or a FunctionCode that does not round-trip byte-for-byte.
+ */
+export function renderTemplate(sourceTemplate, { publicPaths, code }) {
+  const paths = validateBuildPublicPaths(publicPaths);
+  let text = sourceTemplate;
+
+  // PublicPaths: Default + the single AllowedValues entry, as YAML single-quoted JSON.
+  const quotedJson = `'${PUBLIC_PATHS_PLACEHOLDER}'`;
+  if (text.split(quotedJson).length - 1 !== 2) throw new Error(`expected ${quotedJson} exactly twice (PublicPaths Default and AllowedValues)`);
+  text = text.split(quotedJson).join(yamlSingleQuoted(JSON.stringify(paths)));
+
+  // CacheBehaviors: repeat the marked prototype entry once per path.
+  const lines = text.split("\n");
+  const b = lines.findIndex((l) => l.trim().startsWith(BEHAVIOR_BEGIN_MARKER));
+  const e = lines.findIndex((l) => l.trim() === BEHAVIOR_END_MARKER);
+  if (b === -1 || e === -1 || e <= b + 1) throw new Error("enrolled-behavior markers not found in template.yaml");
+  if (lines.filter((l) => l.trim().startsWith(BEHAVIOR_BEGIN_MARKER)).length !== 1) throw new Error("more than one enrolled-behavior block");
+  const proto = lines.slice(b + 1, e).join("\n");
+  const protoQuoted = `'${PUBLIC_PATH_PLACEHOLDER}'`;
+  if (proto.split(protoQuoted).length - 1 !== 1) throw new Error(`the enrolled-behavior entry must contain PathPattern: ${protoQuoted} exactly once`);
+  const indent = lines[b].match(/^ */)[0];
+  const rendered = [
+    `${indent}# Exact-path behaviors rendered by scripts/build.mjs for ${JSON.stringify(paths)}`,
+    ...paths.map((p) => proto.split(protoQuoted).join(yamlSingleQuoted(p))),
+  ];
+  text = [...lines.slice(0, b), ...rendered, ...lines.slice(e + 1)].join("\n");
+
+  // FunctionCode.
+  const lineRe = new RegExp(`^( +)${FUNCTION_CODE_PLACEHOLDER}[ ]*$`, "m");
+  if (text.split(FUNCTION_CODE_PLACEHOLDER).length - 1 !== 1) throw new Error(`expected exactly one ${FUNCTION_CODE_PLACEHOLDER}`);
+  const lm = text.match(lineRe);
+  if (!lm) throw new Error(`${FUNCTION_CODE_PLACEHOLDER} must be alone on its line under FunctionCode: |`);
+  const before = text.slice(0, lm.index).trimEnd().split("\n").pop();
+  if (!/^\s*FunctionCode:\s*\|\s*$/.test(before)) throw new Error("the placeholder must directly follow `FunctionCode: |`");
+  text = text.replace(lineRe, () => toYamlLiteralBody(code, lm[1]));
+
+  if (/__MARQUE_[A-Z_]+__|@marque-enrolled-behavior|@end-marque-enrolled-behavior/.test(text)) throw new Error("placeholder left in rendered template");
+  if (extractFunctionCode(text) !== code) throw new Error("rendered FunctionCode does not round-trip byte-for-byte");
+  const patterns = templatePathPatterns(text);
+  if (JSON.stringify(patterns) !== JSON.stringify(paths)) throw new Error(`rendered PathPatterns ${JSON.stringify(patterns)} != ${JSON.stringify(paths)}`);
+  const param = templatePublicPathsParameter(text);
+  if (param.default !== JSON.stringify(paths) || param.allowedValues.length !== 1 || param.allowedValues[0] !== JSON.stringify(paths)) {
+    throw new Error("rendered PublicPaths parameter does not match the public paths");
+  }
+  return text;
+}
+
+function parsePublicPaths(raw) {
+  if (raw == null || raw === "") return null;
+  const s = String(raw).trim();
+  if (s.startsWith("[")) return JSON.parse(s);
+  return s.split(",").map((p) => p.trim()).filter(Boolean);
+}
+
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function setMtimes(dir) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) setMtimes(p);
+    utimesSync(p, STAGED_MTIME, STAGED_MTIME);
+  }
+  utimesSync(dir, STAGED_MTIME, STAGED_MTIME);
+}
+
+/**
+ * Build everything. Synchronous work, async signature for callers.
+ * @param {object} [options]
+ * @param {string[]} [options.publicPaths] default DEFAULT_PUBLIC_PATHS
+ * @param {string} [options.lambdaOriginId] default "marque-reader-lambda"
+ * @param {string} [options.outDir] default adapters/aws/dist
+ * @param {string} [options.zipBin] default /usr/bin/zip
+ * @param {boolean} [options.quiet]
+ * @param {string} [options.licensePath] default: repo root LICENSE (required; tests only override it)
+ */
+export async function buildAwsPackage({
+  publicPaths = DEFAULT_PUBLIC_PATHS,
+  lambdaOriginId = DEFAULT_LAMBDA_ORIGIN_ID,
+  outDir = DEFAULT_OUT_DIR,
+  zipBin = ZIP_BIN,
+  quiet = false,
+  licensePath = REPO_LICENSE,
+} = {}) {
+  const paths = validateBuildPublicPaths(publicPaths); // before anything touches outDir
+  outDir = resolve(outDir);
+  if (outDir === resolve(ADAPTER_DIR) || outDir === resolve(REPO_ROOT) || !/dist|marque/i.test(outDir)) {
+    throw new Error(`refusing to clean outDir ${outDir}: name it .../dist or include "marque"`);
+  }
+  if (!existsSync(zipBin)) throw new Error(`${zipBin} not found: install zip (macOS and most Linux images ship it)`);
+
+  // The bundle ships unmodified AGPL-3.0-only source; its LICENSE must travel with it.
+  if (!existsSync(licensePath) || !statSync(licensePath).isFile() || statSync(licensePath).size === 0) {
+    throw new Error(`repo root LICENSE not found (or empty) at ${licensePath}: refusing to build a Lambda zip without it (AGPL-3.0-only)`);
+  }
+  const sourceTemplate = readFileSync(SOURCE_TEMPLATE, "utf8");
+
+  if (!new RegExp(`^\\s*-\\s*Id:\\s*${lambdaOriginId}\\s*$`, "m").test(sourceTemplate)) {
+    throw new Error(`template.yaml has no origin with Id: ${lambdaOriginId}`);
+  }
+
+  // 0. Generate and render everything that depends on the paths BEFORE touching outDir,
+  //    so invalid paths never leave a half-cleaned dist/.
+  const code = generateCloudFrontViewerRequestCode({ publicPaths: paths, lambdaOriginId });
+  const cfBytes = Buffer.byteLength(code, "utf8");
+  if (cfBytes > MAX_CLOUDFRONT_FUNCTION_BYTES) throw new Error(`CloudFront Function is ${cfBytes} bytes (> ${MAX_CLOUDFRONT_FUNCTION_BYTES})`);
+  compileCloudFrontViewerRequest(code); // syntax + cloudfront-js-2.0 subset check
+  const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code });
+
+  // 1. Clean.
+  rmSync(outDir, { recursive: true, force: true });
+  const lambdaDir = join(outDir, "lambda");
+  mkdirSync(join(lambdaDir, "core"), { recursive: true });
+
+  // 2. CloudFront Function code.
+  const cfPath = join(outDir, "cloudfront-viewer-request.js");
+  writeFileSync(cfPath, code);
+
+  // 3. Stage the Lambda bundle.
+  writeFileSync(join(lambdaDir, "handler.mjs"), readFileSync(join(ADAPTER_DIR, "handler.mjs")));
+  const coreFiles = coreRuntimeClosure();
+  for (const name of coreFiles) writeFileSync(join(lambdaDir, "core", name), readFileSync(join(CORE_DIR, name)));
+  writeFileSync(join(lambdaDir, "package.json"), JSON.stringify(LAMBDA_PACKAGE_JSON, null, 2) + "\n");
+  writeFileSync(join(lambdaDir, "LICENSE"), readFileSync(licensePath));
+  const selfContained = verifySelfContained(lambdaDir);
+  if (!selfContained.files.includes("LICENSE")) throw new Error("LICENSE missing from the staged bundle root");
+  setMtimes(lambdaDir);
+
+  // 4. Zip (files at the zip root; -X drops uid/gid extras so the zip is reproducible).
+  const zipPath = join(outDir, ZIP_NAME);
+  const zip = spawnSync(zipBin, ["-rqX", zipPath, ...selfContained.files], { cwd: lambdaDir, encoding: "utf8", env: { ...process.env, TZ: "UTC" } });
+  if (zip.status !== 0) throw new Error(`zip failed (${zip.status}): ${zip.stderr || zip.error}`);
+  const zipBuf = readFileSync(zipPath);
+
+  // 5. dist/template.yaml (rendered in step 0).
+  const templatePath = join(outDir, "template.yaml");
+  writeFileSync(templatePath, rendered);
+
+  const summary = {
+    outDir,
+    publicPaths: paths,
+    lambdaOriginId,
+    cloudFrontFunction: { path: cfPath, bytes: cfBytes, limit: MAX_CLOUDFRONT_FUNCTION_BYTES, sha256: sha256(code) },
+    lambdaDir,
+    stagedFiles: selfContained.files,
+    license: { spdx: LAMBDA_PACKAGE_JSON.license, path: join(lambdaDir, "LICENSE"), bytes: statSync(licensePath).size, sha256: sha256(readFileSync(licensePath)) },
+    checkedImports: selfContained.checkedImports,
+    unreachableFallbacks: selfContained.unreachableFallbacks,
+    zip: { path: zipPath, bytes: zipBuf.length, sha256: sha256(zipBuf) },
+    template: { path: templatePath, bytes: statSync(templatePath).size },
+  };
+
+  if (!quiet) {
+    const rel = (p) => relative(process.cwd(), p) || ".";
+    console.log([
+      "Marque AWS package built (no AWS credentials used)",
+      `  public paths           ${JSON.stringify(paths)}`,
+      `  CloudFront Function    ${rel(cfPath)}  ${cfBytes} / ${MAX_CLOUDFRONT_FUNCTION_BYTES} bytes (${(100 * cfBytes / MAX_CLOUDFRONT_FUNCTION_BYTES).toFixed(1)}%)`,
+      `  Lambda zip             ${rel(zipPath)}  ${zipBuf.length} bytes  sha256 ${summary.zip.sha256.slice(0, 16)}`,
+      `  SAM CodeUri            ${rel(lambdaDir)}/`,
+      `  template               ${rel(templatePath)}  (PublicPaths, ${paths.length} exact-path behaviors and FunctionCode rendered; self-contained)`,
+      `  staged files           ${selfContained.files.join(", ")}`,
+      `  license                ${LAMBDA_PACKAGE_JSON.license}; LICENSE at zip root (${summary.license.bytes} bytes, copied from repo root)`,
+      `  imports checked        ${selfContained.checkedImports}, all inside the bundle` +
+        (selfContained.unreachableFallbacks.length ? ` (unreachable checkout fallbacks: ${selfContained.unreachableFallbacks.length})` : ""),
+    ].join("\n"));
+  }
+  return summary;
+}
+
+function parseArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
+    if (a === "--public-paths") opts.publicPaths = parsePublicPaths(next());
+    else if (a.startsWith("--public-paths=")) opts.publicPaths = parsePublicPaths(a.slice(15));
+    else if (a === "--out") opts.outDir = next();
+    else if (a.startsWith("--out=")) opts.outDir = a.slice(6);
+    else if (a === "--quiet") opts.quiet = true;
+    else throw new Error(`unknown argument: ${a}`);
+  }
+  if (!opts.publicPaths) {
+    const fromEnv = parsePublicPaths(process.env.MARQUE_PUBLIC_PATHS);
+    if (fromEnv) opts.publicPaths = fromEnv;
+  }
+  return opts;
+}
+
+function invokedDirectly() {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  try {
+    await buildAwsPackage(parseArgs(process.argv.slice(2)));
+  } catch (error) {
+    console.error(`marque build failed: ${error?.message ?? error}`);
+    process.exit(1);
+  }
+}

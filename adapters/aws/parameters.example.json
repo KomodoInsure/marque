@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "SiteOriginDomain", "ParameterValue": "origin.example.com" },
+  { "ParameterKey": "OriginPathPrefix", "ParameterValue": "" },
+  { "ParameterKey": "ExistingDistributionId", "ParameterValue": "" },
+  { "ParameterKey": "NodeRuntime", "ParameterValue": "nodejs22.x" },
+  { "ParameterKey": "OriginTimeoutMs", "ParameterValue": "5000" },
+  { "ParameterKey": "MaxResponseBytes", "ParameterValue": "4194304" },
+  { "ParameterKey": "SiteHostHeader", "ParameterValue": "origin" }
+]

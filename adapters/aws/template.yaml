@@ -1,0 +1,271 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Marque reader optimizer. A cloudfront-js-2.0 viewer-request function on exact enrolled
+  paths, and an on-demand arm64 Lambda behind an AWS_IAM Function URL reached only through
+  CloudFront OAC. Creates its own CloudFront distribution, or attaches to an existing one
+  (ExistingDistributionId). Zero always-on instances.
+
+# -----------------------------------------------------------------------------------------
+# SOURCE TEMPLATE. Do not deploy this file directly. Run `npm run build` in adapters/aws
+# (custom paths: `npm run build -- --public-paths '["/pricing","/docs/api"]'`). The build
+# writes dist/template.yaml, a self-contained copy where three placeholders are rendered
+# from ONE list of public paths: the PublicPaths parameter (Default and its only
+# AllowedValue), the marked enrolled-behavior entry under CacheBehaviors (repeated once
+# per path with an exact PathPattern), and FunctionCode (the generated cloudfront-js-2.0).
+# Deploy dist/template.yaml (CodeUri ./lambda = dist/lambda/).
+#
+# Enrolled behaviors use Managed-CachingDisabled + Managed-AllViewerExceptHostHeader + all
+# methods. Everything the function does not route to the Lambda reaches the site with its
+# cookies, Authorization, query string, framework headers and method intact. Host is the
+# origin's own domain on enrolled paths (CloudFront request policies are per behavior and
+# the Function URL rejects a foreign Host): sites that need the viewer Host on an enrolled
+# page are not supported by this topology.
+# -----------------------------------------------------------------------------------------
+
+Parameters:
+  SiteOriginDomain:
+    Type: String
+    Description: >-
+      HTTPS hostname of the existing site origin (no scheme, no path), for example
+      origin.example.com. The Lambda fetches enrolled pages from here.
+    AllowedPattern: '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'
+    ConstraintDescription: a bare DNS hostname such as origin.example.com
+  OriginPathPrefix:
+    Type: String
+    Default: ''
+    Description: Optional origin path prefix, for example /site. Empty for none. No trailing slash.
+    AllowedPattern: '^(/[A-Za-z0-9._~-]+)*$'
+    ConstraintDescription: empty, or /segment[/segment...] with no trailing slash
+  ExistingDistributionId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[A-Z0-9]{10,20}$'
+    ConstraintDescription: empty, or a CloudFront distribution ID such as E1234567890ABC
+    Description: >-
+      Empty = create a new distribution on *.cloudfront.net (standalone test stack).
+      A distribution ID = create no distribution; scope the Lambda permissions to that
+      existing distribution and attach the exact-path behaviors to it yourself.
+  PublicPaths:
+    Type: String
+    Default: '__MARQUE_PUBLIC_PATHS_JSON__'
+    AllowedValues:
+      - '__MARQUE_PUBLIC_PATHS_JSON__'
+    Description: >-
+      JSON array of exact enrolled paths (MARQUE_PUBLIC_PATHS). Rendered by the build from the
+      same list as the CacheBehaviors and the CloudFront Function, and pinned by AllowedValues.
+  NodeRuntime:
+    Type: String
+    Default: nodejs22.x
+    AllowedValues:
+      - nodejs22.x
+      - nodejs24.x
+    Description: Lambda runtime. nodejs22.x is supported to May 2027, nodejs24.x to April 2028.
+  OriginTimeoutMs:
+    Type: Number
+    Default: 5000
+    MinValue: 100
+    MaxValue: 9000
+    Description: Lambda's upstream fetch timeout (ms). Must stay under the 10 s Lambda timeout.
+  MaxResponseBytes:
+    Type: Number
+    Default: 4194304
+    MinValue: 1024
+    MaxValue: 4500000
+    Description: Largest origin body the Lambda reads (bytes); handler.mjs MAX_RESPONSE_BYTES_LIMIT.
+  SiteHostHeader:
+    Type: String
+    Default: origin
+    AllowedValues:
+      - origin
+      - viewer
+    Description: >-
+      Host sent to the site on NON-enrolled paths of a distribution this stack creates.
+      origin = Managed-AllViewerExceptHostHeader (works on *.cloudfront.net: CloudFront checks
+      the origin certificate against a forwarded Host). viewer = Managed-AllViewer (only with
+      your own domain and a matching origin certificate).
+  PriceClass:
+    Type: String
+    Default: PriceClass_100
+    AllowedValues:
+      - PriceClass_100
+      - PriceClass_200
+      - PriceClass_All
+    Description: CloudFront price class for a distribution this stack creates.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 180, 365]
+    Description: CloudWatch Logs retention for the reader Lambda.
+
+Conditions:
+  CreateNewDistribution: !Equals [!Ref ExistingDistributionId, '']
+  HasOriginPathPrefix: !Not [!Equals [!Ref OriginPathPrefix, '']]
+  ForwardViewerHost: !Equals [!Ref SiteHostHeader, viewer]
+
+Resources:
+  # ---------------------------------------------------------------------------------------
+  # Layer 2: on-demand regional Lambda behind an AWS_IAM Function URL (OAC only).
+  # SAM creates the Function URL as ReaderFunctionUrl. No VPC, no reserved or provisioned
+  # concurrency, no API Gateway.
+  # ---------------------------------------------------------------------------------------
+  ReaderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Marque reader optimizer (exact enrolled public paths only)
+      CodeUri: ./lambda
+      Handler: handler.handler
+      Runtime: !Ref NodeRuntime
+      Architectures:
+        - arm64
+      MemorySize: 256
+      Timeout: 10
+      FunctionUrlConfig:
+        AuthType: AWS_IAM
+        InvokeMode: BUFFERED
+      Environment:
+        Variables:
+          MARQUE_ORIGIN_BASE_URL: !Sub 'https://${SiteOriginDomain}${OriginPathPrefix}'
+          MARQUE_PUBLIC_PATHS: !Ref PublicPaths
+          MARQUE_ORIGIN_TIMEOUT_MS: !Ref OriginTimeoutMs
+          MARQUE_MAX_RESPONSE_BYTES: !Ref MaxResponseBytes
+          MARQUE_REQUIRE_SERVICE_AUTH: 'true'
+
+  ReaderFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ReaderFunction}'
+      RetentionInDays: !Ref LogRetentionDays
+
+  # CloudFront OAC -> AWS_IAM Function URL needs BOTH actions, each scoped to the one
+  # distribution (new or existing). Missing either one = 403.
+  ReaderFunctionUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReaderFunction
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub
+        - 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistId}'
+        - DistId: !If [CreateNewDistribution, !Ref Distribution, !Ref ExistingDistributionId]
+
+  ReaderFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReaderFunction
+      Action: lambda:InvokeFunction
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub
+        - 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistId}'
+        - DistId: !If [CreateNewDistribution, !Ref Distribution, !Ref ExistingDistributionId]
+
+  # ---------------------------------------------------------------------------------------
+  # Layer 1: CloudFront pieces (also used when attaching to an existing distribution).
+  # ---------------------------------------------------------------------------------------
+  LambdaOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-marque-lambda-oac'
+        Description: CloudFront signs every request to the Marque reader Function URL (SigV4).
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Generated by scripts/build.mjs from cloudfront-viewer-request.mjs (reader regex and
+  # bypass headers come from core). Overwrites x-marque-variant on every request and
+  # selects origin marque-reader-lambda only for eligible reader GETs.
+  ViewerRequestFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-marque-viewer-request'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Marque viewer-request router (generated; do not edit)
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        __MARQUE_CLOUDFRONT_FUNCTION_CODE__
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: CreateNewDistribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub 'Marque (${AWS::StackName}) in front of ${SiteOriginDomain}'
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: !Ref PriceClass
+        # No Aliases and no ViewerCertificate: the *.cloudfront.net default domain and
+        # certificate. No custom domain, ACM certificate or DNS change is needed.
+        Origins:
+          - Id: marque-site-origin
+            DomainName: !Ref SiteOriginDomain
+            OriginPath: !If [HasOriginPathPrefix, !Ref OriginPathPrefix, !Ref 'AWS::NoValue']
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              HTTPSPort: 443
+              OriginSSLProtocols:
+                - TLSv1.2
+          - Id: marque-reader-lambda
+            DomainName: !Select [2, !Split ['/', !GetAtt ReaderFunctionUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt LambdaOriginAccessControl.Id
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              HTTPSPort: 443
+              OriginSSLProtocols:
+                - TLSv1.2
+        # Everything that is not an enrolled exact path: straight to the site, no Marque
+        # function, no caching, every viewer header/cookie/query forwarded.
+        DefaultCacheBehavior:
+          TargetOriginId: marque-site-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+          OriginRequestPolicyId: !If
+            - ForwardViewerHost
+            - 216adef6-5c7f-47e4-b989-5492eafa07d3 # Managed-AllViewer
+            - b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+        # One exact-path behavior per enrolled page. Same managed policies as a plain
+        # pass-through, plus the viewer-request function. Copy these entries onto an
+        # existing distribution for option A.
+        CacheBehaviors:
+          # @marque-enrolled-behavior (the build repeats this entry once per public path)
+          - PathPattern: '__MARQUE_PUBLIC_PATH__'
+            TargetOriginId: marque-site-origin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt ViewerRequestFunction.FunctionMetadata.FunctionARN
+          # @end-marque-enrolled-behavior
+
+Outputs:
+  DistributionDomainName:
+    Condition: CreateNewDistribution
+    Description: Test with https://<this>/pricing (no custom domain needed)
+    Value: !GetAtt Distribution.DomainName
+  DistributionId:
+    Condition: CreateNewDistribution
+    Description: CloudFront distribution ID (for invalidations and rollback)
+    Value: !Ref Distribution
+  ReaderFunctionUrl:
+    Description: AWS_IAM Function URL (unsigned direct requests get 403)
+    Value: !GetAtt ReaderFunctionUrl.FunctionUrl
+  ReaderFunctionUrlDomain:
+    Description: Origin domain for the marque-reader-lambda origin (option A)
+    Value: !Select [2, !Split ['/', !GetAtt ReaderFunctionUrl.FunctionUrl]]
+  LambdaOriginAccessControlId:
+    Description: OAC to attach to the marque-reader-lambda origin (option A)
+    Value: !GetAtt LambdaOriginAccessControl.Id
+  CloudFrontFunctionArn:
+    Description: viewer-request function to associate with the exact-path behaviors
+    Value: !GetAtt ViewerRequestFunction.FunctionMetadata.FunctionARN

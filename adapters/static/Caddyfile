@@ -1,0 +1,85 @@
+# Marque static adapter for Caddy v2. Copy `@marque` and the `route` block into
+# your existing site block. Edit only the enrolled paths in the `expression`
+# line. Run `node adapters/static/build.mjs` on every deploy.
+#
+# The matcher reads {http.request.orig_uri.*}, not {path}, so it still sees the
+# requested URL after your own rewrites (such as the clean-URL try_files below,
+# which Caddy runs before `route`).
+#
+# A reader gets /_marque/<path>/index.html only when ALL of these hold:
+#   GET, exact enrolled path (case-sensitive), no query string, reader
+#   User-Agent token, none of the bypass headers below (credentials, ranges,
+#   conditionals, Poppy, preview, protection bypass, framework/RSC, any request
+#   Cache-Control), and the variant file exists. A missing variant means no
+#   match: the original page is served.
+
+example.com {
+	root * /srv/dist
+	try_files {path} {path}/index.html {path}.html   # your existing clean URLs
+
+	@marque {
+		expression `({http.request.orig_uri.path} == "/pricing" || {http.request.orig_uri.path} == "/guides/migration") && {http.request.orig_uri.query} == ""`
+		method GET
+		# Same token boundaries as core isReader().
+		header_regexp User-Agent `(?i)(?:^|[\s(;])(?:ChatGPT-User|Claude-User|Perplexity-User)(?:[/\s;)]|$)`
+		not header Cookie *
+		not header Authorization *
+		not header Proxy-Authorization *
+		not header Range *
+		not header If-Range *
+		not header If-Match *
+		not header If-None-Match *
+		not header If-Modified-Since *
+		not header If-Unmodified-Since *
+		not header Poppy-Session *
+		not header X-Prerender-Revalidate *
+		not header X-Prerender-Revalidate-If-Generated *
+		not header X-Vercel-Protection-Bypass *
+		not header X-Vercel-Set-Bypass-Cookie *
+		not header X-Draft-Mode *
+		not header X-Preview *
+		not header X-Preview-Token *
+		not header Cf-Access-Jwt-Assertion *
+		not header Cf-Access-Client-Id *
+		not header Cf-Access-Client-Secret *
+		not header Rsc *
+		not header Next-Router-State-Tree *
+		not header Next-Router-Prefetch *
+		not header Next-Router-Segment-Prefetch *
+		not header Next-Action *
+		not header X-Nextjs-Data *
+		not header X-Middleware-Subrequest *
+		not header Cache-Control *
+		file /_marque{http.request.orig_uri.path}/index.html
+	}
+
+	route {
+		# Variants have no public URL. The path matcher is case-insensitive and
+		# cleans the path, so //_marque/, /x/../_marque/ and /_MARQUE/ are caught too.
+		@marque_direct path /_marque /_marque/*
+		respond @marque_direct 404
+
+		# Headers first: the matcher must see the original path.
+		header @marque {
+			Cache-Control "private, no-store"
+			Vary User-Agent
+			X-Robots-Tag noindex
+			X-Content-Type-Options nosniff
+			-ETag
+			-Last-Modified
+			-Accept-Ranges
+			# Site-level CDN/shared-cache lifetimes must not ride along on a variant.
+			-CDN-Cache-Control
+			-Cloudflare-CDN-Cache-Control
+			-Vercel-CDN-Cache-Control
+			-Surrogate-Control
+			-Edge-Control
+			-Expires
+			-Pragma
+			defer
+		}
+		rewrite @marque /_marque{http.request.orig_uri.path}/index.html
+	}
+
+	file_server
+}

@@ -1,0 +1,2 @@
+demo/*.json text eol=lf
+demo/*.jsonl text eol=lf

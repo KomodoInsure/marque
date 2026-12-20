@@ -1,0 +1,42 @@
+// Marque Vercel / Next.js adapter.
+//   rewrites.mjs  marqueRewrites(paths) → next.config.mjs `beforeFiles` (or vercel.json `rewrites`)
+//   handler.mjs   createHandler({ paths }) → { GET, HEAD, ... } for app/api/marque/[...path]/route.js
+import { matchRewrite, marqueRewrites } from "./rewrites.mjs";
+import { createHandler } from "./handler.mjs";
+
+export { BYPASS_HEADER, FRAMEWORK_HEADERS, marqueHeaders, marqueRewrites, matchRewrite } from "./rewrites.mjs";
+export { createHandler } from "./handler.mjs";
+
+/**
+ * Offline model of a Vercel deployment: routing rules in front, Marque handler
+ * on the rewrite destination, `upstream` as everything else (cache + app).
+ * The handler's self-fetch goes back through `route`, exactly like the real
+ * self-fetch goes back through Vercel routing, so the bypass header is what
+ * terminates the loop.
+ * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string }} options
+ * @returns {(request: Request) => Promise<Response>}
+ */
+export function createHandleRequest({ paths, upstream, loadPage, prefix = "/api/marque" }) {
+  const rules = marqueRewrites(paths, { prefix });
+  const handlers = createHandler({ paths, prefix, loadPage, upstream: (request) => route(request) });
+
+  // The handler's route (app/api/marque/[...path]/route.js) is directly
+  // reachable on the host, exactly as on Vercel; it enforces enrollment itself.
+  const dispatch = (request) => {
+    const method = handlers[request.method];
+    return method ? method(request) : new Response(null, { status: 405 });
+  };
+
+  async function route(request) {
+    if (new URL(request.url).pathname.startsWith(prefix + "/")) return dispatch(request);
+    const hit = matchRewrite(rules, request);
+    if (!hit) return upstream(request);
+    const init = { method: request.method, headers: request.headers };
+    if (request.body && request.method !== "GET" && request.method !== "HEAD") {
+      init.body = request.body;
+      init.duplex = "half";
+    }
+    return dispatch(new Request(hit.url, init));
+  }
+  return route;
+}

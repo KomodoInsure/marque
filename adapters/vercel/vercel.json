@@ -1,0 +1,159 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/pricing",
+      "destination": "/api/marque/pricing",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(?:^|[\\s(;])([Cc][Hh][Aa][Tt][Gg][Pp][Tt]-[Uu][Ss][Ee][Rr]|[Cc][Ll][Aa][Uu][Dd][Ee]-[Uu][Ss][Ee][Rr]|[Pp][Ee][Rr][Pp][Ll][Ee][Xx][Ii][Tt][Yy]-[Uu][Ss][Ee][Rr])(?:[/\\s;)]|$).*"
+        }
+      ],
+      "missing": [
+        {
+          "type": "header",
+          "key": "x-marque-bypass"
+        },
+        {
+          "type": "header",
+          "key": "cookie"
+        },
+        {
+          "type": "header",
+          "key": "authorization"
+        },
+        {
+          "type": "header",
+          "key": "proxy-authorization"
+        },
+        {
+          "type": "header",
+          "key": "poppy-session"
+        },
+        {
+          "type": "header",
+          "key": "x-vercel-protection-bypass"
+        },
+        {
+          "type": "header",
+          "key": "x-vercel-set-bypass-cookie"
+        },
+        {
+          "type": "header",
+          "key": "x-prerender-revalidate"
+        },
+        {
+          "type": "header",
+          "key": "x-draft-mode"
+        },
+        {
+          "type": "header",
+          "key": "x-preview"
+        },
+        {
+          "type": "header",
+          "key": "x-preview-token"
+        },
+        {
+          "type": "header",
+          "key": "rsc"
+        },
+        {
+          "type": "header",
+          "key": "next-router-state-tree"
+        },
+        {
+          "type": "header",
+          "key": "next-router-prefetch"
+        },
+        {
+          "type": "header",
+          "key": "next-router-segment-prefetch"
+        },
+        {
+          "type": "header",
+          "key": "next-action"
+        }
+      ]
+    },
+    {
+      "source": "/guides/migration",
+      "destination": "/api/marque/guides/migration",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(?:^|[\\s(;])([Cc][Hh][Aa][Tt][Gg][Pp][Tt]-[Uu][Ss][Ee][Rr]|[Cc][Ll][Aa][Uu][Dd][Ee]-[Uu][Ss][Ee][Rr]|[Pp][Ee][Rr][Pp][Ll][Ee][Xx][Ii][Tt][Yy]-[Uu][Ss][Ee][Rr])(?:[/\\s;)]|$).*"
+        }
+      ],
+      "missing": [
+        {
+          "type": "header",
+          "key": "x-marque-bypass"
+        },
+        {
+          "type": "header",
+          "key": "cookie"
+        },
+        {
+          "type": "header",
+          "key": "authorization"
+        },
+        {
+          "type": "header",
+          "key": "proxy-authorization"
+        },
+        {
+          "type": "header",
+          "key": "poppy-session"
+        },
+        {
+          "type": "header",
+          "key": "x-vercel-protection-bypass"
+        },
+        {
+          "type": "header",
+          "key": "x-vercel-set-bypass-cookie"
+        },
+        {
+          "type": "header",
+          "key": "x-prerender-revalidate"
+        },
+        {
+          "type": "header",
+          "key": "x-draft-mode"
+        },
+        {
+          "type": "header",
+          "key": "x-preview"
+        },
+        {
+          "type": "header",
+          "key": "x-preview-token"
+        },
+        {
+          "type": "header",
+          "key": "rsc"
+        },
+        {
+          "type": "header",
+          "key": "next-router-state-tree"
+        },
+        {
+          "type": "header",
+          "key": "next-router-prefetch"
+        },
+        {
+          "type": "header",
+          "key": "next-router-segment-prefetch"
+        },
+        {
+          "type": "header",
+          "key": "next-action"
+        }
+      ]
+    }
+  ]
+}

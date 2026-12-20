@@ -1,0 +1,1434 @@
+// Contract tests for the AWS Lambda Function URL (payload format 2.0) handler.
+// Subject: ./handler.mjs with the REAL core. To run this exact suite against a packaged
+// build: MARQUE_LAMBDA_URL_V2_SUBJECT=path/to/extracted/handler.mjs node --test <this file>
+// (the module must export createHandler, handler and defaultCore).
+
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
+import * as repoHandler from "./handler.mjs";
+import * as fx from "./lambda-url-v2.fixtures.mjs";
+
+const subjectPath = process.env.MARQUE_LAMBDA_URL_V2_SUBJECT;
+const subject = subjectPath ? await import(pathToFileURL(resolve(subjectPath)).href) : repoHandler;
+const { createHandler, handler: envHandler, defaultCore } = subject;
+
+const {
+  LOOP_HEADER, VIEWER_CREDENTIALS_SIGNAL_HEADER, FAIL_SAFE_REASON_HEADER, DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES_LIMIT, UNSAFE_REQUEST_HEADERS,
+  NON_CREDENTIAL_BYPASS_HEADERS, ORIGIN_FETCH_USER_AGENT, CDN_CACHE_HEADERS,
+  classifyLambdaUrlAuth, isOptimizableOriginResponse, isRewrittenResponse, configFromEnv, isReader,
+  validateLambdaUrlConfig, MAX_PUBLIC_PATH_LENGTH,
+  VARIANT_HEADER, READER_VARIANT, hasMalformedQuotes, hasUnsafeRequestCacheControl, isRawEncodedBody,
+  parseDirectives,
+  LAMBDA_URL_MAX_ENVELOPE_BYTES,
+} = repoHandler;
+
+const {
+  DEFAULT_PUBLIC_PATHS, DEFAULT_ORIGIN_BASE_URL, LAMBDA_URL_DOMAIN,
+  READER_USER_AGENTS, NON_READER_USER_AGENTS, SAMPLE_HTML, SAMPLE_SIGV4_HEADERS,
+  KEPT_FRAGMENTS, CUT_FRAGMENTS, EXPECTED_STRIPPED_ON_REWRITE, SIGV4_TRANSPORT_HEADERS,
+  VIEWER_CREDENTIAL_HEADERS, SAMPLE_OAC_IAM_IDENTITY,
+  createLambdaUrlV2Event, createOacSignedEvent, createDirectViewerEvent,
+  createOriginResponse, createRecordingFetch, createKestrelRecordingFetch, createOriginHandlerFetch,
+  assertValidLambdaUrlV2Response, assertCleanOriginFetch, hasAmzHeader,
+  KESTREL_ORIGIN_URL, KESTREL_ENROLLED_PATHS, KESTREL_EXCLUDED_PATHS, KESTREL_ROUTES,
+  KESTREL_SESSION_COOKIE, kestrelOriginHeaders,
+} = fx;
+
+const ORIGIN_PRICING = `${DEFAULT_ORIGIN_BASE_URL}/pricing`;
+
+async function optionalImport(relative) {
+  try { return await import(new URL(relative, import.meta.url).href); } catch { return null; }
+}
+const kestrel = await optionalImport("../../integration/site/origin.mjs");
+const corePolicy = await optionalImport("../../core/policy.mjs");
+const SKIP_KESTREL = kestrel ? false : "integration/site/origin.mjs not present";
+
+/**
+ * Spy around the REAL core (no reimplementation). `forceEligible` makes shouldOptimize
+ * return true so tests can prove the adapter's own gates stop credentials and unsafe
+ * responses before core is asked. `optimize` can be overridden to wrap the real one.
+ */
+function spyCore({ forceEligible = false, optimize } = {}) {
+  const calls = { shouldOptimize: [], optimize: [] };
+  const snap = (r) => ({ url: r.url, method: r.method, headers: Object.fromEntries(r.headers) });
+  return {
+    calls,
+    isReader: defaultCore.isReader,
+    shouldOptimize(request, paths) {
+      calls.shouldOptimize.push(snap(request));
+      return forceEligible ? true : defaultCore.shouldOptimize(request, paths);
+    },
+    async optimize(request, response, paths, options) {
+      calls.optimize.push({ ...snap(request), options });
+      return (optimize ?? defaultCore.optimize)(request, response, paths, options);
+    },
+  };
+}
+
+function setup({ origin = "public-html", fetch, core = spyCore(), ...config } = {}) {
+  fetch ??= createRecordingFetch(origin);
+  const handler = createHandler({
+    originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: DEFAULT_PUBLIC_PATHS, core, fetch, ...config,
+  });
+  return { handler, fetch, core };
+}
+
+async function run(event, options) {
+  const ctx = setup(options);
+  const res = await ctx.handler(event);
+  assertValidLambdaUrlV2Response(res);
+  return { res, ...ctx };
+}
+
+function assertOptimized(res) {
+  assert.equal(res.statusCode, 200);
+  for (const kept of KEPT_FRAGMENTS) assert.ok(res.body.includes(kept), `kept: ${kept}`);
+  for (const cut of CUT_FRAGMENTS) assert.ok(!res.body.includes(cut), `cut: ${cut}`);
+  assert.equal(res.headers["cache-control"], "private, no-store");
+  assert.ok(/(^|,)\s*user-agent\s*(,|$)/i.test(res.headers.vary), "vary includes User-Agent");
+  for (const h of EXPECTED_STRIPPED_ON_REWRITE) assert.ok(!(h in res.headers), `stripped: ${h}`);
+  assert.equal(res.isBase64Encoded, false);
+  assert.ok(!(FAIL_SAFE_REASON_HEADER in res.headers));
+}
+
+// Unoptimized = the origin body, byte for byte. Cache-Control depends on the partition:
+// see assertPrivateFallback (OAC / reader variant) and assertOriginLifetime (direct mode).
+function assertUnoptimized(res, body = SAMPLE_HTML) {
+  assert.equal(res.body, body);
+}
+
+const SHARED_LIFETIME_HEADERS = () => [...CDN_CACHE_HEADERS, "expires", "age", "pragma"];
+
+/** Behind OAC every response, optimized or not, is private, no-store with no shared lifetimes. */
+function assertPrivateFallback(res, label = "") {
+  assert.equal(res.headers["cache-control"], "private, no-store", `${label} must never be shared-cacheable`);
+  for (const h of SHARED_LIFETIME_HEADERS()) assert.ok(!(h in res.headers), `${label} kept ${h}`);
+}
+
+function assertFailSafe(res, status, reason) {
+  assert.equal(res.statusCode, status);
+  assert.equal(res.headers["cache-control"], "private, no-store");
+  if (reason) assert.equal(res.headers[FAIL_SAFE_REASON_HEADER], reason);
+}
+
+function assertCoreNeverSawSigV4(core) {
+  for (const seen of [...core.calls.shouldOptimize, ...core.calls.optimize]) {
+    for (const h of Object.keys(seen.headers)) {
+      assert.ok(h !== "authorization" && !h.startsWith("x-amz-"), `core saw ${h}`);
+    }
+  }
+}
+
+const VIEWER_AUTHORIZATIONS = [
+  "Bearer eyJhbGciOiJIUzI1NiJ9.dummy.sig",
+  "Basic dXNlcjpwYXNz",
+  'Digest username="u", realm="r", nonce="n", uri="/pricing", response="x"',
+];
+
+// ---------------------------------------------------------------------------
+
+describe("OAC / AWS_IAM service auth with the real core", () => {
+  test("real AWS_IAM event (iam present, authorization removed by Lambda) is optimized", async () => {
+    for (const userAgent of READER_USER_AGENTS) {
+      const event = createOacSignedEvent({ userAgent });
+      assert.ok(!("authorization" in event.headers), "fixture models Lambda removing authorization");
+      const { res, fetch, core } = await run(event);
+      assertOptimized(res);
+      assert.equal(res.headers.vary, "Accept-Encoding, User-Agent");
+      assert.equal(res.headers["x-robots-tag"], "noarchive");
+      assert.equal(res.cookies, undefined);
+      assert.equal(fetch.calls.length, 1);
+      assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+      assertCoreNeverSawSigV4(core);
+      assert.equal(core.calls.optimize.length, 1);
+    }
+  });
+
+  test("proxy-style event with authorization: AWS4-HMAC-SHA256 + iam is optimized, SigV4 stripped", async () => {
+    const event = createOacSignedEvent({ includeSigV4Header: true });
+    assert.ok(event.headers.authorization.startsWith("AWS4-HMAC-SHA256 "));
+    const { res, fetch, core } = await run(event);
+    assertOptimized(res);
+    assertCoreNeverSawSigV4(core);
+    assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+    assert.equal(hasAmzHeader(fetch.calls[0].headers), false);
+  });
+
+  test("classification matrix", () => {
+    const iam = { iam: { ...SAMPLE_OAC_IAM_IDENTITY } };
+    const sig = SAMPLE_SIGV4_HEADERS.authorization;
+    const cases = [
+      ["AWS_IAM (no authorization)", createOacSignedEvent(), "oac-service", true],
+      ["AWS_IAM + SigV4 passthrough", createOacSignedEvent({ includeSigV4Header: true }), "oac-service", true],
+      ["anonymous", createDirectViewerEvent(), "anonymous", false],
+      ["spoofed SigV4, no iam", createDirectViewerEvent({ headers: { authorization: sig } }), "viewer-credentials", false],
+      ["spoofed SigV4 + token, no iam", createDirectViewerEvent({ headers: { ...SAMPLE_SIGV4_HEADERS } }), "viewer-credentials", false],
+      ["x-amz-security-token alone, no iam", createDirectViewerEvent({ headers: { "x-amz-security-token": "t" } }), "viewer-credentials", false],
+      ["iam + Bearer", createLambdaUrlV2Event({ authorizer: iam, headers: { authorization: "Bearer x" } }), "viewer-credentials", false],
+      ["iam + lowercase sigv4", createLambdaUrlV2Event({ authorizer: iam, headers: { authorization: `aws4-hmac-sha256 ${sig.slice(17)}` } }), "viewer-credentials", false],
+      ["iam + empty authorization", createLambdaUrlV2Event({ authorizer: iam, headers: { authorization: "" } }), "viewer-credentials", false],
+      ["iam null + SigV4", createLambdaUrlV2Event({ authorizer: { iam: null }, headers: { authorization: sig } }), "viewer-credentials", false],
+      ["iam {} + SigV4", createLambdaUrlV2Event({ authorizer: { iam: {} }, headers: { authorization: sig } }), "viewer-credentials", false],
+      ["iam {} alone", createLambdaUrlV2Event({ authorizer: { iam: {} } }), "anonymous", false],
+      ["OAC + cookies[]", createOacSignedEvent({ cookies: ["a=b"] }), "viewer-credentials", true],
+      ["OAC + cookie", createOacSignedEvent({ headers: { cookie: "a=b" } }), "viewer-credentials", true],
+      ["OAC + poppy-session", createOacSignedEvent({ headers: { "poppy-session": "opaque" } }), "viewer-credentials", true],
+      ["OAC + proxy-authorization", createOacSignedEvent({ headers: { "proxy-authorization": "Basic eA==" } }), "viewer-credentials", true],
+      ["OAC + signal", createOacSignedEvent({ headers: { [VIEWER_CREDENTIALS_SIGNAL_HEADER]: "1" } }), "viewer-credentials", true],
+    ];
+    for (const [name, event, mode, serviceAuth] of cases) {
+      const got = classifyLambdaUrlAuth(event);
+      assert.equal(got.mode, mode, name);
+      assert.equal(got.serviceAuth, serviceAuth, name);
+    }
+    for (const a of VIEWER_AUTHORIZATIONS) {
+      assert.equal(classifyLambdaUrlAuth(createDirectViewerEvent({ headers: { authorization: a } })).mode, "viewer-credentials");
+    }
+  });
+});
+
+describe("viewer Authorization fails safe and is never forwarded", () => {
+  test("anonymous and viewer-credential events without service auth get 403 and no fetch", async () => {
+    const events = [
+      createDirectViewerEvent(),
+      createDirectViewerEvent({ headers: { ...SAMPLE_SIGV4_HEADERS } }),
+      ...[...VIEWER_AUTHORIZATIONS, SAMPLE_SIGV4_HEADERS.authorization]
+        .map((authorization) => createDirectViewerEvent({ headers: { authorization } })),
+      createOacSignedEvent({ headers: { authorization: "Bearer eyJ.dummy.sig" } }),
+      createOacSignedEvent({ headers: { authorization: "" } }),
+    ];
+    for (const event of events) {
+      const { res, fetch, core } = await run(event);
+      assertFailSafe(res, 403, "service-auth-required");
+      assert.equal(fetch.calls.length, 0);
+      assert.equal(core.calls.optimize.length, 0);
+    }
+  });
+
+  test("requireServiceAuth:false: every viewer Authorization passes through unoptimized, never forwarded", async () => {
+    const events = [
+      ...VIEWER_AUTHORIZATIONS.map((authorization) => createDirectViewerEvent({ headers: { authorization } })),
+      createDirectViewerEvent({ headers: { ...SAMPLE_SIGV4_HEADERS } }),
+      createOacSignedEvent({ headers: { authorization: "Bearer eyJ.dummy.sig" } }),
+    ];
+    for (const forceEligible of [false, true]) {
+      for (const event of events) {
+        const { res, fetch, core } = await run(event, { requireServiceAuth: false, core: spyCore({ forceEligible }) });
+        assert.equal(res.statusCode, 200);
+        assertUnoptimized(res);
+        // Direct mode keeps the origin lifetime, unless the request carries the reader variant
+        // (the OAC-shaped event does): then it could land in the reader partition.
+        if (event.headers[VARIANT_HEADER] === READER_VARIANT) assertPrivateFallback(res);
+        else assert.equal(res.headers["cache-control"], "public, max-age=60");
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+        assert.equal(core.calls.optimize.length, 0);
+      }
+    }
+  });
+});
+
+describe("viewer cookies and sessions fail safe and are never forwarded", () => {
+  const variants = {
+    "cookies array": { cookies: ["session=abc", "theme=dark"] },
+    "cookie header": { headers: { cookie: "session=abc" } },
+    "poppy-session": { headers: { "poppy-session": "opaque" } },
+    "proxy-authorization": { headers: { "proxy-authorization": "Basic eDp5" } },
+    "viewer credentials signal": { headers: { [VIEWER_CREDENTIALS_SIGNAL_HEADER]: "1" } },
+  };
+  for (const [name, options] of Object.entries(variants)) {
+    test(`${name} on an OAC reader request`, async () => {
+      for (const forceEligible of [false, true]) {
+        const { res, fetch, core } = await run(createOacSignedEvent(options), { core: spyCore({ forceEligible }) });
+        assert.equal(res.statusCode, 200);
+        assertUnoptimized(res);
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+        assert.equal(core.calls.optimize.length, 0);
+      }
+    });
+  }
+});
+
+describe("fixed approved origin, mixed content and redirects", () => {
+  test("spoofed host headers never change the origin URL; redirect is manual", async () => {
+    const event = createOacSignedEvent({
+      headers: {
+        host: "evil.example", "x-forwarded-host": "evil.example",
+        forwarded: "host=evil.example;proto=http", "x-original-url": "https://evil.example/x",
+      },
+    });
+    const { res, fetch } = await run(event);
+    assertOptimized(res);
+    assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+  });
+
+  test("requestContext.domainName never becomes the origin", async () => {
+    const { fetch } = await run(createOacSignedEvent({ domainName: "evil.example" }));
+    assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+  });
+
+  test("origin path prefix applies to the fetch only; core still matches the public path", async () => {
+    const { res, fetch, core } = await run(createOacSignedEvent({ rawPath: "/guides/migration" }), {
+      originBaseUrl: "https://origin.aster.example/site/",
+    });
+    assertCleanOriginFetch(fetch.calls[0], { expectedUrl: "https://origin.aster.example/site/guides/migration" });
+    assert.equal(new URL(core.calls.shouldOptimize[0].url).pathname, "/guides/migration");
+    assert.equal(res.headers["cache-control"], "private, no-store");
+  });
+
+  test("bare ? (rawQueryString \"\") never yields a trailing ? on core or origin URLs", async () => {
+    const { res, fetch, core } = await run(createOacSignedEvent({ rawQueryString: "" }));
+    assertOptimized(res);
+    assert.ok(!fetch.calls[0].url.includes("?"));
+    assert.ok(!core.calls.shouldOptimize[0].url.includes("?"));
+  });
+
+  test("3xx from origin is never followed and is returned unoptimized", async () => {
+    for (const status of [301, 302, 303, 307, 308]) {
+      const origin = () => createOriginResponse({ preset: "redirect", status });
+      const { res, fetch } = await run(createOacSignedEvent(), { origin });
+      assert.equal(res.statusCode, status);
+      assert.equal(res.headers.location, "https://login.aster.example/sso?next=/pricing");
+      assertPrivateFallback(res, `${status}`);
+      assert.equal(fetch.calls.length, 1);
+      assert.equal(fetch.calls[0].redirect, "manual");
+    }
+  });
+
+  test("unsafe configuration (including http:// mixed content) is rejected at config time", () => {
+    for (const originBaseUrl of [
+      "http://origin.aster.example", "https://user:pw@origin.aster.example",
+      "https://origin.aster.example/?x=1", "https://origin.aster.example/#f",
+      `https://${LAMBDA_URL_DOMAIN}`, "https://abc.lambda-url.eu-west-1.on.aws/",
+      "https://localhost", "https://127.0.0.1", "https://169.254.169.254", "https://[::1]",
+      "not a url", undefined, "",
+    ]) {
+      assert.throws(() => setup({ originBaseUrl }), TypeError, String(originBaseUrl));
+    }
+    assert.throws(() => setup({ functionUrlDomain: "origin.aster.example" }), TypeError);
+    for (const paths of [undefined, [], ["pricing"], ["//evil.example"], ["/a/../b"], ["/a?x"], ["/a%2e"], ["/a b"]]) {
+      assert.throws(() => setup({ paths }), TypeError, JSON.stringify(paths));
+    }
+    assert.equal(MAX_PUBLIC_PATH_LENGTH, 255);
+    for (const path of ["/pricing\\x", "/pricing*", "/a//b", "/" + "a".repeat(255)]) {
+      assert.throws(() => validateLambdaUrlConfig({ originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: [path] }), TypeError, path.slice(0, 20));
+      assert.throws(() => setup({ paths: [path] }), TypeError, `subject: ${path.slice(0, 20)}`);
+    }
+    for (const paths of [["/" + "a".repeat(254)], ["/", "/docs/api"]]) {
+      assert.doesNotThrow(() => validateLambdaUrlConfig({ originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths }), paths[0].slice(0, 20));
+      assert.doesNotThrow(() => setup({ paths }), `subject: ${paths[0].slice(0, 20)}`);
+    }
+    for (const timeoutMs of [0, -1, 1.5, 60_001, Infinity]) assert.throws(() => setup({ timeoutMs }), TypeError);
+    for (const maxResponseBytes of [0, -1, 1.5, MAX_RESPONSE_BYTES_LIMIT + 1, NaN]) {
+      assert.throws(() => setup({ maxResponseBytes }), TypeError, String(maxResponseBytes));
+    }
+    assert.throws(() => setup({ requireServiceAuth: "false" }), TypeError);
+    assert.doesNotThrow(() => setup({ maxResponseBytes: MAX_RESPONSE_BYTES_LIMIT }));
+  });
+});
+
+describe("loop prevention", () => {
+  test("incoming loop header fails safe without any origin fetch", async () => {
+    for (const make of [createOacSignedEvent, createDirectViewerEvent]) {
+      const { res, fetch } = await run(make({ headers: { [LOOP_HEADER]: "1" } }));
+      assertFailSafe(res, 508, "loop-detected");
+      assert.equal(fetch.calls.length, 0);
+    }
+  });
+
+  test("origin host equal to the invoked Function URL domain fails safe", async () => {
+    const { res, fetch } = await run(createOacSignedEvent({ domainName: "origin.aster.example" }));
+    assertFailSafe(res, 500, "origin-misconfigured");
+    assert.equal(fetch.calls.length, 0);
+  });
+
+  test("outbound fetch carries the loop header and a user-agent core does not treat as a reader", async () => {
+    const { fetch } = await run(createOacSignedEvent());
+    assert.equal(fetch.calls[0].headers[LOOP_HEADER], "1");
+    assert.equal(fetch.calls[0].headers["user-agent"], ORIGIN_FETCH_USER_AGENT);
+    assert.equal(isReader(ORIGIN_FETCH_USER_AGENT), false);
+  });
+});
+
+describe("request gates", () => {
+  test("non-enrolled and non-exact paths are rejected without fetching", async () => {
+    for (const rawPath of ["/pricing/", "/pricing/../app", "/Pricing", "/app", "/pricing%2F..%2Fapp", "//pricing", "/"]) {
+      const { res, fetch } = await run(createOacSignedEvent({ rawPath }));
+      assertFailSafe(res, 404, "path-not-enrolled");
+      assert.equal(fetch.calls.length, 0, rawPath);
+    }
+  });
+
+  test("non-GET/HEAD methods are rejected without fetching", async () => {
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      const { res, fetch } = await run(createOacSignedEvent({ method, body: "x=1" }));
+      assertFailSafe(res, 405, "method-not-allowed");
+      assert.equal(res.headers.allow, "GET, HEAD");
+      assert.equal(fetch.calls.length, 0);
+    }
+  });
+
+  test("HEAD passes through with an empty body and is never optimized", async () => {
+    const { res, fetch, core } = await run(createOacSignedEvent({ method: "HEAD" }));
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body, "");
+    assert.equal(fetch.calls[0].method, "HEAD");
+    assert.equal(core.calls.optimize.length, 0);
+  });
+
+  test("query string, every core bypass header (incl. if-range), no-transform and non-readers pass through", async () => {
+    assert.ok(NON_CREDENTIAL_BYPASS_HEADERS.includes("if-range"));
+    const cases = [
+      [{ rawQueryString: "preview=1" }, `${ORIGIN_PRICING}?preview=1`],
+      [{ headers: { "cache-control": "no-transform" } }, ORIGIN_PRICING],
+      ...NON_CREDENTIAL_BYPASS_HEADERS.map((h) => [{ headers: { [h]: '"v1"' } }, ORIGIN_PRICING]),
+      ...NON_READER_USER_AGENTS.map((userAgent) => [{ userAgent }, ORIGIN_PRICING]),
+    ];
+    for (const forceEligible of [false, true]) {
+      for (const [options, expectedUrl] of cases) {
+        const { res, fetch, core } = await run(createOacSignedEvent(options), { core: spyCore({ forceEligible }) });
+        assertUnoptimized(res);
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl });
+        assert.equal(core.calls.optimize.length, 0, JSON.stringify(options));
+      }
+    }
+  });
+
+  test("bypass headers cover core's UNSAFE_REQUEST_HEADERS exactly (credentials via auth matrix)", () => {
+    for (const h of UNSAFE_REQUEST_HEADERS) {
+      assert.ok(NON_CREDENTIAL_BYPASS_HEADERS.includes(h) || VIEWER_CREDENTIAL_HEADERS.includes(h), h);
+    }
+  });
+});
+
+describe("origin response gates (real core policy)", () => {
+  test("unsafe origin responses pass through unchanged, even if core were forced eligible", async () => {
+    const presets = [
+      "private-html", "no-store-html", "no-transform-html", "no-cache-control", "empty-cache-control",
+      "signature-html", "set-cookie-html", "json", "forbidden", "not-found", "server-error",
+      "signature-input-html", "vercel-cdn-private-html", "edge-control-no-store-html", "cdn-no-transform-html",
+    ];
+    for (const forceEligible of [false, true]) {
+      for (const preset of presets) {
+        const expected = createOriginResponse({ preset });
+        const expectedBody = await expected.text();
+        const { res, core } = await run(createOacSignedEvent(), {
+          origin: () => createOriginResponse({ preset }), core: spyCore({ forceEligible }),
+        });
+        assert.equal(res.statusCode, expected.status, preset);
+        assert.equal(res.body, expectedBody, preset);
+        assertPrivateFallback(res, preset);
+        assert.equal(core.calls.optimize.length, 0, preset);
+      }
+    }
+  });
+
+  test("Vercel / Cloudflare / Surrogate / Edge CDN cache headers and stale validators are stripped on rewrite", async () => {
+    const { res } = await run(createOacSignedEvent(), { origin: "cdn-headers-html" });
+    assertOptimized(res);
+    for (const h of ["vercel-cdn-cache-control", "cloudflare-cdn-cache-control", "cdn-cache-control",
+      "surrogate-control", "edge-control", "expires", "age", "pragma", "content-md5", "digest"]) {
+      assert.ok(!(h in res.headers), h);
+    }
+  });
+
+  test("multi-value Set-Cookie maps to top-level cookies, never comma-joined in headers", async () => {
+    const { res } = await run(createOacSignedEvent(), { origin: "set-cookie-html" });
+    assert.deepEqual(res.cookies, ["session=abc; Path=/; HttpOnly; Secure", "theme=dark; Path=/"]);
+    assert.ok(!("set-cookie" in res.headers));
+    for (const v of Object.values(res.headers)) assert.ok(!v.includes("session=abc"));
+    assertUnoptimized(res);
+  });
+});
+
+describe("negative gates and defense in depth on rewrites", () => {
+  test("Vercel-CDN-Cache-Control: private, Edge-Control: no-store, CDN no-transform and Signature-Input fail safe", async () => {
+    for (const preset of ["vercel-cdn-private-html", "edge-control-no-store-html", "cdn-no-transform-html", "signature-input-html"]) {
+      for (const forceEligible of [false, true]) {
+        const { res, core } = await run(createOacSignedEvent(), {
+          origin: () => createOriginResponse({ preset }), core: spyCore({ forceEligible }),
+        });
+        assert.equal(res.statusCode, 200, preset);
+        assertUnoptimized(res);
+        assertPrivateFallback(res, preset);
+        assert.equal(core.calls.optimize.length, 0, `${preset}: adapter gate stops before core`);
+        assert.equal(isOptimizableOriginResponse(createOriginResponse({ preset })), false, preset);
+      }
+    }
+  });
+
+  test("a custom core that leaves stale lifetimes, CDN overrides and Set-Cookie on a rewrite is cleaned", async () => {
+    const sloppy = async () => {
+      const headers = new Headers({
+        "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent",
+        expires: "Sun, 20 Dec 2026 13:00:00 GMT", age: "30", pragma: "cache",
+        "cdn-cache-control": "max-age=600", "vercel-cdn-cache-control": "max-age=600",
+        "cloudflare-cdn-cache-control": "max-age=600", "surrogate-control": "max-age=600", "edge-control": "cache-maxage=600",
+      });
+      headers.append("set-cookie", "leak=1");
+      return new Response("<p>rewritten</p>", { status: 200, headers });
+    };
+    const { res } = await run(createOacSignedEvent(), { core: spyCore({ optimize: sloppy }) });
+    assert.equal(res.body, "<p>rewritten</p>");
+    assert.equal(res.headers["cache-control"], "private, no-store");
+    assert.equal(res.cookies, undefined);
+    for (const h of ["expires", "age", "pragma", ...CDN_CACHE_HEADERS, "set-cookie"]) assert.ok(!(h in res.headers), h);
+  });
+
+  test("maxResponseBytes below core.DEFAULT_MAX_BYTES bounds core's gate and read (maxBytes passed through)", async () => {
+    const cap = 150_000;
+    assert.ok(cap < DEFAULT_MAX_BYTES);
+    const { res, core } = await run(createOacSignedEvent(), { maxResponseBytes: cap });
+    assertOptimized(res);
+    assert.deepEqual(core.calls.optimize[0].options, { maxBytes: cap });
+
+    const atDefault = await run(createOacSignedEvent());
+    assert.deepEqual(atDefault.core.calls.optimize[0].options, { maxBytes: DEFAULT_MAX_BYTES });
+  });
+
+  test("tight maxResponseBytes: a page within the cap optimizes, a page over it is 502 before core", async () => {
+    // 60 KB page, cap 100 KB: optimize cap is 100 KB, so it optimizes; cap 50 KB would 502.
+    const page = SAMPLE_HTML.replace("</main>", `<p>${"y".repeat(60_000)}</p></main>`);
+    const ok = await run(createOacSignedEvent(), { maxResponseBytes: 100_000, origin: () => createOriginResponse({ body: page }) });
+    assert.equal(ok.res.headers["cache-control"], "private, no-store");
+    const tooBig = await run(createOacSignedEvent(), { maxResponseBytes: 50_000, origin: () => createOriginResponse({ body: page }) });
+    assertFailSafe(tooBig.res, 502, "response-too-large");
+    assert.equal(tooBig.core.calls.optimize.length, 0);
+  });
+});
+
+describe("no object-identity reliance", () => {
+  test("core returning a reconstructed Response when declining is treated as a bypass", async () => {
+    const reconstruct = async (_req, response) =>
+      new Response(response.body, { status: response.status, headers: response.headers });
+    const { res, core } = await run(createOacSignedEvent(), { core: spyCore({ optimize: reconstruct }) });
+    assert.equal(core.calls.optimize.length, 1);
+    assert.equal(res.statusCode, 200);
+    assertUnoptimized(res);
+    assertPrivateFallback(res);
+    assert.equal(res.headers.etag, '"v1"');
+  });
+
+  test("a reconstructed decline with a different body is ignored; the original is returned", async () => {
+    const tampered = async (_req, response) =>
+      new Response("TAMPERED", { status: 200, headers: response.headers });
+    const { res } = await run(createOacSignedEvent(), { core: spyCore({ optimize: tampered }) });
+    assertUnoptimized(res);
+  });
+
+  test("real core wrapped to reconstruct its own declines still optimizes eligible pages", async () => {
+    const wrapped = async (req, response, paths) => {
+      const out = await defaultCore.optimize(req, response, paths);
+      return out === response ? new Response(response.body, response) : out;
+    };
+    const ok = await run(createOacSignedEvent(), { core: spyCore({ optimize: wrapped }) });
+    assertOptimized(ok.res);
+    const tiny = "<!doctype html><title>x</title><p>hi</p>"; // below core's minimum text: core declines
+    const declined = await run(createOacSignedEvent(), {
+      core: spyCore({ optimize: wrapped }), origin: () => createOriginResponse({ body: tiny }),
+    });
+    assertUnoptimized(declined.res, tiny);
+  });
+
+  test("isRewrittenResponse is header-based", () => {
+    assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store", vary: "User-Agent" } })), true);
+    assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "public, max-age=60", vary: "User-Agent" } })), false);
+    assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store" } })), false);
+    assert.equal(isRewrittenResponse(new Response("x", { status: 500, headers: { "cache-control": "private, no-store", vary: "*" } })), false);
+    assert.equal(isRewrittenResponse(null), false);
+  });
+
+  test("a throwing core.optimize falls back to the untouched origin response", async () => {
+    const { res } = await run(createOacSignedEvent(), { core: spyCore({ optimize: async () => { throw new Error("boom"); } }) });
+    assert.equal(res.statusCode, 200);
+    assertUnoptimized(res);
+  });
+});
+
+describe("response size limits", () => {
+  test("defaults: 4 MiB cap stays under the 6 MB buffered limit even base64-encoded", () => {
+    assert.equal(DEFAULT_MAX_RESPONSE_BYTES, 4_194_304);
+    assert.ok(Math.ceil(DEFAULT_MAX_RESPONSE_BYTES / 3) * 4 < 6_000_000);
+    assert.equal(DEFAULT_MAX_BYTES, 1_048_576);
+  });
+
+  test("declared Content-Length above maxResponseBytes: 502 response-too-large, body cancelled", async () => {
+    let cancelled = false;
+    const origin = () => new Response(new ReadableStream({
+      pull(c) { c.enqueue(new Uint8Array(1024)); }, cancel() { cancelled = true; },
+    }), { headers: { "content-type": "text/html", "cache-control": "public", "content-length": String(DEFAULT_MAX_RESPONSE_BYTES + 1) } });
+    const { res } = await run(createOacSignedEvent(), { origin });
+    assertFailSafe(res, 502, "response-too-large");
+    assert.equal(cancelled, true);
+  });
+
+  test("streamed body without Content-Length over the cap: 502, stream cancelled cleanly", async () => {
+    for (const userAgent of ["Claude-User", "Mozilla/5.0"]) {
+      let cancelled = false;
+      let pulled = 0;
+      const origin = () => new Response(new ReadableStream({
+        // Bounded (3 MiB) so a missing cap fails the assertions instead of hanging the suite.
+        pull(c) {
+          if (pulled >= 3 * 1_048_576) return c.close();
+          pulled += 16_384; c.enqueue(new Uint8Array(16_384).fill(65));
+        },
+        cancel() { cancelled = true; },
+      }), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public" } });
+      const { res } = await run(createOacSignedEvent({ userAgent }), { origin, maxResponseBytes: 200_000 });
+      assertFailSafe(res, 502, "response-too-large");
+      assert.equal(cancelled, true, userAgent);
+      // Core's clone read is bounded by min(DEFAULT_MAX_BYTES, maxResponseBytes) too.
+      assert.ok(pulled < 400_000, `stopped reading near the 200 KB cap (${pulled})`);
+    }
+  });
+
+  test("HTML above core.DEFAULT_MAX_BYTES and within maxResponseBytes passes through unoptimized", async () => {
+    const big = SAMPLE_HTML.replace("</main>", `<p>${"x".repeat(DEFAULT_MAX_BYTES + 200_000)}</p></main>`);
+    for (const withLength of [true, false]) {
+      const origin = () => {
+        const r = createOriginResponse({ body: big });
+        if (!withLength) {
+          const h = new Headers(r.headers); h.delete("content-length");
+          return new Response(r.body, { status: 200, headers: h });
+        }
+        return r;
+      };
+      const { res } = await run(createOacSignedEvent(), { origin });
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.length, big.length);
+      assert.equal(res.body, big);
+      assertPrivateFallback(res, "1 MiB+ fallback");
+    }
+  });
+});
+
+describe("upstream failures", () => {
+  test("network error returns a clean 502", async () => {
+    const secret = "connect ECONNREFUSED 10.0.0.7:443 internal-origin.corp";
+    const { res } = await run(createOacSignedEvent(), { origin: new TypeError(secret) });
+    assertFailSafe(res, 502, "upstream-error");
+    assert.ok(!res.body.includes("ECONNREFUSED") && !JSON.stringify(res.headers).includes("10.0.0.7"));
+  });
+
+  test("timeout error returns a clean 504", async () => {
+    const err = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    const { res } = await run(createOacSignedEvent(), { origin: err });
+    assertFailSafe(res, 504, "upstream-timeout");
+  });
+
+  test("a hanging fetch, and a hanging body, are aborted by timeoutMs (504)", async () => {
+    const hangingFetch = () => new Promise(() => {});
+    const hangingBody = () => new Response(new ReadableStream({ pull() { return new Promise(() => {}); } }), {
+      headers: { "content-type": "text/html", "cache-control": "public" },
+    });
+    for (const origin of [hangingFetch, hangingBody]) {
+      for (const userAgent of ["Claude-User", "Mozilla/5.0"]) {
+        const started = Date.now();
+        const { res } = await run(createOacSignedEvent({ userAgent }), { origin, timeoutMs: 30 });
+        assertFailSafe(res, 504, "upstream-timeout");
+        assert.ok(Date.now() - started < 2000);
+      }
+    }
+  });
+
+  test("a broken origin body stream returns 502", async () => {
+    const origin = () => new Response(new ReadableStream({ pull(c) { c.error(new Error("reset")); } }), {
+      headers: { "content-type": "text/html", "cache-control": "public" },
+    });
+    const { res } = await run(createOacSignedEvent({ userAgent: "Mozilla/5.0" }), { origin });
+    assertFailSafe(res, 502, "upstream-error");
+  });
+});
+
+describe("v2 schema and runtime shape", () => {
+  test("invalid events return a clean 400 without fetching", async () => {
+    for (const event of [null, {}, { version: "1.0", rawPath: "/pricing" }, { ...createOacSignedEvent(), rawPath: 5 }]) {
+      const { res, fetch } = await run(event);
+      assertFailSafe(res, 400, "invalid-event");
+      assert.equal(fetch.calls.length, 0);
+    }
+  });
+
+  test("createHandler returns a promise-returning single-argument function", async () => {
+    const { handler } = setup();
+    assert.ok(handler.length <= 1);
+    const p = handler(createOacSignedEvent());
+    assert.ok(p instanceof Promise);
+    await p;
+    assert.equal(typeof envHandler, "function");
+    assert.ok(envHandler.length <= 1);
+  });
+
+  test("schema validator rejects malformed responses", () => {
+    const ok = { statusCode: 200, headers: { "content-type": "text/html" }, body: "", isBase64Encoded: false };
+    assertValidLambdaUrlV2Response(ok);
+    for (const bad of [
+      { ...ok, statusCode: "200" },
+      { ...ok, headers: { "Content-Type": "text/html" } },
+      { ...ok, headers: { "set-cookie": "a=b, c=d" } },
+      { ...ok, headers: { x: "a\r\nb" } },
+      { ...ok, cookies: "a=b" },
+      { ...ok, body: Buffer.from("x") },
+      { ...ok, isBase64Encoded: "false" },
+      { ...ok, multiValueHeaders: {} },
+    ]) assert.throws(() => assertValidLambdaUrlV2Response(bad));
+  });
+
+  test("binary and non-UTF-8 pass-through is base64 encoded", async () => {
+    const bytes = new Uint8Array([0, 255, 1, 254]);
+    for (const type of ["application/octet-stream", "text/plain; charset=iso-8859-1"]) {
+      const origin = () => new Response(bytes, { headers: { "content-type": type, "cache-control": "public" } });
+      const { res } = await run(createOacSignedEvent(), { origin });
+      assert.equal(res.isBase64Encoded, true, type);
+      assert.deepEqual([...Buffer.from(res.body, "base64")], [...bytes]);
+    }
+  });
+});
+
+describe("env-backed handler(event) entrypoint", () => {
+  const KEYS = ["MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
+    "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN"];
+
+  async function withEnv(env, fn) {
+    const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
+    const savedFetch = globalThis.fetch;
+    const savedError = console.error;
+    const logs = [];
+    console.error = (...a) => logs.push(a.join(" "));
+    for (const k of KEYS) delete process.env[k];
+    Object.assign(process.env, env);
+    try { return await fn(logs); } finally {
+      for (const k of KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+      globalThis.fetch = savedFetch;
+      console.error = savedError;
+    }
+  }
+
+  test("configured from env, uses globalThis.fetch and the real core", async () => {
+    await withEnv({
+      MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL,
+      MARQUE_PUBLIC_PATHS: '["/pricing","/guides/migration"]',
+      MARQUE_ORIGIN_TIMEOUT_MS: "3000",
+      MARQUE_MAX_RESPONSE_BYTES: "2000000",
+    }, async () => {
+      const fetch = createRecordingFetch("public-html");
+      globalThis.fetch = fetch;
+      const res = await envHandler(createOacSignedEvent());
+      assertValidLambdaUrlV2Response(res);
+      assertOptimized(res);
+      assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+      assertFailSafe(await envHandler(createDirectViewerEvent()), 403, "service-auth-required");
+    });
+  });
+
+  test("comma-separated paths and MARQUE_REQUIRE_SERVICE_AUTH=false", async () => {
+    await withEnv({
+      MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL,
+      MARQUE_PUBLIC_PATHS: "/pricing, /guides/migration",
+      MARQUE_REQUIRE_SERVICE_AUTH: "false",
+    }, async () => {
+      globalThis.fetch = createRecordingFetch("public-html");
+      const res = await envHandler(createDirectViewerEvent({ rawPath: "/guides/migration" }));
+      assertOptimized(res);
+    });
+    assert.deepEqual(configFromEnv({ MARQUE_ORIGIN_BASE_URL: "https://a.example", MARQUE_PUBLIC_PATHS: "/a,/b" }).paths, ["/a", "/b"]);
+  });
+
+  test("missing or invalid env returns a clean 500 config-invalid, never throws or fetches", async () => {
+    for (const env of [
+      {},
+      { MARQUE_ORIGIN_BASE_URL: "http://origin.aster.example", MARQUE_PUBLIC_PATHS: "/pricing" },
+      { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "[not json" },
+      { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_ORIGIN_TIMEOUT_MS: "soon" },
+      { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_MAX_RESPONSE_BYTES: "9000000" },
+      { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_REQUIRE_SERVICE_AUTH: "maybe" },
+    ]) {
+      await withEnv(env, async (logs) => {
+        const fetch = createRecordingFetch("public-html");
+        globalThis.fetch = fetch;
+        const res = await envHandler(createOacSignedEvent());
+        assertValidLambdaUrlV2Response(res);
+        assertFailSafe(res, 500, "config-invalid");
+        assert.equal(fetch.calls.length, 0);
+        assert.equal(logs.length, 1);
+      });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Kestrel sample site (integration/site/origin.mjs, read-only) with the real core
+// ---------------------------------------------------------------------------
+
+const KESTREL_STRIPPED = ["cdn-cache-control", "vercel-cdn-cache-control", "surrogate-control", "etag", "last-modified", "accept-ranges", "content-length"];
+
+function kestrelOptions(fetch, options = {}) {
+  return { originBaseUrl: KESTREL_ORIGIN_URL, paths: KESTREL_ENROLLED_PATHS, fetch, ...options };
+}
+
+const KESTREL_SOURCES = [
+  ["offline mirror", () => createKestrelRecordingFetch(), false],
+  ["integration/site/origin.mjs", () => createOriginHandlerFetch(kestrel.fetchOrigin), SKIP_KESTREL],
+];
+
+for (const [label, makeFetch, skip] of KESTREL_SOURCES) {
+  describe(`Kestrel routes (${label})`, { skip }, () => {
+    test("enrolled /pricing and /guides/migration are optimized by the real core", async () => {
+      for (const rawPath of KESTREL_ENROLLED_PATHS) {
+        const fetch = makeFetch();
+        const { res, core } = await run(createOacSignedEvent({ rawPath }), kestrelOptions(fetch));
+        assert.equal(res.statusCode, 200, rawPath);
+        assert.equal(res.headers["cache-control"], "private, no-store", rawPath);
+        assert.equal(res.headers.vary, "Accept-Encoding, User-Agent");
+        for (const h of KESTREL_STRIPPED) assert.ok(!(h in res.headers), `stripped: ${h}`);
+        for (const cut of ["<style", "<!--", 'rel="stylesheet"', "application/json", "<script src"]) {
+          assert.ok(!res.body.includes(cut), `${rawPath} cut: ${cut}`);
+        }
+        assert.equal(core.calls.optimize.length, 1);
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: KESTREL_ORIGIN_URL + rawPath });
+      }
+    });
+
+    test("excluded routes return 404 path-not-enrolled with zero origin fetch", async () => {
+      assert.deepEqual([...KESTREL_EXCLUDED_PATHS].sort(), ["/account", "/app", "/old-pricing", "/pricing-estimator"]);
+      for (const rawPath of KESTREL_EXCLUDED_PATHS) {
+        const fetch = makeFetch();
+        const { res, core } = await run(createOacSignedEvent({ rawPath }), kestrelOptions(fetch));
+        assertFailSafe(res, 404, "path-not-enrolled");
+        assert.equal(fetch.calls.length, 0, rawPath);
+        assert.equal(core.calls.shouldOptimize.length, 0);
+      }
+    });
+
+    test("mis-enrolled /account still fails safe: unoptimized, session cookie in cookies[]", async () => {
+      for (const forceEligible of [false, true]) {
+        const fetch = makeFetch();
+        const { res, core } = await run(createOacSignedEvent({ rawPath: "/account" }),
+          kestrelOptions(fetch, { paths: [...KESTREL_ENROLLED_PATHS, "/account"], core: spyCore({ forceEligible }) }));
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual(res.cookies, [KESTREL_SESSION_COOKIE]);
+        assert.ok(!("set-cookie" in res.headers));
+        assert.equal(res.headers["cache-control"], "private, no-store");
+        assert.equal(res.headers.vary, "Cookie");
+        assert.ok(!(FAIL_SAFE_REASON_HEADER in res.headers));
+        assert.equal(core.calls.optimize.length, 0);
+      }
+    });
+
+    test("mis-enrolled /old-pricing returns 301 unfollowed with location intact", async () => {
+      for (const forceEligible of [false, true]) {
+        const fetch = makeFetch();
+        const { res, core } = await run(createOacSignedEvent({ rawPath: "/old-pricing" }),
+          kestrelOptions(fetch, { paths: [...KESTREL_ENROLLED_PATHS, "/old-pricing"], core: spyCore({ forceEligible }) }));
+        assert.equal(res.statusCode, 301);
+        assert.equal(res.headers.location, `${KESTREL_ORIGIN_URL}/pricing`);
+        assertPrivateFallback(res, "/old-pricing");
+        assert.equal(res.body, "");
+        assert.equal(fetch.calls.length, 1);
+        assert.equal(fetch.calls[0].redirect, "manual");
+        assert.equal(core.calls.optimize.length, 0);
+      }
+    });
+
+    test("/app and /pricing-estimator pass core's response gates: only the path list excludes them", async () => {
+      for (const rawPath of ["/app", "/pricing-estimator"]) {
+        const origin = await makeFetch()(KESTREL_ORIGIN_URL + rawPath, { method: "GET", headers: {}, redirect: "manual" });
+        assert.equal(isOptimizableOriginResponse(origin), true, rawPath);
+        assert.equal(KESTREL_ROUTES[rawPath].responseGatePasses, true);
+      }
+    });
+  });
+}
+
+test("Kestrel offline mirror matches integration/site/origin.mjs (status, headers, gates)", { skip: SKIP_KESTREL }, async () => {
+  assert.equal(kestrel.ORIGIN_URL, KESTREL_ORIGIN_URL);
+  assert.deepEqual(kestrel.ENROLLED_PATHS, [...KESTREL_ENROLLED_PATHS]);
+  for (const [path, route] of Object.entries(KESTREL_ROUTES)) {
+    const real = await kestrel.fetchOrigin(new Request(KESTREL_ORIGIN_URL + path));
+    assert.equal(real.status, route.status, path);
+    // Exact on everything except shared-cache override headers, whose exact set may change;
+    // for those, require that every one Kestrel sends is in core's CDN_CACHE_HEADERS (stripped).
+    const withoutCdn = (h) => Object.fromEntries(Object.entries(h)
+      .filter(([k]) => k !== "content-length" && !CDN_CACHE_HEADERS.includes(k)));
+    const headers = Object.fromEntries(real.headers);
+    assert.deepEqual(withoutCdn(headers), withoutCdn(kestrelOriginHeaders(path)), path);
+    for (const k of Object.keys(headers)) {
+      if (/cache-control$|-control$/.test(k) && k !== "cache-control") assert.ok(CDN_CACHE_HEADERS.includes(k), `${path}: ${k} not stripped by core`);
+    }
+    assert.equal(isOptimizableOriginResponse(real), route.responseGatePasses, path);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// A service-signed request never relays viewer credentials or SigV4 upstream
+// ---------------------------------------------------------------------------
+
+describe("service-signed request relays nothing sensitive upstream", () => {
+  const SECRET_VALUES = [
+    SAMPLE_SIGV4_HEADERS.authorization, SAMPLE_SIGV4_HEADERS["x-amz-security-token"],
+    "kestrel_session=secret", "viewer-cookie-secret", "Basic cHJveHk6c2VjcmV0", "poppy-secret",
+  ];
+  const event = (includeSigV4Header) => createOacSignedEvent({
+    rawPath: "/pricing",
+    includeSigV4Header,
+    cookies: ["kestrel_session=secret"],
+    headers: {
+      cookie: "viewer-cookie-secret=1",
+      "proxy-authorization": "Basic cHJveHk6c2VjcmV0",
+      "poppy-session": "poppy-secret",
+      [VIEWER_CREDENTIALS_SIGNAL_HEADER]: "1",
+      "if-range": '"pricing-v3"',
+      "x-amz-cf-id": "EXAMPLEcfIdBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==",
+    },
+  });
+  const FORBIDDEN = [...new Set([...SIGV4_TRANSPORT_HEADERS, "x-amz-cf-id", ...VIEWER_CREDENTIAL_HEADERS, "if-range"])];
+
+  function assertNothingSensitive(headers, where) {
+    for (const h of FORBIDDEN) assert.ok(!(h in headers), `${where} received ${h}`);
+    assert.equal(hasAmzHeader(headers), false, `${where} received x-amz-*`);
+    const all = JSON.stringify(headers);
+    for (const v of SECRET_VALUES) assert.ok(!all.includes(v), `${where} received a secret value`);
+  }
+
+  test("the events really are service auth carrying viewer credentials", () => {
+    for (const sig of [false, true]) {
+      const got = classifyLambdaUrlAuth(event(sig));
+      assert.equal(got.serviceAuth, true);
+      assert.equal(got.mode, "viewer-credentials");
+    }
+  });
+
+  test("recording fetch: zero viewer credentials and zero SigV4 headers outbound", async () => {
+    for (const sig of [false, true]) {
+      for (const forceEligible of [false, true]) {
+        const fetch = createKestrelRecordingFetch();
+        const { res, core } = await run(event(sig), kestrelOptions(fetch, { core: spyCore({ forceEligible }) }));
+        assert.equal(res.statusCode, 200);
+        assertUnoptimized(res, res.body);
+        assertPrivateFallback(res);
+        assert.equal(core.calls.optimize.length, 0);
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: `${KESTREL_ORIGIN_URL}/pricing` });
+        assertNothingSensitive(fetch.calls[0].headers, "recorded fetch");
+      }
+    }
+  });
+
+  test("Kestrel fetchOrigin: the origin's Request carries zero viewer credentials and zero SigV4", { skip: SKIP_KESTREL }, async () => {
+    for (const sig of [false, true]) {
+      const fetch = createOriginHandlerFetch(kestrel.fetchOrigin);
+      const { res } = await run(event(sig), kestrelOptions(fetch));
+      assert.equal(res.statusCode, 200);
+      assert.equal(fetch.received.length, 1);
+      assert.equal(fetch.received[0].url, `${KESTREL_ORIGIN_URL}/pricing`);
+      assertNothingSensitive(fetch.received[0].headers, "Kestrel origin");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// OAC-signed (AWS_IAM, and proxy SigV4) reader requests: optimized, zero relay
+// ---------------------------------------------------------------------------
+
+describe("OAC-signed reader requests optimize and relay no auth upstream", () => {
+  const sources = [
+    ["offline mirror", () => createKestrelRecordingFetch(), false],
+    ["integration/site/origin.mjs", () => createOriginHandlerFetch(kestrel.fetchOrigin), SKIP_KESTREL],
+  ];
+  for (const [label, makeFetch, skip] of sources) {
+    for (const includeSigV4Header of [false, true]) {
+      const name = includeSigV4Header ? "proxy SigV4 authorization + iam" : "AWS_IAM (authorization stripped) + iam";
+      test(`${name} via ${label}`, { skip }, async () => {
+        const event = createOacSignedEvent({ rawPath: "/pricing", includeSigV4Header });
+        const auth = classifyLambdaUrlAuth(event);
+        assert.equal(auth.mode, "oac-service");
+        assert.deepEqual(auth.credentialReasons, []);
+
+        const fetch = makeFetch();
+        const { res, core } = await run(event, kestrelOptions(fetch));
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.headers["cache-control"], "private, no-store", "optimized, not treated as viewer auth");
+        assert.equal(core.calls.optimize.length, 1);
+        assertCoreNeverSawSigV4(core);
+
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: `${KESTREL_ORIGIN_URL}/pricing` });
+        const outbound = fetch.received ? fetch.received[0].headers : fetch.calls[0].headers;
+        assert.ok(!("authorization" in outbound), "authorization relayed");
+        assert.equal(hasAmzHeader(outbound), false, "x-amz-* relayed");
+        const all = JSON.stringify(outbound);
+        for (const v of Object.values(SAMPLE_SIGV4_HEADERS)) assert.ok(!all.includes(v), "SigV4 value relayed");
+      });
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Router variant, framework headers and malformed Cache-Control
+// ---------------------------------------------------------------------------
+
+describe("Layer 1 router variant gate", () => {
+  test("constants match Layer 1", () => {
+    assert.equal(VARIANT_HEADER, "x-marque-variant");
+    assert.equal(READER_VARIANT, "reader");
+  });
+
+  test("OAC reader request missing x-marque-variant, or with any non-reader value, is never optimized", async () => {
+    for (const variant of [null, "origin", "READER", "reader ", "", "reader,reader"]) {
+      for (const includeSigV4Header of [false, true]) {
+        const { res, fetch, core } = await run(createOacSignedEvent({ variant, includeSigV4Header }));
+        assert.equal(res.statusCode, 200, String(variant));
+        assertUnoptimized(res);
+        assertPrivateFallback(res, String(variant));
+        assert.equal(core.calls.optimize.length, 0, String(variant));
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+      }
+    }
+  });
+
+  test("x-marque-variant: reader allows optimization and is never forwarded upstream", async () => {
+    const { res, fetch } = await run(createOacSignedEvent());
+    assertOptimized(res);
+    assert.ok(!(VARIANT_HEADER in fetch.calls[0].headers));
+  });
+
+  test("requireServiceAuth:false: absent variant may optimize, but a present non-reader variant never does", async () => {
+    const absent = await run(createDirectViewerEvent(), { requireServiceAuth: false });
+    assertOptimized(absent.res);
+    for (const variant of ["origin", "x"]) {
+      const { res } = await run(createDirectViewerEvent({ headers: { [VARIANT_HEADER]: variant } }), { requireServiceAuth: false });
+      assertUnoptimized(res);
+    }
+    const reader = await run(createDirectViewerEvent({ headers: { [VARIANT_HEADER]: "reader" } }), { requireServiceAuth: false });
+    assertOptimized(reader.res);
+  });
+});
+
+describe("framework request headers fail safe and are never forwarded", () => {
+  const NAMES = ["rsc", "next-router-state-tree", "next-router-prefetch", "next-router-segment-prefetch",
+    "next-action", "x-nextjs-data", "x-middleware-subrequest"];
+
+  test("all 7 framework headers come from core's UNSAFE_REQUEST_HEADERS (no handler-side copy)", () => {
+    assert.deepEqual([...fx.FRAMEWORK_REQUEST_HEADERS], NAMES);
+    assert.equal("FRAMEWORK_BYPASS_HEADERS" in repoHandler, false, "no redundant runtime list");
+    for (const h of NAMES) {
+      assert.ok(UNSAFE_REQUEST_HEADERS.includes(h), `core lacks ${h}`);
+      assert.ok(NON_CREDENTIAL_BYPASS_HEADERS.includes(h), h);
+    }
+    assert.deepEqual([...NON_CREDENTIAL_BYPASS_HEADERS],
+      [...new Set(UNSAFE_REQUEST_HEADERS)].filter((h) => !VIEWER_CREDENTIAL_HEADERS.includes(h)), "derived purely from core");
+    assert.equal(new Set(NON_CREDENTIAL_BYPASS_HEADERS).size, NON_CREDENTIAL_BYPASS_HEADERS.length, "deduplicated");
+  });
+
+  for (const h of NAMES) {
+    test(`${h}`, async () => {
+      for (const [mode, event, options] of [
+        ["oac", createOacSignedEvent({ headers: { [h]: "1" } }), {}],
+        ["direct", createDirectViewerEvent({ headers: { [h]: "1" } }), { requireServiceAuth: false }],
+      ]) {
+        for (const forceEligible of [false, true]) {
+          const { res, fetch, core } = await run(event, { ...options, core: spyCore({ forceEligible }) });
+          assertUnoptimized(res);
+          assert.equal(core.calls.optimize.length, 0, `${mode} ${h}`);
+          assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+          assert.ok(!(h in fetch.calls[0].headers), `${h} forwarded`);
+        }
+      }
+    });
+  }
+});
+
+describe("malformed quoted Cache-Control", () => {
+  const MALFORMED_REQUEST = ['ext="unclosed, no-transform', 'ext="unclosed', 'ext="a\\', 'max-age=0, ext="x\\"y'];
+
+  test("helpers", () => {
+    for (const v of MALFORMED_REQUEST) {
+      assert.equal(hasMalformedQuotes(v), true, v);
+      assert.equal(hasUnsafeRequestCacheControl(v), true, v);
+    }
+    for (const v of ['ext="ok", max-age=0', 'ext="a\\"b"', "max-age=0", "", null]) assert.equal(hasMalformedQuotes(v), false, String(v));
+    assert.equal(hasUnsafeRequestCacheControl("no-transform"), true);
+    assert.equal(hasUnsafeRequestCacheControl('ext="ok", max-age=0'), false);
+  });
+
+  test("request Cache-Control with unclosed quotes or a dangling escape passes through unoptimized", async () => {
+    for (const value of MALFORMED_REQUEST) {
+      for (const forceEligible of [false, true]) {
+        const { res, core, fetch } = await run(createOacSignedEvent({ headers: { "cache-control": value } }),
+          { core: spyCore({ forceEligible }) });
+        assertUnoptimized(res);
+        assert.equal(core.calls.optimize.length, 0, value);
+        assert.ok(!("cache-control" in fetch.calls[0].headers));
+      }
+    }
+  });
+
+  test("well-formed quoted request Cache-Control still optimizes", async () => {
+    const { res } = await run(createOacSignedEvent({ headers: { "cache-control": 'max-age=0, ext="a, b"' } }));
+    assertOptimized(res);
+  });
+
+  test("origin Cache-Control or CDN override with unclosed quotes hiding private/no-store passes through", async () => {
+    const cases = [
+      { "cache-control": 'public, ext="unclosed, private' },
+      { "cache-control": 'public, max-age=60, ext="x, no-store' },
+      { "cdn-cache-control": 'ext="x, private' },
+      { "vercel-cdn-cache-control": 'max-age=60, ext="x\\' },
+    ];
+    for (const headers of cases) {
+      assert.equal(isOptimizableOriginResponse(createOriginResponse({ headers })), false, JSON.stringify(headers));
+      for (const forceEligible of [false, true]) {
+        const { res, core } = await run(createOacSignedEvent(), {
+          origin: () => createOriginResponse({ headers }), core: spyCore({ forceEligible }),
+        });
+        assert.equal(res.body, SAMPLE_HTML, JSON.stringify(headers));
+        assertPrivateFallback(res, JSON.stringify(headers));
+        assert.equal(core.calls.optimize.length, 0);
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Core parity: core now fails closed on malformed quoting; the handler still does too
+// ---------------------------------------------------------------------------
+
+describe("core parity: malformed quoted directives", () => {
+  test("core.shouldOptimize refuses malformed request Cache-Control", async () => {
+    for (const value of ['ext="unclosed, no-transform', 'ext="unclosed', 'ext="a\\']) {
+      const req = new Request("https://kestrel.example/pricing", { headers: { "user-agent": "Claude-User", "cache-control": value } });
+      assert.equal(defaultCore.shouldOptimize(req, ["/pricing"]), false, value);
+    }
+  });
+
+  test("core.responseEligibility refuses malformed response Cache-Control and CDN overrides",
+    { skip: corePolicy ? false : "core/policy.mjs not present" }, () => {
+    const policy = corePolicy;
+    for (const headers of [
+      { "cache-control": 'public, ext="unclosed, private' },
+      { "cdn-cache-control": 'ext="x, private' },
+      { "vercel-cdn-cache-control": 'max-age=60, ext="x\\' },
+    ]) {
+      assert.equal(policy.responseEligibility(createOriginResponse({ headers }), DEFAULT_MAX_BYTES), null, JSON.stringify(headers));
+    }
+  });
+
+  test("handler checks stay fail-closed independently of core (forced-eligible core)", async () => {
+    const forced = spyCore({ forceEligible: true });
+    const req = await run(createOacSignedEvent({ headers: { "cache-control": 'ext="unclosed, no-transform' } }), { core: forced });
+    assertUnoptimized(req.res);
+    assert.equal(forced.calls.optimize.length, 0);
+    assert.equal(hasUnsafeRequestCacheControl('ext="unclosed, no-transform'), true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Content-Encoding: decoded by fetch() vs raw undecoded bytes
+// ---------------------------------------------------------------------------
+
+describe("Content-Encoding handling", () => {
+  const GZIP = new Uint8Array(gzipSync(Buffer.from(SAMPLE_HTML)));
+  const ZSTD = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x05, 0x29, 0x00, 0x00, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xc3, 0x28]);
+  const encoded = (coding, bytes) => () => {
+    const r = createOriginResponse({ headers: { "content-encoding": coding } });
+    const h = new Headers(r.headers);
+    h.set("content-length", String(bytes.length));
+    return new Response(bytes, { status: 200, headers: h });
+  };
+
+  test("decoded upstream (Content-Encoding: gzip, UTF-8 body as fetch() yields) is optimized, encoding stripped", async () => {
+    for (const coding of ["gzip", "br", "zstd", "deflate"]) {
+      const { res } = await run(createOacSignedEvent(), { origin: () => createOriginResponse({ headers: { "content-encoding": coding } }) });
+      assertOptimized(res);
+      assert.ok(!("content-encoding" in res.headers), coding);
+      assert.equal(res.isBase64Encoded, false);
+    }
+  });
+
+  test("decoded upstream passed through (non-reader) drops content-encoding and stays text", async () => {
+    const { res } = await run(createOacSignedEvent({ userAgent: "Mozilla/5.0" }),
+      { origin: () => createOriginResponse({ headers: { "content-encoding": "gzip" } }) });
+    assert.equal(res.body, SAMPLE_HTML);
+    assert.equal(res.isBase64Encoded, false);
+    assert.ok(!("content-encoding" in res.headers));
+  });
+
+  test("raw gzip and zstd bytes are bypassed, round-trip exactly as base64, and keep content-encoding", async () => {
+    for (const [coding, bytes] of [["gzip", GZIP], ["zstd", ZSTD], ["x-gzip", GZIP]]) {
+      for (const userAgent of ["Claude-User", "Mozilla/5.0"]) {
+        const { res, core } = await run(createOacSignedEvent({ userAgent }), { origin: encoded(coding, bytes) });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.isBase64Encoded, true, coding);
+        assert.deepEqual(new Uint8Array(Buffer.from(res.body, "base64")), bytes, coding);
+        assert.equal(res.headers["content-encoding"], coding);
+        assertPrivateFallback(res, coding);
+        assert.ok(!("content-length" in res.headers));
+        if (userAgent === "Claude-User") assert.equal(core.calls.optimize.length, 1, "core sniffed and declined");
+      }
+    }
+    // Sanity: the gzip bytes really are SAMPLE_HTML.
+    const { gunzipSync } = await import("node:zlib");
+    assert.equal(gunzipSync(GZIP).toString(), SAMPLE_HTML);
+  });
+
+  test("an unknown coding is never decoded by fetch(): kept, body passed through raw", async () => {
+    const bytes = new TextEncoder().encode("compressed-ish");
+    const { res } = await run(createOacSignedEvent({ userAgent: "Mozilla/5.0" }), { origin: encoded("compress", bytes) });
+    assert.equal(res.headers["content-encoding"], "compress");
+    assert.equal(res.isBase64Encoded, true);
+    assert.deepEqual(new Uint8Array(Buffer.from(res.body, "base64")), bytes);
+  });
+
+  test("isRawEncodedBody", () => {
+    assert.equal(isRawEncodedBody("gzip", GZIP), true);
+    assert.equal(isRawEncodedBody("gzip", new TextEncoder().encode(SAMPLE_HTML)), false);
+    assert.equal(isRawEncodedBody("zstd", ZSTD), true);
+    assert.equal(isRawEncodedBody("br", new Uint8Array([0x1b, 0x2c])), false);
+    assert.equal(isRawEncodedBody("deflate", new Uint8Array([0x78, 0x9c, 0x01])), true);
+    assert.equal(isRawEncodedBody("identity", GZIP), false);
+    assert.equal(isRawEncodedBody(null, GZIP), false);
+    assert.equal(isRawEncodedBody("gzip, compress", new Uint8Array([1])), true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wave 3 remediation: directive parity, private fallbacks, envelope cap, IAM fields
+// ---------------------------------------------------------------------------
+
+describe("request Cache-Control parity with core and Layer 1", () => {
+  test('quoted ext="a, no-transform" is NOT no-transform: optimized, as core and Layer 1 agree', async () => {
+    const value = 'ext="a, no-transform"';
+    assert.equal(hasUnsafeRequestCacheControl(value), false);
+    const req = new Request("https://kestrel.example/pricing", { headers: { "user-agent": "Claude-User", "cache-control": value } });
+    assert.equal(defaultCore.shouldOptimize(req, ["/pricing"]), true, "core agrees");
+    const { res } = await run(createOacSignedEvent({ headers: { "cache-control": value } }));
+    assertOptimized(res);
+  });
+
+  test("a parsed no-transform still disables optimization", async () => {
+    for (const value of ["no-transform", "max-age=0, No-Transform", 'ext="x", no-transform']) {
+      assert.equal(hasUnsafeRequestCacheControl(value), true, value);
+      const { res } = await run(createOacSignedEvent({ headers: { "cache-control": value } }));
+      assertUnoptimized(res);
+    }
+  });
+});
+
+describe("OAC fallbacks never poison the reader cache partition", () => {
+  const cdnLoaded = { "cdn-cache-control": "max-age=3600", "vercel-cdn-cache-control": "max-age=3600",
+    "surrogate-control": "max-age=3600", "edge-control": "cache-maxage=3600", expires: "Sun, 20 Dec 2026 13:00:00 GMT", age: "5", pragma: "cache" };
+  const big = SAMPLE_HTML.replace("</main>", `<p>${"z".repeat(DEFAULT_MAX_BYTES + 10_000)}</p></main>`);
+  const fallbacks = [
+    ["throwing core.optimize", {}, { core: spyCore({ optimize: async () => { throw new Error("transient"); } }) }],
+    ["private-html origin", {}, { origin: () => createOriginResponse({ preset: "private-html", headers: cdnLoaded }) }],
+    ["404 origin", {}, { origin: () => createOriginResponse({ preset: "not-found", headers: cdnLoaded }) }],
+    ["HTML > 1 MiB", {}, { origin: () => createOriginResponse({ body: big, headers: cdnLoaded }) }],
+    ["malformed request Cache-Control", { headers: { "cache-control": 'ext="unclosed, no-transform' } }, { origin: () => createOriginResponse({ headers: cdnLoaded }) }],
+    ["non-reader UA", { userAgent: "Mozilla/5.0" }, { origin: () => createOriginResponse({ headers: cdnLoaded }) }],
+  ];
+
+  for (const [name, eventOptions, options] of fallbacks) {
+    test(`${name}: requireServiceAuth:true and reader variant in direct mode`, async () => {
+      const oac = await run(createOacSignedEvent(eventOptions), options);
+      assertPrivateFallback(oac.res, name);
+      const direct = await run(createDirectViewerEvent({ ...eventOptions, headers: { ...eventOptions.headers, [VARIANT_HEADER]: READER_VARIANT } }),
+        { ...options, requireServiceAuth: false, core: options.core ?? spyCore() });
+      assertPrivateFallback(direct.res, `${name} (direct, reader variant)`);
+    });
+  }
+
+  test("standalone direct mode without the reader variant keeps the origin's Cache-Control", async () => {
+    const { res } = await run(createDirectViewerEvent({ userAgent: "Mozilla/5.0" }), {
+      requireServiceAuth: false, origin: () => createOriginResponse({ headers: cdnLoaded }),
+    });
+    assert.equal(res.headers["cache-control"], "public, max-age=60");
+    assert.equal(res.headers["cdn-cache-control"], "max-age=3600");
+  });
+});
+
+describe("6 MB serialized envelope cap", () => {
+  test("constants: 4.5 MB body limit, 6,000,000-byte envelope (under AWS 6,291,456)", () => {
+    assert.equal(MAX_RESPONSE_BYTES_LIMIT, 4_500_000);
+    assert.equal(LAMBDA_URL_MAX_ENVELOPE_BYTES, 6_000_000);
+    assert.ok(LAMBDA_URL_MAX_ENVELOPE_BYTES < 6_291_456);
+    assert.throws(() => setup({ maxResponseBytes: 4_500_001 }), TypeError);
+    assert.doesNotThrow(() => setup({ maxResponseBytes: 4_500_000 }));
+  });
+
+  test("probe b: ~3.5 MB of quotes under the default 4 MiB cap escapes past 6 MB -> 502, not an oversized 200", async () => {
+    const quotes = `<!doctype html><title>q</title><p>${'"'.repeat(3_500_000)}</p>`;
+    assert.ok(Buffer.byteLength(quotes) <= DEFAULT_MAX_RESPONSE_BYTES);
+    for (const [type, userAgent] of [["text/html; charset=utf-8", "Claude-User"], ["text/html; charset=utf-8", "Mozilla/5.0"], ["application/json", "Mozilla/5.0"]]) {
+      const { res } = await run(createOacSignedEvent({ userAgent }), {
+        origin: () => createOriginResponse({ body: quotes, headers: { "content-type": type } }),
+      });
+      assertFailSafe(res, 502, "response-too-large");
+      assert.ok(Buffer.byteLength(JSON.stringify(res)) < LAMBDA_URL_MAX_ENVELOPE_BYTES);
+    }
+  });
+
+  test("probe a: binary at maxResponseBytes 4,500,000 whose base64 envelope exceeds 6,000,000 -> 502", async () => {
+    // Exactly at the body cap: base64 is 6,000,000 bytes, so the JSON envelope is over.
+    const atCap = new Uint8Array(4_500_000).fill(0xff);
+    assert.ok(Math.ceil(atCap.length / 3) * 4 >= LAMBDA_URL_MAX_ENVELOPE_BYTES);
+    const binary = (bytes) => () => new Response(bytes, { headers: { "content-type": "application/octet-stream", "cache-control": "public" } });
+    const a = await run(createOacSignedEvent(), { origin: binary(atCap), maxResponseBytes: 4_500_000 });
+    assertFailSafe(a.res, 502, "response-too-large");
+    // The reviewer's original probe: a 5,000,000-byte binary (needed maxResponseBytes 5,500,000,
+    // which config now rejects); under the 4,500,000 cap the streaming cap stops it too.
+    assert.throws(() => setup({ maxResponseBytes: 5_500_000 }), TypeError);
+    const b = await run(createOacSignedEvent(), { origin: binary(new Uint8Array(5_000_000)), maxResponseBytes: 4_500_000 });
+    assertFailSafe(b.res, 502, "response-too-large");
+  });
+
+  test("a large binary that fits the envelope is still served", async () => {
+    const bytes = new Uint8Array(3_000_000).fill(0xfe);
+    const origin = () => new Response(bytes, { headers: { "content-type": "application/octet-stream", "cache-control": "public" } });
+    const { res } = await run(createOacSignedEvent(), { origin, maxResponseBytes: 4_500_000 });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.isBase64Encoded, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(res)) <= LAMBDA_URL_MAX_ENVELOPE_BYTES);
+  });
+});
+
+test("IAM identity accepts callerIdentity", async () => {
+  const event = createLambdaUrlV2Event({ authorizer: { iam: { callerIdentity: "AROAEXAMPLE:cloudfront" } } });
+  const got = classifyLambdaUrlAuth(event);
+  assert.equal(got.serviceAuth, true);
+  assert.equal(got.mode, "oac-service");
+  assert.equal(classifyLambdaUrlAuth(createLambdaUrlV2Event({ authorizer: { iam: { callerIdentity: "" } } })).serviceAuth, false);
+  // End to end through the subject handler (not just the repo helper).
+  const e2e = createLambdaUrlV2Event({
+    authorizer: { iam: { callerIdentity: "AROAEXAMPLE:cloudfront" } }, headers: { [VARIANT_HEADER]: READER_VARIANT },
+  });
+  const { res } = await run(e2e);
+  assertOptimized(res);
+  const empty = await run(createLambdaUrlV2Event({ authorizer: { iam: { callerIdentity: "" } }, headers: { [VARIANT_HEADER]: READER_VARIANT } }));
+  assertFailSafe(empty.res, 403, "service-auth-required");
+});
+
+// ---------------------------------------------------------------------------
+// RFC 9111 quote placement: even-count malformed quoting must fail closed
+// ---------------------------------------------------------------------------
+
+describe("hasMalformedQuotes enforces token[=(token|quoted-string)] placement", () => {
+  // Each hides a directive from a parity-only parser.
+  const EVEN_COUNT = (d) => [
+    `public, ext="unclosed, ${d}, other="unclosed`,
+    `public, "${d}"`,
+    `public, ext=a"b, ${d}, c"d`,
+  ];
+  const VALID = [
+    'ext="a, no-transform", max-age=0',
+    'ext="a\\"b, c", max-age=0',
+    'max-age=60, ext="x" , public',
+    'public, max-age=60',
+    'ext=""',
+    'ext= "a"', // core's grammar allows OWS around "="
+    "",
+  ];
+
+  test("unit: rejects the three even-count shapes and other misplacements, accepts valid quoted commas", () => {
+    for (const v of [...EVEN_COUNT("private"), ...EVEN_COUNT("no-transform")]) assert.equal(hasMalformedQuotes(v), true, v);
+    for (const v of ['ext="x"y', 'ext="x" y, public', '"', 'a"=b', 'ext="unclosed', 'ext="a\\', "ext="]) {
+      assert.equal(hasMalformedQuotes(v), true, v);
+    }
+    for (const v of VALID) assert.equal(hasMalformedQuotes(v), false, v);
+  });
+
+  test("request side: even-count malformed no-transform is never optimized", async () => {
+    for (const value of EVEN_COUNT("no-transform")) {
+      assert.equal(hasUnsafeRequestCacheControl(value), true, value);
+      for (const forceEligible of [false, true]) {
+        const { res, core, fetch } = await run(createOacSignedEvent({ headers: { "cache-control": value } }),
+          { core: spyCore({ forceEligible }) });
+        assertUnoptimized(res);
+        assertPrivateFallback(res, value);
+        assert.equal(core.calls.optimize.length, 0, value);
+        assert.ok(!("cache-control" in fetch.calls[0].headers));
+      }
+    }
+  });
+
+  test("response side: even-count malformed private in Cache-Control or a CDN override is never optimized", async () => {
+    const cases = [
+      ...EVEN_COUNT("private").map((v) => ({ "cache-control": v })),
+      ...EVEN_COUNT("no-store").map((v) => ({ "cdn-cache-control": v })),
+      { "vercel-cdn-cache-control": 'max-age=60, "private"' },
+    ];
+    for (const headers of cases) {
+      assert.equal(isOptimizableOriginResponse(createOriginResponse({ headers })), false, JSON.stringify(headers));
+      for (const forceEligible of [false, true]) {
+        const { res, core } = await run(createOacSignedEvent(), {
+          origin: () => createOriginResponse({ headers }), core: spyCore({ forceEligible }),
+        });
+        assertUnoptimized(res);
+        assertPrivateFallback(res, JSON.stringify(headers));
+        assert.equal(core.calls.optimize.length, 0, JSON.stringify(headers));
+      }
+    }
+  });
+
+  test("valid RFC 9111 quoted commas still optimize on both sides", async () => {
+    for (const value of ['ext="a, no-transform", max-age=0', 'ext="a\\"b, c", max-age=0']) {
+      assert.equal(hasUnsafeRequestCacheControl(value), false, value);
+      const req = await run(createOacSignedEvent({ headers: { "cache-control": value } }));
+      assertOptimized(req.res);
+    }
+    for (const value of ['public, max-age=60, ext="a, private"', 'public, ext="a\\"b, no-store", max-age=60']) {
+      const { res } = await run(createOacSignedEvent(), { origin: () => createOriginResponse({ headers: { "cache-control": value } }) });
+      assertOptimized(res);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Full parity with core/policy.mjs parseDirectives (strict RFC 9111 §5.2)
+// ---------------------------------------------------------------------------
+
+describe("core parity: parseDirectives is the single directive grammar", () => {
+  const CORPUS = [
+    'public, ext="unclosed, private, other="unclosed', 'public, "private"', 'public, ext=a"b, private, c"d',
+    'ext="x"y', 'ext="unclosed', 'ext="a\\', "ext=", 'ext="x" y, public', '"', 'a"=b',
+    'ext="unclosed, no-transform', 'max-age=0, ext="x\\"y',
+    'ext= "a"', 'ext="a, no-transform", max-age=0', 'ext="a\\"b, c", max-age=0', 'max-age=60, ext="x" , public',
+    'ext=""', "public, max-age=60", "no-transform", 'public, max-age=60, ext="a, private"', "",
+  ];
+
+  test("handler re-exports core's parseDirectives (no parallel parser)", () => {
+    assert.equal(typeof parseDirectives, "function");
+    if (corePolicy) assert.equal(parseDirectives, corePolicy.parseDirectives);
+  });
+
+  test("hasMalformedQuotes and hasUnsafeRequestCacheControl agree with parseDirectives on every corpus value", () => {
+    for (const v of CORPUS) {
+      const parsed = parseDirectives(v);
+      assert.equal(hasMalformedQuotes(v), parsed.malformed, v);
+      assert.equal(hasUnsafeRequestCacheControl(v), parsed.malformed || parsed.names.has("no-transform"), v);
+    }
+  });
+
+  test("core itself now refuses the even-count shapes on both sides", { skip: corePolicy ? false : "core/policy.mjs not present" }, () => {
+    for (const d of ["no-transform"]) {
+      for (const v of [`public, ext="unclosed, ${d}, other="unclosed`, `public, "${d}"`, `public, ext=a"b, ${d}, c"d`]) {
+        const req = new Request("https://kestrel.example/pricing", { headers: { "user-agent": "Claude-User", "cache-control": v } });
+        assert.equal(defaultCore.shouldOptimize(req, ["/pricing"]), false, v);
+      }
+    }
+    for (const headers of [
+      { "cache-control": 'public, ext="unclosed, private, other="unclosed' },
+      { "cache-control": 'public, "private"' },
+      { "cache-control": 'public, ext=a"b, private, c"d' },
+      { "cdn-cache-control": 'public, "no-store"' },
+      { "vercel-cdn-cache-control": 'max-age=60, "private"' },
+    ]) {
+      assert.equal(corePolicy.responseEligibility(createOriginResponse({ headers }), DEFAULT_MAX_BYTES), null, JSON.stringify(headers));
+    }
+  });
+
+  test('OWS around "=" (ext= "a") is valid in every layer and still optimizes', async () => {
+    const { res } = await run(createOacSignedEvent({ headers: { "cache-control": 'max-age=0, ext= "a"' } }));
+    assertOptimized(res);
+  });
+});

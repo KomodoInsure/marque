@@ -1,0 +1,22 @@
+{
+  "name": "marque-history",
+  "marque": {
+    "version": 1,
+    "workspace": "demo",
+    "records": 26
+  },
+  "resources": [
+    {
+      "name": "events",
+      "path": "events.jsonl",
+      "hash": "sha256:3c1c2e676e1d3f0364c317bb7e74aeaabbb86cb396bf0a90af8288821a0efd24",
+      "bytes": 9109
+    },
+    {
+      "name": "event-schema",
+      "path": "event.schema.json",
+      "hash": "sha256:1718882063f29e3d80f428d1787078631b6387fbef5dc202429e4fff9e2bb8e6",
+      "bytes": 5789
+    }
+  ]
+}

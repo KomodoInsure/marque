@@ -1,0 +1,21 @@
+{
+  "name": "@marque/adapter-aws",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Marque AWS serverless adapter: CloudFront viewer-request routing and a regional Lambda Function URL (payload 2.0) handler.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "imports": {
+    "#marque/core": "./core/index.mjs",
+    "#marque/core/policy": "./core/policy.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs",
+    "test": "node --test *.test.mjs",
+    "verify": "npm run build && npm test"
+  }
+}

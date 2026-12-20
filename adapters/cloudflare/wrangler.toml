@@ -1,0 +1,17 @@
+# Marque Worker for kestrel.example. Replace the hostname and zone with yours.
+# One exact route per enrolled path. Never use wildcards (*) or prefixes:
+# every other path must reach the origin without touching the Worker.
+name = "marque"
+main = "index.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "kestrel.example/pricing", zone_name = "kestrel.example" },
+  { pattern = "kestrel.example/guides/migration", zone_name = "kestrel.example" },
+]
+
+# Optional: override the enrolled paths without editing code (comma-separated,
+# exact paths only). The routes above must list the same paths.
+# [vars]
+# MARQUE_PATHS = "/pricing,/guides/migration"
