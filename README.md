@@ -1,45 +1,29 @@
 # Marque
 
-Marque serves a smaller HTML copy of selected public pages to AI assistants, while browsers, hosted browsers, and search or training crawlers get the original at the same URL. The core optimizer has no dependencies and makes no network calls. The CLI (Node 22+) fetches the URL it checks, and dynamic adapters fetch pages from your site origin.
+Marque is a self-hosted tool that gives AI assistants a smaller HTML version of your public pages. Browsers and crawlers get the original. You maintain one page at one URL.
 
-## Check
+A buyer asks an assistant, "How much is Pro for a team of ten?" Your pricing page says, "$49 per month for up to ten seats." A browser uses scripts and styles to lay out that page and run interactive controls. An assistant fetching the HTML can skip those scripts and styles and still read the prices, terms, and links. Marque strips that browser-only markup so the assistant gets a smaller, cleaner page with the same facts.
 
-From a source checkout or archive, check the Kestrel fixture. `--public` simulates a public HTTP header on a local file, not a live server.
+## Preview a page
 
-```sh
-PAGE=$(mktemp)
-node -e 'import("./integration/site/pages.mjs").then(m=>process.stdout.write(m.PRICING_HTML))' > "$PAGE"
-node cli/check.mjs check --file "$PAGE" --public --url https://kestrel.example/pricing \
-  --expect-text '$49/seat/mo' --expect-text 'Team and above' --expect-link /guides/migration
-rm -f "$PAGE"
-```
-
-It passes, cutting 1,716 bytes to 1,181 and keeping prices, the rule that SSO requires Team or above, the `/guides/migration` link, canonical tag, and JSON-LD. `npm run demo` runs the full demo.
-
-Then check your live page. Tarball installs use `npx marque check` ([cli/README.md](cli/README.md)).
+Use Node.js 22 or newer. From the root of this repository, replace the example URL with a public page on your site. There's nothing to install.
 
 ```sh
-node cli/check.mjs check https://example.com/pricing --expect-text '$49/seat/mo' --expect-form GET:/quote
+node cli/check.mjs check https://example.com/pricing --preview
 ```
 
-## Rules
+This makes one read-only request without changing your site, prints the compact HTML and a short summary, or explains why Marque skipped the page.
 
-- Marque rewrites only exact enrolled paths on anonymous query-free `GET`s of public HTTP 200 HTML.
-- It matches `ChatGPT-User`, `Claude-User`, and `Perplexity-User`, unverified hints granting no access and saying nothing about JavaScript ([core/README.md](core/README.md#user-agents)). Enroll only public pages.
-- It strips ordinary scripts, styles, stylesheet and preload links, and comments but keeps text, tables, links, forms, canonical tags, and JSON-LD.
-- It runs no JavaScript or CSS and falls back on recognized app shells and unfinished React Suspense, but client-injected facts, script-registered actions, and CSS-hidden tiers can break or expose old prices. Check each page ([core/README.md](core/README.md#checking-a-page-before-enrolling)) and skip doubtful ones.
-- Rewrites set `Cache-Control` to `private, no-store` and add `User-Agent` to `Vary` so compliant shared caches skip them, though CDN overrides may not.
+## Which pages work?
 
-## Packaging
+Marque only rewrites exact public paths you list when your server responds with `Cache-Control: public`. Requests with cookies, authorization headers or query parameters get the original.
 
-Marque `0.1.0` is a private source release under `AGPL-3.0-only` ([LICENSE](LICENSE)). Its unpublished `npm pack` tarball holds only the core and `marque` CLI. A source checkout or source archive adds the AWS Lambda, Cloudflare Workers, Vercel, and static adapters under `adapters/`, compared in `integration/ADAPTER_ROUTES.md`. Build the source archive with `npm run release:source` and follow `release/README.md` to verify and unpack it.
+Marque never runs JavaScript or CSS, so every important fact must appear in the initial HTML. Removing styles can also expose old plans or toggled prices hidden with CSS. Treat `User-Agent` as an unverified hint and use Marque on public pages only.
 
-## Rollout
+## Run it on your site
 
-`npm run verify:edge` simulates the Worker offline, not the CDN. On staging, run phases `before`, `on`, and `rollback`. Other adapters need their own checks.
+Marque runs on your own hosting and applies only to anonymous requests sending `ChatGPT-User`, `Claude-User`, or `Perplexity-User`.
 
-```sh
-node adapters/cloudflare/verify.mjs --base-url https://staging.example --phase on --path /pricing --excluded-path /app
-```
+Setup guides cover [static sites on nginx, Caddy, or Node](adapters/static/README.md), [Vercel and Next.js](adapters/vercel/README.md), [Cloudflare Workers](adapters/cloudflare/README.md), and [AWS CloudFront and Lambda](adapters/aws/README.md).
 
-To roll back, drop enrolled paths and redeploy, or set `MARQUE_PATHS = "off"` (not empty) on Cloudflare. Alternate browser and reader `GET`s to confirm origin HTML and headers, and purge any CDN-cached variant.
+More detail lives in the [CLI](cli/README.md), [core](core/README.md), [adapter comparison](integration/ADAPTER_ROUTES.md), and [release](release/README.md) guides. Marque is licensed under [AGPL-3.0-only](LICENSE).
