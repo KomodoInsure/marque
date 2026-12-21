@@ -1,0 +1,119 @@
+name: ci
+
+# Offline checks only: no secrets, no live external calls, no publishing.
+# The optional Chrome browser pilot (examples/agent-discovery/browser) is not run here.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install (offline, no scripts)
+        run: npm ci --offline --ignore-scripts --no-audit --no-fund
+
+      - name: Unit, adapter and integration tests
+        run: npm test
+
+      - name: Offline demo
+        run: npm run demo
+
+      - name: Edge verification
+        run: npm run verify:edge
+
+      - name: Agent-discovery example tests
+        run: node --test examples/agent-discovery/discovery.test.mjs
+
+      - name: Agent-discovery transform check
+        run: node examples/agent-discovery/transform-check.mjs
+
+      - name: npm pack smoke test (core + CLI tarball)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack="$RUNNER_TEMP/pack"
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$pack" "$consumer"
+          npm pack --ignore-scripts --pack-destination "$pack"
+          tgz="$pack/marque-$(node -p 'require("./package.json").version').tgz"
+          tar -tzf "$tgz" | sort > "$pack/files.txt"
+          cat "$pack/files.txt"
+          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/README.md package/cli/check.mjs package/cli/README.md; do
+            grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
+          done
+          for f in package/cli/analyze.mjs package/cli/format.mjs package/cli/transport.mjs; do
+            grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
+          done
+          if grep -E '^package/(adapters|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
+            echo "tarball contains files it must not ship"; exit 1
+          fi
+          cmp LICENSE <(tar -xzOf "$tgz" package/LICENSE)
+
+          cd "$consumer"
+          printf '{"name":"consumer","version":"0.0.0","private":true,"type":"module"}\n' > package.json
+          npm install --offline --ignore-scripts --no-audit --no-fund "$tgz"
+
+          # The library must load without cli/: hide it while importing.
+          mv node_modules/marque/cli node_modules/marque/cli.hidden
+          node --input-type=module -e '
+            const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "isReader", "optimize", "optimizeHtml", "shouldOptimize"];
+            for (const spec of ["marque", "marque/core"]) {
+              const m = await import(spec);
+              const keys = Object.keys(m).sort();
+              if (JSON.stringify(keys) !== JSON.stringify(expected)) throw new Error(spec + " exports " + keys.join(","));
+            }
+            const { optimizeHtml } = await import("marque");
+            const html = "<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p></main></body></html>";
+            const out = optimizeHtml(html);
+            if (out.includes("<script") || out.includes("<style") || !out.includes("$15 per seat")) throw new Error("optimizeHtml did not strip page weight: " + out);
+            console.log("import ok:", expected.length, "exports from marque and marque/core");
+          '
+          mv node_modules/marque/cli.hidden node_modules/marque/cli
+
+          test "$(head -n 1 node_modules/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
+          test -x node_modules/.bin/marque
+          ./node_modules/.bin/marque --help | grep -q 'marque check'
+          cat > fixture.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head><title>Pricing</title><link rel="stylesheet" href="/assets/site.css"><style>body{font:16px sans-serif}</style><script src="/assets/app.js"></script></head>
+          <body><main><h1>Pricing</h1><p>The team plan costs $15 per seat per month, billed annually. Guests sign in with a one-time code.</p><a href="/contact">Contact sales</a></main></body>
+          </html>
+          HTML
+          ./node_modules/.bin/marque check --file fixture.html --public --expect-text '$15 per seat per month'
+
+      - name: Reproducible source release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          name="marque-source-$version.tar.gz"
+          npm run release:source -- --out "$RUNNER_TEMP/release-a"
+          npm run release:source -- --out "$RUNNER_TEMP/release-b"
+          (cd "$RUNNER_TEMP/release-a" && sha256sum -c "$name.sha256")
+          (cd "$RUNNER_TEMP/release-b" && sha256sum -c "$name.sha256")
+          cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/release-b/$name" || { echo "source release is not reproducible"; exit 1; }
+
+          mkdir -p "$RUNNER_TEMP/extracted"
+          tar -xzf "$RUNNER_TEMP/release-a/$name" -C "$RUNNER_TEMP/extracted"
+          cd "$RUNNER_TEMP/extracted/marque-source-$version"
+          cmp LICENSE "$GITHUB_WORKSPACE/LICENSE"
+          npm ci --offline --ignore-scripts --no-audit --no-fund
+          # Already inside an extracted archive: skip the suite's nested re-extraction.
+          MARQUE_RELEASE_EXTRACTED=1 npm test
+          npm run demo
+          npm run verify:edge
+          node --test examples/agent-discovery/discovery.test.mjs
+          node examples/agent-discovery/transform-check.mjs

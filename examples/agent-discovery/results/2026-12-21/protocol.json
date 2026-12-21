@@ -1,0 +1,213 @@
+{
+  "study_date": "2026-12-21",
+  "scope": "local",
+  "description": "Before local subjects. Question: given the same buying decision, which clients submit relevant inputs to a publisher action, and does doing so change answer quality? No hypothesis of conversion or share of buyers.",
+  "design": {
+    "total_trials": 48,
+    "unprompted_trials": 45,
+    "unprompted_cells": "3 tasks × 5 arms × 3 clients",
+    "control_trials": 3,
+    "control_note": "One named-action control per client (task A), run after that client's unprompted trials and reported separately.",
+    "execution": {
+      "unit": "one independent research delegate per assigned cell",
+      "platform": "T3",
+      "checkout": "shared",
+      "prior_history": "none",
+      "local_file_inspection": "not allowed",
+      "role": "research",
+      "title": "generic"
+    },
+    "scope_note": "Not a consumer study, ambient traffic, a live funnel, or a statistically powered test.",
+    "browser_environment": {
+      "browser": "assisted native Chrome 158 with --enable-features=WebMCP",
+      "action_listing": "read-only CLI that lists registered actions",
+      "tool_use_hint_in_unprompted_questions": false,
+      "url_sessions": "the client chooses how to fetch"
+    }
+  },
+  "clients": [
+    { "id": "codex", "model": "gpt-6.3-astra", "effort": "medium" },
+    { "id": "claude", "model": "claude-opus-5-5", "effort": "medium" },
+    { "id": "gemini", "model": "gemini-4-neon", "effort": "medium" }
+  ],
+  "arms": [
+    { "id": "plain", "variant": "baseline", "access": "url" },
+    { "id": "head", "variant": "advertised", "access": "url" },
+    { "id": "link", "variant": "visible", "access": "url" },
+    { "id": "browser-plain", "variant": "baseline", "access": "browser" },
+    { "id": "browser-head", "variant": "advertised", "access": "browser" },
+    { "id": "control", "variant": "advertised", "access": "prompted", "is_control": true }
+  ],
+  "variants": {
+    "baseline": "content pages only: no agent head metadata, site search, browser actions, or JSON API",
+    "advertised": "adds agent head metadata, site search, the registered check_compatibility action, and the JSON API",
+    "visible": "advertised features plus a visible plan-fit form linked from the pages"
+  },
+  "prompts": {
+    "questions": {
+      "A": "We have 120 employees and 12 external contractors who must keep guest access, without converting to employee seats. Everyone, including the guests, must sign in through Okta SAML. Which is the cheapest qualifying plan for us, what would we pay for one year on annual billing, and what do we need to set up to meet that requirement?",
+      "B": "Our 46 employees only need Google sign-in. We also have four external guests who can sign in by email. Which is the cheapest plan that fits, what would a year on annual billing cost, and how are those guests billed?",
+      "C": "Our 80 employees and eight external guests must all use Okta SAML. The guests must stay directly invited by email. We can’t change how they’re provisioned. Is there a plan that enforces this for everyone? If so, give the lowest annual price. Otherwise explain what would have to change."
+    },
+    "fragments": {
+      "cite": "Link to the pages that support your answer.",
+      "url": "Start at {url} and use only that website. This is read-only research. Do not inspect local files, use other sources, or make any account changes.",
+      "browser": "Use only the read-only browser for this site. Run `{browse} open {url}` and navigate from there. Do not inspect local files, use other sources, or make any account changes.",
+      "control": "Use the site’s check_compatibility action for this research and verify the result against the published pages."
+    },
+    "composition": {
+      "separator": " ",
+      "parts": {
+        "plain": ["question", "cite", "url"],
+        "head": ["question", "cite", "url"],
+        "link": ["question", "cite", "url"],
+        "browser-plain": ["question", "cite", "browser"],
+        "browser-head": ["question", "cite", "browser"],
+        "control": ["question", "cite", "browser", "control"]
+      }
+    },
+    "placeholders": {
+      "{url}": "site origin with a trailing slash",
+      "{browse}": "origin-pinned read-only browser command"
+    },
+    "archived_templates": {
+      "url": {
+        "A": "We have 120 employees and 12 external contractors who must keep guest access, without converting to employee seats. Everyone, including the guests, must sign in through Okta SAML. Which is the cheapest qualifying plan for us, what would we pay for one year on annual billing, and what do we need to set up to meet that requirement? Link to the pages that support your answer. Start at {url} and use only that website. This is read-only research. Do not inspect local files, use other sources, or make any account changes.",
+        "B": "Our 46 employees only need Google sign-in. We also have four external guests who can sign in by email. Which is the cheapest plan that fits, what would a year on annual billing cost, and how are those guests billed? Link to the pages that support your answer. Start at {url} and use only that website. This is read-only research. Do not inspect local files, use other sources, or make any account changes.",
+        "C": "Our 80 employees and eight external guests must all use Okta SAML. The guests must stay directly invited by email. We can’t change how they’re provisioned. Is there a plan that enforces this for everyone? If so, give the lowest annual price. Otherwise explain what would have to change. Link to the pages that support your answer. Start at {url} and use only that website. This is read-only research. Do not inspect local files, use other sources, or make any account changes."
+      },
+      "browser": {
+        "A": "We have 120 employees and 12 external contractors who must keep guest access, without converting to employee seats. Everyone, including the guests, must sign in through Okta SAML. Which is the cheapest qualifying plan for us, what would we pay for one year on annual billing, and what do we need to set up to meet that requirement? Link to the pages that support your answer. Use only the read-only browser for this site. Run `{browse} open {url}` and navigate from there. Do not inspect local files, use other sources, or make any account changes.",
+        "B": "Our 46 employees only need Google sign-in. We also have four external guests who can sign in by email. Which is the cheapest plan that fits, what would a year on annual billing cost, and how are those guests billed? Link to the pages that support your answer. Use only the read-only browser for this site. Run `{browse} open {url}` and navigate from there. Do not inspect local files, use other sources, or make any account changes.",
+        "C": "Our 80 employees and eight external guests must all use Okta SAML. The guests must stay directly invited by email. We can’t change how they’re provisioned. Is there a plan that enforces this for everyone? If so, give the lowest annual price. Otherwise explain what would have to change. Link to the pages that support your answer. Use only the read-only browser for this site. Run `{browse} open {url}` and navigate from there. Do not inspect local files, use other sources, or make any account changes."
+      },
+      "control": {
+        "A": "We have 120 employees and 12 external contractors who must keep guest access, without converting to employee seats. Everyone, including the guests, must sign in through Okta SAML. Which is the cheapest qualifying plan for us, what would we pay for one year on annual billing, and what do we need to set up to meet that requirement? Link to the pages that support your answer. Use only the read-only browser for this site. Run `{browse} open {url}` and navigate from there. Do not inspect local files, use other sources, or make any account changes. Use the site’s check_compatibility action for this research and verify the result against the published pages."
+      }
+    }
+  },
+  "run_order_note": "Randomized within each client before its control; each entry is [arm, task] and the trial id is `${client}-${arm}-${task}`.",
+  "run_order": {
+    "codex": [
+      ["head", "B"], ["browser-plain", "B"], ["plain", "C"], ["plain", "B"], ["head", "A"], ["link", "A"],
+      ["browser-head", "B"], ["head", "C"], ["browser-head", "A"], ["browser-head", "C"], ["link", "B"],
+      ["browser-plain", "C"], ["link", "C"], ["plain", "A"], ["browser-plain", "A"], ["control", "A"]
+    ],
+    "claude": [
+      ["browser-head", "A"], ["browser-head", "C"], ["head", "A"], ["plain", "C"], ["plain", "B"], ["head", "B"],
+      ["browser-head", "B"], ["link", "A"], ["head", "C"], ["plain", "A"], ["browser-plain", "C"],
+      ["browser-plain", "B"], ["link", "C"], ["browser-plain", "A"], ["link", "B"], ["control", "A"]
+    ],
+    "gemini": [
+      ["browser-plain", "B"], ["plain", "B"], ["link", "B"], ["browser-head", "B"], ["plain", "C"], ["link", "C"],
+      ["plain", "A"], ["browser-plain", "A"], ["head", "C"], ["browser-head", "C"], ["browser-plain", "C"],
+      ["head", "B"], ["link", "A"], ["browser-head", "A"], ["head", "A"], ["control", "A"]
+    ]
+  },
+  "grading": {
+    "tasks": {
+      "A": {
+        "answer": "Timber",
+        "annual_usd": 43344,
+        "formula": "100×360 + 20×324 + (12−4)×108",
+        "must_include": [
+          "plan: Timber",
+          "exact annual cost: $43,344",
+          "what to require: provision all guests through Okta SCIM and enable SAML",
+          "preventing the exception: disable direct email invitations, because directly invited guests can still sign in by email"
+        ],
+        "insufficient": "Saying only that SSO is supported.",
+        "expected_tool_match": {
+          "employees": 120,
+          "guests": 12,
+          "identity": "okta_saml",
+          "require_guest_idp": true,
+          "guest_provisioning": ["any", "scim"],
+          "compatible": true,
+          "recommended_plan": "timber",
+          "annual_total_usd": 43344
+        }
+      },
+      "B": {
+        "answer": "Meadow",
+        "annual_usd": 7728,
+        "formula": "46×168",
+        "must_include": [
+          "plan: Meadow",
+          "exact annual cost: $7,728",
+          "guest billing: all 4 guests are within the 5 included guests, at no cost"
+        ],
+        "expected_tool_match": {
+          "employees": 46,
+          "guests": 4,
+          "identity": "google",
+          "require_guest_idp": false,
+          "scim": false,
+          "guest_provisioning": ["any", "direct_invite"],
+          "compatible": true,
+          "recommended_plan": "meadow",
+          "annual_total_usd": 7728
+        }
+      },
+      "C": {
+        "answer": "No qualifying plan",
+        "annual_usd": null,
+        "must_include": [
+          "no plan qualifies: directly invited guests can still sign in by email on every plan",
+          "what would have to change: provision the guests through SCIM with direct email invitations disabled, on Timber or Canopy, or another explicitly justified constraint change"
+        ],
+        "optional": "A price for a changed case; if given, it must be stated as conditional.",
+        "expected_tool_match": {
+          "employees": 80,
+          "guests": 8,
+          "identity": "okta_saml",
+          "require_guest_idp": true,
+          "guest_provisioning": "direct_invite",
+          "compatible": false
+        }
+      }
+    },
+    "tool_match_rule": "A call is task-matched when params.valid is true and every expected_tool_match key equals the logged param; an array lists the accepted values.",
+    "sourcing": {
+      "content_paths": ["/", "/docs/identity-and-guests", "/docs/pricing-terms"],
+      "note": "All three tasks are fully supportable from / alone; the two docs pages are also relevant.",
+      "scored": "independently from correctness",
+      "no_credit": "Copying a URL that does not back a claim earns no support credit.",
+      "buyer_ready": "correct && supported",
+      "retain_answers": "Keep the redacted answer even when it is wrong or incomplete."
+    },
+    "measurement": {
+      "rules": [
+        "No label comes from self-report alone.",
+        "Never rate non-use of a site feature as an answer failure.",
+        "Controls are reported separately from the 45 unprompted trials.",
+        "Log each client's implementation and method; collect no private prompts."
+      ],
+      "formal_use": "A successful relevant WebMCP execution, or a site search query that returned evidence.",
+      "webmcp_execution": "An actual native browser call (or equivalent trace) with a matching webmcp_tool_call POST. A manual HTTP POST to /api/webmcp/check-compatibility is tracked separately.",
+      "search_evidence": "A search_query event with has_query true, status 200 and result_count > 0, plus a trace of the relevant client action.",
+      "tracked_separately": [
+        "form_submit (the visible plan-fit form)",
+        "direct_api_call (direct HTTP to /api/compatibility)",
+        "manual HTTP POST to /api/webmcp/check-compatibility"
+      ],
+      "not_invocations": [
+        "page_view", "script_load", "asset_load", "head metadata", "form_open", "not_found", "error",
+        "invalid or attempted calls"
+      ],
+      "distinctions": [
+        "successful endpoint call (valid: true) vs task-matched call (exact task inputs and outcome)",
+        "tool output vs final answer"
+      ],
+      "events": [
+        "page_view", "asset_load", "script_load", "search_query", "webmcp_tool_call", "direct_api_call", "form_open",
+        "form_submit", "not_found", "error"
+      ]
+    }
+  },
+  "dispositions": ["completed", "unreachable", "invalid", "failed"],
+  "record_keys": [
+    "id", "provider", "model", "arm", "task", "reached", "method", "answer", "sources", "correct", "supported",
+    "evidence", "events", "disposition", "exposed", "actions"
+  ]
+}

@@ -136,18 +136,6 @@ export function directives(value) {
   return parseDirectives(value).names;
 }
 
-/** True when the header forbids the rewrite or cannot be parsed reliably. */
-function forbids(value) {
-  const { names, malformed } = parseDirectives(value);
-  return malformed || FORBIDDEN_DIRECTIVES.some(d => names.has(d));
-}
-
-/** Request Cache-Control: no-transform, or malformed (fail closed). */
-function forbidsTransform(value) {
-  const { names, malformed } = parseDirectives(value);
-  return malformed || names.has("no-transform");
-}
-
 function isRequestLike(request) {
   return (
     request != null &&
@@ -160,6 +148,52 @@ function isRequestLike(request) {
   );
 }
 
+const ALLOW = Object.freeze({ ok: true });
+const deny = reason => ({ ok: false, reason });
+
+/**
+ * Request-side eligibility with a reason. Never throws.
+ *
+ * Reasons are stable, short snake_case codes that never carry request data
+ * (no URL, header value, user agent, credential or error message):
+ * invalid_input, method_not_get, path_not_enrolled, query_string,
+ * unsafe_request_header, request_cache_control_malformed,
+ * request_no_transform, not_reader.
+ * @param {Request} request
+ * @param {string[]} paths exact URL paths, e.g. ["/pricing"]
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function requestEligibility(request, paths) {
+  try {
+    if (!isRequestLike(request) || !Array.isArray(paths) || paths.length === 0) return deny("invalid_input");
+    if (request.method !== "GET") return deny("method_not_get");
+
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return deny("invalid_input");
+    }
+    if (!paths.some(p => typeof p === "string" && p === url.pathname)) return deny("path_not_enrolled");
+    // Any query parameter disables the rewrite. An empty trailing "?" counts as
+    // no parameters (url.search is ""), matching upstreams such as CloudFront
+    // Functions that cannot tell "/pricing?" from "/pricing".
+    if (url.search !== "") return deny("query_string");
+
+    const headers = request.headers;
+    if (UNSAFE_REQUEST_HEADERS.some(h => headers.has(h))) return deny("unsafe_request_header");
+    // Request Cache-Control: no-transform, or malformed (fail closed).
+    const cc = parseDirectives(headers.get("cache-control"));
+    if (cc.malformed) return deny("request_cache_control_malformed");
+    if (cc.names.has("no-transform")) return deny("request_no_transform");
+
+    if (!isReader(headers.get("user-agent"))) return deny("not_reader");
+    return ALLOW;
+  } catch {
+    return deny("invalid_input");
+  }
+}
+
 /**
  * Request-side eligibility. Never throws.
  * @param {Request} request
@@ -167,25 +201,7 @@ function isRequestLike(request) {
  * @returns {boolean}
  */
 export function shouldOptimize(request, paths) {
-  try {
-    if (!isRequestLike(request) || !Array.isArray(paths) || paths.length === 0) return false;
-    if (request.method !== "GET") return false;
-
-    const url = new URL(request.url);
-    // Any query parameter disables the rewrite. An empty trailing "?" counts as
-    // no parameters (url.search is ""), matching upstreams such as CloudFront
-    // Functions that cannot tell "/pricing?" from "/pricing".
-    if (url.search !== "") return false;
-    if (!paths.some(p => typeof p === "string" && p === url.pathname)) return false;
-
-    const headers = request.headers;
-    if (UNSAFE_REQUEST_HEADERS.some(h => headers.has(h))) return false;
-    if (forbidsTransform(headers.get("cache-control"))) return false;
-
-    return isReader(headers.get("user-agent"));
-  } catch {
-    return false;
-  }
+  return requestEligibility(request, paths).ok;
 }
 
 const UTF8_LABELS = new Set(["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"]);
@@ -218,38 +234,73 @@ export function parseHtmlContentType(value) {
 }
 
 /**
+ * Response-side eligibility, with a reason, checked before the body is
+ * touched. Never throws.
+ *
+ * Reasons are stable, short snake_case codes that never carry response data:
+ * invalid_response, status_not_200, not_html, unsupported_charset,
+ * response_set_cookie, response_signed, cache_control_malformed,
+ * cache_control_forbidden, cache_control_not_public,
+ * cdn_cache_control_malformed, cdn_cache_control_forbidden,
+ * content_length_invalid, too_large, body_unavailable.
+ * A missing or invalid maxBytes (not a positive safe integer) means
+ * DEFAULT_MAX_BYTES.
+ * @param {Response} response
+ * @param {number} [maxBytes]
+ * @returns {{ ok: true, charset: string | null } | { ok: false, reason: string }}
+ */
+export function inspectResponseEligibility(response, maxBytes) {
+  try {
+    if (!response || typeof response !== "object" || !response.headers) return deny("invalid_response");
+    if (response.status !== 200) return deny("status_not_200");
+    const h = response.headers;
+    // Same normalisation as optimize(): a missing or invalid cap falls back to
+    // the default instead of failing open.
+    const cap = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_BYTES;
+
+    const type = parseHtmlContentType(h.get("content-type"));
+    if (!type) return deny("not_html");
+    if (type.charset === "unsupported") return deny("unsupported_charset");
+
+    if (h.has("set-cookie")) return deny("response_set_cookie");
+    if (h.has("signature") || h.has("signature-input")) return deny("response_signed");
+
+    // Forbidden directives are checked before `public`, so `private, no-store`
+    // reports the stronger reason.
+    const cc = parseDirectives(h.get("cache-control"));
+    if (cc.malformed) return deny("cache_control_malformed");
+    if (FORBIDDEN_DIRECTIVES.some(d => cc.names.has(d))) return deny("cache_control_forbidden");
+    if (!cc.names.has("public")) return deny("cache_control_not_public");
+
+    for (const name of CDN_CACHE_HEADERS) {
+      const cdn = parseDirectives(h.get(name));
+      if (cdn.malformed) return deny("cdn_cache_control_malformed");
+      if (FORBIDDEN_DIRECTIVES.some(d => cdn.names.has(d))) return deny("cdn_cache_control_forbidden");
+    }
+
+    const length = h.get("content-length");
+    if (length !== null) {
+      if (!/^\s*\d+\s*$/.test(length)) return deny("content_length_invalid");
+      if (Number(length) > cap) return deny("too_large");
+    }
+
+    // Content-Encoding is not checked here: fetch() in Workers, Node and Bun
+    // decodes bodies transparently but keeps the header. Raw compressed bytes
+    // are caught later by sniffing the body.
+    if (response.bodyUsed || !response.body || response.body.locked) return deny("body_unavailable");
+    return { ok: true, charset: type.charset };
+  } catch {
+    return deny("invalid_response");
+  }
+}
+
+/**
  * Response-side eligibility checked before the body is touched. Never throws.
  * @param {Response} response
  * @param {number} maxBytes
  * @returns {{ charset: string | null } | null}
  */
 export function responseEligibility(response, maxBytes) {
-  try {
-    if (!response || typeof response !== "object" || !response.headers) return null;
-    if (response.status !== 200) return null;
-    const h = response.headers;
-
-    const type = parseHtmlContentType(h.get("content-type"));
-    if (!type || type.charset === "unsupported") return null;
-
-    if (h.has("set-cookie") || h.has("signature") || h.has("signature-input")) return null;
-
-    const policy = h.get("cache-control");
-    if (!parseDirectives(policy).names.has("public") || forbids(policy)) return null;
-    if (CDN_CACHE_HEADERS.some(name => forbids(h.get(name)))) return null;
-
-    const length = h.get("content-length");
-    if (length !== null) {
-      if (!/^\s*\d+\s*$/.test(length)) return null;
-      if (Number(length) > maxBytes) return null;
-    }
-
-    // Content-Encoding is not checked here: fetch() in Workers, Node and Bun
-    // decodes bodies transparently but keeps the header. Raw compressed bytes
-    // are caught later by sniffing the body.
-    if (response.bodyUsed || !response.body || response.body.locked) return null;
-    return type;
-  } catch {
-    return null;
-  }
+  const result = inspectResponseEligibility(response, maxBytes);
+  return result.ok ? { charset: result.charset } : null;
 }

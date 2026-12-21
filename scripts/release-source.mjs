@@ -1,0 +1,558 @@
+#!/usr/bin/env node
+// Marque source release: a curated, byte-for-byte reproducible .tar.gz of the
+// self-hosted source tree, plus a `sha256sum -c` / `shasum -a 256 -c` file.
+//
+//   node scripts/release-source.mjs [--out release/dist] [--check]
+//
+// Zero dependencies, node:* built-ins only. It never shells out to tar or gzip.
+// Reproducibility, stated precisely:
+//   - The USTAR/PAX tar stream is byte-for-byte identical across runs, machines
+//     and macOS/Linux (fixed mtime, uid/gid 0, empty owner names, sorted POSIX
+//     paths, fixed modes). That is why it uses this built-in writer: BSD tar
+//     (macOS) and GNU tar (Linux) emit different headers for the same tree.
+//   - The compressed .tar.gz, and so its SHA-256, is byte-for-byte identical for
+//     the same Node/zlib build (gzip header normalized to MTIME 0, OS 3).
+//     Different Node/zlib versions can emit different DEFLATE bytes for the same
+//     tar stream, so compare digests built with the same Node release.
+//
+// Every curated file is required: a missing file fails the build before
+// anything is written. --out refuses symlinked directories (including a
+// symlinked ancestor that resolves into the checkout) and symlinked or
+// non-regular target files, and never touches unrelated files in --out.
+//
+// The archive is built from an explicit allowlist read from the working tree,
+// not from `git archive`: approved files that are not committed yet are
+// included, while anything off the allowlist (untracked notes, secrets, build
+// output, pilot results) never is. Symlinks inside the allowlist fail closed.
+
+import { createHash, randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+
+export const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+/** 2026-01-01T00:00:00Z: every entry gets this mtime. */
+export const FIXED_MTIME = 1767225600;
+
+export const ROOT_FILES = Object.freeze(["LICENSE", "README.md", "package.json", "package-lock.json", ".gitignore"]);
+
+/** Curated directories and the files each may contribute (globs relative to the directory). */
+export const CURATED_DIRS = Object.freeze([
+  { dir: "core", patterns: ["*.mjs", "README.md", "scripts/run-tests.mjs"] },
+  { dir: "cli", patterns: ["*.mjs", "README.md"] },
+  {
+    dir: "adapters/aws",
+    patterns: ["*.mjs", "README.md", "lambda-url-v2.contract.md", "package.json", "parameters.example.json", "template.yaml", ".gitignore", "scripts/build.mjs"],
+  },
+  { dir: "adapters/cloudflare", patterns: ["*.mjs", "README.md", "wrangler.toml"] },
+  { dir: "adapters/static", patterns: ["*.mjs", "README.md", "nginx.conf", "Caddyfile"] },
+  { dir: "adapters/vercel", patterns: ["*.mjs", "README.md", "vercel.json"] },
+  { dir: "integration", patterns: ["**/*.mjs", "README.md", "ADAPTER_ROUTES.md"] },
+  { dir: "examples/agent-discovery", patterns: ["*.mjs", "README.md", "browser/*.mjs", "browser/README.md"] },
+  { dir: "scripts", patterns: ["release-source.mjs"] },
+  { dir: "release", patterns: ["README.md"] },
+  { dir: ".github/workflows", patterns: ["ci.yml"] },
+]);
+
+/** Files every release must contain; any one missing fails the build before anything is written. */
+export const REQUIRED_FILES = Object.freeze([
+  ...ROOT_FILES,
+  "core/index.mjs",
+  "core/README.md",
+  "core/scripts/run-tests.mjs",
+  "cli/check.mjs",
+  "cli/analyze.mjs",
+  "cli/format.mjs",
+  "cli/transport.mjs",
+  "cli/README.md",
+  "adapters/cloudflare/verify.mjs",
+  "integration/demo.mjs",
+  "integration/check.test.mjs",
+  "integration/buyer-journey.test.mjs",
+  "integration/check-fixtures/pages.mjs",
+  "integration/edge-verify.test.mjs",
+  "integration/release.test.mjs",
+  "examples/agent-discovery/discovery.test.mjs",
+  "examples/agent-discovery/transform-check.mjs",
+  "scripts/release-source.mjs",
+  "release/README.md",
+  ".github/workflows/ci.yml",
+]);
+
+export const EXECUTABLE_FILES = Object.freeze(
+  new Set(["cli/check.mjs", "adapters/cloudflare/verify.mjs", "adapters/static/build.mjs", "scripts/release-source.mjs"]),
+);
+
+/** Directory names never descended into (build output, pilot results, dirty-tree scratch space). */
+const SKIP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "coverage",
+  ".git",
+  "results",
+  ".wrangler",
+  ".vercel",
+  ".next",
+  ".aws-sam",
+  "tmp",
+  "temp",
+  "scratch",
+  ".cache",
+]);
+
+/** File basenames that are never released, even if a pattern matches. */
+const DENY_FILE = [
+  /^\.env/i,
+  /\.tgz$/i,
+  /\.tar(\.gz)?$/i,
+  /\.zip$/i,
+  /\.log$/i,
+  /^\.DS_Store$/,
+  /^parameters\.json$/i,
+  /^\.npmrc$/i,
+  /^\.dev\.vars/i,
+  /\.(pem|key|p12|pfx|crt)$/i,
+  /^id_(rsa|ed25519|ecdsa)/i,
+];
+
+const OUTPUT_FORBIDDEN_DIRS = ["core", "cli", "adapters", "integration", "examples", "scripts", ".git", ".github", "node_modules"];
+
+export class ReleaseError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ReleaseError";
+  }
+}
+
+function globToRegExp(glob) {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*" && glob[i + 1] === "*" && glob[i + 2] === "/") {
+      re += "(?:[^/]+/)*";
+      i += 2;
+    } else if (c === "*") re += "[^/]*";
+    else re += c.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+const toPosix = (p) => p.split(path.sep).join("/");
+
+function assertSafeRelPath(rel) {
+  if (rel === "" || rel.startsWith("/") || rel.includes("\\") || rel.split("/").some((s) => s === "" || s === "." || s === "..")) {
+    throw new ReleaseError(`unsafe path in release manifest: ${JSON.stringify(rel)}`);
+  }
+  if (rel.includes("\0")) throw new ReleaseError(`NUL in path: ${JSON.stringify(rel)}`);
+}
+
+function isDenied(rel) {
+  const parts = rel.split("/");
+  const base = parts[parts.length - 1];
+  return parts.slice(0, -1).some((p) => SKIP_DIRS.has(p)) || DENY_FILE.some((re) => re.test(base));
+}
+
+function lstatOrNull(abs) {
+  try {
+    return lstatSync(abs);
+  } catch (err) {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
+function walkCurated(rootDir, { dir, patterns }, found) {
+  const matchers = patterns.map(globToRegExp);
+  const absDir = path.join(rootDir, ...dir.split("/"));
+  const top = lstatOrNull(absDir);
+  if (!top) return false;
+  if (top.isSymbolicLink()) throw new ReleaseError(`refusing symlinked directory: ${dir}`);
+  if (!top.isDirectory()) throw new ReleaseError(`${dir} is not a directory`);
+
+  const visit = (abs, relInDir) => {
+    for (const entry of readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const childRel = relInDir ? `${relInDir}/${entry.name}` : entry.name;
+      const childAbs = path.join(abs, entry.name);
+      const rel = `${dir}/${childRel}`;
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        visit(childAbs, childRel);
+        continue;
+      }
+      const matches = matchers.some((re) => re.test(childRel));
+      if (entry.isSymbolicLink()) {
+        // A symlink that would be released (or a symlinked directory that could hide
+        // released files) is refused outright; any other symlink is just off-list junk.
+        let targetIsDir = false;
+        try {
+          targetIsDir = lstatSync(realpathSync(childAbs)).isDirectory();
+        } catch {}
+        if ((matches && !isDenied(rel)) || targetIsDir) throw new ReleaseError(`refusing symlink in release tree: ${rel}`);
+        continue;
+      }
+      if (!entry.isFile() || !matches || isDenied(rel)) continue;
+      assertSafeRelPath(rel);
+      found.set(rel, childAbs);
+    }
+  };
+  visit(absDir, "");
+  return true;
+}
+
+function readJson(abs, label) {
+  try {
+    return JSON.parse(readFileSync(abs, "utf8"));
+  } catch (err) {
+    throw new ReleaseError(`cannot parse ${label}: ${err.message}`);
+  }
+}
+
+/**
+ * Collect the curated release manifest from a working tree.
+ * Read-only: throws ReleaseError on any missing required file or bad metadata.
+ * @param {string} [rootDir]
+ * @returns {{ version: string, prefix: string, files: { path: string, abs: string, mode: number }[] }}
+ */
+export function collectReleaseFiles(rootDir = REPO_ROOT) {
+  rootDir = path.resolve(rootDir);
+  const found = new Map();
+
+  for (const name of ROOT_FILES) {
+    const abs = path.join(rootDir, name);
+    const st = lstatOrNull(abs);
+    if (!st) throw new ReleaseError(`required root file missing: ${name}`);
+    if (st.isSymbolicLink()) throw new ReleaseError(`refusing symlink in release tree: ${name}`);
+    if (!st.isFile()) throw new ReleaseError(`${name} is not a regular file`);
+    found.set(name, abs);
+  }
+
+  const pkg = readJson(path.join(rootDir, "package.json"), "package.json");
+  const lock = readJson(path.join(rootDir, "package-lock.json"), "package-lock.json");
+  if (pkg.license !== "AGPL-3.0-only") throw new ReleaseError(`package.json license must be "AGPL-3.0-only", got ${JSON.stringify(pkg.license)}`);
+  if (pkg.private !== true) throw new ReleaseError(`package.json must stay "private": true (no public npm publication)`);
+  const version = pkg.version;
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+    throw new ReleaseError(`package.json version is not a release version: ${JSON.stringify(version)}`);
+  }
+  if (lock.version !== version || lock.packages?.[""]?.version !== version) {
+    throw new ReleaseError(`package-lock.json version does not match package.json ${version}: run npm install --package-lock-only`);
+  }
+  const license = readFileSync(path.join(rootDir, "LICENSE"), "utf8").trimStart();
+  if (!license.startsWith("GNU AFFERO GENERAL PUBLIC LICENSE") || !/Version 3, 19 November 2007/.test(license.slice(0, 200))) {
+    throw new ReleaseError("LICENSE must be the GNU Affero General Public License v3");
+  }
+
+  for (const spec of CURATED_DIRS) {
+    if (!walkCurated(rootDir, spec, found)) throw new ReleaseError(`curated directory missing: ${spec.dir}/`);
+  }
+
+  for (const rel of REQUIRED_FILES) {
+    if (!found.has(rel)) throw new ReleaseError(`required release file missing: ${rel}`);
+  }
+
+  const bins = typeof pkg.bin === "string" ? [pkg.bin] : pkg.bin && typeof pkg.bin === "object" ? Object.values(pkg.bin) : [];
+  for (const target of bins) {
+    const rel = String(target).replace(/^\.\//, "");
+    if (!found.has(rel)) throw new ReleaseError(`package.json bin target not in release: ${target}`);
+  }
+
+  const files = [...found.entries()]
+    .map(([rel, abs]) => ({ path: rel, abs, mode: EXECUTABLE_FILES.has(rel) ? 0o755 : 0o644 }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { version, prefix: `marque-source-${version}`, files };
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic POSIX USTAR writer + normalized gzip.
+
+const BLOCK = 512;
+const RECORD = BLOCK * 20;
+
+function octal(value, width) {
+  const s = value.toString(8);
+  if (s.length > width - 1) throw new ReleaseError(`value ${value} does not fit a ${width}-byte tar field`);
+  return s.padStart(width - 1, "0") + "\0";
+}
+
+function header({ name, mode, size, type }) {
+  const buf = Buffer.alloc(BLOCK, 0);
+  const nameBytes = Buffer.from(name, "utf8");
+  if (nameBytes.length > 100) throw new Error("internal: tar name over 100 bytes");
+  nameBytes.copy(buf, 0);
+  buf.write(octal(mode, 8), 100, "ascii");
+  buf.write(octal(0, 8), 108, "ascii"); // uid
+  buf.write(octal(0, 8), 116, "ascii"); // gid
+  buf.write(octal(size, 12), 124, "ascii");
+  buf.write(octal(FIXED_MTIME, 12), 136, "ascii");
+  buf.fill(0x20, 148, 156); // checksum placeholder: spaces
+  buf.write(type, 156, "ascii");
+  buf.write("ustar\0", 257, "ascii");
+  buf.write("00", 263, "ascii");
+  // uname/gname (265, 297) stay empty; devmajor/devminor as octal zero.
+  buf.write(octal(0, 8), 329, "ascii");
+  buf.write(octal(0, 8), 337, "ascii");
+  let sum = 0;
+  for (const byte of buf) sum += byte;
+  buf.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
+  return buf;
+}
+
+function pad(len) {
+  const rem = len % BLOCK;
+  return rem === 0 ? Buffer.alloc(0) : Buffer.alloc(BLOCK - rem, 0);
+}
+
+function paxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  const bodyLen = Buffer.byteLength(body, "utf8");
+  let len = bodyLen + 1;
+  while (String(len).length + bodyLen !== len) len = String(len).length + bodyLen;
+  return `${len}${body}`;
+}
+
+function pushEntry(chunks, { name, mode, data, type }) {
+  const nameBytes = Buffer.byteLength(name, "utf8");
+  // eslint-disable-next-line no-control-regex
+  if (nameBytes > 100 || /[^\x20-\x7e]/.test(name)) {
+    const pax = Buffer.from(paxRecord("path", name), "utf8");
+    const base = name.replace(/\/$/, "").split("/").pop();
+    let paxName = `PaxHeader/${base}`;
+    while (Buffer.byteLength(paxName, "utf8") > 100 || /[^\x20-\x7e]/.test(paxName)) paxName = "PaxHeader/entry";
+    chunks.push(header({ name: paxName, mode: 0o644, size: pax.length, type: "x" }), pax, pad(pax.length));
+    const short = Buffer.from(name, "utf8").subarray(0, 100).toString("ascii").replace(/[^\x20-\x7e]/g, "_");
+    chunks.push(header({ name: short, mode, size: data.length, type }));
+  } else {
+    chunks.push(header({ name, mode, size: data.length, type }));
+  }
+  if (data.length) chunks.push(data, pad(data.length));
+}
+
+/**
+ * Build a deterministic .tar.gz. Each entry is `{ path, data, mode }` with a
+ * POSIX relative path; parent directories are added automatically under `prefix/`.
+ * @param {{ path: string, data: Buffer | Uint8Array | string, mode?: number }[]} entries
+ * @param {string} prefix
+ * @returns {Buffer}
+ */
+export function buildTarGz(entries, prefix) {
+  if (typeof prefix !== "string" || !/^[A-Za-z0-9._-]+$/.test(prefix)) throw new ReleaseError(`invalid archive prefix: ${JSON.stringify(prefix)}`);
+  const files = new Map();
+  const dirs = new Set([`${prefix}/`]);
+  for (const entry of entries) {
+    assertSafeRelPath(entry.path);
+    const full = `${prefix}/${entry.path}`;
+    if (files.has(full)) throw new ReleaseError(`duplicate archive path: ${entry.path}`);
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+    files.set(full, { data, mode: entry.mode ?? 0o644 });
+    const parts = full.split("/");
+    for (let i = 1; i < parts.length; i++) dirs.add(`${parts.slice(0, i).join("/")}/`);
+  }
+  const all = [
+    ...[...dirs].map((name) => ({ name, mode: 0o755, data: Buffer.alloc(0), type: "5" })),
+    ...[...files].map(([name, f]) => ({ name, mode: f.mode, data: f.data, type: "0" })),
+  ].sort((a, b) => Buffer.compare(Buffer.from(a.name, "utf8"), Buffer.from(b.name, "utf8")));
+
+  const chunks = [];
+  for (const entry of all) pushEntry(chunks, entry);
+  chunks.push(Buffer.alloc(BLOCK * 2, 0));
+  let tar = Buffer.concat(chunks);
+  if (tar.length % RECORD) tar = Buffer.concat([tar, Buffer.alloc(RECORD - (tar.length % RECORD), 0)]);
+
+  const gz = gzipSync(tar, { level: 9 });
+  // RFC 1952: bytes 4-7 MTIME, byte 9 OS. Normalize so the bytes do not depend
+  // on the build machine (zlib writes OS 19 on macOS, 3 on Linux).
+  gz.writeUInt32LE(0, 4);
+  gz[9] = 3;
+  return gz;
+}
+
+// ---------------------------------------------------------------------------
+
+function isInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function assertAllowedOut(root, out) {
+  if (out === root) throw new ReleaseError("refusing to write release artifacts into the repository root; use release/dist or a directory outside the checkout");
+  if (out === path.join(root, "release")) throw new ReleaseError("refusing to write release artifacts into release/ next to release/README.md; use release/dist or a directory outside the checkout");
+  for (const name of OUTPUT_FORBIDDEN_DIRS) {
+    if (isInside(path.join(root, name), out)) throw new ReleaseError(`refusing to write release artifacts inside ${name}/: ${out}`);
+  }
+}
+
+/**
+ * Resolve --out and refuse anything that could land artifacts in the checkout's
+ * source directories: a symlinked or non-directory --out, or a path whose deepest
+ * existing ancestor resolves (through symlinks) into a forbidden directory. Both
+ * the lexical path and the real path are checked, so /tmp -> /private/tmp style
+ * system links keep working while a link into the repository does not.
+ */
+function resolveOutDir(rootDir, outDir) {
+  const out = path.resolve(rootDir, outDir);
+  const st = lstatOrNull(out);
+  if (st?.isSymbolicLink()) throw new ReleaseError(`refusing symlinked output directory: ${out}`);
+  if (st && !st.isDirectory()) throw new ReleaseError(`output path is not a directory: ${out}`);
+
+  let existing = out;
+  while (!lstatOrNull(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    existing = parent;
+  }
+  const existSt = lstatOrNull(existing);
+  if (existSt?.isSymbolicLink() && isInside(rootDir, existing)) {
+    throw new ReleaseError(`refusing symlinked output ancestor inside checkout: ${existing}`);
+  }
+  let realExisting;
+  let realRoot;
+  try {
+    realExisting = realpathSync(existing);
+    realRoot = realpathSync(rootDir);
+  } catch (err) {
+    throw new ReleaseError(`cannot resolve output directory ${out}: ${err.message}`);
+  }
+  if (!lstatSync(realExisting).isDirectory()) throw new ReleaseError(`output path ancestor is not a directory: ${existing}`);
+  const realOut = path.join(realExisting, path.relative(existing, out));
+
+  assertAllowedOut(rootDir, out);
+  assertAllowedOut(realRoot, realOut);
+  return out;
+}
+
+/** Refuse to replace anything at `file` that is not a plain regular file. */
+function assertWritableTarget(file) {
+  const st = lstatOrNull(file);
+  if (st?.isSymbolicLink()) throw new ReleaseError(`refusing to overwrite symlink: ${file}`);
+  if (st && !st.isFile()) throw new ReleaseError(`refusing to overwrite non-file: ${file}`);
+}
+
+/** Write via an O_EXCL temp file + rename; only `file` and its own temp file are ever touched. */
+function writeAtomic(file, data) {
+  assertWritableTarget(file);
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  let created = false;
+  try {
+    writeFileSync(tmp, data, { mode: 0o644, flag: "wx" });
+    created = true;
+    renameSync(tmp, file);
+    created = false;
+  } finally {
+    if (created) rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * Collect, archive and (unless dryRun) write the source release.
+ * Fails closed: every check (manifest, output directory, target files) runs
+ * before the first mkdir or write, so a failed build leaves nothing behind.
+ * @param {{ rootDir?: string, outDir?: string, dryRun?: boolean }} [options]
+ */
+export function buildSourceRelease(options = {}) {
+  const rootDir = path.resolve(options.rootDir ?? REPO_ROOT);
+  const { dryRun = false } = options;
+  const outArg = options.outDir ?? path.join("release", "dist");
+  const outDir = resolveOutDir(rootDir, outArg);
+  const manifest = collectReleaseFiles(rootDir);
+  const entries = manifest.files.map((f) => {
+    const st = lstatSync(f.abs);
+    if (st.isSymbolicLink() || !st.isFile()) throw new ReleaseError(`${f.path} changed while building the release`);
+    return { path: f.path, data: readFileSync(f.abs), mode: f.mode };
+  });
+  const archive = buildTarGz(entries, manifest.prefix);
+  const sha256 = createHash("sha256").update(archive).digest("hex");
+  const archiveName = `${manifest.prefix}.tar.gz`;
+  const archivePath = path.join(outDir, archiveName);
+  const checksumPath = `${archivePath}.sha256`;
+  if (!dryRun) {
+    assertWritableTarget(archivePath);
+    assertWritableTarget(checksumPath);
+    mkdirSync(outDir, { recursive: true });
+    resolveOutDir(rootDir, outArg); // re-check: nothing swapped in a symlink while we built
+    writeAtomic(archivePath, archive);
+    writeAtomic(checksumPath, `${sha256}  ${archiveName}\n`);
+  }
+  return {
+    version: manifest.version,
+    prefix: manifest.prefix,
+    files: manifest.files.map((f) => f.path),
+    archiveName,
+    archivePath,
+    checksumPath,
+    bytes: archive.length,
+    sha256,
+    written: !dryRun,
+  };
+}
+
+const USAGE = `usage: node scripts/release-source.mjs [--out <dir>] [--check|--dry-run] [--help]
+
+  --out <dir>          output directory (default release/dist; never core/, cli/, adapters/, integration/, release/ itself,
+                       the repo root, a symlink, or a path that resolves into one of those through a symlink)
+  --check, --dry-run   list the curated files and the archive digest without writing anything
+  --help               show this help`;
+
+function parseArgs(argv) {
+  const args = { outDir: undefined, dryRun: false, help: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") args.help = true;
+    else if (a === "--check" || a === "--dry-run") args.dryRun = true;
+    else if (a === "--out") {
+      const v = argv[++i];
+      if (!v || v.startsWith("--")) throw new ReleaseError("--out needs a directory");
+      args.outDir = v;
+    } else if (a.startsWith("--out=")) {
+      const v = a.slice(6);
+      if (!v) throw new ReleaseError("--out needs a directory");
+      args.outDir = v;
+    }
+    else throw new ReleaseError(`unknown argument: ${a}`);
+  }
+  return args;
+}
+
+export function main(argv = process.argv.slice(2), io = { log: console.log, error: console.error }) {
+  let args;
+  try {
+    args = parseArgs(argv);
+  } catch (err) {
+    io.error(`release-source: ${err.message}\n${USAGE}`);
+    return 2;
+  }
+  if (args.help) {
+    io.log(USAGE);
+    return 0;
+  }
+  try {
+    const outDir = args.outDir === undefined ? undefined : path.resolve(process.cwd(), args.outDir);
+    const r = buildSourceRelease({ outDir, dryRun: args.dryRun });
+    if (args.dryRun) for (const f of r.files) io.log(`${r.prefix}/${f}`);
+    io.log(
+      [
+        `marque source release ${r.version}${r.written ? "" : " (dry run, nothing written)"}`,
+        `  files:    ${r.files.length}`,
+        `  archive:  ${r.written ? r.archivePath : r.archiveName}`,
+        `  bytes:    ${r.bytes}`,
+        `  sha256:   ${r.sha256}`,
+        ...(r.written ? [`  checksum: ${r.checksumPath}`] : []),
+      ].join("\n"),
+    );
+    return 0;
+  } catch (err) {
+    io.error(`release-source: ${err.message}`);
+    return 1;
+  }
+}
+
+function invokedDirectly() {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) process.exitCode = main();

@@ -1,0 +1,117 @@
+# Releasing Marque
+
+Marque `0.1.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
+`package.json` stays `"private": true`: nothing is published to the public npm
+registry. Operators get two local artifacts and run them offline.
+
+| Artifact | Command | Output | Use |
+| --- | --- | --- | --- |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.1.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, CLI, adapters, integration suite, agent-discovery example, CI |
+| Core + CLI npm tarball | `npm pack` | `marque-0.1.0.tgz` | Offline `npm install` into a site project, then `npx marque check` |
+
+Both are built from the working tree with no network access, no dependencies and no
+credentials. `release/dist/` and `*.tgz` are git-ignored.
+
+## Build
+
+```sh
+npm ci --offline --ignore-scripts --no-audit --no-fund
+npm test
+npm run release:source            # fails closed, writing nothing, if any curated file is missing
+npm pack                          # marque-0.1.0.tgz in the current directory
+```
+
+Every curated file is required, including the whole CLI (`cli/check.mjs`,
+`analyze.mjs`, `format.mjs`, `transport.mjs`, `README.md`),
+`adapters/cloudflare/verify.mjs` and the integration suites. If any is missing the
+build fails before it creates or writes anything. There is no "incomplete" mode.
+
+`npm run release:source -- --check` lists the curated files and the archive digest
+without writing anything. `--out <dir>` writes somewhere else, with these limits:
+
+- never into `core/`, `cli/`, `adapters/`, `integration/`, `examples/`, `scripts/`,
+  `.github/`, `release/` itself or the repository root; an empty `--out=` is rejected
+- a symlinked `--out` is refused, and so is a path whose existing ancestor is a
+  symlink that resolves into one of those directories
+- an existing symlink (or directory) at `marque-source-<version>.tar.gz` or its
+  `.sha256` is refused and left untouched; the files are written through a fresh
+  temp file and a rename, never through a link
+- unrelated files already in `--out` are left untouched
+
+The script writes its own POSIX USTAR/PAX stream (sorted paths under
+`marque-source-<version>/`, mtime `2026-01-01T00:00:00Z`, uid/gid 0, empty owner
+names, mode `0755` for `cli/check.mjs`, `adapters/cloudflare/verify.mjs`,
+`adapters/static/build.mjs` and `scripts/release-source.mjs`, `0644` otherwise)
+instead of calling BSD or GNU `tar`, and normalizes the gzip header (MTIME 0, OS 3).
+What that guarantees:
+
+- The uncompressed tar stream is byte-for-byte identical across runs, machines,
+  macOS and Linux.
+- Two `.tar.gz` builds of the same tree produce the same SHA-256 on the same
+  Node/zlib build. A different Node or zlib version can emit different DEFLATE
+  bytes for the identical tar stream, so compare digests built with the same Node
+  release (or compare `gunzip -c` output).
+
+## Verify and run from a clean extract
+
+```sh
+cd release/dist
+shasum -a 256 -c marque-source-0.1.0.tar.gz.sha256     # macOS
+sha256sum -c marque-source-0.1.0.tar.gz.sha256         # Linux
+
+mkdir -p /tmp/marque-check && tar -xzf marque-source-0.1.0.tar.gz -C /tmp/marque-check
+cd /tmp/marque-check/marque-source-0.1.0
+npm ci --offline --ignore-scripts --no-audit --no-fund
+npm test
+npm run demo
+npm run verify:edge
+node --test examples/agent-discovery/discovery.test.mjs
+node examples/agent-discovery/transform-check.mjs
+```
+
+Everything above runs offline in a few seconds on Node 22 or later.
+The full test suite builds an AWS Lambda package, so it needs system `zip` and `unzip`. Some minimal Linux images omit `zip`. Bun is optional for the extra Worker test. Serving Marque needs no runtime npm dependencies.
+
+## Install the core + CLI tarball offline
+
+```sh
+mkdir site && cd site && npm init -y
+npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.1.0.tgz
+node -e 'import("marque").then((m) => console.log(Object.keys(m)))'
+npx marque --help
+npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review, 3 bypass
+```
+
+The tarball contains only `package.json`, `README.md`, `LICENSE`, `core/*.mjs`,
+`core/README.md`, `cli/*.mjs` and `cli/README.md`: no tests, adapters, examples,
+integration suite or release tooling. `import "marque"` and `import "marque/core"`
+load the Web-API-only core and never import `cli/`.
+
+## What the source archive contains
+
+The archive is an explicit allowlist read from the working tree (see `CURATED_DIRS`
+in `scripts/release-source.mjs`), not `git archive`, so approved files that are not
+committed yet are included and nothing else is:
+
+- root: `LICENSE`, `README.md`, `package.json`, `package-lock.json`, `.gitignore`
+- `core/` (runtime, tests, `scripts/run-tests.mjs`), `cli/`
+- `adapters/aws/`, `adapters/cloudflare/`, `adapters/static/`, `adapters/vercel/`
+  (sources, tests, docs and config templates)
+- `integration/`
+- `examples/agent-discovery/` and `examples/agent-discovery/browser/`
+- `scripts/release-source.mjs`, `release/README.md`, `.github/workflows/ci.yml`
+
+Never included: `.git`, `node_modules`, any `dist/`, `coverage/`, `tmp/`, `temp/`,
+`scratch/` or `.cache/` directory, pilot outputs under `results/`, `adapters/aws/parameters.json`, `.env*`, `*.tgz`, `*.zip`, `*.log`,
+`.DS_Store`, key material, other `examples/` prototypes, and any untracked file
+outside the allowlist. A symlink that would be released fails the build. The script
+also fails closed if `package.json` is not `AGPL-3.0-only` and `private`, if
+`package-lock.json` disagrees on the version, or if `LICENSE` is not the AGPL v3 text.
+
+## Release checklist
+
+1. Bump `version` in `package.json` and run `npm install --package-lock-only --offline`.
+2. `npm test` and the extract-and-verify commands above pass on Node 22.
+3. `npm run release:source` twice (same Node) gives the same SHA-256.
+4. Hand over the `.tar.gz`, its `.sha256` and, if wanted, `marque-<version>.tgz`.
+   Do not run `npm publish`.

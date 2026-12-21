@@ -506,3 +506,625 @@ describe("cloudflare: Workers runtime portability", () => {
     });
   });
 });
+
+// 2. The optional onDecision observer: off by default, and never able to change,
+// delay or break what is served.
+describe("cloudflare: optional onDecision hook", () => {
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  const snapshot = async (response) => ({
+    status: response.status,
+    headers: [...response.headers].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    body: Buffer.from(await response.arrayBuffer()).toString("hex"),
+  });
+
+  // Collect unhandled rejections for the duration of one test, after letting
+  // microtasks and a macrotask turn settle.
+  function trackRejections(t) {
+    const seen = [];
+    const listener = (reason) => seen.push(reason);
+    process.on("unhandledRejection", listener);
+    t.after(() => process.off("unhandledRejection", listener));
+    return async () => {
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setTimeout(r, 5));
+      return seen;
+    };
+  }
+
+  const OBSERVERS = {
+    "sync throw": () => { throw new Error("observer sync"); },
+    "async reject": async () => { throw new Error("observer async"); },
+    "rejected promise": () => Promise.reject(new Error("observer rejected")),
+    "non-function 123": 123,
+    "non-function string": "log",
+    "non-function object": { onDecision() {} },
+  };
+
+  test("without onDecision: default export and createHandleRequest add no headers beyond core's", async (t) => {
+    const original = globalThis.fetch;
+    globalThis.fetch = async (request) => fetchOrigin(request);
+    t.after(() => { globalThis.fetch = original; });
+
+    for (const path of ENROLLED_PATHS) {
+      const viaCore = await snapshot(await core.optimize(
+        makeRequest({ path, ua: READER_UA }), await fetchOrigin(makeRequest({ path, ua: READER_UA })), ENROLLED_PATHS));
+      const viaDefault = await snapshot(await worker.fetch(makeRequest({ path, ua: READER_UA }), {}, ctx));
+      const viaHandle = await snapshot(await createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin })(makeRequest({ path, ua: READER_UA })));
+      assert.deepEqual(viaDefault, viaCore, `${path}: default export equals core.optimize exactly`);
+      assert.deepEqual(viaHandle, viaCore, `${path}: createHandleRequest equals core.optimize exactly`);
+      assert.ok(viaDefault.headers.every(([name]) => !/marque|decision|debug/i.test(name)), "no diagnostic headers");
+
+      const browser = { path, ua: BROWSER_UA };
+      await assertPassthrough(await worker.fetch(makeRequest(browser), {}, ctx), browser);
+    }
+  });
+
+  test("without onDecision: no diagnostic routes; unknown paths return the upstream response object", async () => {
+    const rec = recordingUpstream();
+    const handle = createHandleRequest({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+    for (const path of ["/__marque", "/__marque/decision", "/.well-known/marque", "/marque/debug", "/_decision"]) {
+      for (const ua of [READER_UA, BROWSER_UA]) {
+        const a = await handle(makeRequest({ path, ua }));
+        assert.equal(a, rec.returned.at(-1), `${path}: createHandleRequest returns the origin object`);
+        assert.equal(a.status, 404);
+        const b = await w.fetch(makeRequest({ path, ua }), {}, ctx);
+        assert.equal(b, rec.returned.at(-1), `${path}: createWorker returns the origin object`);
+      }
+    }
+  });
+
+  for (const [label, onDecision] of Object.entries(OBSERVERS)) {
+    test(`onDecision ${label}: createHandleRequest serves byte-identical responses, no unhandled rejections`, async (t) => {
+      const settle = trackRejections(t);
+      const plain = createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+      const observed = createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, onDecision });
+      for (const path of ENROLLED_PATHS) {
+        for (const ua of [READER_UA, BROWSER_UA, ...Object.values(USER_AGENTS.readers)]) {
+          const want = await snapshot(await plain(makeRequest({ path, ua })));
+          const got = await snapshot(await observed(makeRequest({ path, ua })));
+          assert.deepEqual(got, want, `${path} ${ua}`);
+        }
+        await assertOptimized(await observed(makeRequest({ path, ua: READER_UA })), path);
+      }
+      assert.deepEqual(await settle(), []);
+    });
+
+    test(`onDecision ${label}: createWorker (default and env.MARQUE_PATHS) serves byte-identical responses`, async (t) => {
+      const settle = trackRejections(t);
+      const plain = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+      const observed = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, onDecision });
+      const envs = [{}, undefined, { MARQUE_PATHS: "/pricing" }, { MARQUE_PATHS: "/guides/migration,/pricing" }, { MARQUE_PATHS: "off" }];
+      for (const env of envs) {
+        for (const path of ENROLLED_PATHS) {
+          for (const ua of [READER_UA, BROWSER_UA]) {
+            const want = await snapshot(await plain.fetch(makeRequest({ path, ua }), env, ctx));
+            const got = await snapshot(await observed.fetch(makeRequest({ path, ua }), env, ctx));
+            assert.deepEqual(got, want, `${JSON.stringify(env)} ${path} ${ua}`);
+          }
+        }
+      }
+      await assertOptimized(await observed.fetch(makeRequest({ path: "/pricing", ua: READER_UA }), { MARQUE_PATHS: "/pricing" }, ctx), "/pricing");
+      assert.deepEqual(await settle(), []);
+    });
+  }
+
+  test("ineligible requests return the exact origin Response, unbuffered, without calling onDecision", async (t) => {
+    const settle = trackRejections(t);
+    let calls = 0;
+    const onDecision = () => { calls += 1; throw new Error("must not run"); };
+    const rec = recordingUpstream();
+    const handle = createHandleRequest({ paths: ENROLLED_PATHS, upstream: rec.upstream, onDecision });
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream, onDecision });
+    const cases = [
+      { path: "/pricing", ua: BROWSER_UA },
+      { path: "/pricing", ua: READER_UA, headers: { cookie: "kestrel_session=abc" } },
+      { path: "/app", ua: READER_UA },
+      { path: "/pricing-estimator", ua: READER_UA },
+    ];
+    for (const spec of cases) {
+      for (const [name, run] of [
+        ["createHandleRequest", (req) => handle(req)],
+        ["createWorker", (req) => w.fetch(req, {}, ctx)],
+        ["createWorker env override", (req) => w.fetch(req, { MARQUE_PATHS: "/pricing" }, ctx)],
+      ]) {
+        const response = await run(makeRequest(spec));
+        assert.equal(response, rec.returned.at(-1), `${name} ${spec.path}: same object`);
+        assert.equal(response.bodyUsed, false, `${name} ${spec.path}: body not read`);
+      }
+    }
+    assert.equal(calls, 0, "onDecision never invoked for ineligible requests");
+    assert.deepEqual(await settle(), []);
+  });
+
+  // Happy path: a normal spy receives exactly one plain core snapshot per eligible
+  // request, across all four core outcomes, with no URL, body or header text.
+  const SNAPSHOT_KEYS = ["bytesAfter", "bytesBefore", "outcome", "reason"];
+  function assertSnapshot(seen, label) {
+    assert.equal(seen.length, 1, `${label}: exactly one decision`);
+    const d = seen[0];
+    assert.equal(Object.getPrototypeOf(d), Object.prototype, `${label}: plain object`);
+    assert.deepEqual(Object.keys(d).sort(), SNAPSHOT_KEYS, `${label}: exact keys`);
+    assert.equal(typeof d.outcome, "string");
+    assert.match(d.reason, /^[a-z0-9]+(?:_[a-z0-9]+)*$/, `${label}: snake_case reason`);
+    const text = JSON.stringify(d);
+    for (const leak of ["http", "kestrel", "/pricing", "<", "cache-control", "set-cookie", "Kestrel", "Starter"])
+      assert.ok(!text.includes(leak), `${label}: snapshot leaks ${leak}`);
+    return d;
+  }
+  // Every way to reach the spy: createHandleRequest, createWorker default, and env override.
+  function spiedHandlers(upstream) {
+    const runs = [];
+    const make = (label, build) => {
+      const seen = [];
+      runs.push({ label, seen, handle: build((d) => { seen.push(d); }) });
+    };
+    make("createHandleRequest", (onDecision) => createHandleRequest({ paths: ENROLLED_PATHS, upstream, onDecision }));
+    make("createWorker default", (onDecision) => {
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream, onDecision });
+      return (request) => w.fetch(request, {}, ctx);
+    });
+    make('createWorker env.MARQUE_PATHS="/pricing"', (onDecision) => {
+      const w = createWorker({ paths: [], upstream, onDecision });
+      return (request) => w.fetch(request, { MARQUE_PATHS: "/pricing" }, ctx);
+    });
+    return runs;
+  }
+  const editedOrigin = ({ status, set = {} }) => async (request) => {
+    const origin = await fetchOrigin(new Request(request.url, { method: request.method }));
+    const headers = new Headers(origin.headers);
+    for (const [n, v] of Object.entries(set)) headers.set(n, v);
+    return new Response(origin.body, { status: status ?? origin.status, headers });
+  };
+  const htmlResponse = (body) => new Response(body, {
+    status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" },
+  });
+
+  test("onDecision spy: optimized /pricing yields one 4-key snapshot (handleRequest, Worker default, env.MARQUE_PATHS)", async () => {
+    for (const { label, seen, handle } of spiedHandlers(fetchOrigin)) {
+      const response = await handle(makeRequest({ path: "/pricing", ua: READER_UA }));
+      await assertOptimized(response, "/pricing");
+      const d = assertSnapshot(seen, label);
+      assert.equal(d.outcome, "optimized", label);
+      assert.equal(d.reason, "optimized", label);
+      assert.ok(Number.isInteger(d.bytesAfter) && d.bytesAfter > 0, label);
+      assert.ok(Number.isInteger(d.bytesBefore) && d.bytesBefore > d.bytesAfter, label);
+    }
+  });
+
+  test("onDecision spy: minimal public HTML with nothing to strip yields unchanged/no_change", async () => {
+    const MINIMAL = "<!doctype html><html><head><title>Kestrel pricing</title></head><body><h1>Pricing</h1><p>Starter is $19 per seat per month, billed monthly on every plan.</p></body></html>";
+    const responses = [];
+    const upstream = async () => { const r = htmlResponse(MINIMAL); responses.push(r); return r; };
+    for (const { label, seen, handle } of spiedHandlers(upstream)) {
+      const response = await handle(makeRequest({ path: "/pricing", ua: READER_UA }));
+      assert.equal(response, responses.at(-1), `${label}: exact origin Response`);
+      const d = assertSnapshot(seen, label);
+      assert.equal(d.outcome, "unchanged", label);
+      assert.equal(d.reason, "no_change", label);
+      assert.ok(Number.isInteger(d.bytesBefore) && d.bytesBefore > 0, label);
+      assert.equal(d.bytesAfter, d.bytesBefore, label);
+    }
+  });
+
+  const responseBypasses = {
+    "origin Cache-Control: private": editedOrigin({ set: { "cache-control": "private" } }),
+    "origin 404": editedOrigin({ status: 404 }),
+    "origin Set-Cookie": editedOrigin({ set: { "set-cookie": "kestrel_session=abc; Path=/" } }),
+  };
+  for (const [name, respond] of Object.entries(responseBypasses)) {
+    test(`onDecision spy: ${name} yields one bypass snapshot and the exact origin Response`, async () => {
+      const rec = recordingUpstream(respond);
+      for (const { label, seen, handle } of spiedHandlers(rec.upstream)) {
+        const response = await handle(makeRequest({ path: "/pricing", ua: READER_UA }));
+        assert.equal(response, rec.returned.at(-1), `${label}: exact origin Response`);
+        const d = assertSnapshot(seen, label);
+        assert.equal(d.outcome, "bypass", label);
+        assert.ok(d.reason.length > 0, label);
+        assert.equal(d.bytesBefore, null, label);
+        assert.equal(d.bytesAfter, null, label);
+      }
+    });
+  }
+
+  const fallbacks = {
+    "malformed unclosed <script>": '<!doctype html><html><head><title>Kestrel pricing</title></head><body><p>Starter is $19/seat/mo on every plan.</p><script>var unclosed = "',
+    "empty 200 text/html body": "",
+  };
+  assert.equal(Buffer.byteLength(fallbacks["empty 200 text/html body"]), 0);
+  for (const [name, body] of Object.entries(fallbacks)) {
+    test(`onDecision spy: ${name} yields one fallback snapshot and the exact origin Response`, async () => {
+      const rec = recordingUpstream(async () => htmlResponse(body));
+      for (const { label, seen, handle } of spiedHandlers(rec.upstream)) {
+        const response = await handle(makeRequest({ path: "/pricing", ua: READER_UA }));
+        assert.equal(response, rec.returned.at(-1), `${label}: exact origin Response`);
+        const d = assertSnapshot(seen, label);
+        assert.equal(d.outcome, "fallback", label);
+        assert.ok(d.reason.length > 0, label);
+        const expectedBytes = Buffer.byteLength(body);
+        assert.equal(d.bytesBefore, expectedBytes, `${label}: bytesBefore`);
+        assert.equal(d.bytesAfter, expectedBytes, `${label}: bytesAfter`);
+      }
+    });
+  }
+
+  test("source contract: onDecision is isolated, optional, and adds no node:*, routes or headers", () => {
+    const source = readFileSync(join(here, "index.mjs"), "utf8");
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'])\/\/.*$/gm, "$1");
+
+    // Wrapped with error isolation: sync throw caught, async rejection swallowed.
+    const wrap = code.match(/function\s+wrapOnDecision\s*\(\s*onDecision\s*\)\s*\{([\s\S]*?)\n\}/);
+    assert.ok(wrap, "wrapOnDecision helper present");
+    assert.match(wrap[1], /typeof\s+onDecision\s*!==\s*["']function["']\s*\)\s*return\s+undefined/);
+    assert.match(wrap[1], /try\s*\{[\s\S]*Promise\.resolve\(\s*onDecision\(/);
+    assert.match(wrap[1], /\.catch\(\s*\(\)\s*=>\s*\{\s*\}\s*\)/);
+    assert.match(wrap[1], /\}\s*catch\s*\{/);
+
+    // The observer is wrapped before use, and the raw one never reaches core.
+    assert.match(code, /const\s+safeOnDecision\s*=\s*wrapOnDecision\(\s*onDecision\s*\)/);
+    const optimizeCalls = [...code.matchAll(/\boptimize\(([^)]*)\)/g)].map((m) => m[1].split(",").map((a) => a.trim()));
+    assert.ok(optimizeCalls.length >= 2, "both optimize calls present");
+    const withOptions = optimizeCalls.filter((args) => args.length === 4);
+    const withoutOptions = optimizeCalls.filter((args) => args.length === 3);
+    assert.equal(withOptions.length, 1, "exactly one optimize call passes a 4th argument");
+    assert.equal(withoutOptions.length, 1, "a plain 3-argument optimize call remains");
+    assert.match(withOptions[0][3], /^\{\s*onDecision\s*:\s*safeOnDecision\s*\}$/);
+    assert.match(code, /safeOnDecision\s*\?\s*optimize\(request,\s*originResponse,\s*enrolled,\s*\{\s*onDecision:\s*safeOnDecision\s*\}\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
+    assert.doesNotMatch(code, /optimize\([^)]*\bonDecision\s*[,)]/, "raw onDecision never passed to core");
+
+    // No Node built-ins, diagnostic routes or headers.
+    assert.doesNotMatch(source, /["']node:/);
+    for (const marker of ["headers.append", "new Response", "new Headers", "x-marque", "/__marque", ".well-known", "pathname", "console."]) {
+      assert.ok(!code.includes(marker), `index.mjs must not contain ${marker}`);
+    }
+
+    // The single header write is the opt-in, gated Cache-Control on generated reader output.
+    assert.equal(code.split("headers.set").length - 1, 1, "headers.set appears exactly once");
+    assert.match(code,
+      /if\s*\(\s*readerNoTransform\s*&&\s*result\s*!==\s*originResponse\s*\)\s*\{\s*try\s*\{\s*result\.headers\.set\(\s*"cache-control"\s*,\s*"private, no-store, no-transform"\s*\)\s*;\s*\}/,
+      "headers.set is only the gated reader Cache-Control assignment");
+    const setCalls = [...code.matchAll(/(\w+)\.headers\.set\(([^)]*)\)/g)];
+    assert.equal(setCalls.length, 1);
+    assert.equal(setCalls[0][1], "result");
+    assert.equal(setCalls[0][2], '"cache-control", "private, no-store, no-transform"');
+    assert.match(code, /env\.MARQUE_READER_NO_TRANSFORM\s*===\s*"true"/, "strict string check");
+    assert.doesNotMatch(code, /MARQUE_READER_NO_TRANSFORM\s*==\s*[^=]/, "no loose equality");
+    // The per-env handler cache stays keyed by the MARQUE_PATHS override only.
+    const byEnvKeys = [...code.matchAll(/byEnv\.(?:get|set|has)\(\s*([^,)]+)/g)].map((m) => m[1].trim());
+    assert.ok(byEnvKeys.length >= 2, "byEnv is read and written");
+    for (const key of byEnvKeys) assert.equal(key, "override", "byEnv keyed only by override");
+    assert.doesNotMatch(code, /byEnv\.[a-z]+\([^)]*readerNoTransform/);
+  });
+});
+
+// Live Cloudflare OPT-07 rehearsal: fetch(request) for an enrolled page returns the
+// edge-cached (HIT) or freshly fetched (MISS) original HTML stamped with CF-Cache-Status.
+// That status describes the cached original, so reader rewrites must drop it; every
+// response the Worker does not rewrite must keep it, as the same unread Response object.
+describe("cloudflare: CF-Cache-Status on edge-cached origin HTML", () => {
+  const originBytes = async (path) => Buffer.byteLength(await (await fetchOrigin(makeRequest({ path }))).text());
+
+  // Synthetic offline /pricing body that is not the Kestrel page.
+  function syntheticOrigin(body, status) {
+    return async () => new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "public, max-age=300",
+        etag: '"synthetic-v1"',
+        "cf-cache-status": status,
+      },
+    });
+  }
+
+  for (const status of ["HIT", "MISS"]) {
+    test(`${status}: reader rewrite strips CF-Cache-Status and stale cache metadata`, async () => {
+      const rec = recordingUpstream(editedOrigin({ set: { "cf-cache-status": status, age: "17" } }));
+      for (const handler of [
+        createHandleRequest({ paths: ENROLLED_PATHS, upstream: rec.upstream }),
+        createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream }).fetch,
+      ]) {
+        const response = await handler(makeRequest({ path: "/pricing", ua: READER_UA }), {}, {});
+        assert.notEqual(response, rec.returned.at(-1), "a new reader Response");
+        assert.equal(rec.returned.at(-1).headers.get("cf-cache-status"), status, "fixture sanity");
+        for (const name of ["cf-cache-status", "age", "etag", "cdn-cache-control"]) {
+          assert.equal(response.headers.has(name), false, name);
+        }
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.match(response.headers.get("vary") || "", /\buser-agent\b/i);
+        const out = await response.clone().text();
+        assert.ok(Buffer.byteLength(out) < await originBytes("/pricing"), "reader bytes shrink");
+        await assertOptimized(response, "/pricing");
+      }
+    });
+
+    test(`${status}: browsers get the original Response with CF-Cache-Status verbatim`, async () => {
+      const rec = recordingUpstream(editedOrigin({ set: { "cf-cache-status": status } }));
+      const handle = createHandleRequest({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+      const spec = { path: "/pricing", ua: BROWSER_UA };
+      const response = await handle(makeRequest(spec));
+      assert.equal(response, rec.returned[0]);
+      assert.equal(response.bodyUsed, false);
+      assert.equal(response.headers.get("cf-cache-status"), status);
+      assert.equal(response.headers.get("cache-control"), "public, max-age=300");
+      assert.equal(response.headers.get("etag"), '"pricing-v3"');
+      await assertPassthrough(response, spec, ["cf-cache-status"]);
+    });
+
+    test(`${status}: no-transform and Cookie pass-throughs keep CF-Cache-Status verbatim`, async () => {
+      for (const [label, set, headers] of [
+        ["request no-transform", {}, { "cache-control": "no-transform" }],
+        ["response no-transform", { "cache-control": "public, no-transform" }, {}],
+        ["cookie", {}, { cookie: "kestrel_session=abc" }],
+      ]) {
+        const rec = recordingUpstream(editedOrigin({ set: { "cf-cache-status": status, ...set } }));
+        const handle = createHandleRequest({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+        const spec = { path: "/pricing", ua: READER_UA, headers };
+        const response = await handle(makeRequest(spec));
+        assert.equal(response, rec.returned[0], label);
+        assert.equal(response.bodyUsed, false, label);
+        assert.equal(response.headers.get("cf-cache-status"), status, label);
+        await assertPassthrough(response, spec, ["cf-cache-status", "cache-control"]);
+      }
+    });
+
+    test(`${status}: no-op and malformed HTML keep the original Response and CF-Cache-Status`, async () => {
+      for (const [label, body] of [
+        ["no-op", "<!doctype html><title>Pricing</title><main><h1>Pricing</h1><p>Starter costs $19 per seat.</p></main>"],
+        ["malformed", "<!doctype html><title>Pricing</title><main><h1>Pricing</h1><p>Starter costs $19 per seat.</p></main><script>unclosed("],
+      ]) {
+        const rec = recordingUpstream(syntheticOrigin(body, status));
+        const handle = createHandleRequest({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+        const response = await handle(makeRequest({ path: "/pricing", ua: READER_UA }));
+        assert.equal(response, rec.returned[0], label);
+        assert.equal(response.bodyUsed, false, label);
+        assert.equal(response.headers.get("cf-cache-status"), status, label);
+        assert.equal(response.headers.get("etag"), '"synthetic-v1"', label);
+        assert.equal(await response.text(), body, label);
+      }
+    });
+  }
+});
+
+// 3. Opt-in env.MARQUE_READER_NO_TRANSFORM: the exact string "true" adds no-transform
+// to generated reader output only. Every pass-through stays the untouched origin object.
+describe("cloudflare: opt-in MARQUE_READER_NO_TRANSFORM", () => {
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  const ON = { MARQUE_READER_NO_TRANSFORM: "true" };
+  const NO_TRANSFORM = "private, no-store, no-transform";
+  const DEFAULT_CC = "private, no-store";
+  const STALE = { "cf-cache-status": "HIT", age: "17", "cdn-cache-control": "max-age=3600" };
+  const reader = (path = "/pricing", headers = {}) => makeRequest({ path, ua: READER_UA, headers });
+
+  // Kestrel origin (fetched without the request's credentials), with headers or status edited.
+  const originWith = ({ status, set = {} } = {}) => async (request) => {
+    const origin = await fetchOrigin(new Request(request.url, { method: request.method }));
+    const headers = new Headers(origin.headers);
+    for (const [n, v] of Object.entries(set)) headers.set(n, v);
+    return new Response(origin.body, { status: status ?? origin.status, headers });
+  };
+  const htmlOrigin = (body) => async () => new Response(body, {
+    status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" },
+  });
+  const defaultRewrite = async (path) =>
+    (await createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin }).fetch(reader(path), {}, ctx)).text();
+  const withGlobalFetch = (t, respond) => {
+    const original = globalThis.fetch;
+    const returned = [];
+    globalThis.fetch = async (request) => { const r = await respond(request); returned.push(r); return r; };
+    t.after(() => { globalThis.fetch = original; });
+    return returned;
+  };
+  function assertUntouchedOrigin(response, rec, cc, label) {
+    assert.equal(response, rec.returned.at(-1), `${label}: exact origin Response`);
+    assert.equal(response.bodyUsed, false, `${label}: body not read`);
+    assert.equal(response.headers.get("cache-control"), cc, `${label}: Cache-Control untouched`);
+  }
+
+  test("default / opt-out (undefined, {}, \"false\") keeps exact private, no-store", async (t) => {
+    withGlobalFetch(t, fetchOrigin);
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+    for (const env of [undefined, {}, { MARQUE_READER_NO_TRANSFORM: "false" }]) {
+      for (const [label, run] of [["createWorker", (r) => w.fetch(r, env, ctx)], ["default export", (r) => worker.fetch(r, env, ctx)]]) {
+        const response = await run(reader());
+        assert.equal(response.headers.get("cache-control"), DEFAULT_CC, `${label} ${JSON.stringify(env)}`);
+        await assertOptimized(response, "/pricing");
+      }
+    }
+  });
+
+  test('"true" on default paths, env.MARQUE_PATHS override and default export adds no-transform to reader output', async (t) => {
+    const globalReturned = withGlobalFetch(t, originWith({ set: STALE }));
+    const rec = recordingUpstream(originWith({ set: STALE }));
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+    const wOverride = createWorker({ paths: [], upstream: rec.upstream });
+    const runs = [
+      ["createWorker default paths", "/pricing", (r) => w.fetch(r, ON, ctx), rec.returned],
+      ["createWorker default paths", "/guides/migration", (r) => w.fetch(r, ON, ctx), rec.returned],
+      ["env.MARQUE_PATHS override", "/guides/migration", (r) => wOverride.fetch(r, { ...ON, MARQUE_PATHS: "/guides/migration" }, ctx), rec.returned],
+      ["default export", "/pricing", (r) => worker.fetch(r, ON, ctx), globalReturned],
+    ];
+    for (const [label, path, run, returned] of runs) {
+      const response = await run(reader(path));
+      const origin = returned.at(-1);
+      assert.notEqual(response, origin, `${label}: a new reader Response`);
+      assert.equal(response.headers.get("cache-control"), NO_TRANSFORM, label);
+      assert.match(response.headers.get("vary") || "", /\buser-agent\b/i, label);
+      assert.ok([...response.headers].every(([name]) => !/marque|decision|debug/i.test(name)), `${label}: no diagnostic headers`);
+      for (const name of [...Object.keys(STALE), "etag", "vercel-cdn-cache-control"]) {
+        assert.equal(response.headers.has(name), false, `${label}: ${name} removed`);
+      }
+      assert.equal(await response.clone().text(), await defaultRewrite(path), `${label}: body identical to default rewrite`);
+      assert.equal(origin.headers.get("cache-control"), "public, max-age=300", `${label}: origin never mutated`);
+      assert.equal(origin.headers.get("cf-cache-status"), "HIT", `${label}: origin never mutated`);
+    }
+    // The override still passes non-enrolled paths through untouched.
+    const response = await wOverride.fetch(reader("/pricing"), { ...ON, MARQUE_PATHS: "/guides/migration" }, ctx);
+    assertUntouchedOrigin(response, rec, "public, max-age=300", "override non-enrolled");
+  });
+
+  test("only the exact string \"true\" enables it", async () => {
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+    for (const value of [true, "TRUE", "True", " true ", "1", 1, "yes", "", null, {}]) {
+      const response = await w.fetch(reader(), { MARQUE_READER_NO_TRANSFORM: value }, ctx);
+      assert.equal(response.headers.get("cache-control"), DEFAULT_CC, JSON.stringify(value));
+      await assertOptimized(response, "/pricing");
+    }
+  });
+
+  test('disabled enrollment with "true" returns the exact origin Response', async () => {
+    const rec = recordingUpstream();
+    const none = createWorker({ paths: [], upstream: rec.upstream });
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+    for (const [label, run] of [
+      ["paths: []", (r) => none.fetch(r, ON, ctx)],
+      ['MARQUE_PATHS: "off"', (r) => w.fetch(r, { ...ON, MARQUE_PATHS: "off" }, ctx)],
+    ]) {
+      assertUntouchedOrigin(await run(reader()), rec, "public, max-age=300", label);
+    }
+  });
+
+  test('browsers and excluded paths with "true" get the exact, untouched origin Response', async () => {
+    const rec = recordingUpstream();
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+    for (const spec of [
+      { path: "/pricing", ua: BROWSER_UA },
+      { path: "/app", ua: READER_UA },
+      { path: "/account", ua: READER_UA },
+      { path: "/pricing-estimator", ua: READER_UA },
+    ]) {
+      const response = await w.fetch(makeRequest(spec), ON, ctx);
+      const fresh = await fetchOrigin(makeRequest(spec));
+      assertUntouchedOrigin(response, rec, fresh.headers.get("cache-control"), `${spec.path} ${spec.ua}`);
+      assert.deepEqual([...response.headers], [...fresh.headers], `${spec.path}: headers untouched`);
+    }
+  });
+
+  test('incoming no-transform (request or response) with "true" returns the exact origin Response', async () => {
+    const reqRec = recordingUpstream();
+    const reqW = createWorker({ paths: ENROLLED_PATHS, upstream: reqRec.upstream });
+    assertUntouchedOrigin(await reqW.fetch(reader("/pricing", { "cache-control": "no-transform" }), ON, ctx),
+      reqRec, "public, max-age=300", "request no-transform");
+
+    const resRec = recordingUpstream(originWith({ set: { "cache-control": "public, no-transform" } }));
+    const resW = createWorker({ paths: ENROLLED_PATHS, upstream: resRec.upstream });
+    assertUntouchedOrigin(await resW.fetch(reader(), ON, ctx), resRec, "public, no-transform", "response no-transform");
+  });
+
+  test('already-private or ineligible upstream with "true" is never overwritten', async () => {
+    for (const [label, respond, cc] of [
+      ["Cache-Control: private", originWith({ set: { "cache-control": "private" } }), "private"],
+      ["Cache-Control: no-store", originWith({ set: { "cache-control": "no-store" } }), "no-store"],
+      ["Set-Cookie", originWith({ set: { "set-cookie": "kestrel_session=abc; Path=/" } }), "public, max-age=300"],
+      ["404", originWith({ status: 404 }), "public, max-age=300"],
+    ]) {
+      const rec = recordingUpstream(respond);
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+      assertUntouchedOrigin(await w.fetch(reader(), ON, ctx), rec, cc, label);
+    }
+  });
+
+  test('malformed HTML and no-op with "true" return the exact origin Response', async () => {
+    for (const [label, body] of [
+      ["no-op", "<!doctype html><title>Pricing</title><main><h1>Pricing</h1><p>Starter costs $19 per seat.</p></main>"],
+      ["malformed", "<!doctype html><title>Pricing</title><main><h1>Pricing</h1><p>Starter costs $19 per seat.</p></main><script>unclosed("],
+    ]) {
+      const rec = recordingUpstream(htmlOrigin(body));
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream });
+      const response = await w.fetch(reader(), ON, ctx);
+      assertUntouchedOrigin(response, rec, "public, max-age=300", label);
+      assert.equal(await response.text(), body, label);
+    }
+  });
+
+  test("concurrent mixed-flag requests on one Worker instance never leak the flag", async () => {
+    const CASES = [
+      { label: '"true"', env: ON, ua: READER_UA, cc: NO_TRANSFORM },
+      { label: "{}", env: {}, ua: READER_UA, cc: DEFAULT_CC },
+      { label: '"false"', env: { MARQUE_READER_NO_TRANSFORM: "false" }, ua: READER_UA, cc: DEFAULT_CC },
+      { label: '"TRUE"', env: { MARQUE_READER_NO_TRANSFORM: "TRUE" }, ua: READER_UA, cc: DEFAULT_CC },
+      { label: 'override + "true"', env: { ...ON, MARQUE_PATHS: "/pricing" }, ua: READER_UA, cc: NO_TRANSFORM },
+      { label: "override + default", env: { MARQUE_PATHS: "/pricing" }, ua: READER_UA, cc: DEFAULT_CC },
+      { label: 'browser "true"', env: ON, ua: BROWSER_UA, cc: "public, max-age=300" },
+    ];
+    // Barrier: no upstream answers until every request is in flight; then answer in reverse.
+    const pending = [];
+    let release;
+    const allIn = new Promise((r) => { release = r; });
+    const upstream = (request) => new Promise((resolveUpstream) => {
+      pending.push(() => resolveUpstream(fetchOrigin(request)));
+      if (pending.length === CASES.length) release();
+    });
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream });
+    const inFlight = CASES.map(({ env, ua }) => w.fetch(makeRequest({ path: "/pricing", ua }), env, ctx));
+    await allIn;
+    for (const answer of [...pending].reverse()) answer();
+    const responses = await Promise.all(inFlight);
+
+    const rewritten = await defaultRewrite("/pricing");
+    const originBody = await (await fetchOrigin(makeRequest({ path: "/pricing" }))).text();
+    for (const [i, { label, ua, cc }] of CASES.entries()) {
+      assert.equal(responses[i].headers.get("cache-control"), cc, label);
+      assert.equal(await responses[i].text(), ua === BROWSER_UA ? originBody : rewritten, `${label}: body`);
+    }
+  });
+
+  // Collect unhandled rejections for one test, after microtasks and a macrotask turn settle.
+  function trackRejections(t) {
+    const seen = [];
+    const listener = (reason) => seen.push(reason);
+    process.on("unhandledRejection", listener);
+    t.after(() => process.off("unhandledRejection", listener));
+    return async () => {
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setTimeout(r, 5));
+      return seen;
+    };
+  }
+
+  test('onDecision spy with "true": exact counts and 4-key snapshots', async () => {
+    const MINIMAL = "<!doctype html><html><head><title>Kestrel pricing</title></head><body><h1>Pricing</h1><p>Starter is $19 per seat per month, billed monthly on every plan.</p></body></html>";
+    const MALFORMED = '<!doctype html><html><head><title>Kestrel pricing</title></head><body><p>Starter is $19/seat/mo on every plan.</p><script>var unclosed = "';
+    for (const [label, upstream, spec, count, outcome, cc] of [
+      ["optimized", fetchOrigin, { ua: READER_UA }, 1, "optimized", NO_TRANSFORM],
+      ["bypass", originWith({ set: { "cache-control": "private" } }), { ua: READER_UA }, 1, "bypass", "private"],
+      ["unchanged", htmlOrigin(MINIMAL), { ua: READER_UA }, 1, "unchanged", "public, max-age=300"],
+      ["fallback", htmlOrigin(MALFORMED), { ua: READER_UA }, 1, "fallback", "public, max-age=300"],
+      ["browser", fetchOrigin, { ua: BROWSER_UA }, 0, null, "public, max-age=300"],
+      ["cookie", fetchOrigin, { ua: READER_UA, headers: { cookie: "kestrel_session=abc" } }, 0, null, "public, max-age=300"],
+    ]) {
+      const seen = [];
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream, onDecision: (d) => { seen.push(d); } });
+      const response = await w.fetch(makeRequest({ path: "/pricing", ...spec }), ON, ctx);
+      assert.equal(response.headers.get("cache-control"), cc, label);
+      assert.equal(seen.length, count, `${label}: decision count`);
+      if (count) {
+        assert.deepEqual(Object.keys(seen[0]).sort(), ["bytesAfter", "bytesBefore", "outcome", "reason"], label);
+        assert.equal(seen[0].outcome, outcome, label);
+      }
+    }
+  });
+
+  for (const [label, onDecision] of [
+    ["sync throw", () => { throw new Error("observer sync"); }],
+    ["async reject", async () => { throw new Error("observer async"); }],
+  ]) {
+    test(`onDecision ${label} with "true" still serves no-transform reader output`, async (t) => {
+      const settle = trackRejections(t);
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, onDecision });
+      for (const env of [ON, { ...ON, MARQUE_PATHS: "/pricing" }]) {
+        const response = await w.fetch(reader(), env, ctx);
+        assert.equal(response.headers.get("cache-control"), NO_TRANSFORM, JSON.stringify(env));
+        assert.equal(await response.clone().text(), await defaultRewrite("/pricing"));
+      }
+      assert.deepEqual(await settle(), []);
+    });
+  }
+
+  test("wrangler.toml lists MARQUE_READER_NO_TRANSFORM only as a commented option", () => {
+    const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+    assert.match(toml, /^\s*#\s*MARQUE_READER_NO_TRANSFORM\s*=\s*"true"\s*$/m, "documented as a comment");
+    const live = toml.split("\n").map((line) => line.replace(/#.*$/, "")).join("\n");
+    assert.ok(!live.includes("MARQUE_READER_NO_TRANSFORM"), "absent from live config");
+  });
+});

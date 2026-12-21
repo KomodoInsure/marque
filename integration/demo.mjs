@@ -210,10 +210,11 @@ async function main() {
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
   console.log(`
-Serving Kestrel through Marque on ${base} (127.0.0.1 only; Ctrl-C to stop)
-  curl -s -A "${READER_UA}" ${base}/pricing       # compact HTML, private, no-store
-  curl -s -A "Mozilla/5.0 Chrome/131" ${base}/pricing   # original bytes
-  curl -si -A "${READER_UA}" ${base}/old-pricing  # 301, untouched`);
+Serving the Kestrel sample site through Marque on ${base} (127.0.0.1 only, Ctrl-C to stop)
+  curl -s -A "${READER_UA}" ${base}/pricing                     # compact HTML body
+  curl -s -o /dev/null -D - -A "${READER_UA}" ${base}/pricing   # reader headers (GET, private, no-store)
+  curl -s -A "Mozilla/5.0 Chrome/131" ${base}/pricing           # original browser HTML
+  curl -si -A "${READER_UA}" ${base}/old-pricing                # 301 redirect, untouched`);
   const stop = () => server.close(() => process.exit(0));
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);

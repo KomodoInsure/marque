@@ -1,0 +1,261 @@
+// Safe, read-only input transport for `marque check`.
+//
+// URL mode issues one GET with only a User-Agent header, never follows
+// redirects, and reads the body only when core's own policy
+// (requestEligibility + inspectResponseEligibility) says the page is eligible,
+// capped at maxBytes.
+// File mode reads a local fixture capped the same way and never pretends it is
+// a public HTTP response unless the operator explicitly asks for a labelled
+// simulation (--public / --header / --status).
+import { open } from "node:fs/promises";
+import { inspectResponseEligibility, requestEligibility } from "../core/policy.mjs";
+
+export const DEFAULT_FILE_URL = "https://example.invalid/check";
+export const SIMULATED_PUBLIC_CACHE_CONTROL = "public, max-age=300";
+export const SIMULATED_CONTENT_TYPE = "text/html; charset=utf-8";
+
+/** Error with a stable, non-sensitive code. `message` never carries upstream text. */
+export class TransportError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "TransportError";
+    this.code = code;
+  }
+}
+
+/**
+ * Parse an operator URL. Returns { url } or { error } with a safe message that
+ * never echoes the input (it may carry credentials).
+ * @param {string} raw
+ */
+export function parseTargetUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw));
+  } catch {
+    return { error: "invalid URL" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { error: "unsupported URL scheme (only http: and https: are allowed)" };
+  }
+  if (url.username !== "" || url.password !== "") {
+    return { error: "credentials in URL are not allowed" };
+  }
+  return { url };
+}
+
+function cancelBody(response) {
+  try {
+    response?.body?.cancel().catch(() => {});
+  } catch {
+    // already locked or consumed
+  }
+}
+
+/** Read a WHATWG ReadableStream, at most limit bytes. Returns null when larger. */
+async function readStreamCapped(stream, limit) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    bytes.set(c, offset);
+    offset += c.byteLength;
+  }
+  return bytes;
+}
+
+function networkErrorCode(err) {
+  if (err?.name === "TimeoutError" || err?.cause?.name === "TimeoutError") return "timeout";
+  if (err?.name === "AbortError") return "timeout";
+  const code = err?.cause?.code ?? err?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{2,40}$/.test(code) ? code : null;
+}
+
+/**
+ * Fetch a live URL safely.
+ *
+ * One read-only GET (only a User-Agent header, redirects never followed). The
+ * buffering gate is core's own policy, not an approximation of it:
+ * `requestEligibility(request, paths)` and `inspectResponseEligibility(response,
+ * maxBytes)` from core/policy.mjs. A body is read only when both allow it, so
+ * an ineligible response (whatever its size) is never read and core.optimize
+ * reports its exact bypass reason.
+ *
+ * Returns one of:
+ *   { kind: "ineligible", response, release }  core's policy already rules out
+ *                                      a rewrite; the body has NOT been read.
+ *                                      The caller hands `response` to
+ *                                      core.optimize (which returns it unread)
+ *                                      and then calls `release()`.
+ *   { kind: "eligible", response, bytes, release } body buffered (<= maxBytes)
+ *                                      into a fresh Response with the same
+ *                                      status and headers.
+ * Throws TransportError on network failure, timeout, or an otherwise eligible
+ * body larger than maxBytes (declared or streamed).
+ *
+ * @param {URL} url
+ * @param {{ request: Request, paths: string[], userAgent: string, timeoutMs: number, maxBytes: number, fetch?: typeof fetch }} opts
+ */
+export async function fetchTarget(url, { request, paths, userAgent, timeoutMs, maxBytes, fetch: fetchImpl = globalThis.fetch }) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let upstream;
+  try {
+    upstream = await fetchImpl(url.href, {
+      method: "GET",
+      headers: { "user-agent": userAgent },
+      redirect: "manual",
+      credentials: "omit",
+      signal,
+    });
+  } catch (err) {
+    const code = networkErrorCode(err);
+    if (code === "timeout") throw new TransportError("timeout", `request timed out after ${timeoutMs} ms`);
+    throw new TransportError("network_error", code ? `network error (${code})` : "network error");
+  }
+
+  const release = () => cancelBody(upstream);
+
+  // Request side first: core never reads the body of an ineligible request.
+  const reqCheck = requestEligibility(request, paths);
+  if (!reqCheck.ok) return { kind: "ineligible", response: upstream, release };
+
+  // Response side: core's exact checks (status, HTML, charset, Set-Cookie,
+  // signatures, RFC 9111 Cache-Control, CDN cache headers, Content-Length).
+  // Only an otherwise eligible page whose declared length exceeds the cap is an
+  // error; every other denial is a bypass with the body left unread.
+  const respCheck = inspectResponseEligibility(upstream, maxBytes);
+  if (!respCheck.ok) {
+    if (respCheck.reason === "too_large") {
+      release();
+      throw new TransportError("body_too_large", `declared body exceeds --max-bytes (${maxBytes})`);
+    }
+    return { kind: "ineligible", response: upstream, release };
+  }
+
+  let bytes;
+  try {
+    bytes = await readStreamCapped(upstream.body, maxBytes);
+  } catch (err) {
+    release();
+    const code = networkErrorCode(err);
+    if (code === "timeout") throw new TransportError("timeout", `body read timed out after ${timeoutMs} ms`);
+    throw new TransportError("network_error", "error while reading the response body");
+  }
+  if (bytes === null) {
+    throw new TransportError("body_too_large", `body exceeds --max-bytes (${maxBytes})`);
+  }
+  const response = new Response(bytes, {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: upstream.headers,
+  });
+  return { kind: "eligible", response, bytes, release: () => {} };
+}
+
+/** Statuses the Response constructor refuses outright or refuses with a body. */
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
+
+/**
+ * A Response-shaped stand-in for statuses the Response constructor rejects
+ * (1xx). core.optimize reads status/headers first and returns it unread.
+ */
+function syntheticResponse(status, headers) {
+  return { status, statusText: "", headers, body: null, bodyUsed: false, ok: false };
+}
+
+/**
+ * Read a local HTML fixture, capped at maxBytes, and wrap it in a Response.
+ *
+ * Without --public and without an explicit Cache-Control header the response
+ * carries only Content-Type, so core.optimize bypasses it: a local file is not
+ * a public HTTP response until the operator says so. Repeated --header values
+ * are appended (combined), never overwritten.
+ *
+ * @param {string} path
+ * @param {{ maxBytes: number, public?: boolean, status?: number, headers?: Array<[string, string]> }} opts
+ * @returns {Promise<{ response: object, bytes: Uint8Array, simulatedHeaders: string[] }>}
+ */
+export async function loadFileFixture(path, { maxBytes, public: simulatePublic = false, status = 200, headers = [] }) {
+  let handle;
+  let bytes;
+  try {
+    handle = await open(path, "r");
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new TransportError("file_not_regular", "input path is not a regular file");
+    if (stat.size > maxBytes) throw new TransportError("body_too_large", `file exceeds --max-bytes (${maxBytes})`);
+    const buffer = new Uint8Array(maxBytes + 1);
+    let total = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new TransportError("body_too_large", `file exceeds --max-bytes (${maxBytes})`);
+    }
+    bytes = buffer.slice(0, total);
+  } catch (err) {
+    if (err instanceof TransportError) throw err;
+    if (err?.code === "ENOENT") throw new TransportError("file_not_found", "input file not found");
+    if (err?.code === "EACCES" || err?.code === "EPERM") throw new TransportError("file_access_denied", "input file is not readable");
+    if (err?.code === "EISDIR") throw new TransportError("file_not_regular", "input path is not a regular file");
+    throw new TransportError("file_read_error", "could not read the input file");
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+
+  // Repeated headers combine with HTTP semantics (Headers.append joins them with
+  // ", "), so `--public --header "Cache-Control: no-store"` yields
+  // "public, max-age=300, no-store" and core rejects it, exactly as it would a
+  // live response. An explicit Content-Type replaces the default instead.
+  const h = new Headers();
+  if (!headers.some(([name]) => name.toLowerCase() === "content-type")) h.set("content-type", SIMULATED_CONTENT_TYPE);
+  const simulatedHeaders = [];
+  if (simulatePublic) {
+    h.append("cache-control", SIMULATED_PUBLIC_CACHE_CONTROL);
+    simulatedHeaders.push("cache-control");
+  }
+  for (const [name, value] of headers) {
+    h.append(name, value);
+    simulatedHeaders.push(name.toLowerCase());
+  }
+
+  let response;
+  if (status < 200) response = syntheticResponse(status, h);
+  else if (NULL_BODY_STATUSES.has(status)) response = new Response(null, { status, headers: h });
+  else response = new Response(bytes, { status, headers: h });
+  return { response, bytes, simulatedHeaders: [...new Set(simulatedHeaders)] };
+}
+
+/**
+ * Parse a `--header "Name: value"` argument. Returns [name, value] or null.
+ * Names must be RFC 9110 tokens; values must not carry CR, LF or NUL.
+ */
+export function parseHeaderArg(raw) {
+  const s = String(raw);
+  const colon = s.indexOf(":");
+  if (colon <= 0) return null;
+  const name = s.slice(0, colon).trim();
+  const value = s.slice(colon + 1).trim();
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) return null;
+  if (/[\r\n\0]/.test(value)) return null;
+  return [name, value];
+}

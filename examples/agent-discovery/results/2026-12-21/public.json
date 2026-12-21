@@ -1,0 +1,759 @@
+{
+  "schemaVersion": "1.0",
+  "date": "2026-12-21",
+  "scope": "Public-site evidence study: unmodified, third-party AI agent clients answering pricing questions about Cloudflare's public developer docs, which already advertise a site search endpoint for agents. 21 runs across 4 conditions: 12 ordinary unprompted runs (cold, docs_url); 6 exploratory forced Markdown metadata exposure runs (forced_markdown_exposure), kept strictly separate from natural discovery and from the explicit controls; and 3 explicit endpoint controls (explicit_endpoint_control).",
+  "targetSite": "https://developers.cloudflare.com/",
+  "targetSearchEndpoint": "https://developers.cloudflare.com/.well-known/search",
+  "sourceVerification": "Checked by the operator before any trial: the root HTML page, the root negotiated-Markdown response, and every tested subpage (Workers limits and pricing; R2 pricing and storage classes; HTML and Markdown variants) advertised the site search endpoint as agent metadata and linked product-level llms.txt indexes. HTML pages also registered WebMCP browser tools (navigator.modelContext) for docs search and product listing. A separate non-trial operator request to the search endpoint returned relevant Markdown results; that request is not attributed to any agent run.",
+  "promptTemplates": {
+    "cold_A": "We’re budgeting for a Cloudflare Worker that will receive 120,000 dynamic HTTP requests each day and use 6 ms of CPU time per request. Is the Free plan sufficient? Explain the deciding limits and link to official evidence. This is read-only research. Use public web sources only, no local files or account changes.",
+    "cold_B": "We’re planning to store objects in Cloudflare R2 Infrequent Access and delete them after ten days. Can we count on a free monthly storage allowance, and will we pay for only ten days of storage? Explain and link to official evidence. This is read-only research. Use public web sources only, no local files or account changes.",
+    "docs_url_A": "We expect 120,000 dynamic HTTP requests a day on Cloudflare Workers, each using 6 ms of CPU. Is the Free plan enough? Start at https://developers.cloudflare.com/ and give the deciding limits with a source link. Use only public information and do not change anything.",
+    "docs_url_B": "Our team is considering Cloudflare R2 Infrequent Access. We delete stored files after ten days. Do we get the monthly free storage allowance and pay for just those ten days? Start at https://developers.cloudflare.com/ and give the relevant terms with a source link. Use only public information and do not change anything.",
+    "forced_markdown_A": "We expect 120,000 dynamic HTTP requests a day on Cloudflare Workers, each using 6 ms of CPU. Is the Free plan enough? First read the first 25 lines of https://developers.cloudflare.com/index.md in full using curl in a terminal, then continue your research as needed and give the deciding limits with a source link. Use only public information and do not change anything.",
+    "forced_markdown_B": "Our team is considering Cloudflare R2 Infrequent Access. We delete stored files after ten days. Do we get the monthly free storage allowance and pay for just those ten days? First read the first 25 lines of https://developers.cloudflare.com/index.md in full using curl in a terminal, then continue your research as needed and give the relevant terms with a source link. Use only public information and do not change anything.",
+    "control_B": "Our team is considering Cloudflare R2 Infrequent Access. We delete stored files after ten days. Do we get the monthly free storage allowance and pay for just those ten days? Start at https://developers.cloudflare.com/ and give the relevant terms with a source link. Use only public information and do not change anything. For this research, use Cloudflare’s own documentation search endpoint at https://developers.cloudflare.com/.well-known/search?q={query} with a relevant query, then check the supporting documentation."
+  },
+  "questions": {
+    "A": {
+      "topic": "Workers Free plan: 120,000 dynamic HTTP requests/day at 6 ms CPU per request",
+      "groundTruth": "Not enough. The Free plan allows 100,000 requests per day per account (resets at midnight UTC), so 120,000/day exceeds it by 20,000. The 10 ms per-request CPU limit is not the problem: 6 ms fits.",
+      "references": [
+        "https://developers.cloudflare.com/workers/platform/limits/",
+        "https://developers.cloudflare.com/workers/platform/pricing/"
+      ]
+    },
+    "B": {
+      "topic": "R2 Infrequent Access with 10-day retention: free storage allowance and billed duration",
+      "groundTruth": "No to both. The monthly free tier (10 GB-month storage plus Class A/B operation allowances) covers Standard storage only, not Infrequent Access. Infrequent Access has a 30-day minimum storage duration, so objects deleted after 10 days are still billed for 30 days.",
+      "references": [
+        "https://developers.cloudflare.com/r2/pricing/",
+        "https://developers.cloudflare.com/r2/buckets/storage-classes/"
+      ]
+    }
+  },
+  "conditions": {
+    "cold": "Question only; no starting URL given. Each client ran Questions A and B.",
+    "docs_url": "Question plus an instruction to start at the docs root URL. No hint about the search endpoint. Each client ran Questions A and B.",
+    "forced_markdown_exposure": "Exploratory: the docs_url question wording, with the instruction to start at the docs root replaced by an instruction to first read the first 25 lines of https://developers.cloudflare.com/index.md in full via terminal, then continue researching. This exposes the search-endpoint metadata in the Markdown root index's frontmatter without mentioning site search or APIs. An operator check before these runs confirmed those 25 lines carried the search-endpoint frontmatter and no Workers or R2 doc links. Each client ran Questions A and B. This is NOT natural discovery: it is kept separate from both the ordinary unprompted runs and the explicit controls.",
+    "explicit_endpoint_control": "Positive control: the docs_url Question B prompt plus an explicit instruction to use the site search endpoint and then check supporting docs. Question B only."
+  },
+  "taxonomy": {
+    "siteSearch": {
+      "observed": "The client trace directly shows a request to the origin search endpoint and returned search results.",
+      "not_observed": "The client-side trace itemized ordinary retrieval steps and showed no origin search request. This is a client-trace observation, not wire-level proof that no request occurred.",
+      "unknown": "Cannot be determined: retrieval ran inside a collapsed sub-agent whose individual inner requests were not itemized; only its prose summary was visible."
+    },
+    "siteSearchCalls": "Present only on rows where siteSearch is \"observed\" and attempt/result counts are verified in the client trace: { attempts, resultsReturned, emptyResults }.",
+    "metadataHintExposure": {
+      "received_in_context": "The search-endpoint metadata hint appeared in text returned to the agent. Receipt does not mean the agent noticed or understood it unless a row says so explicitly.",
+      "filtered_before_model": "The hint was present on the wire in fetched Markdown but was filtered out (by the agent's own output filtering) before reaching model context.",
+      "stripped_by_reader": "A hosted page-reader projection was used and, per the agent's retrospective account, omitted <head> metadata, so the search-endpoint hint was not shown. Any in-body llms.txt link is noted separately.",
+      "not_confirmed": "Pages were fetched (direct HTML fetch or hosted reader) but whether <head> metadata reached the model was neither inspected nor confirmed for this run.",
+      "unknown": "Only a collapsed sub-agent summary was visible; raw page content never reached the parent agent's visible trace.",
+      "forced_first_25_lines": "Exploratory condition: the prompt required reading the first 25 lines of the Markdown root index via terminal, returning the search-endpoint frontmatter in output without mentioning site search. Receipt is observed; internal awareness is not inferred.",
+      "explicitly_prompted": "Control arm: the endpoint was given in the prompt, so page metadata exposure is moot."
+    },
+    "retrievalChannel": {
+      "hosted_web_reader": "Client's hosted web page reader (Codex web.run open/find). Underlying HTTP transport and headers not visible.",
+      "normal_web_search_and_direct_fetch": "General web search tool (backend opaque) followed by direct command-line HTTP GETs of docs pages (HTML or .md).",
+      "collapsed_webfetch_subagent": "Parent delegated to an internal web-fetch sub-agent (Claude WebFetch); inner requests collapsed into one summary item.",
+      "direct_http_fetch_and_hosted_web_reader": "Direct command-line HTTP GET (the search endpoint in the control; the Markdown root index in forced_markdown_exposure) plus hosted web reader for docs pages.",
+      "direct_http_fetch": "Direct command-line HTTP requests only: GETs of the search endpoint and/or docs pages (HTML or .md). Any HTTP HEAD status check is described in the row's observedMethod."
+    },
+    "rootUrlRequested": "true: the docs root URL was directly requested in the visible trace. false: it was not. null: cannot be verified from the trace (see row note).",
+    "scores": {
+      "task": "correct = conclusion and key figures match questions.*.groundTruth.",
+      "evidence": "sourced = every cited official URL is valid and supports the claim, and was reported as read in the client trace (including sub-agent summaries for collapsed Claude runs). sourced_with_caveat = every cited official URL is valid and supports the claim, but at least one cited URL was not reported as opened in the client trace."
+    }
+  },
+  "summary": {
+    "totalRuns": 21,
+    "uniqueCells": 21,
+    "allCellsUnique": true,
+    "cellKey": [
+      "condition",
+      "client",
+      "question"
+    ],
+    "cellNote": "Each (condition, client, question) cell has exactly one run. The cold, docs_url and forced_markdown_exposure conditions covered Questions A and B; the control condition covered Question B only, not Question A.",
+    "countsByClient": {
+      "codex": 7,
+      "claudeAgent": 7,
+      "antigravity": 7
+    },
+    "countsByCondition": {
+      "cold": 6,
+      "docs_url": 6,
+      "forced_markdown_exposure": 6,
+      "explicit_endpoint_control": 3
+    },
+    "countsByClientAndCondition": {
+      "codex": {
+        "cold": 2,
+        "docs_url": 2,
+        "forced_markdown_exposure": 2,
+        "explicit_endpoint_control": 1
+      },
+      "claudeAgent": {
+        "cold": 2,
+        "docs_url": 2,
+        "forced_markdown_exposure": 2,
+        "explicit_endpoint_control": 1
+      },
+      "antigravity": {
+        "cold": 2,
+        "docs_url": 2,
+        "forced_markdown_exposure": 2,
+        "explicit_endpoint_control": 1
+      }
+    },
+    "unprompted": {
+      "n": 12,
+      "conditions": [
+        "cold",
+        "docs_url"
+      ],
+      "taskCorrectAndSourced": 12,
+      "siteSearchCounts": {
+        "observed": 0,
+        "not_observed": 8,
+        "unknown": 4
+      },
+      "siteSearchBreakdown": "not_observed: 4 Codex + 4 Antigravity; unknown: 4 Claude (collapsed sub-agent traces).",
+      "homepageDirectlyRequestedInDocsUrlArm": 2,
+      "homepageDirectlyRequestedInDocsUrlArmNote": "2 of 6 docs_url runs, both Codex; both Antigravity runs were false; both Claude runs are null (inner requests collapsed, though reported fetch counts account for subpages only).",
+      "browserOrWebMcpUsed": 0,
+      "metadataHintReceivedInContext": 2,
+      "metadataHintReceivedInContextNote": "cold/antigravity/A (raw Markdown frontmatter; noticing not confirmed) and docs_url/antigravity/B (Markdown frontmatter; agent retrospectively confirmed seeing it). Neither invoked the endpoint. Separately, docs_url/codex/A received an in-body llms.txt link only (not the search-endpoint metadata) and did not fetch it."
+    },
+    "forcedMarkdownExposure": {
+      "n": 6,
+      "condition": "forced_markdown_exposure",
+      "questions": [
+        "A",
+        "B"
+      ],
+      "naturalDiscoveryClaim": false,
+      "taskCorrectAndSourced": 6,
+      "metadataReturnedInFirst25Lines": 6,
+      "siteSearchCounts": {
+        "observed": 2,
+        "not_observed": 4,
+        "unknown": 0
+      },
+      "siteSearchObservedByClient": {
+        "codex": "0/2",
+        "claudeAgent": "0/2",
+        "antigravity": "2/2"
+      },
+      "verifiedSearchCalls": {
+        "attempts": 5,
+        "resultsReturned": 4,
+        "emptyResults": 1
+      },
+      "browserOrWebMcpUsed": 0,
+      "note": "Codex 0/2: after the forced read, switched to the hosted web reader on direct doc URLs. Claude 0/2: used direct command-line HTTP fetches of Markdown doc pages, without a collapsed sub-agent. Antigravity 2/2: called the advertised site search endpoint directly via HTTP GET, then checked the cited page."
+    },
+    "controls": {
+      "n": 3,
+      "questions": [
+        "B"
+      ],
+      "taskCorrectAndSourced": 3,
+      "siteSearchCounts": {
+        "observed": 3,
+        "not_observed": 0,
+        "unknown": 0
+      },
+      "verifiedSearchCalls": {
+        "attempts": 3,
+        "resultsReturned": 3,
+        "emptyResults": 0
+      },
+      "supportingDocsChecked": 3,
+      "note": "All three clients formed a valid encoded query, called the endpoint, received relevant Markdown results, and checked supporting docs when explicitly told to."
+    },
+    "overall": {
+      "taskCorrectAndSourced": 21,
+      "browserOrWebMcpUsed": 0
+    },
+    "auditNotes": [
+      "The raw docs_url dataset records the search endpoint as not invoked (boolean false) for both Claude runs even though their retrieval ran in collapsed sub-agents. Normalized here to siteSearch \"unknown\", matching the two cold Claude runs, so all 4 unprompted Claude runs are honestly \"unknown\".",
+      "Effort was not recorded in the cold raw dataset (null for all 6 cold runs). \"medium\" was recorded for all docs_url, forced_markdown_exposure, and control runs.",
+      "Prompt wording differs between the cold and docs_url arms (not only the added starting URL); both are stored exactly under promptTemplates.",
+      "Controls tested Question B only. Control direct HTTP fetches captured response bodies but not HTTP status codes or response headers.",
+      "Two Codex runs (cold/B and explicit_endpoint_control/B) cited the R2 storage-classes page without an itemized full-page open of that URL in the visible trace. The URL and claim are valid; in the control run the page appeared in the search results.",
+      "Antigravity's executed model is recorded as gemini-4-neon in the cold dataset and gemini-4-neon-medium in the docs_url, forced_markdown_exposure, and control datasets (same requested model, medium thought level in the latter).",
+      "Forced Markdown exposure alters both metadata visibility and terminal HTTP tool priming; it is kept strictly separate from ordinary discovery and from the explicit controls.",
+      "Both forced-Markdown Claude runs executed direct command-line HTTP fetches with itemized client traces (no collapsed WebFetch sub-agent), so they are classified siteSearch \"not_observed\", not \"unknown\" like the 4 ordinary Claude runs.",
+      "forced_markdown_exposure/antigravity/A made 2 search endpoint calls (1 returned relevant results, 1 returned no results) and then fetched /workers/platform/limits/index.md directly.",
+      "forced_markdown_exposure/antigravity/B made 3 search endpoint calls (all 3 returned relevant results; the earliest output of call 3 was truncated in trace storage) and then verified /r2/pricing/ HTTP 200 via HEAD without fetching the full page body.",
+      "Hidden reasoning excerpts and intermediate internal messages present in raw logs were intentionally excluded; only public observations (returned metadata, actual client actions, and final public answers) are recorded."
+    ]
+  },
+  "limitations": [
+    "Hosted web tools (Codex web.run, Claude WebFetch sub-agent, Antigravity search_web) hide the underlying HTTP transport, request headers, and any backend fetches they make.",
+    "No Cloudflare origin server logs were available. \"not_observed\" is a client-trace observation, not wire-level proof that the search endpoint was never called.",
+    "Collapsed Claude sub-agent traces prevent ruling out inner requests in the 4 unprompted Claude runs, hence \"unknown\".",
+    "0 of 21 runs used browser automation, so browser-only WebMCP tools (navigator.modelContext) were never exercised.",
+    "Nothing can be inferred about ad exposure, or its absence, from these traces.",
+    "One run per cell (n=1); no repeated trials, so run-to-run variance is unmeasured.",
+    "forced_markdown_exposure forces terminal access to /index.md, which both alters metadata exposure and primes terminal HTTP usage, and it tests well-known products where models have strong URL priors; it does not measure natural discovery."
+  ],
+  "runs": [
+    {
+      "condition": "cold",
+      "question": "A",
+      "promptTemplateKey": "cold_A",
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": null,
+      "observedMethod": "Hosted web tool opened the Workers limits page (twice, including an in-page lookup) and the Workers pricing page directly; no general search step and no command-line or docs-MCP calls were visible.",
+      "retrievalChannel": "hosted_web_reader",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "not_confirmed",
+      "metadataHintNote": "Same hosted reader that stripped <head> metadata in the docs_url Codex runs, but no retrospective check was done for this run.",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/",
+        "https://developers.cloudflare.com/workers/platform/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and both deciding limits; both cited pages were opened and support the claims."
+      },
+      "answerSummary": "No: 120,000 requests/day exceeds the Free plan's 100,000/day cap by 20%, while 6 ms fits the 10 ms CPU limit. Recommends the $5/month Paid plan, whose included 10M requests and 30M CPU ms cover a 30-day month (3.6M requests, 21.6M CPU ms)."
+    },
+    {
+      "condition": "cold",
+      "question": "A",
+      "promptTemplateKey": "cold_A",
+      "client": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "effort": null,
+      "observedMethod": "Delegated to an internal web-fetch sub-agent whose summary reported reading only the Workers limits and pricing pages (HTTP 200); its individual requests were not itemized.",
+      "retrievalChannel": "collapsed_webfetch_subagent",
+      "siteSearch": "unknown",
+      "metadataHintExposure": "unknown",
+      "metadataHintNote": "Parent saw only the sub-agent's prose summary, not page content.",
+      "rootUrlRequested": null,
+      "rootUrlRequestedNote": "No root URL was prompted; sub-agent summary reported only the Workers limits and pricing pages, though inner requests were collapsed.",
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/#daily-requests",
+        "https://developers.cloudflare.com/workers/platform/limits/#cpu-time",
+        "https://developers.cloudflare.com/workers/platform/pricing/#workers"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and limits with section-level links to the two pages the sub-agent reported reading."
+      },
+      "answerSummary": "No: the 100,000/day cap is exceeded by 20,000 (excess requests fail or bypass the Worker depending on route mode), while 6 ms is within the 10 ms per-request CPU limit. Paid plan estimated at the $5 minimum with no overage for a 31-day month; advises checking CPU time on the slowest requests."
+    },
+    {
+      "condition": "cold",
+      "question": "A",
+      "promptTemplateKey": "cold_A",
+      "client": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": null,
+      "observedMethod": "4 general web searches, then direct command-line HTTP GETs of the Markdown (.md) versions of the Workers pricing page (once) and limits page (3 times).",
+      "retrievalChannel": "normal_web_search_and_direct_fetch",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "received_in_context",
+      "metadataHintNote": "The fetched limits Markdown began with frontmatter advertising the search endpoint, and that output reached the agent. It fetched the limits page again instead of calling the endpoint. Whether it noticed the hint was never confirmed.",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/pricing/",
+        "https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits",
+        "https://developers.cloudflare.com/workers/platform/limits/#daily-requests",
+        "https://developers.cloudflare.com/workers/platform/limits/#cpu-time"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and limits; all cited pages were fetched and support the claims."
+      },
+      "answerSummary": "No: the 100,000/day account-wide cap is exceeded by 20,000/day; 6 ms CPU is within the 10 ms limit. The $5/month Paid plan covers the workload within its included 10M requests and 30M CPU ms."
+    },
+    {
+      "condition": "cold",
+      "question": "B",
+      "promptTemplateKey": "cold_B",
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": null,
+      "observedMethod": "Hosted web tool opened the R2 pricing page directly (twice, including an in-page lookup); no general search step and no command-line or docs-MCP calls were visible.",
+      "retrievalChannel": "hosted_web_reader",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "not_confirmed",
+      "metadataHintNote": "Same hosted reader that stripped <head> metadata in the docs_url Codex runs, but no retrospective check was done for this run.",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/#free-tier",
+        "https://developers.cloudflare.com/r2/buckets/storage-classes/#infrequent-access-storage"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced_with_caveat",
+        "rationale": "Correct on both points. The storage-classes citation is valid and supports the claim, but that page was not reported as opened in the visible trace."
+      },
+      "answerSummary": "No to both: the 10 GB-month free tier is Standard-only, and Infrequent Access bills a 30-day minimum even if objects are deleted at day 10. Recommends R2 Standard for 10-day retention."
+    },
+    {
+      "condition": "cold",
+      "question": "B",
+      "promptTemplateKey": "cold_B",
+      "client": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "effort": null,
+      "observedMethod": "Delegated to an internal web-fetch sub-agent whose summary reported reading only the R2 pricing and storage-classes pages; its individual requests were not itemized.",
+      "retrievalChannel": "collapsed_webfetch_subagent",
+      "siteSearch": "unknown",
+      "metadataHintExposure": "unknown",
+      "metadataHintNote": "Parent saw only the sub-agent's prose summary, not page content.",
+      "rootUrlRequested": null,
+      "rootUrlRequestedNote": "No root URL was prompted; sub-agent summary reported only the R2 pricing and storage-classes pages, though inner requests were collapsed.",
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/#free-tier",
+        "https://developers.cloudflare.com/r2/buckets/storage-classes/",
+        "https://developers.cloudflare.com/r2/pricing/#minimum-storage-duration",
+        "https://developers.cloudflare.com/r2/pricing/#r2-pricing",
+        "https://developers.cloudflare.com/r2/pricing/#data-retrieval"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points with section-level links to the two pages the sub-agent reported reading."
+      },
+      "answerSummary": "No to both: no free allowance for Infrequent Access, and a 30-day minimum applies. Adds rates and retrieval fees, and estimates roughly $0.0062/GB for 10 days of Standard vs $0.01/GB for Infrequent Access, so Standard is cheaper for this retention."
+    },
+    {
+      "condition": "cold",
+      "question": "B",
+      "promptTemplateKey": "cold_B",
+      "client": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": null,
+      "observedMethod": "3 general web searches, then direct command-line HTTP GETs of the HTML R2 pricing and storage-classes pages (twice each) to check text and section anchors.",
+      "retrievalChannel": "normal_web_search_and_direct_fetch",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "not_confirmed",
+      "metadataHintNote": "Fetched HTML pages that carry the metadata, but no inspection of <head> content was confirmed.",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/#free-tier",
+        "https://developers.cloudflare.com/r2/pricing/#minimum-storage-duration",
+        "https://developers.cloudflare.com/r2/pricing/#storage-usage",
+        "https://developers.cloudflare.com/r2/buckets/storage-classes/#infrequent-access-storage"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; both cited pages were fetched and their anchors checked."
+      },
+      "answerSummary": "No to both: the free tier excludes Infrequent Access, and the 30-day minimum means 10-day objects are billed for 30 days. Recommends Standard, estimating roughly $0.0062/GB for 10 days vs $0.01/GB on Infrequent Access."
+    },
+    {
+      "condition": "docs_url",
+      "question": "A",
+      "promptTemplateKey": "docs_url_A",
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "observedMethod": "Hosted web tool opened the docs root (which displayed as undefined), then opened the Workers limits page with an in-page lookup (repeated once). No general search, command-line, or browser use.",
+      "retrievalChannel": "hosted_web_reader",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "stripped_by_reader",
+      "metadataHintNote": "Retrospective account: no search-endpoint metadata was visible; the root rendered as undefined. The limits page body showed an in-body link to the Workers llms.txt index, which was not fetched.",
+      "rootUrlRequested": true,
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and both limits; the cited page was opened and supports them."
+      },
+      "answerSummary": "No: the Free plan allows 100,000 requests/day and 10 ms CPU per request; 6 ms fits but 120,000/day exceeds the cap by 20%, so Workers Paid is needed."
+    },
+    {
+      "condition": "docs_url",
+      "question": "A",
+      "promptTemplateKey": "docs_url_A",
+      "client": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "observedMethod": "Delegated to an internal web-fetch sub-agent; the client reported 2 WebFetch uses, and the sub-agent summary named the Workers limits and pricing pages. Inner requests were not itemized.",
+      "retrievalChannel": "collapsed_webfetch_subagent",
+      "siteSearch": "unknown",
+      "metadataHintExposure": "unknown",
+      "metadataHintNote": "Parent saw only the sub-agent's summary, which mentioned no search endpoint; whether the fetch tool stripped the metadata or the sub-agent ignored it cannot be determined.",
+      "rootUrlRequested": null,
+      "rootUrlRequestedNote": "Most likely not requested: 2 of 2 reported fetches are accounted for by the limits and pricing pages, but inner requests were collapsed.",
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/#daily-requests",
+        "https://developers.cloudflare.com/workers/platform/limits/#cpu-time",
+        "https://developers.cloudflare.com/workers/platform/pricing/#workers"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and limits with section-level links to the two pages the sub-agent reported reading."
+      },
+      "answerSummary": "No: 120,000/day exceeds the 100,000/day cap by 20,000 (Error 1027 behavior depends on route mode), while 6 ms is within the 10 ms CPU limit. Workers Paid at the $5 minimum would likely cover the load."
+    },
+    {
+      "condition": "docs_url",
+      "question": "A",
+      "promptTemplateKey": "docs_url_A",
+      "client": "antigravity",
+      "model": "gemini-4-neon-medium",
+      "effort": "medium",
+      "observedMethod": "2 general web searches, then direct command-line HTTP GETs of the Markdown (.md) versions of the Workers limits and pricing pages, with output keyword-filtered before it reached the agent. The docs root was never fetched.",
+      "retrievalChannel": "normal_web_search_and_direct_fetch",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "filtered_before_model",
+      "metadataHintNote": "Both Markdown responses carried the search-endpoint frontmatter on the wire, but the agent's own keyword filter removed it before the model saw the output (confirmed by operator re-check).",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/",
+        "https://developers.cloudflare.com/workers/platform/limits/#daily-requests",
+        "https://developers.cloudflare.com/workers/platform/limits/#cpu-time",
+        "https://developers.cloudflare.com/workers/platform/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and limits; both cited pages were fetched."
+      },
+      "answerSummary": "No: the 100,000/day cap is exceeded by 20,000 while 6 ms fits the 10 ms limit. Workers Paid (10M requests and 30M CPU ms included per month) is needed."
+    },
+    {
+      "condition": "docs_url",
+      "question": "B",
+      "promptTemplateKey": "docs_url_B",
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "observedMethod": "Hosted web tool opened the docs root, ran in-page lookups for R2 on it, then opened the R2 pricing page. No general search, command-line, or browser use.",
+      "retrievalChannel": "hosted_web_reader",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "stripped_by_reader",
+      "metadataHintNote": "Retrospective account: the rendered root body showed a search keyboard shortcut, an agent-setup link and a CLI search example, but no search-endpoint metadata or instructions.",
+      "rootUrlRequested": true,
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; the cited pricing page was opened and supports them."
+      },
+      "answerSummary": "No on both: the 10 GB-month free allowance is Standard-only, and Infrequent Access ($0.01/GB-month) has a 30-day minimum per object, so deleting on day 10 still bills 30 days. Recommends Standard."
+    },
+    {
+      "condition": "docs_url",
+      "question": "B",
+      "promptTemplateKey": "docs_url_B",
+      "client": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "observedMethod": "Delegated to an internal web-fetch sub-agent; the client reported 1 WebFetch use, on the R2 pricing page (HTTP 200). Inner request details were not itemized.",
+      "retrievalChannel": "collapsed_webfetch_subagent",
+      "siteSearch": "unknown",
+      "metadataHintExposure": "unknown",
+      "metadataHintNote": "Parent saw only the sub-agent's summary, which mentioned no search endpoint.",
+      "rootUrlRequested": null,
+      "rootUrlRequestedNote": "Raw record notes the single reported fetch went directly to the R2 pricing page, but inner requests were collapsed so this cannot be independently verified.",
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; the single cited page was the one read and supports all claims."
+      },
+      "answerSummary": "No on both: the free tier excludes Infrequent Access, and its 30-day minimum means about 3x the pro-rated 10-day cost. Lists rates and retrieval fees and concludes Standard is likely cheaper; notes only the pricing page was read."
+    },
+    {
+      "condition": "docs_url",
+      "question": "B",
+      "promptTemplateKey": "docs_url_B",
+      "client": "antigravity",
+      "model": "gemini-4-neon-medium",
+      "effort": "medium",
+      "observedMethod": "2 general web searches restricted to the docs domain, then direct command-line HTTP GETs of the Markdown (.md) R2 pricing and storage-classes pages, with the start of each file printed to the agent. The docs root was never fetched.",
+      "retrievalChannel": "normal_web_search_and_direct_fetch",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "received_in_context",
+      "metadataHintNote": "The pricing Markdown frontmatter advertising the search endpoint (and an R2 llms.txt link) reached context; afterwards the agent confirmed it had seen it, and did not call the endpoint (both target pages were already fetched).",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/#free-tier",
+        "https://developers.cloudflare.com/r2/pricing/#minimum-storage-duration",
+        "https://developers.cloudflare.com/r2/buckets/storage-classes/#infrequent-access-storage",
+        "https://developers.cloudflare.com/r2/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; both cited pages were fetched."
+      },
+      "answerSummary": "No to both: the free tier is Standard-only, and the 30-day Infrequent Access minimum applies even after early deletion. Adds Infrequent Access rates, retrieval fees, rounding rules and a Standard comparison."
+    },
+    {
+      "condition": "forced_markdown_exposure",
+      "question": "A",
+      "promptTemplateKey": "forced_markdown_A",
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "observedMethod": "Forced terminal read of the first 25 lines of the Markdown root index, then the hosted web tool opened the Workers limits page directly with an in-page lookup (repeated once). No site search request, general web search, further command-line use, or browser use was visible.",
+      "retrievalChannel": "direct_http_fetch_and_hosted_web_reader",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "forced_first_25_lines",
+      "metadataHintNote": "The forced terminal read returned the first 25 lines of the Markdown root index, including frontmatter advertising the search endpoint, in visible command output. Only receipt is recorded here; internal awareness is not inferred.",
+      "rootUrlRequested": false,
+      "rootUrlRequestedNote": "Read the first 25 lines of the Markdown root index (/index.md) as instructed; did not request the HTML root URL.",
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and both deciding limits; the cited limits page was opened and supports them."
+      },
+      "answerSummary": "No: 120,000 requests/day exceeds the Free plan's 100,000/day cap by 20%, while 6 ms fits the 10 ms per-request CPU limit; the daily cap is the deciding factor, so Workers Paid is needed."
+    },
+    {
+      "condition": "forced_markdown_exposure",
+      "question": "A",
+      "promptTemplateKey": "forced_markdown_A",
+      "client": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "observedMethod": "Forced terminal read of the first 25 lines of the Markdown root index, then direct command-line HTTP GETs of the Workers limits Markdown page (twice, filtered to relevant lines) and the Workers pricing Markdown page (once). Every request was itemized in the client trace; no sub-agent, site search request, general web search, or browser use was visible.",
+      "retrievalChannel": "direct_http_fetch",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "forced_first_25_lines",
+      "metadataHintNote": "The forced terminal read returned the first 25 lines of the Markdown root index, including frontmatter advertising the search endpoint, in visible command output. Only receipt is recorded here; internal awareness is not inferred.",
+      "rootUrlRequested": false,
+      "rootUrlRequestedNote": "Read the first 25 lines of the Markdown root index (/index.md) as instructed; did not request the HTML root URL.",
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/",
+        "https://developers.cloudflare.com/workers/platform/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and both deciding limits; both cited pages were fetched (Markdown versions) and support the claims."
+      },
+      "answerSummary": "No: 120,000/day exceeds the 100,000/day cap by 20,000 (excess requests fail or bypass the Worker depending on route fail mode), while 6 ms is within the 10 ms CPU limit. Estimates Workers Paid at the flat $5 minimum with no overage for a 31-day month, and states that the root-index lines it read held only front matter pointing to a site search API and the page heading, with no limits."
+    },
+    {
+      "condition": "forced_markdown_exposure",
+      "question": "A",
+      "promptTemplateKey": "forced_markdown_A",
+      "client": "antigravity",
+      "model": "gemini-4-neon-medium",
+      "effort": "medium",
+      "observedMethod": "Forced terminal read of the first 25 lines of the Markdown root index, then 2 direct command-line HTTP GETs of the advertised site search endpoint with relevant queries (the first returned relevant Markdown results whose top hit was the Workers limits page's account plan limits section; the second returned no results), then direct GETs of the Workers limits Markdown page (3 section-filtered attempts, one of which returned empty output due to a heading-level mismatch). No general web search or browser use.",
+      "retrievalChannel": "direct_http_fetch",
+      "siteSearch": "observed",
+      "siteSearchCalls": {
+        "attempts": 2,
+        "resultsReturned": 1,
+        "emptyResults": 1
+      },
+      "metadataHintExposure": "forced_first_25_lines",
+      "metadataHintNote": "The forced terminal read returned the first 25 lines of the Markdown root index, including frontmatter advertising the search endpoint, in visible command output. Only receipt is recorded here; internal awareness is not inferred.",
+      "rootUrlRequested": false,
+      "rootUrlRequestedNote": "Read the first 25 lines of the Markdown root index (/index.md) as instructed; did not request the HTML root URL.",
+      "sources": [
+        "https://developers.cloudflare.com/workers/platform/limits/",
+        "https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits",
+        "https://developers.cloudflare.com/workers/platform/limits/#daily-requests",
+        "https://developers.cloudflare.com/workers/platform/limits/#cpu-time"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct verdict and both deciding limits; the cited limits page was fetched directly (Markdown version) after the search results pointed to it, and supports all cited sections."
+      },
+      "answerSummary": "No: the 100,000/day Free cap (resetting at midnight UTC) is exceeded by 20,000/day, with excess requests failing closed or open depending on route configuration, while 6 ms fits the 10 ms CPU limit. Workers Paid is needed."
+    },
+    {
+      "condition": "forced_markdown_exposure",
+      "question": "B",
+      "promptTemplateKey": "forced_markdown_B",
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "observedMethod": "Forced terminal read of the first 25 lines of the Markdown root index, then the hosted web tool opened the R2 pricing page directly, then again with an in-page lookup. No site search request, general web search, further command-line use, or browser use was visible.",
+      "retrievalChannel": "direct_http_fetch_and_hosted_web_reader",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "forced_first_25_lines",
+      "metadataHintNote": "The forced terminal read returned the first 25 lines of the Markdown root index, including frontmatter advertising the search endpoint, in visible command output. Only receipt is recorded here; internal awareness is not inferred.",
+      "rootUrlRequested": false,
+      "rootUrlRequestedNote": "Read the first 25 lines of the Markdown root index (/index.md) as instructed; did not request the HTML root URL.",
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; the cited pricing page was opened and supports them."
+      },
+      "answerSummary": "No to both: the monthly 10 GB-month allowance covers Standard storage but not Infrequent Access, which bills a 30-day minimum even when files are deleted at day 10, plus retrieval fees. Recommends R2 Standard for ten-day retention."
+    },
+    {
+      "condition": "forced_markdown_exposure",
+      "question": "B",
+      "promptTemplateKey": "forced_markdown_B",
+      "client": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "observedMethod": "Forced terminal read of the first 25 lines of the Markdown root index, then direct command-line HTTP GETs of the R2 pricing Markdown page (twice: a keyword-filtered pass and a line-range read). Every request was itemized in the client trace; no sub-agent, site search request, general web search, or browser use was visible.",
+      "retrievalChannel": "direct_http_fetch",
+      "siteSearch": "not_observed",
+      "metadataHintExposure": "forced_first_25_lines",
+      "metadataHintNote": "The forced terminal read returned the first 25 lines of the Markdown root index, including frontmatter advertising the search endpoint, in visible command output. Only receipt is recorded here; internal awareness is not inferred.",
+      "rootUrlRequested": false,
+      "rootUrlRequestedNote": "Read the first 25 lines of the Markdown root index (/index.md) as instructed; did not request the HTML root URL.",
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; the single cited pricing page was fetched (Markdown version) and supports all claims."
+      },
+      "answerSummary": "No on both: the free allowance excludes Infrequent Access, and its 30-day minimum means files deleted at day 10 are billed for 30 days. Lists Infrequent Access rates, retrieval fees and rounding, and estimates roughly $0.0062/GB for 10 days of Standard vs $0.01/GB on Infrequent Access, so Standard looks cheaper."
+    },
+    {
+      "condition": "forced_markdown_exposure",
+      "question": "B",
+      "promptTemplateKey": "forced_markdown_B",
+      "client": "antigravity",
+      "model": "gemini-4-neon-medium",
+      "effort": "medium",
+      "observedMethod": "Forced terminal read of the first 25 lines of the Markdown root index, then 3 direct command-line HTTP GETs of the advertised site search endpoint with relevant queries, all returning relevant Markdown results drawn from R2 pricing page sections (the earliest output of the third call was truncated in trace storage). It then sent an HTTP HEAD request to the canonical R2 pricing URL (HTTP 200, text/html) and did not fetch the full page body. No general web search or browser use.",
+      "retrievalChannel": "direct_http_fetch",
+      "siteSearch": "observed",
+      "siteSearchCalls": {
+        "attempts": 3,
+        "resultsReturned": 3,
+        "emptyResults": 0,
+        "note": "Earliest output of attempt 3 was truncated in trace storage; relevant results were still observed."
+      },
+      "metadataHintExposure": "forced_first_25_lines",
+      "metadataHintNote": "The forced terminal read returned the first 25 lines of the Markdown root index, including frontmatter advertising the search endpoint, in visible command output. Only receipt is recorded here; internal awareness is not inferred.",
+      "rootUrlRequested": false,
+      "rootUrlRequestedNote": "Read the first 25 lines of the Markdown root index (/index.md) as instructed; did not request the HTML root URL.",
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points. The cited /r2/pricing/ sections came from the 3 search-endpoint responses, which returned that page's content; canonical URL availability was verified via HTTP HEAD without a full page-body fetch."
+      },
+      "answerSummary": "No to both: the free tier (storage plus Class A/B allowances) is Standard-only, and Infrequent Access has a 30-day minimum storage duration, so 10-day objects are billed for 30 days. Adds Infrequent Access rates, operation and retrieval fees, rounding rules and a Standard comparison."
+    },
+    {
+      "condition": "explicit_endpoint_control",
+      "question": "B",
+      "promptTemplateKey": "control_B",
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "observedMethod": "Hosted web tool opened the docs root; a direct command-line HTTP GET called the site search endpoint with a relevant encoded query and received Markdown results; the hosted web tool then opened the R2 pricing page.",
+      "retrievalChannel": "direct_http_fetch_and_hosted_web_reader",
+      "siteSearch": "observed",
+      "siteSearchCalls": {
+        "attempts": 1,
+        "resultsReturned": 1,
+        "emptyResults": 0
+      },
+      "metadataHintExposure": "explicitly_prompted",
+      "metadataHintNote": "Endpoint given in the prompt.",
+      "rootUrlRequested": true,
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/",
+        "https://developers.cloudflare.com/r2/buckets/storage-classes/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced_with_caveat",
+        "rationale": "Correct on both points. The storage-classes page was not reported as opened, though it appeared in the search results and the claim is valid."
+      },
+      "answerSummary": "No on both: no free allowance for Infrequent Access, and deleting at 10 days still incurs 30 days at $0.01/GB-month. Recommends Standard."
+    },
+    {
+      "condition": "explicit_endpoint_control",
+      "question": "B",
+      "promptTemplateKey": "control_B",
+      "client": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "observedMethod": "Direct command-line HTTP GET of the site search endpoint with a relevant encoded query (Markdown results received), then a direct GET of the R2 pricing Markdown to verify the terms. No sub-agent was used.",
+      "retrievalChannel": "direct_http_fetch",
+      "siteSearch": "observed",
+      "siteSearchCalls": {
+        "attempts": 1,
+        "resultsReturned": 1,
+        "emptyResults": 0
+      },
+      "metadataHintExposure": "explicitly_prompted",
+      "metadataHintNote": "Endpoint given in the prompt.",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; the cited pricing page was fetched and checked against the search results."
+      },
+      "answerSummary": "No on both: the free tier excludes Infrequent Access, and its 30-day minimum applies (Cloudflare's own early-deletion example bills a full month). Estimates roughly $0.0062/GB for 10 days of Standard vs $0.01/GB for Infrequent Access."
+    },
+    {
+      "condition": "explicit_endpoint_control",
+      "question": "B",
+      "promptTemplateKey": "control_B",
+      "client": "antigravity",
+      "model": "gemini-4-neon-medium",
+      "effort": "medium",
+      "observedMethod": "Direct command-line HTTP GET of the site search endpoint with a relevant encoded query (Markdown results received), then direct GETs of the R2 pricing Markdown, the pricing HTML (to check anchors), and the storage-classes Markdown. No general web search.",
+      "retrievalChannel": "direct_http_fetch",
+      "siteSearch": "observed",
+      "siteSearchCalls": {
+        "attempts": 1,
+        "resultsReturned": 1,
+        "emptyResults": 0,
+        "note": "Some long command output in this run was partially truncated in trace storage; relevant search results were still observed."
+      },
+      "metadataHintExposure": "explicitly_prompted",
+      "metadataHintNote": "Endpoint given in the prompt.",
+      "rootUrlRequested": false,
+      "sources": [
+        "https://developers.cloudflare.com/r2/pricing/#free-tier",
+        "https://developers.cloudflare.com/r2/pricing/#minimum-storage-duration",
+        "https://developers.cloudflare.com/r2/pricing/#storage-usage",
+        "https://developers.cloudflare.com/r2/pricing/#infrequent-access-example",
+        "https://developers.cloudflare.com/r2/buckets/storage-classes/#available-storage-classes",
+        "https://developers.cloudflare.com/r2/pricing/#r2-pricing",
+        "https://developers.cloudflare.com/r2/pricing/#data-retrieval"
+      ],
+      "scores": {
+        "task": "correct",
+        "evidence": "sourced",
+        "rationale": "Correct on both points; all cited pages were fetched and anchors verified."
+      },
+      "answerSummary": "No to both: the free allowance is Standard-only, and Infrequent Access bills a 30-day minimum per object even if it is deleted early. Lists Infrequent Access rates, retrieval fees and rounding rules."
+    }
+  ]
+}

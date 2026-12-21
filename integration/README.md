@@ -1,90 +1,89 @@
-# integration/
+# Integration demo and acceptance suite
 
-## Quickstart
+This folder contains the offline Kestrel sample site, the quickstart demo, and the shared cross-adapter acceptance suite. Every test runs against the real [`core/index.mjs`](../core/index.mjs) with Node 22+ and zero network calls.
 
-```
+## Quickstart demo
+
+```sh
 node integration/demo.mjs
 ```
 
-Zero install and fully offline. It runs in well under a second, exits 0 and leaves no port open. It runs the real `core/index.mjs` in front of the Kestrel sample site and prints a side-by-side summary:
+`npm run demo` runs the same command. It finishes in well under a second, exits `0`, and opens no port. The output measures sample HTML bytes and preserved facts on the offline Kestrel fixture site across three checks.
 
-- **Enrolled pages** (`/pricing`, `/guides/migration`): browser bytes against AI-reader bytes (`Claude-User/1.0`) and the percentage saved. Every price and plan limit is kept, the canonical link and JSON-LD stay intact, and the reader gets `Cache-Control: private, no-store` and `Vary: User-Agent`. Stale headers and leftover bloat: none.
-- **Excluded pages** (`/app` JS shell, `/pricing-estimator` CSS-dependent pricing, `/old-pricing` 301, `/account` private): the reader gets the origin response byte for byte.
-- **Shared cache**: `browser → reader → browser → reader` and `reader → browser → reader` through a shared cache. The cache only ever holds the origin HTML, so it is never poisoned.
+- **Enrolled pages (`/pricing`, `/guides/migration`).** Compares browser bytes against `Claude-User/1.0` bytes, verifies every price, plan limit, canonical tag, and JSON-LD block stays intact, confirms `Cache-Control: private, no-store` and `Vary: User-Agent`, and checks that all stale headers and removable markup are gone.
+- **Excluded pages (`/app`, `/pricing-estimator`, `/old-pricing`, `/account`).** Confirms readers receive the exact origin response byte for byte.
+- **Shared cache isolation.** Runs `browser -> reader -> browser -> reader` and `reader -> browser -> reader` through an in-memory shared cache and confirms only the origin HTML is stored.
 
-To poke at it with `curl`, add `--serve [port]`. It binds `127.0.0.1` only, port 4173 by default (`0` picks a free one), and is never started by the plain command or by tests:
+This demo measures HTML markup reduction on fixture pages. There is no evidence that Marque increases citations.
 
-```
+Pass `--serve [port]` to serve the same handler on `127.0.0.1` (port `4173` by default, or `0` for any free loopback port) so you can inspect responses with `curl`. Plain `demo.mjs` and automated tests never open a port.
+
+```sh
 node integration/demo.mjs --serve
-curl -s  -A "Claude-User/1.0"        http://127.0.0.1:4173/pricing   # compact HTML
-curl -s -o /dev/null -D - -A "Claude-User/1.0" http://127.0.0.1:4173/pricing   # reader headers (GET; curl -I sends HEAD, which passes through)
-curl -s  -A "Mozilla/5.0 Chrome/131" http://127.0.0.1:4173/pricing   # original bytes
-curl -si -A "Claude-User/1.0"        http://127.0.0.1:4173/old-pricing
+curl -s -A "Claude-User/1.0" http://127.0.0.1:4173/pricing                       # compact HTML body
+curl -s -o /dev/null -D - -A "Claude-User/1.0" http://127.0.0.1:4173/pricing     # reader headers (GET, private, no-store)
+curl -s -A "Mozilla/5.0 Chrome/131" http://127.0.0.1:4173/pricing                # original browser HTML
+curl -si -A "Claude-User/1.0" http://127.0.0.1:4173/old-pricing                  # 301 redirect, untouched
 ```
+
+Avoid `curl -I` when inspecting reader headers because `HEAD` bypasses optimization by design.
 
 ## Tests
 
-Node 22+ only. No install, no network:
+Requires Node 22 or newer, offline, with zero installs.
 
+```sh
+node --test integration/*.test.mjs   # integration folder only
+npm test                             # core/, adapters/, and integration/
 ```
-node --test integration/*.test.mjs   # this folder
-npm test                             # core/, adapters/ and integration/
-```
 
-This folder holds a cross-adapter acceptance suite. Every Marque adapter runs against the same fictional site and must meet the same expectations. The suite runs against the real `core/index.mjs`.
+`npm run verify:edge` runs the offline Cloudflare edge, cache, and rollback verifier (see [`adapters/cloudflare/README.md`](../adapters/cloudflare/README.md)). For `marque check`, see the CLI guide in [`cli/README.md`](../cli/README.md); for packaging, see [`release/README.md`](../release/README.md).
 
-## The Kestrel site
+## The Kestrel sample site
 
-`site/origin.mjs` exports `fetchOrigin(request)`, an in-process origin for `https://kestrel.example`. It is deterministic and has no listening port. `ENROLLED_PATHS = ["/pricing", "/guides/migration"]`. Public pages send `CDN-Cache-Control`, `Vercel-CDN-Cache-Control` and `Surrogate-Control`. The headers match the offline mirror in `adapters/aws/` exactly, so change both together. To cover other platforms, the harness wraps the origin with `EXTRA_CACHE_HEADERS` (`Vercel-CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`, `Edge-Control`, `Expires`, `Age`, `Pragma`). Every adapter must drop all of them, along with the rest of `STALE_HEADERS`, from the reader variant, and browsers must keep them.
+`site/origin.mjs` exports `fetchOrigin(request)`, a deterministic in-process origin for `https://kestrel.example` with `ENROLLED_PATHS = ["/pricing", "/guides/migration"]`. Public pages emit `CDN-Cache-Control`, `Vercel-CDN-Cache-Control`, and `Surrogate-Control`, matching the offline mirror in `adapters/aws/` (keep both in step when changing headers). The acceptance harness also injects `EXTRA_CACHE_HEADERS` (`Vercel-CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`, `Edge-Control`, `Expires`, `Age`, `Pragma`) to verify every adapter strips them on reader responses while keeping them on browser responses.
 
 | Path | Role |
 | --- | --- |
-| `/pricing`, `/guides/migration` | **Enrolled.** Public, `Cache-Control: public`, readable with JavaScript and CSS off |
-| `/app` | **Out of scope.** JS shell, no facts without its script |
-| `/pricing-estimator` | **Out of scope.** CSS hides conflicting prices; stripping it would show them side by side |
-| `/old-pricing` | 301 redirect. Passed through untouched |
-| `/account` | Private and signed-in. Passed through untouched |
+| `/pricing`, `/guides/migration` | Enrolled public HTML pages (`Cache-Control: public`, accurate with JavaScript and CSS disabled) |
+| `/app` | Excluded JavaScript shell with no facts until script runs |
+| `/pricing-estimator` | Excluded CSS-dependent page where removing `<style>` exposes retired and annual prices next to monthly ones |
+| `/old-pricing` | `301` redirect passed through untouched |
+| `/account` | Private signed-in page passed through untouched |
 
-`/app` and `/pricing-estimator` are the reason enrollment is an explicit list of exact paths, never a pattern.
+`/app` and `/pricing-estimator` demonstrate why enrollment requires an explicit list of exact, reviewed paths.
 
 ## Layout
 
-- `site/`: the Kestrel origin and its pages.
-- `fixtures/cases.mjs`: user-agents, enrolled-page expectations, `STALE_HEADERS`, excluded routes, `INELIGIBLE_REQUESTS`, `INELIGIBLE_RESPONSES`, `FRAMEWORK_REQUEST_HEADERS` and cache sequences.
-- `acceptance/harness.mjs`: `registerAcceptanceSuite`, which runs every case against an adapter.
-- `test-helpers/shared-cache.mjs`: a tiny shared HTTP cache for cache-poisoning checks.
-- `acceptance.test.mjs`: the suite against the smallest adapter, `core.optimize(request, await upstream(request), ENROLLED_PATHS)`, plus direct contract checks on `core/index.mjs`.
-- `prebuilt.test.mjs`: the suite against a static-style adapter (variants built up front with `optimizeHtml`), using `prebuilt: true`.
-- `demo.mjs` and `demo.test.mjs`: the quickstart, and a test that runs it and checks its output.
+- `site/` holds the Kestrel origin and HTML fixtures.
+- `fixtures/cases.mjs` holds user-agent groups, enrolled-page expectations, `STALE_HEADERS`, excluded routes, `INELIGIBLE_REQUESTS`, `INELIGIBLE_RESPONSES`, `FRAMEWORK_REQUEST_HEADERS`, and cache sequences.
+- `acceptance/harness.mjs` exports `registerAcceptanceSuite`, which runs the full matrix against any Web-standard adapter.
+- `test-helpers/shared-cache.mjs` provides a small shared HTTP cache for poisoning checks.
+- `acceptance.test.mjs` runs the suite against minimal `core.optimize(request, await upstream(request), ENROLLED_PATHS)` plus direct core contract assertions.
+- `prebuilt.test.mjs` runs the suite against a minimal build-time adapter using `optimizeHtml` and `prebuilt: true`.
+- `demo.mjs` and `demo.test.mjs` implement and test the quickstart demo.
+- `check-fixtures/pages.mjs` holds deterministic HTML fixtures for `marque check` verdict paths (positive pages, JS-only vs. plain HTML actions, empty app mounts, unfinished streamed Suspense, CSS-hidden conflicting prices, and decoy markup).
+- `check.test.mjs` runs the offline end-to-end suite for `marque check` (see [`cli/README.md`](../cli/README.md)).
+- `buyer-journey.test.mjs` runs an offline end-to-end buyer-action test pairing `marque check`, the Cloudflare adapter, and a surviving native `GET` form on loopback `127.0.0.1`.
+- `edge-verify.test.mjs` runs the offline and loopback-HTTP suite for `adapters/cloudflare/verify.mjs` (`npm run verify:edge`).
+- `release.test.mjs` covers packaging, `npm pack`, the reproducible source archive, and CI contract tests (see [`release/README.md`](../release/README.md)).
 
 ## Shared fixtures
 
-- `STALE_HEADERS`: validators, encodings and shared-cache lifetimes a reader variant must not carry. That includes every CDN cache header plus `edge-control`, `expires`, `age` and `pragma`.
-- `EXTRA_CACHE_HEADERS`: headers the harness adds to origin responses (`withExtraCacheHeaders`) to prove the stripping above.
-- `INELIGIBLE_REQUESTS`: enrolled path and reader UA, but core must pass the request through. Covers a query string, `HEAD`, `POST`, viewer credentials (`authorization`, `proxy-authorization`, `cookie`, `cf-access-jwt-assertion`, `cf-access-client-id`), `poppy-session`, previews and bypasses (`x-preview`, `x-draft-mode`, `x-prerender-revalidate`, `x-vercel-protection-bypass`), `range`, `if-range`, `Cache-Control: no-transform` and a malformed `Cache-Control` (`ext="unclosed, no-transform`) that core must reject because the unclosed quote may hide `no-transform`. A bare trailing `?` (`/pricing?`) is not in the list. Core treats it as no query, the same as CloudFront, and the harness checks that every adapter optimizes it.
-- `INELIGIBLE_RESPONSES`: an eligible request whose origin response must not be rewritten. Covers non-200, non-HTML, non-UTF-8 HTML (`charset=iso-8859-1`), an RSC payload (`text/x-component`), missing or non-`public` caching, `private`, `no-store`, `no-transform`, `Vercel-CDN-Cache-Control: private`, `Edge-Control: private`, `Set-Cookie` and `Signature`.
-- `FRAMEWORK_REQUEST_HEADERS`: `rsc`, `next-router-state-tree`, `next-router-prefetch`, `next-router-segment-prefetch`, `next-action`, `x-nextjs-data` and `x-middleware-subrequest`. Core rejects all of them (they are in `UNSAFE_REQUEST_HEADERS`) and still checks that the response is `text/html`. The list is kept separate from core's as an independent expectation: the harness checks each one against `shouldOptimize` and through every adapter. Platform routers, especially Vercel's, should bypass Marque when any of them is present and test that against this list.
+- `STALE_HEADERS` lists validators, encodings, digests, and shared-cache headers that must be absent on rewritten responses (`etag`, `content-length`, `content-encoding`, `last-modified`, `accept-ranges`, `content-md5`, `digest`, `content-digest`, `repr-digest`, `cdn-cache-control`, `cloudflare-cdn-cache-control`, `vercel-cdn-cache-control`, `surrogate-control`, `edge-control`, `expires`, `age`, `pragma`).
+- `EXTRA_CACHE_HEADERS` adds CDN and legacy lifetime headers upstream via `withExtraCacheHeaders` so tests prove readers drop them while browsers keep them.
+- `INELIGIBLE_REQUESTS` tests enrolled paths with a reader `User-Agent` that must still pass through untouched, covering query strings, `HEAD`, `POST`, credentials (`authorization`, `proxy-authorization`, `cookie`, `cf-access-jwt-assertion`, `cf-access-client-id`), `poppy-session`, previews and bypasses (`x-preview`, `x-draft-mode`, `x-prerender-revalidate`, `x-vercel-protection-bypass`), `range`, `if-range`, `Cache-Control: no-transform`, and malformed `Cache-Control` strings (both unclosed and combined stray quotes). A bare trailing `?` (`/pricing?`) counts as no query and is verified to optimize across all adapters.
+- `INELIGIBLE_RESPONSES` verifies pass-through for non-`200`, non-HTML, non-UTF-8 (`charset=iso-8859-1`), RSC payload (`text/x-component`), missing or non-`public` `Cache-Control`, `private`, `no-store`, `no-transform`, `Vercel-CDN-Cache-Control: private`, `Edge-Control: private`, `Set-Cookie`, and `Signature`.
+- `FRAMEWORK_REQUEST_HEADERS` lists `rsc`, `next-router-state-tree`, `next-router-prefetch`, `next-router-segment-prefetch`, `next-action`, `x-nextjs-data`, and `x-middleware-subrequest` as an independent regression expectation checked against `core.shouldOptimize` and every adapter.
 
-## The core contract
+## Writing adapter acceptance tests
 
-The suite uses `core/index.mjs`:
-
-- `isReader(userAgent): boolean`
-- `shouldOptimize(request, paths): boolean`
-- `async optimize(request, response, paths, options?): Promise<Response>`
-- `optimizeHtml(html): string`
-
-Core also exports `READER_PATTERN_SOURCE`, `READER_PATTERN_FLAGS`, `UNSAFE_REQUEST_HEADERS` and `DEFAULT_MAX_BYTES` for platforms that have to copy its rules into config.
-
-## Adapters
-
-Each adapter exports `createHandleRequest({ paths, upstream })`. It returns `handleRequest(request) => Promise<Response>`, or a promise of one for adapters that build first. Each adapter adds one test file:
+Each Web-standard adapter exports `createHandleRequest({ paths, upstream })`, returning `handleRequest(request) => Promise<Response>` (or a promise of one for prebuilt adapters). Register the shared suite in `adapters/<name>/<name>.test.mjs`.
 
 ```js
-// integration/cloudflare.test.mjs
-import { registerAcceptanceSuite } from "./acceptance/harness.mjs";
-import { ENROLLED_PATHS } from "./site/origin.mjs";
-import { createHandleRequest } from "../adapters/cloudflare/index.mjs";
+import { registerAcceptanceSuite } from "../../integration/acceptance/harness.mjs";
+import { ENROLLED_PATHS } from "../../integration/site/origin.mjs";
+import { createHandleRequest } from "./index.mjs";
 
 registerAcceptanceSuite({
   name: "cloudflare",
@@ -92,10 +91,12 @@ registerAcceptanceSuite({
 });
 ```
 
-Options: `registerAcceptanceSuite({ name, createHandler, handleRequest, core, ignoreHeaders = [], checkUpstreamResponses = true, prebuilt = false, describe, test })`.
+`registerAcceptanceSuite` accepts `{ name, createHandler, handleRequest, core, ignoreHeaders = [], checkUpstreamResponses = true, prebuilt = false, describe, test }`.
 
-- `prebuilt: true` is for adapters that serve readers a variant built ahead of time, such as `static`. Those readers never reach `upstream`, and the build reads every enrolled page once. So the upstream-cache sequences skip the exact hit and miss counts, and they accept more than one shared entry, for example when the build read differs in `Accept-Encoding`. Everything else is still checked: every browser gets the exact origin bytes and a shareable response, every reader gets optimized HTML that is not shareable, and every stored entry for the path is the origin HTML. Without `prebuilt`, the strict checks stay: one entry, one miss, `visitors − 1` hits.
-- `checkUpstreamResponses: false` is also for build-time adapters. They validate eligibility at build time, so the tests that feed edited origin responses through the adapter (`INELIGIBLE_RESPONSES`, `EXTRA_CACHE_HEADERS`) are left out entirely rather than reported as skipped.
-- With `core`, the contract checks also cover these: `UNSAFE_REQUEST_HEADERS` is lowercase and every entry disables the rewrite; a bare `?` is optimized and `?plan=team` is not; `optimize` returns the *same* `Response` object when it doesn't transform and a new one when it does; and the extra CDN cache headers are stripped for readers and kept for browsers.
+- `prebuilt: true` adapts upstream-cache checks for build-time adapters such as `static`, where the build reads enrolled pages once and readers never hit `upstream`. Exact hit/miss counts are relaxed while still asserting untouched browser bytes, shareable browser responses, non-shareable optimized reader responses, and origin-only cache entries.
+- `checkUpstreamResponses: false` omits runtime response mutation tests (`INELIGIBLE_RESPONSES`, `EXTRA_CACHE_HEADERS`) for build-time adapters that enforce eligibility at build time.
+- Passing `core` adds direct contract assertions verifying lowercase `UNSAFE_REQUEST_HEADERS`, bare `?` vs `?plan=team`, `Response` object identity on passthrough vs rewrite, and CDN header stripping.
 
-The suite also runs alternating `browser → reader → browser → reader` and `reader → browser → reader` through a shared cache behind the adapter, plus a `reader → browser` poisoning check on a shared cache in front of it. For file layouts, lifecycles, per-platform cache safety and limits, see [ADAPTER_ROUTES.md](ADAPTER_ROUTES.md).
+The harness also runs alternating `browser -> reader -> browser -> reader` and `reader -> browser -> reader` sequences through a shared cache behind the adapter, plus a `reader -> browser` poisoning check on a shared cache in front of it. See [`ADAPTER_ROUTES.md`](ADAPTER_ROUTES.md) for per-adapter routing, cache safety, and host limits.
+
+Separate research prototypes live outside `npm test` in [`examples/agent-edge`](../examples/agent-edge/README.md) (Bun) and [`examples/portable-history`](../examples/portable-history/README.md) (Python and `uv`).

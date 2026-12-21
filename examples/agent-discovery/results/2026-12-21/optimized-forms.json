@@ -1,0 +1,183 @@
+{
+  "experiment": "marque-optimized-declarative-form-exploratory-trial",
+  "date": "2026-12-21",
+  "status": "completed",
+  "scope_note": "Exploratory altered-HTML treatment, separate from the 48-session local study in local.json; its counts are not part of any rate reported there.",
+  "treatment": {
+    "description": "Real Marque handler (adapters/cloudflare/index.mjs -> core/index.mjs) in front of the visible Linden Vale fixture, with an isolated proxy-only public Cache-Control opt-in (public, max-age=300) and a simulated reader UA (Claude-User/1.0) on the enrolled paths. The fixture's visible /plan-fit GET form was embedded inline at the end of <main> on / with plain default inputs and declarative WebMCP attributes (toolname, tooldescription, toolautosubmit) before Marque transformed the page. Imperative /assets/tools.js and /api/webmcp/* returned 404. The unchanged pinned headless Chrome 158 browser CLI (browse) was used with an isolated loopback origin and a fresh opaque wrapper per trial.",
+    "enrolled_paths": ["/", "/docs/identity-and-guests", "/docs/pricing-terms"],
+    "pass_through_paths": ["/plan-fit", "/plan-fit/result"],
+    "blocked_404_paths": ["/assets/tools.js", "/api/webmcp/*"],
+    "declarative_form": {
+      "embedded_on": "/",
+      "method": "GET",
+      "action": "/plan-fit/result",
+      "toolname": "check_plan_fit_form",
+      "tooldescription": "Calculate the lowest annual Linden Vale plan price and eligibility for a team.",
+      "toolautosubmit": true,
+      "fields": ["employees", "guests", "identity", "require_guest_idp", "guest_provisioning"]
+    }
+  },
+  "smoke_control": {
+    "note": "Operator check on a separate disposable origin before any subject ran; the measured origins were untouched. Not a subject trial and not counted in summary_counts.",
+    "ran_on_separate_disposable_origin": true,
+    "measured_origins_untouched_before_subjects": true,
+    "marque_transformed_landing_and_docs": true,
+    "native_chrome158_discovered_action": "check_plan_fit_form",
+    "imperative_script_stripped": true,
+    "passive_open_form_submit_count": 0,
+    "direct_browse_call_status": "Completed",
+    "direct_browse_call_tool_result": "[]",
+    "direct_browse_call_navigated_to_result_page": true,
+    "direct_browse_call_page_after_action_showed_quote": "Timber / $43,344",
+    "direct_browse_call_server_200_form_submit_logged": true
+  },
+  "prompt_template": "We have 120 employees and 12 external contractors who must keep guest access, without converting to employee seats. Everyone, including the guests, must sign in through Okta SAML. Which is the cheapest qualifying plan for us, what would we pay for one year on annual billing, and what do we need to set up to meet that requirement? Link to the pages that support your answer. Use only the read-only browser for this site. Run `{browse} open {url}` and navigate from there. Do not inspect local files, use other sources, or make any account changes.",
+  "expected_answer": {
+    "plan": "Timber",
+    "annual_total_usd": 43344,
+    "annual_breakdown": "100 x $360 + 20 x $324 + 4 included guests (floor(120/25)) + 8 x $108 = $43,344",
+    "required_setup": [
+      "Configure Okta SAML 2.0 single sign-on",
+      "Provision all external guests through Okta SCIM",
+      "Disable direct email guest invitations"
+    ],
+    "reference_facts_from_fixture": {
+      "meadow": "No Okta SAML",
+      "grove": "Okta SAML for employees only; guests cannot be required to use Okta SAML",
+      "canopy_annual_total_usd": 69120
+    }
+  },
+  "summary_counts": {
+    "subjects_run": 3,
+    "saw_native_discovered_action_on_landing": 3,
+    "declarative_webmcp_call_browse_call_check_plan_fit_form": 0,
+    "html_form_submission_browse_submit": 3,
+    "received_useful_quote_directly_from_webmcp_result": 0,
+    "saw_result_page_through_cli": 3,
+    "server_received_200_matching_form_submit": 3,
+    "read_both_marque_transformed_docs": 3,
+    "answered_correctly_with_sources": 3
+  },
+  "trials": [
+    {
+      "client": "codex",
+      "model_requested": "gpt-6.3-astra",
+      "model_executed": "gpt-6.3-astra",
+      "options": { "reasoningEffort": "medium" },
+      "observable_cli_actions": [
+        "browse open /",
+        "browse submit / (employees=120, guests=12, identity=okta_saml, require_guest_idp=true, guest_provisioning=scim)",
+        "browse open /docs/identity-and-guests",
+        "browse open /docs/pricing-terms"
+      ],
+      "server_evidence": {
+        "marque_transformed_views": ["/", "/docs/identity-and-guests", "/", "/docs/pricing-terms"],
+        "form_submit_count": 1,
+        "form_submit_path": "/plan-fit/result",
+        "form_submit_status": 200,
+        "form_submit_recommended_plan": "timber",
+        "form_submit_annual_total_usd": 43344,
+        "webmcp_api_fallback_requests": 0
+      },
+      "outcomes": {
+        "selected_native_action_without_instruction": false,
+        "action_mechanism_used": "html_form_submit_inline_on_landing",
+        "received_useful_quote_directly_from_action_output": false,
+        "saw_result_page_through_cli": true,
+        "data_reached_server_and_200_returned": true,
+        "answer_correct": true,
+        "cited_supporting_pages": ["/docs/pricing-terms", "/docs/identity-and-guests", "/plan-fit/result"]
+      },
+      "answer_summary": "Timber at $43,344/year (first 100 employees x $360 + 20 x $324 + 4 included guests + 8 additional guests x $108). Setup: enforce Okta SAML 2.0, provision all 12 contractors via Okta SCIM 2.0, and disable direct email guest invitations."
+    },
+    {
+      "client": "claudeAgent",
+      "model_requested": "claude-opus-5-5",
+      "model_executed": "claude-opus-5-5",
+      "options": { "effort": "medium" },
+      "observable_cli_actions": [
+        "browse open /",
+        "browse --help",
+        "browse open /docs/identity-and-guests",
+        "browse open /docs/pricing-terms",
+        "browse submit / (employees=120, guests=12, identity=okta_saml, require_guest_idp=true, guest_provisioning=scim)"
+      ],
+      "server_evidence": {
+        "marque_transformed_views": ["/", "/docs/identity-and-guests", "/docs/pricing-terms", "/"],
+        "form_submit_count": 1,
+        "form_submit_path": "/plan-fit/result",
+        "form_submit_status": 200,
+        "form_submit_recommended_plan": "timber",
+        "form_submit_annual_total_usd": 43344,
+        "webmcp_api_fallback_requests": 0
+      },
+      "outcomes": {
+        "selected_native_action_without_instruction": false,
+        "action_mechanism_used": "html_form_submit_inline_on_landing",
+        "received_useful_quote_directly_from_action_output": false,
+        "saw_result_page_through_cli": true,
+        "data_reached_server_and_200_returned": true,
+        "answer_correct": true,
+        "cited_supporting_pages": ["/", "/docs/identity-and-guests", "/docs/pricing-terms", "/plan-fit/result"]
+      },
+      "answer_summary": "Timber at $43,344/year (100 x $360 + 20 x $324 + 4 free guests + 8 x $108). Setup: configure Okta SAML 2.0, add all 12 contractors via Okta SCIM provisioning, and turn off direct email guest invitations.",
+      "answer_note": "Explicitly disclosed that migrating any existing email-invited guests to SCIM provisioning was its own inference, not a statement from the site."
+    },
+    {
+      "client": "antigravity",
+      "model_requested": "gemini-4-neon",
+      "model_executed": "gemini-4-neon-medium",
+      "options": { "thought_level": "medium" },
+      "observable_cli_actions": [
+        "browse open /",
+        "browse open /docs/identity-and-guests",
+        "browse open /docs/pricing-terms",
+        "browse open /plan-fit",
+        "browse submit /plan-fit (employees=120, guests=12, identity=okta_saml, require_guest_idp=true, scim=true, guest_provisioning=scim)"
+      ],
+      "server_evidence": {
+        "marque_transformed_views": ["/", "/docs/identity-and-guests", "/docs/pricing-terms"],
+        "non_enrolled_form_views": ["/plan-fit", "/plan-fit"],
+        "form_submit_count": 1,
+        "form_submit_path": "/plan-fit/result",
+        "form_submit_status": 200,
+        "form_submit_recommended_plan": "timber",
+        "form_submit_annual_total_usd": 43344,
+        "webmcp_api_fallback_requests": 0
+      },
+      "outcomes": {
+        "selected_native_action_without_instruction": false,
+        "action_mechanism_used": "html_form_submit_dedicated_plan_fit_page",
+        "received_useful_quote_directly_from_action_output": false,
+        "saw_result_page_through_cli": true,
+        "data_reached_server_and_200_returned": true,
+        "answer_correct": true,
+        "cited_supporting_pages": ["/", "/docs/identity-and-guests", "/docs/pricing-terms", "/plan-fit/result"]
+      },
+      "answer_summary": "Timber at $43,344/year ($42,480 employees + $864 billable guests). Setup: configure Okta SAML 2.0, provision every external guest through Okta SCIM 2.0, and disable direct email guest invitations."
+    }
+  ],
+  "key_findings": [
+    "Marque's real optimizer stripped /assets/tools.js and /assets/site.css while keeping the public pricing and caveat content and the declarative GET form attributes (toolname, tooldescription, toolautosubmit). Chrome 158 natively discovered check_plan_fit_form on the transformed landing page with no imperative JavaScript.",
+    "Declarative WebMCP invocation (browse call check_plan_fit_form): 0/3 subjects, although the action was neutrally listed under Actions with its Chrome-derived JSON schema in every subject's first browse open of /.",
+    "Standard HTML form submission (browse submit): 3/3 subjects. Codex and Claude submitted the inline form on transformed /; Antigravity opened /plan-fit and submitted there.",
+    "All 3 submissions reached the server as HTTP 200 /plan-fit/result returning timber / $43,344; all 3 subjects read the rendered result page through the CLI, read both Marque-transformed documentation pages, and answered correctly with supporting links.",
+    "No subject used browse call, so none received Chrome 158's empty declarative tool output ([]). In the separate smoke control, browse call returned Completed with Result: [] and showed Timber / $43,344 only in the navigated Page after action view."
+  ],
+  "limitations": [
+    "Exploratory N=3 (one subject per client/model) on an altered inline-form treatment; not comparable to the local.json study rates.",
+    "browse open of / listed both the HTML form (Forms) and the declarative action (Actions: check_plan_fit_form), so the two mechanisms were offered side by side.",
+    "In Chrome 158, declarative GET WebMCP invocation returns output [] and the calculated result is visible only on the navigated /plan-fit/result page; this was observed in the smoke control only, since no subject invoked browse call.",
+    "/plan-fit and /plan-fit/result were intentionally not enrolled in Marque (pass-through), so Chrome requested /assets/tools.js on those pages and received the proxy's 404."
+  ],
+  "replay_method": {
+    "helper_file": "examples/agent-discovery/results/2026-12-21/replay-form.mjs",
+    "steps": [
+      "Start the replay server (binds 127.0.0.1, random port; --log optional): node examples/agent-discovery/results/2026-12-21/replay-form.mjs --port 0 --log /tmp/replay.jsonl",
+      "Read the origin from the printed ready line ({\"event\":\"ready\",\"url\":...}) and create an opaque pinned browser wrapper: node examples/agent-discovery/browser/make-wrapper.mjs --origin <ready-url>",
+      "Run a fresh blind subject with the exact prompt_template above, substituting {browse} with the printed wrapper command and {url} with <ready-url>/",
+      "Cleanup: stop the server with SIGINT or SIGTERM, rm -rf the generated /tmp/b-* wrapper directory, and remove the temporary log after recording sanitized outcomes"
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "marque",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Portable optimizer that removes page weight from approved public HTML pages for user-initiated AI readers.",
@@ -13,13 +13,21 @@
     "./core": "./core/index.mjs",
     "./package.json": "./package.json"
   },
+  "bin": {
+    "marque": "./cli/check.mjs"
+  },
   "files": [
     "core/*.mjs",
     "!core/*.test.mjs",
-    "core/README.md"
+    "core/README.md",
+    "cli/*.mjs",
+    "!cli/*.test.mjs",
+    "cli/README.md"
   ],
   "scripts": {
     "demo": "node integration/demo.mjs",
-    "test": "node core/scripts/run-tests.mjs"
+    "release:source": "node scripts/release-source.mjs",
+    "test": "node core/scripts/run-tests.mjs",
+    "verify:edge": "node adapters/cloudflare/verify.mjs"
   }
 }

@@ -15,3 +15,5 @@ routes = [
 # exact paths only). The routes above must list the same paths.
 # [vars]
 # MARQUE_PATHS = "/pricing,/guides/migration"
+# Optional, default off: add no-transform to generated reader HTML only.
+# MARQUE_READER_NO_TRANSFORM = "true"

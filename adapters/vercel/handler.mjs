@@ -2,7 +2,7 @@
 // serves Marque's optimized HTML for one enrolled path at a time.
 //
 //   // app/api/marque/[...path]/route.js
-//   import { createHandler } from "marque/adapters/vercel/handler.mjs";
+//   import { createHandler } from "../../../../lib/marque/adapters/vercel/handler.mjs";
 //   export const dynamic = "force-dynamic";
 //   export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({ paths: ["/pricing", "/guides/migration"] });
 //

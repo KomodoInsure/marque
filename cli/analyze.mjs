@@ -1,0 +1,1144 @@
+// Static inspection of an original page and its Marque-transformed copy.
+//
+// What this module does: tokenizes both documents with core/html.mjs
+// (inspectHtml's onToken stream, the single tokenizer), works out which text a reader that runs
+// no JavaScript and loads no stylesheet would actually see, and compares the two
+// views. It reports what the transform removed (in redacted form), signals that
+// the page depended on script or CSS (OPT-01..OPT-04) and the result of the
+// operator's assertions.
+//
+// What it never does: evaluate CSS or JavaScript, fetch or guess the contents of
+// external bundles or stylesheets, or echo raw URLs, script bodies or markup.
+// Only <style> rules of the simplest form (`.class`, `#id`, `tag.class`,
+// `tag#id` with display:none / visibility:hidden) are applied. Other inline
+// hiding CSS (compound/attribute selectors, @media/@supports, nested blocks) is
+// not evaluated; when such a <style> block is removed the result is "review"
+// (unparsed_inline_hiding_css) rather than a silent pass.
+
+import { inspectHtml } from "../core/html.mjs";
+
+const DEFAULT_BASE = "https://example.invalid/";
+
+const RCDATA = new Set(["title", "textarea"]);
+const RAWTEXT = new Set(["style", "xmp", "iframe", "noembed", "noframes"]);
+const VOID = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link",
+  "meta", "param", "source", "track", "wbr",
+]);
+const HEAD_OK = new Set(["meta", "link", "title", "style", "script", "noscript", "base", "template"]);
+const CHROME = new Set(["header", "nav", "footer"]);
+const BLOCK = new Set([
+  "address", "article", "aside", "blockquote", "br", "button", "caption", "dd", "details",
+  "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1",
+  "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "option", "p",
+  "pre", "section", "select", "summary", "table", "tbody", "td", "tfoot", "th", "thead",
+  "tr", "ul",
+]);
+// Start tags that close an open <p> (WHATWG "in body" insertion mode).
+const P_CLOSERS = new Set([
+  "address", "article", "aside", "blockquote", "center", "dd", "details", "dialog", "dir",
+  "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+  "h4", "h5", "h6", "header", "hgroup", "hr", "li", "listing", "main", "menu", "nav", "ol",
+  "p", "pre", "search", "section", "summary", "table", "ul", "xmp", "plaintext",
+]);
+const BUTTON_SCOPE = new Set(["applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button"]);
+// Implied end tags: start tag -> [elements it closes, elements that stop the search].
+const IMPLIED = new Map([
+  ["li", [new Set(["li"]), new Set(["ul", "ol", "menu", "table", "template"])]],
+  ["dt", [new Set(["dt", "dd"]), new Set(["dl", "table", "template"])]],
+  ["dd", [new Set(["dt", "dd"]), new Set(["dl", "table", "template"])]],
+  ["tr", [new Set(["tr", "td", "th"]), new Set(["table", "tbody", "thead", "tfoot", "template"])]],
+  ["td", [new Set(["td", "th"]), new Set(["tr", "table", "template"])]],
+  ["th", [new Set(["td", "th"]), new Set(["tr", "table", "template"])]],
+  ["tbody", [new Set(["tbody", "thead", "tfoot", "tr", "td", "th"]), new Set(["table", "template"])]],
+  ["thead", [new Set(["tbody", "thead", "tfoot", "tr", "td", "th"]), new Set(["table", "template"])]],
+  ["tfoot", [new Set(["tbody", "thead", "tfoot", "tr", "td", "th"]), new Set(["table", "template"])]],
+  ["option", [new Set(["option"]), new Set(["select", "datalist", "optgroup", "template"])]],
+  ["optgroup", [new Set(["optgroup", "option"]), new Set(["select", "template"])]],
+]);
+const P_ONLY = new Set(["p"]);
+
+const MOUNT_IDS = new Map([
+  ["root", "#root"], ["app", "#app"], ["__next", "#__next"], ["__nuxt", "#__nuxt"], ["___gatsby", "#___gatsby"],
+]);
+const HYDRATION_IDS = new Set(["__NEXT_DATA__", "__NUXT__", "__NUXT_DATA__", "__REMIX_CONTEXT__"]);
+const HYDRATION_INLINE = /\bself\.__next_f\b|\bwindow\.__(?:NUXT|INITIAL_STATE|PRELOADED_STATE|APOLLO_STATE)__\b|\b__remixContext\b/;
+const LARGE_JSON = 1024; // bytes of application/json that look like page state rather than a flag
+const REGISTRATION_INLINE = /\bregisterTool\b|\bmodelContext\b/;
+const REGISTRATION_SRC = /(?:^|[/_.-])tools?(?:\.[\w-]+)*\.[cm]?js$|webmcp|model-?context/i;
+const SUSPENSE_SCRIPT = /\$R[CSXR]\s*[(=]/;
+const PRICE_TOKENS =
+  /[$€£¥]\s?\d|\d\s?(?:USD|EUR|GBP)\b|\/\s?(?:mo|month|yr|year|seat|user)\b|\bseats?\b|\bplans?\b|\btiers?\b|\bfree\b|\bannual(?:ly)?\b|\bmonthly\b|\blegacy\b|\bretired\b|\bdiscontinued\b|\bper (?:month|year|user|seat)\b/i;
+const MAX_UNPARSED_HIDING = 20; // distinct unparsed hiding rules kept per document
+const LIST_SHOWN = 3; // items named in a finding before "+N more"
+const TINY_MAIN = 200; // visible non-chrome characters
+const EMPTY_MOUNT = 20;
+
+const NAMED = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", copy: "\u00a9", reg: "\u00ae",
+  trade: "\u2122", hellip: "\u2026", mdash: "\u2014", ndash: "\u2013", lsquo: "\u2018", rsquo: "\u2019",
+  ldquo: "\u201c", rdquo: "\u201d", middot: "\u00b7", bull: "\u2022", times: "\u00d7", divide: "\u00f7",
+  euro: "\u20ac", pound: "\u00a3", yen: "\u00a5", cent: "\u00a2", sect: "\u00a7", deg: "\u00b0",
+  plusmn: "\u00b1", frac12: "\u00bd", frac14: "\u00bc", frac34: "\u00be", larr: "\u2190", rarr: "\u2192",
+  thinsp: "\u2009", ensp: "\u2002", emsp: "\u2003", zwj: "\u200d", zwnj: "\u200c", shy: "\u00ad",
+};
+
+class ParseError extends Error {
+  constructor(what) {
+    super(`cannot parse HTML: ${what}`);
+    this.code = "unparseable_html";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+/** Decode the HTML character references a reader would render. */
+export function decodeEntities(s) {
+  return s.replace(/&(#[0-9]{1,8}|#[xX][0-9a-fA-F]{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});?/g, (m, body) => {
+    if (body[0] === "#") {
+      const cp = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\ufffd";
+      return String.fromCodePoint(cp);
+    }
+    const v = NAMED[body] ?? NAMED[body.toLowerCase()];
+    return v === undefined ? m : v;
+  });
+}
+
+/** Collapse whitespace (including NBSP and friends) and drop zero-width characters. */
+export function normalizeText(s) {
+  return String(s)
+    .replace(/[\u200b\u200c\u200d\u2060\ufeff\u00ad]/g, "")
+    .replace(/[\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g, " ")
+    .trim();
+}
+
+function countChars(text) {
+  const m = text.match(/[\p{L}\p{N}\p{Sc}]/gu);
+  return m ? m.length : 0;
+}
+
+/** Operator-supplied strings echoed back: no control characters, bounded length. */
+function safeEcho(value, max = 120) {
+  const s = String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
+}
+
+/** Identifiers (ids, class names, tool names) reduced to a safe token. */
+function safeIdent(value, max = 64) {
+  const s = String(value).replace(/[^\w.:-]/g, "");
+  return s.length > max ? s.slice(0, max) : s;
+}
+
+function validBase(baseUrl) {
+  try {
+    const u = new URL(String(baseUrl));
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : DEFAULT_BASE;
+  } catch {
+    return DEFAULT_BASE;
+  }
+}
+
+function looksSecret(segment) {
+  let seg = segment;
+  try {
+    seg = decodeURIComponent(segment);
+  } catch {
+    /* keep raw */
+  }
+  if (seg.length < 24) return false;
+  if (/^[0-9a-f]{24,}$/i.test(seg)) return true; // hex digests, session ids
+  if (/^eyJ[\w-]+\.[\w-]+/.test(seg)) return true; // JWT
+  return seg.length >= 32 && !seg.includes(".") && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && /\d/.test(seg);
+}
+
+/**
+ * Reduce a URL or href to a safe pathname: no origin, userinfo, query, hash or
+ * control characters; long token-like path segments become ":redacted".
+ * Non-HTTP(S) URLs become a bracketed scheme label such as "[javascript-url]".
+ */
+export function redactUrlPath(raw, baseUrl = DEFAULT_BASE) {
+  const cleaned = String(raw ?? "").replace(/[\u0000-\u0020\u007f-\u009f]/g, "");
+  let url;
+  try {
+    url = new URL(cleaned, validBase(baseUrl));
+  } catch {
+    return "[invalid-url]";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    const scheme = url.protocol.slice(0, -1).toLowerCase().replace(/[^a-z0-9+.-]/g, "").slice(0, 16);
+    return `[${scheme || "unknown"}-url]`;
+  }
+  let path = url.pathname
+    .split("/")
+    .map((seg) => (looksSecret(seg) ? ":redacted" : seg))
+    .join("/");
+  if (path.length > 160) path = `${path.slice(0, 157)}...`;
+  return path || "/";
+}
+
+/** origin + pathname of `raw` resolved against `baseUrl`, for comparisons only (never output). */
+function resolveKey(raw, baseUrl) {
+  try {
+    const u = new URL(String(raw ?? "").replace(/[\u0000-\u0020\u007f-\u009f]/g, ""), baseUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Simple CSS hiding rules
+
+function parseSimpleSelector(sel) {
+  const m = /^([a-zA-Z][a-zA-Z0-9-]*)?([.#])(-?[_a-zA-Z\u00a0-\uffff][\w\u00a0-\uffff-]*)$/.exec(sel.trim());
+  if (!m) return null;
+  return `${m[1] ? m[1].toLowerCase() : "*"}${m[2]}${m[3]}`;
+}
+
+const HIDING_DECL = /\bdisplay\s*:\s*none\b|\bvisibility\s*:\s*(?:hidden|collapse)\b/i;
+// Hiding rules that only restate what the HTML already means (normalize.css
+// and similar resets). They hide nothing a reader without CSS would see.
+const UA_EQUIVALENT = new Set([
+  "[hidden]", "template", "audio:not([controls])", "dialog:not([open])", "noscript", "script", "style",
+  "input[type=hidden]", "[type=hidden]", "[hidden]:not([hidden=until-found])",
+]);
+// Media queries that apply only to print never hide anything on screen.
+const PRINT_ONLY = /^@media\s+(?:only\s+)?print\s*$/i;
+
+function unparsedLabel(text) {
+  // Selectors are page content: drop "<" and URL schemes so no markup or URL is echoed.
+  return safeEcho(String(text).replace(/</g, "").replace(/\b[a-z][\w+.-]*:\/\//gi, ""), 80);
+}
+
+/** Split a selector list on top-level commas (not those inside :not(...), :is(...), [...]). */
+function splitSelectors(prelude) {
+  const out = [];
+  let depth = 0;
+  let start = 0;
+  for (let k = 0; k < prelude.length; k++) {
+    const c = prelude[k];
+    if (c === "(" || c === "[") depth++;
+    else if ((c === ")" || c === "]") && depth > 0) depth--;
+    else if (c === "," && depth === 0) {
+      out.push(prelude.slice(start, k));
+      start = k + 1;
+    }
+  }
+  out.push(prelude.slice(start));
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+
+/**
+ * Scan a stylesheet's hiding rules. `hidden` holds simple top-level selectors
+ * hidden in source order (a later `.x { display: block }` un-hides `.x`).
+ * `unparsed` lists hiding CSS this static check does not evaluate: compound,
+ * descendant, attribute or pseudo-class selectors of a top-level hiding rule,
+ * and at-rules / nested blocks whose body contains a hiding declaration.
+ */
+function scanHidingRules(css) {
+  // display and visibility cascade independently: `visibility: visible` never
+  // un-hides `display: none`, and `display: block` never un-hides `visibility: hidden`.
+  const hiddenDisplay = new Set();
+  const hiddenVisibility = new Set();
+  const unparsed = [];
+  const note = (text) => {
+    const label = unparsedLabel(text);
+    if (label && !unparsed.includes(label) && unparsed.length < MAX_UNPARSED_HIDING) unparsed.push(label);
+  };
+  const src = String(css).replace(/\/\*[\s\S]*?\*\//g, " ");
+  let i = 0;
+  const skipBlock = (open) => {
+    let depth = 1;
+    let j = open + 1;
+    while (j < src.length && depth) {
+      if (src[j] === "{") depth++;
+      else if (src[j] === "}") depth--;
+      j++;
+    }
+    return j;
+  };
+  while (i < src.length) {
+    const brace = src.indexOf("{", i);
+    const semi = src.indexOf(";", i);
+    if (brace === -1) break;
+    if (semi !== -1 && semi < brace && src.slice(i, semi).trim().startsWith("@")) {
+      i = semi + 1; // @import / @charset statement
+      continue;
+    }
+    const prelude = src.slice(i, brace).replace(/^[\s}]+/, "").trim();
+    const end = skipBlock(brace);
+    const body = src.slice(brace + 1, end - 1);
+    i = end;
+    if (prelude.startsWith("@") || body.includes("{")) {
+      if (HIDING_DECL.test(body) && !PRINT_ONLY.test(prelude.replace(/\s+/g, " "))) {
+        note(prelude.startsWith("@") ? prelude : `nested rules in ${prelude}`);
+      }
+      continue;
+    }
+    const decls = body.split(";").map((d) => d.trim().toLowerCase());
+    let display = null; // "hide" | "show" | null (not set by this rule)
+    let vis = null;
+    for (const d of decls) {
+      const m = /^(display|visibility)\s*:\s*([a-z-]+)/.exec(d);
+      if (!m) continue;
+      if (m[1] === "display") display = m[2] === "none" ? "hide" : "show";
+      else vis = m[2] === "hidden" || m[2] === "collapse" ? "hide" : m[2] === "visible" ? "show" : vis;
+    }
+    if (!display && !vis) continue;
+    for (const sel of splitSelectors(prelude)) {
+      const key = parseSimpleSelector(sel);
+      if (!key) {
+        const norm = sel.toLowerCase().replace(/\s+/g, " ").replace(/["']/g, "");
+        if ((display === "hide" || vis === "hide") && norm && !UA_EQUIVALENT.has(norm)) note(sel);
+        continue;
+      }
+      if (display === "hide") hiddenDisplay.add(key);
+      else if (display === "show") hiddenDisplay.delete(key);
+      if (vis === "hide") hiddenVisibility.add(key);
+      else if (vis === "show") hiddenVisibility.delete(key);
+    }
+  }
+  return { hidden: new Set([...hiddenDisplay, ...hiddenVisibility]), unparsed };
+}
+
+/**
+ * Selectors hidden by simple top-level rules of a stylesheet, in source order
+ * (a later `.x { display: block }` un-hides `.x`). Rules inside at-rules
+ * (@media, @supports...) and compound/descendant selectors are conditional and
+ * not applied here (extractDocument reports them as `unparsedHidingRules`).
+ * Returns keys like "*.legacy-tier", "p#old".
+ */
+export function parseHidingRules(css) {
+  return scanHidingRules(css).hidden;
+}
+
+function normalizeRules(input) {
+  const out = new Set();
+  if (!input) return out;
+  for (const raw of input) {
+    let s = String(raw).trim();
+    if (s.startsWith("*")) s = s.slice(1); // keys from parseHidingRules
+    if (!s) continue;
+    const key = parseSimpleSelector(/[.#]/.test(s) ? s : `.${s}`); // bare name: a class
+    if (key) out.add(key);
+  }
+  return out;
+}
+
+function matchRule(rules, name, attrs) {
+  if (!rules.size) return null;
+  const id = attrs.get("id");
+  if (id) {
+    for (const k of [`*#${id}`, `${name}#${id}`]) if (rules.has(k)) return k;
+  }
+  const cls = attrs.get("class");
+  if (cls) {
+    for (const c of cls.split(/[\t\n\f\r ]+/)) {
+      if (!c) continue;
+      for (const k of [`*.${c}`, `${name}.${c}`]) if (rules.has(k)) return k;
+    }
+  }
+  return null;
+}
+
+function displayLabel(key) {
+  return safeIdent(key.startsWith("*") ? key.slice(1) : key);
+}
+
+// ---------------------------------------------------------------------------
+// Document walk, driven by core's tokenizer (inspectHtml's onToken stream).
+// Core decides where every tag, script, style, comment and text run begins
+// and ends, and which text is hidden by `hidden`, closed <dialog>, <noscript>
+// and inert <template>. This module only layers operator diagnostics on top:
+// element nesting with implied end tags, aria-hidden / inline-style / `inert`
+// / <style>-rule hiding, chrome vs main text, app mounts, forms and their
+// enabled controls, links, and the redacted asset inventory.
+
+const CORE_FAILURES = new Set(["malformed_html", "empty_body", "nul_byte", "too_large"]);
+
+function tokenizeWithCore(html) {
+  const tokens = [];
+  const res = inspectHtml(html, {
+    maxBytes: Number.MAX_SAFE_INTEGER, // size limits belong to the caller, not the analysis
+    minTextLength: 1,
+    onToken: (t) => tokens.push(t),
+  });
+  if (CORE_FAILURES.has(res.reason)) throw new ParseError(res.reason);
+  return { tokens, reason: res.reason };
+}
+
+function scriptType(attrs) {
+  const t = (attrs.get("type") ?? "").split(";")[0].trim().toLowerCase();
+  if (t === "application/ld+json") return { kind: "jsonld", type: t };
+  if (t === "application/json" || t.endsWith("+json")) return { kind: "json", type: t };
+  if (
+    t === "" || t === "module" || t === "text/javascript" || t === "application/javascript" ||
+    t === "text/ecmascript" || t === "application/ecmascript" || t === "text/jsx" || t === "text/babel"
+  ) return { kind: "js", type: t };
+  return { kind: "other", type: t.replace(/[^\w./+-]/g, "").slice(0, 48) };
+}
+
+/**
+ * Whether an element hides its subtree. `hidden` (except "until-found") and a
+ * closed <dialog> follow core's rule; aria-hidden, `inert` and inline
+ * display/visibility are diagnostics core does not apply. Core reports the
+ * first two per token as well, but without implied end tags an unclosed
+ * `<p hidden>` would hide every later sibling paragraph, so the element stack
+ * here (which closes <p>, <li>, <td>... like a browser) decides.
+ */
+function selfHidden(name, attrs, isHtml) {
+  if (!isHtml) return false;
+  const h = attrs.get("hidden");
+  if (h !== undefined && !/^until-found$/i.test(h)) return true;
+  if (name === "dialog" && !attrs.has("open")) return true;
+  if ((attrs.get("aria-hidden") ?? "").trim().toLowerCase() === "true") return true;
+  if (attrs.has("inert")) return true;
+  const style = attrs.get("style");
+  return Boolean(style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(style));
+}
+
+function inertHref(raw) {
+  const v = String(raw).replace(/[\u0000-\u0020\u007f-\u009f]/g, "");
+  return v === "" || v.startsWith("#") || /^javascript:/i.test(v);
+}
+
+function walk(tokens, { own, ext, baseUrl }) {
+  const doc = {
+    visible: [],
+    hidden: [],
+    revealed: [], // { selector, text, chars }: visible here, hidden by `ext` rules
+    visibleChars: 0,
+    hiddenChars: 0,
+    mainChars: 0,
+    chromeChars: 0,
+    otherChars: 0,
+    mounts: [], // { label, chars }
+    scripts: [], // { label, kind, srcPath, registrationHint, hydration, suspense }
+    stylesCount: 0,
+    stylesheetLinks: [],
+    preloadLinks: [],
+    canonical: [], // resolve keys
+    links: [], // { key, raw, usable }
+    forms: [], // see the <form> branch of onStartTag
+    controls: [], // { role, owner, formAttr, hidden, disabled }, associated after the walk
+    jsonLdCount: 0,
+    hasAgentSearchMeta: false,
+    suspenseMarkers: [],
+  };
+  const stack = [];
+  const openMounts = [];
+  const templates = []; // mirrors core: true when the <template> is inert
+  let inert = 0;
+  let hide = 0;
+  let extHide = 0;
+  let chrome = 0;
+  let main = 0;
+  let quiet = 0; // <noscript>, <title> and other raw-text elements whose text is never shown
+  let disabledSets = 0; // open <fieldset disabled>
+  let foreign = 0;
+  let inHead = false;
+  let inlineN = 0;
+  let jsonLdN = 0;
+
+  const push = (el) => {
+    stack.push(el);
+    if (el.hide) hide++;
+    if (el.ext) extHide++;
+    if (el.chrome) chrome++;
+    if (el.main) main++;
+    if (el.quiet) quiet++;
+    if (el.disabledSet) disabledSets++;
+    if (el.foreign) foreign++;
+    if (el.mount) openMounts.push(el.mount);
+  };
+  const pop = () => {
+    const el = stack.pop();
+    if (el.hide) hide--;
+    if (el.ext) extHide--;
+    if (el.chrome) chrome--;
+    if (el.main) main--;
+    if (el.quiet) quiet--;
+    if (el.disabledSet) disabledSets--;
+    if (el.foreign) foreign--;
+    if (el.mount) {
+      openMounts.splice(openMounts.lastIndexOf(el.mount), 1);
+      doc.mounts.push(el.mount);
+    }
+    if (BLOCK.has(el.name)) boundary();
+  };
+  const popTo = (idx) => {
+    while (stack.length > idx) pop();
+  };
+  const closeImplied = (names, stops) => {
+    for (let k = stack.length - 1; k >= 0; k--) {
+      const n = stack[k].name;
+      if (names.has(n)) return popTo(k);
+      if (stops.has(n)) return;
+    }
+  };
+  const topExt = () => {
+    for (let k = stack.length - 1; k >= 0; k--) if (stack[k].ext) return stack[k].ext;
+    return "";
+  };
+  const nearestForm = () => {
+    for (let k = stack.length - 1; k >= 0; k--) if (stack[k].form) return stack[k].form;
+    return null;
+  };
+  function boundary() {
+    if (inert || quiet || inHead) return;
+    (hide ? doc.hidden : doc.visible).push(" ");
+  }
+
+  const onText = (t) => {
+    const raw = t.text;
+    if (!raw || inert || quiet) return;
+    if (inHead) {
+      if (!/\S/.test(raw)) return;
+      inHead = false; // character data implicitly ends <head>
+    }
+    const text = decodeEntities(raw);
+    const n = countChars(text);
+    if (hide) {
+      doc.hidden.push(text);
+      doc.hiddenChars += n;
+      return;
+    }
+    doc.visible.push(text);
+    doc.visibleChars += n;
+    // header/nav/footer win over <main>: chrome nested in main is still chrome.
+    if (chrome) doc.chromeChars += n;
+    else if (main) doc.mainChars += n;
+    else doc.otherChars += n;
+    // Mounts count only content text: core's `nonChrome` (visible, outside
+    // header/nav/footer), so chrome inside a mount never makes it look rendered.
+    if (t.nonChrome && !chrome) for (const m of openMounts) m.chars += n;
+    if (extHide && n) doc.revealed.push({ selector: topExt(), text, chars: n });
+  };
+
+  const onScript = (t, attrs) => {
+    if (inert) return;
+    const { kind, type } = scriptType(attrs);
+    if (kind === "jsonld") {
+      doc.jsonLdCount++;
+      doc.scripts.push({ label: `script[type=application/ld+json]#${++jsonLdN}`, kind, srcPath: null });
+      return;
+    }
+    const content = typeof t.content === "string" ? t.content : "";
+    const src = attrs.get("src");
+    const id = safeIdent(attrs.get("id") ?? "");
+    const typeNote = kind === "js" ? (type === "module" ? " (module)" : "") : ` (${type || "unknown"})`;
+    let label;
+    let srcPath = null;
+    if (src !== undefined && src.trim() !== "") {
+      srcPath = redactUrlPath(src, baseUrl);
+      label = `script[src=${srcPath}]${typeNote}`;
+    } else if (id) {
+      label = `script#${id}${typeNote}`;
+    } else {
+      label = `inline-script#${++inlineN}${typeNote}`;
+    }
+    const inline = srcPath === null;
+    doc.scripts.push({
+      label,
+      kind,
+      srcPath,
+      registrationHint:
+        (inline && kind !== "json" && REGISTRATION_INLINE.test(content)) ||
+        (srcPath !== null && REGISTRATION_SRC.test(srcPath)),
+      hydration:
+        HYDRATION_IDS.has(attrs.get("id") ?? "") ||
+        (kind === "json" && content.length >= LARGE_JSON) ||
+        (inline && kind === "js" && HYDRATION_INLINE.test(content)),
+      suspense: inline && kind === "js" && SUSPENSE_SCRIPT.test(content),
+    });
+  };
+
+  const onLink = (attrs) => {
+    if (inert) return;
+    const rel = (attrs.get("rel") ?? "").toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
+    const href = attrs.get("href");
+    if (href === undefined) return;
+    if (rel.includes("canonical")) doc.canonical.push(resolveKey(href, baseUrl));
+    if (rel.includes("stylesheet")) doc.stylesheetLinks.push(redactUrlPath(href, baseUrl));
+    else if (rel.includes("preload") || rel.includes("modulepreload")) doc.preloadLinks.push(redactUrlPath(href, baseUrl));
+  };
+
+  const onEndTag = (name) => {
+    if (name === "template" && !foreign) {
+      if (!templates.length) return;
+      if (templates.pop()) inert--;
+      if (inert) return;
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].name === "template") return popTo(k);
+      }
+      return;
+    }
+    if (inert) return;
+    if (name === "head") {
+      inHead = false;
+      return;
+    }
+    if (name === "html" || name === "body") return;
+    if (name === "br") return boundary();
+    for (let k = stack.length - 1; k >= 0; k--) {
+      if (stack[k].name === name) return popTo(k);
+      if (!foreign && stack[k].name === "template") return; // never close past a template
+    }
+  };
+
+  const onStartTag = (t, attrs) => {
+    const { name } = t;
+    if (name === "template" && !foreign) {
+      const wasInert = inert > 0;
+      templates.push(Boolean(t.inert));
+      if (t.inert) inert++;
+      if (wasInert) return;
+      if (/^B:[0-9a-f]+$/i.test(attrs.get("id") ?? "")) doc.suspenseMarkers.push("template B: boundary");
+      push({ name, hide: false, ext: "", chrome: false, main: false, quiet: false, disabledSet: false, foreign: false, mount: null, form: null });
+      return;
+    }
+    if (inert) return;
+    if (name === "html") return;
+    if (name === "head") {
+      inHead = true;
+      return;
+    }
+    if (name === "body") {
+      inHead = false;
+      return;
+    }
+    if (name === "meta") {
+      const metaName = (attrs.get("name") ?? "").trim().toLowerCase();
+      if (metaName === "agent:endpoint" || metaName === "agent:instructions") doc.hasAgentSearchMeta = true;
+      return;
+    }
+    if (inHead && !HEAD_OK.has(name)) inHead = false;
+
+    if (!foreign) {
+      if (P_CLOSERS.has(name)) closeImplied(P_ONLY, BUTTON_SCOPE);
+      const rule = IMPLIED.get(name);
+      if (rule) closeImplied(rule[0], rule[1]);
+    }
+
+    const id = attrs.get("id") ?? "";
+    if (/^S:[0-9a-f]+$/i.test(id) && attrs.has("hidden")) doc.suspenseMarkers.push("hidden S: segment");
+
+    const selfHide = selfHidden(name, attrs, !foreign && name !== "svg" && name !== "math");
+    const ownKey = selfHide ? null : matchRule(own, name, attrs);
+    const extKey = selfHide || ownKey ? null : matchRule(ext, name, attrs);
+    const el = {
+      name,
+      hide: selfHide || Boolean(ownKey),
+      ext: extKey ? displayLabel(extKey) : "",
+      chrome: CHROME.has(name),
+      main: name === "main",
+      quiet: name === "noscript" || (!foreign && name !== "textarea" && (RCDATA.has(name) || RAWTEXT.has(name))),
+      disabledSet: name === "fieldset" && attrs.has("disabled"),
+      foreign: name === "svg" || name === "math",
+      mount: null,
+      form: null,
+    };
+    // Actions count as hidden under the original page's CSS hiding rules too:
+    // stripping <style> exposes them, but the site never offered them.
+    const effHidden = hide > 0 || el.hide || extHide > 0 || Boolean(el.ext);
+    const disabled = attrs.has("disabled") || disabledSets > 0;
+
+    if (!quiet && !inHead) {
+      if (name === "a" && attrs.has("href")) {
+        const raw = attrs.get("href");
+        doc.links.push({ raw, key: resolveKey(raw, baseUrl), usable: !effHidden && !inertHref(raw) });
+      }
+      if (name === "form") {
+        const method = (attrs.get("method") ?? "get").trim().toUpperCase().replace(/[^A-Z]/g, "").slice(0, 16) || "GET";
+        const rawAction = attrs.get("action") ?? "";
+        const actionRef = rawAction.trim() === "" ? baseUrl : rawAction;
+        el.form = {
+          method,
+          actionKey: resolveKey(actionRef, baseUrl),
+          action: redactUrlPath(actionRef, baseUrl),
+          toolname: attrs.has("toolname") ? safeIdent(attrs.get("toolname")) || null : null,
+          visible: !effHidden,
+          domId: attrs.get("id") ?? null, // matching only, never output
+          fields: 0,
+          enabledFields: 0,
+          submits: 0, // native submit controls associated with the form
+          visibleSubmits: 0,
+          usableSubmits: 0, // visible and enabled
+        };
+        doc.forms.push(el.form);
+      }
+      if (name === "input" || name === "select" || name === "button" || name === "textarea") {
+        const type = (attrs.get("type") ?? "").trim().toLowerCase();
+        let role = "field";
+        // Native submit controls only: <button> with no/empty/"submit" type,
+        // <input type=submit|image>. type=button/reset never submit without script.
+        if (name === "button") role = type === "" || type === "submit" ? "submit" : "other";
+        else if (name === "input") {
+          if (type === "submit" || type === "image") role = "submit";
+          else if (type === "hidden" || type === "button" || type === "reset") role = "other";
+        }
+        // Association is resolved after the walk: a `form` attribute names the
+        // owner by id (it may come later in the document) and overrides nesting.
+        if (role !== "other") {
+          doc.controls.push({
+            role,
+            owner: attrs.has("form") ? null : nearestForm(),
+            formAttr: attrs.has("form") ? attrs.get("form") : null,
+            hidden: effHidden,
+            disabled,
+          });
+        }
+      }
+      if (!effHidden) {
+        const mountLabel = MOUNT_IDS.get(id) ?? (attrs.has("data-reactroot") ? "[data-reactroot]" : name === "main" ? "main" : null);
+        if (mountLabel) el.mount = { label: mountLabel, chars: 0 };
+      }
+    }
+
+    if (BLOCK.has(name)) boundary();
+    if (VOID.has(name) || (foreign && t.selfClosing) || (el.foreign && t.selfClosing)) return;
+    push(el);
+  };
+
+  for (const t of tokens) {
+    switch (t.kind) {
+      case "text":
+        onText(t);
+        break;
+      case "script":
+        onScript(t, new Map(Object.entries(t.attrs ?? {})));
+        break;
+      case "style":
+        if (!inert) doc.stylesCount++;
+        break;
+      case "link":
+        onLink(new Map(Object.entries(t.attrs ?? {})));
+        break;
+      case "tag":
+        if (t.end) onEndTag(t.name);
+        else onStartTag(t, new Map(Object.entries(t.attrs ?? {})));
+        break;
+      default:
+        break; // comments carry no text a reader sees
+    }
+  }
+  popTo(0);
+  for (const c of doc.controls) {
+    const form = c.formAttr === null ? c.owner : c.formAttr === "" ? null : doc.forms.find((f) => f.domId === c.formAttr) ?? null;
+    if (!form) continue; // detached or pointing at no form: never rescues one
+    if (c.role === "submit") {
+      form.submits++;
+      if (!c.hidden) form.visibleSubmits++;
+      if (!c.hidden && !c.disabled) form.usableSubmits++;
+    } else if (!c.hidden) {
+      form.fields++;
+      if (!c.disabled) form.enabledFields++;
+    }
+  }
+  return doc;
+}
+
+function styleTextOf(tokens) {
+  let inert = 0;
+  const templates = [];
+  let css = "";
+  for (const t of tokens) {
+    if (t.kind === "tag" && t.name === "template") {
+      if (!t.end) {
+        templates.push(Boolean(t.inert));
+        if (t.inert) inert++;
+      } else if (templates.length && templates.pop()) inert--;
+    } else if (t.kind === "style" && !inert && typeof t.content === "string") css += `\n${t.content}`;
+  }
+  return css;
+}
+
+/**
+ * Walk one document (tokenized by core's inspectHtml) and describe what a
+ * reader without script or stylesheets sees. `hiddenClasses` lists simple
+ * selectors (".x", "#y", "p.z", or bare class names) that some *other*
+ * stylesheet hid; text under them that is visible here is reported in
+ * `revealed`. The document's own <style> rules are always applied. Throws
+ * (error.code "unparseable_html") when core cannot tokenize the input.
+ */
+export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE } = {}) {
+  if (typeof html !== "string") throw new TypeError("html must be a string");
+  const base = validBase(baseUrl);
+  const { tokens, reason } = tokenizeWithCore(html);
+  const { hidden: own, unparsed } = scanHidingRules(styleTextOf(tokens));
+  const doc = walk(tokens, { own, ext: normalizeRules(hiddenClasses), baseUrl: base });
+  if (reason === "streamed_suspense") doc.suspenseMarkers.push("core: unresolved streamed boundary");
+  return {
+    coreReason: reason,
+    text: normalizeText(doc.visible.join("")),
+    hiddenText: normalizeText(doc.hidden.join("")),
+    visibleChars: doc.visibleChars,
+    hiddenChars: doc.hiddenChars,
+    mainChars: doc.mainChars,
+    chromeChars: doc.chromeChars,
+    nonChromeChars: doc.mainChars + doc.otherChars,
+    mounts: doc.mounts,
+    revealed: doc.revealed,
+    cssHidingSelectors: [...own],
+    unparsedHidingRules: unparsed,
+    scripts: doc.scripts,
+    stylesCount: doc.stylesCount,
+    stylesheetLinks: doc.stylesheetLinks,
+    preloadLinks: doc.preloadLinks,
+    canonical: doc.canonical,
+    links: doc.links,
+    forms: doc.forms,
+    jsonLdCount: doc.jsonLdCount,
+    hasAgentSearchMeta: doc.hasAgentSearchMeta,
+    suspenseMarkers: doc.suspenseMarkers,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Analysis
+
+function list(v) {
+  if (v === undefined || v === null) return [];
+  return (Array.isArray(v) ? v : [v]).map(String).filter((x) => x.length > 0);
+}
+
+/** Items of `a` not matched one-for-one in `b` (multiset difference by key). */
+function removedFrom(a, b, key = (x) => x) {
+  const left = new Map();
+  for (const x of b) left.set(key(x), (left.get(key(x)) ?? 0) + 1);
+  const out = [];
+  for (const x of a) {
+    const k = key(x);
+    const n = left.get(k) ?? 0;
+    if (n > 0) left.set(k, n - 1);
+    else out.push(x);
+  }
+  return out;
+}
+
+/**
+ * Why a visible form cannot be submitted without JavaScript, or null when it
+ * can. It needs a visible, enabled native submit control (<button> of submit
+ * type, <input type=submit|image>) associated with it; implicit submission
+ * and script-driven type=button controls are not proof. When it has fields,
+ * at least one must be enabled.
+ */
+function formBlocker(f) {
+  if (f.actionKey === null) return "form_inert_action"; // javascript:, data:, mailto:, invalid URL
+  if (f.submits === 0) return "form_missing_native_submit";
+  if (f.usableSubmits === 0) return f.visibleSubmits > 0 ? "form_controls_disabled" : "form_submit_hidden";
+  if (f.fields > 0 && f.enabledFields === 0) return "form_controls_disabled";
+  return null;
+}
+
+const BLOCKER_PRIORITY = ["form_inert_action", "form_controls_disabled", "form_submit_hidden", "form_missing_native_submit"];
+
+/** Name the first few items of a list, then "+N more", so messages stay short. */
+function brief(items, shown = LIST_SHOWN) {
+  const all = [...new Set(items)];
+  const head = all.slice(0, shown).join(", ");
+  return all.length > shown ? `${head} +${all.length - shown} more` : head;
+}
+
+function parseFormTarget(target, baseUrl) {
+  const m = /^([A-Za-z]+):(?!\/\/)(.*)$/.exec(target);
+  const method = m ? m[1].toUpperCase() : null;
+  const path = m ? m[2] : target;
+  return { method, key: resolveKey(path, baseUrl), path };
+}
+
+/**
+ * Compare an original page with its transformed copy.
+ * @param {{ originalHtml: string, transformedHtml: string, assertions?: object, baseUrl?: string }} input
+ */
+export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, baseUrl = DEFAULT_BASE } = {}) {
+  const base = validBase(baseUrl);
+  const findings = [];
+  const results = [];
+  const add = (code, severity, message) => findings.push({ code, severity, message });
+  const a = assertions ?? {};
+  const want = {
+    expectText: list(a.expectText),
+    forbidText: list(a.forbidText),
+    expectLink: list(a.expectLink),
+    expectCanonical: list(a.expectCanonical),
+    expectForm: list(a.expectForm),
+    expectTool: list(a.expectTool),
+    verifiedEquivalents: new Set(list(a.verifiedEquivalents)),
+  };
+
+  const emptyActions = { forms: [], declarativeTools: [], linksCount: 0, hasCanonical: false, jsonLdCount: 0, hasAgentSearchMeta: false };
+  const emptyAssets = { scripts: [], stylesCount: 0, stylesheetLinks: [], preloadLinksCount: 0 };
+  const failAll = (reason) => {
+    for (const [kind, key] of [
+      ["expect-text", "expectText"], ["forbid-text", "forbidText"], ["expect-link", "expectLink"],
+      ["expect-canonical", "expectCanonical"], ["expect-form", "expectForm"], ["expect-tool", "expectTool"],
+    ]) {
+      for (const t of want[key]) results.push({ kind, target: echoTarget(kind, t, base), ok: false, reason });
+    }
+  };
+
+  let orig;
+  let trans;
+  if (typeof originalHtml !== "string" || typeof transformedHtml !== "string") {
+    add("invalid_input", "block", "Original and transformed HTML must both be strings; nothing was analyzed.");
+    failAll("analysis_incomplete");
+    return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: 0, visibleCharsAfter: 0 });
+  }
+  try {
+    orig = extractDocument(originalHtml, { baseUrl: base });
+  } catch (error) {
+    if (error?.code !== "unparseable_html") throw error;
+    add("unparseable_html", "block", `The original HTML could not be tokenized (${error.message.replace(/^cannot parse HTML: /, "")}); nothing can be verified.`);
+    failAll("analysis_incomplete");
+    return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: 0, visibleCharsAfter: 0 });
+  }
+  try {
+    trans = extractDocument(transformedHtml, { baseUrl: base, hiddenClasses: orig.cssHidingSelectors });
+  } catch (error) {
+    if (error?.code !== "unparseable_html") throw error;
+    add("unparseable_html", "block", `The transformed HTML could not be tokenized (${error.message.replace(/^cannot parse HTML: /, "")}); nothing can be verified.`);
+    failAll("analysis_incomplete");
+    return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: orig.visibleChars, visibleCharsAfter: 0 });
+  }
+
+  // ---- removed assets (labels are redacted when recorded)
+  const removedScripts = removedFrom(orig.scripts, trans.scripts, (x) => x.label);
+  const removedAssets = {
+    scripts: removedScripts.map((x) => x.label),
+    stylesCount: Math.max(0, orig.stylesCount - trans.stylesCount),
+    stylesheetLinks: removedFrom(orig.stylesheetLinks, trans.stylesheetLinks),
+    preloadLinksCount: removedFrom(orig.preloadLinks, trans.preloadLinks).length,
+  };
+
+  const visibleForms = trans.forms.filter((f) => f.visible);
+  const usableForms = visibleForms.filter((f) => formBlocker(f) === null);
+  const declarativeTools = [...new Set(usableForms.map((f) => f.toolname).filter(Boolean))];
+  const usableLinks = trans.links.filter((l) => l.usable);
+  const actions = {
+    forms: visibleForms.map((f) => ({ method: f.method, action: f.action, toolname: f.toolname })),
+    declarativeTools,
+    linksCount: usableLinks.length,
+    hasCanonical: trans.canonical.length > 0,
+    jsonLdCount: trans.jsonLdCount,
+    hasAgentSearchMeta: trans.hasAgentSearchMeta,
+  };
+
+  // ---- OPT-03: unfinished React Suspense streaming
+  const suspense = [
+    ...orig.suspenseMarkers,
+    ...trans.suspenseMarkers,
+    ...orig.scripts.filter((x) => x.suspense).map(() => "boundary swap script"),
+  ];
+  if (suspense.length) {
+    add(
+      "unfinished_suspense_stream",
+      "block",
+      `Streamed Suspense markers found (${brief(suspense)}). Script swaps in the resolved content, so a reader without JavaScript sees only the fallback.`,
+    );
+  }
+
+  // ---- OPT-02: empty app mount masked by chrome or hidden content
+  const emptyMounts = trans.mounts.filter((m) => m.chars < EMPTY_MOUNT);
+  const tinyBody = trans.nonChromeChars < TINY_MAIN;
+  if (emptyMounts.length && tinyBody) {
+    // A reader that runs no script never executes these, whether or not the
+    // transform removed them (core leaves detected shells untouched).
+    const hydration = orig.scripts.filter((x) => x.hydration).map((x) => x.label);
+    const mounts = brief(emptyMounts.map((m) => m.label));
+    const masking = [];
+    if (trans.chromeChars) masking.push(`${trans.chromeChars} in header/nav/footer`);
+    if (trans.hiddenChars) masking.push(`${trans.hiddenChars} hidden`);
+    const maskNote = masking.length ? ` Other text (${masking.join(", ")} chars) does not make it complete.` : "";
+    if (hydration.length) {
+      add(
+        "partial_hydration_empty_mount",
+        "review",
+        `App mount ${mounts} is empty (${trans.nonChromeChars} visible chars outside header/nav/footer); hydration data (${brief(hydration)}) that readers without JavaScript never render likely holds the content.${maskNote}`,
+      );
+    } else if (orig.scripts.some((x) => x.kind === "js")) {
+      add(
+        "empty_app_mount",
+        "review",
+        `App mount ${mounts} is empty (${trans.nonChromeChars} visible chars outside header/nav/footer) and the page uses script, so its content is probably rendered client-side.${maskNote}`,
+      );
+    }
+  }
+
+  // ---- OPT-01: in-page tool registration that disappears with the scripts
+  const registration = removedScripts.filter((x) => x.registrationHint).map((x) => x.label);
+  if (registration.length) {
+    add(
+      "js_action_registration_hint",
+      "review",
+      `Removed script(s) ${brief(registration)} look like they register in-page agent tools (WebMCP/modelContext). Those actions are gone unless a plain HTML form or link replaces them.`,
+    );
+  }
+
+  // ---- OPT-04: content hidden by removed <style> rules becomes visible
+  if (trans.revealed.length) {
+    const bySel = new Map();
+    for (const r of trans.revealed) {
+      const cur = bySel.get(r.selector) ?? { chars: 0, text: [] };
+      cur.chars += r.chars;
+      cur.text.push(r.text);
+      bySel.set(r.selector, cur);
+    }
+    const flagged = [];
+    for (const [sel, info] of bySel) {
+      const pricing = PRICE_TOKENS.test(info.text.join(" "));
+      // Any revealed letters, digits or currency count; empty or icon-only elements do not.
+      if (pricing || info.chars >= 1) flagged.push(`${sel} (${info.chars} chars${pricing ? ", price/plan terms" : ""})`);
+    }
+    if (flagged.length) {
+      add(
+        "css_hidden_content_revealed",
+        "review",
+        `Text hidden by the page's inline style rules becomes visible once styles are removed: ${brief(flagged)}. Readers may see conditional or retired copy.`,
+      );
+    }
+  }
+  const unparsedRemoved = removedFrom(orig.unparsedHidingRules, trans.unparsedHidingRules);
+  if (removedAssets.stylesCount > 0 && unparsedRemoved.length) {
+    add(
+      "unparsed_inline_hiding_css",
+      "review",
+      `Removed inline style block(s) hide content with conditional, compound or at-rule CSS this check does not evaluate (${brief(unparsedRemoved)}); copy they hid may now be visible to readers.`,
+    );
+  }
+
+  // ---- informational notes (never change the status)
+  if (removedAssets.stylesheetLinks.length) {
+    add(
+      "external_css_not_evaluated",
+      "info",
+      `${removedAssets.stylesheetLinks.length} external stylesheet(s) removed; their rules were not fetched or evaluated, so content they hid cannot be detected.`,
+    );
+  }
+  if (originalHtml === transformedHtml) {
+    const why = orig.coreReason === "no_change" ? "nothing to remove" : `core reason: ${orig.coreReason}`;
+    add("transform_unchanged", "info", `The transformed HTML is identical to the original (the optimizer left the page untouched; ${why}).`);
+  }
+  if (trans.visibleChars + 20 < orig.visibleChars && trans.visibleChars < orig.visibleChars * 0.98) {
+    add(
+      "visible_text_reduced",
+      "review",
+      `Visible text shrank from ${orig.visibleChars} to ${trans.visibleChars} chars; the transform should only remove non-visible weight.`,
+    );
+  }
+
+  // ---- assertions
+  const visible = trans.text;
+  const hiddenText = trans.hiddenText;
+  const revealedText = normalizeText(trans.revealed.map((r) => r.text).join(" "));
+  for (const t of want.expectText) {
+    const needle = normalizeText(t);
+    const ok = needle.length > 0 && visible.includes(needle);
+    let reason = ok ? "found_in_visible_text" : "not_in_visible_text";
+    if (!ok && needle && hiddenText.includes(needle)) reason = "only_in_hidden_content";
+    results.push({ kind: "expect-text", target: safeEcho(t), ok, reason });
+  }
+  for (const t of want.forbidText) {
+    const needle = normalizeText(t);
+    const present = needle.length > 0 && visible.includes(needle);
+    let reason = present ? "present_in_visible_text" : "absent_from_visible_text";
+    if (present && revealedText.includes(needle)) reason = "revealed_by_style_removal";
+    results.push({ kind: "forbid-text", target: safeEcho(t), ok: !present, reason });
+  }
+  let plainEquivalentPassed = false;
+  for (const t of want.expectLink) {
+    const key = inertHref(t) ? null : resolveKey(t, base);
+    const matches = (l) => l.raw === t || (key !== null && l.key === key);
+    const ok = key !== null && usableLinks.some(matches);
+    let reason = "visible_link_found";
+    if (!ok) reason = key === null || trans.links.some(matches) ? "link_not_usable" : "no_visible_link";
+    if (ok) plainEquivalentPassed = true;
+    results.push({ kind: "expect-link", target: echoTarget("expect-link", t, base), ok, reason });
+  }
+  for (const t of want.expectCanonical) {
+    const key = resolveKey(t, base);
+    const ok = key !== null && trans.canonical.includes(key);
+    const reason = ok ? "canonical_matches" : trans.canonical.length ? "canonical_differs" : "no_canonical";
+    results.push({ kind: "expect-canonical", target: echoTarget("expect-canonical", t, base), ok, reason });
+  }
+  for (const t of want.expectForm) {
+    const { method, key } = parseFormTarget(t, base);
+    const candidates = visibleForms.filter((f) => key !== null && f.actionKey === key && (!method || f.method === method));
+    const ok = candidates.some((f) => formBlocker(f) === null);
+    let reason = "visible_form_found";
+    if (!ok) {
+      // A target with no HTTP(S) endpoint (javascript:, data:, invalid URL) can never be submitted;
+      // never compare null keys against forms whose own action is inert.
+      if (key === null) reason = "form_inert_action";
+      else if (candidates.length) {
+        const blockers = candidates.map(formBlocker);
+        reason = BLOCKER_PRIORITY.find((b) => blockers.includes(b)) ?? "form_missing_native_submit";
+      }
+      else if (trans.forms.some((f) => !f.visible && f.actionKey === key)) reason = "form_hidden";
+      else if (visibleForms.some((f) => f.actionKey === key)) reason = "method_mismatch";
+      else reason = "no_matching_form";
+    }
+    if (ok) plainEquivalentPassed = true;
+    results.push({ kind: "expect-form", target: echoTarget("expect-form", t, base), ok, reason });
+  }
+  for (const t of want.expectTool) {
+    const name = safeIdent(t);
+    if (name && declarativeTools.includes(name)) {
+      results.push({ kind: "expect-tool", target: name, ok: true, reason: "declarative_form_tool" });
+      add(
+        "declarative_tool_result_unverified",
+        "info",
+        `Tool "${name}" survives as a visible, submittable declarative tool form. Declarative tools navigate to an HTML result page and may return empty output ([]) to the agent; verify that page separately.`,
+      );
+    } else if (name && want.verifiedEquivalents.has(t) && plainEquivalentPassed) {
+      results.push({ kind: "expect-tool", target: name, ok: true, reason: "verified_plain_html_equivalent" });
+    } else {
+      const toolForms = name ? trans.forms.filter((f) => f.toolname === name) : [];
+      let reason = want.verifiedEquivalents.has(t) ? "equivalent_not_present" : "tool_not_in_transformed_html";
+      const visibleToolForm = toolForms.find((f) => f.visible);
+      if (visibleToolForm) reason = `tool_${formBlocker(visibleToolForm) ?? "form_not_usable"}`;
+      else if (toolForms.length) reason = "tool_form_hidden";
+      results.push({ kind: "expect-tool", target: name || safeEcho(t, 64), ok: false, reason });
+      add(
+        "missing_required_tool",
+        "block",
+        `Required tool "${name || safeEcho(t, 64)}" has no visible declarative tool form with an HTTP(S) action and an enabled native submit control${want.verifiedEquivalents.has(t) ? ", and no passing --expect-form/--expect-link equivalent" : ""}; script-registered tools do not survive script removal.`,
+      );
+    }
+  }
+
+  if (results.some((r) => r.ok && (r.kind === "expect-link" || r.kind === "expect-form" || r.kind === "expect-tool"))) {
+    add(
+      "structural_check_only",
+      "info",
+      "Structural HTML checks verify surviving markup only and do not prove a live server-side result.",
+    );
+  }
+
+  return finish(findings, results, actions, removedAssets, {
+    visibleCharsBefore: orig.visibleChars,
+    visibleCharsAfter: trans.visibleChars,
+  });
+}
+
+function echoTarget(kind, t, base) {
+  if (kind === "expect-link" || kind === "expect-canonical") return redactUrlPath(t, base);
+  if (kind === "expect-form") {
+    const { method, path } = parseFormTarget(t, base);
+    return `${method ? `${method}:` : ""}${redactUrlPath(path, base)}`;
+  }
+  return safeEcho(t);
+}
+
+function finish(findings, assertions, actions, removedAssets, stats) {
+  const status =
+    assertions.some((r) => !r.ok) || findings.some((f) => f.severity === "block")
+      ? "blocked"
+      : findings.some((f) => f.severity === "review")
+        ? "review"
+        : "pass";
+  return { status, findings, assertions, actions, removedAssets, stats };
+}

@@ -828,3 +828,405 @@ test("valid quoted Cache-Control values and CDN headers still rewrite", async ()
   }
   await assertPassthrough(request(), page({ output: { "Cache-Control": 'public, private="Set-Cookie"' } }), html);
 });
+
+// --- onDecision ------------------------------------------------------------------
+
+const DECISION_KEYS = ["bytesAfter", "bytesBefore", "outcome", "reason"];
+const OUTCOMES = new Set(["optimized", "unchanged", "bypass", "fallback"]);
+const utf8Bytes = s => new TextEncoder().encode(s).byteLength;
+const tick = () => new Promise(resolve => setTimeout(resolve, 5));
+
+/** Run optimize() with an onDecision recorder; assert exactly one plain 4-key snapshot. */
+async function decide(req, res, paths = PATHS, extra = {}) {
+  const decisions = [];
+  const result = await optimize(req, res, paths, { ...extra, onDecision: d => decisions.push(d) });
+  await tick(); // nothing is reported late
+  assert.equal(decisions.length, 1, "onDecision is called exactly once");
+  const [decision] = decisions;
+  assert.equal(Object.getPrototypeOf(decision), Object.prototype);
+  assert.deepEqual(Object.keys(decision).sort(), DECISION_KEYS);
+  assert.ok(OUTCOMES.has(decision.outcome), decision.outcome);
+  assert.match(decision.reason, /^[a-z0-9_]+$/);
+  for (const key of ["bytesBefore", "bytesAfter"]) {
+    const v = decision[key];
+    assert.ok(v === null || (Number.isSafeInteger(v) && v >= 0), `${key}: ${v}`);
+  }
+  return { result, decision };
+}
+
+/** A bypass or fallback: same Response object, unread, with the given snapshot. */
+async function assertDecidedPassthrough(req, res, expected, paths = PATHS, extra = {}) {
+  const { result, decision } = await decide(req, res, paths, extra);
+  assert.deepEqual(decision, expected);
+  assert.equal(result, res, "must return the original Response object");
+  if (res instanceof Response) assert.equal(res.bodyUsed, false, `${expected.reason}: original body must be unread`);
+  return result;
+}
+
+const bypass = reason => ({ outcome: "bypass", reason, bytesBefore: null, bytesAfter: null });
+
+test("onDecision: optimized reports exact UTF-8 bytes before and after, matching the wire", async () => {
+  const body = html.replace("<h1>Pricing</h1>", "<h1>Pricing € — 19 € per seat, naïve café</h1>").replace("<!-- layout -->", "<!-- layout € -->");
+  const { result, decision } = await decide(request(), page({ body }));
+  assert.notEqual(result, undefined);
+  const out = await result.text();
+  assert.equal(decision.outcome, "optimized");
+  assert.equal(decision.reason, "optimized");
+  assert.equal(decision.bytesBefore, utf8Bytes(body));
+  assert.ok(decision.bytesBefore > body.length, "multi-byte characters count as bytes, not code units");
+  assert.equal(decision.bytesAfter, utf8Bytes(out));
+  assert.ok(decision.bytesAfter < decision.bytesBefore);
+  assert.ok(out.includes("19 € per seat"));
+});
+
+test("onDecision: unchanged reports no_change and keeps the original Response unread", async () => {
+  const body = `<!doctype html><title>Pricing €</title>${facts}`;
+  const res = page({ body });
+  const result = await assertDecidedPassthrough(request(), res, {
+    outcome: "unchanged", reason: "no_change", bytesBefore: utf8Bytes(body), bytesAfter: utf8Bytes(body),
+  });
+  assert.equal(await result.text(), body);
+});
+
+test("onDecision: every request-side bypass reason, body never read", async () => {
+  for (const [req, reason, paths] of [
+    [null, "invalid_input"],
+    [request(), "invalid_input", []],
+    [request({ method: "POST" }), "method_not_get"],
+    [request({ path: "/careers" }), "path_not_enrolled"],
+    [request({ path: "/pricing?utm_source=x" }), "query_string"],
+    [request({ input: { Cookie: "a=b" } }), "unsafe_request_header"],
+    [request({ input: { RSC: "1" } }), "unsafe_request_header"],
+    [request({ input: { "Next-Router-Prefetch": "1" } }), "unsafe_request_header"],
+    [request({ input: { "Cache-Control": 'ext="unclosed' } }), "request_cache_control_malformed"],
+    [request({ input: { "Cache-Control": "no-transform" } }), "request_no_transform"],
+    [request({ agent: "Mozilla/5.0" }), "not_reader"],
+    [request({ agent: "GPTBot/1.0" }), "not_reader"],
+  ]) {
+    const res = page();
+    const result = await assertDecidedPassthrough(req, res, bypass(reason), paths ?? PATHS);
+    assert.equal(await result.text(), html, reason);
+  }
+});
+
+test("onDecision: every response-side bypass reason, body never read and no byte counts", async () => {
+  for (const [res, reason, maxBytes] of [
+    [page({ status: 404 }), "status_not_200"],
+    [page({ output: { "Content-Type": "text/plain" } }), "not_html"],
+    [page({ output: { "Content-Type": "text/html; charset=iso-8859-1" } }), "unsupported_charset"],
+    [page({ output: { "Set-Cookie": "session=1" } }), "response_set_cookie"],
+    [page({ output: { Signature: "sig=:abc:" } }), "response_signed"],
+    [page({ output: { "Signature-Input": "sig=()" } }), "response_signed"],
+    [page({ output: { "Cache-Control": 'public, "private"' } }), "cache_control_malformed"],
+    [page({ output: { "Cache-Control": "private, no-store" } }), "cache_control_forbidden"],
+    [page({ output: { "Cache-Control": "public, no-transform" } }), "cache_control_forbidden"],
+    [page({ output: { "Cache-Control": "max-age=60" } }), "cache_control_not_public"],
+    [page({ output: { "CDN-Cache-Control": 'ext="unclosed' } }), "cdn_cache_control_malformed"],
+    [page({ output: { "Surrogate-Control": "no-store" } }), "cdn_cache_control_forbidden"],
+    [page({ output: { "Content-Length": "12abc" } }), "content_length_invalid"],
+    [page({ output: { "Content-Length": String(html.length) } }), "too_large", 100],
+  ]) {
+    const result = await assertDecidedPassthrough(request(), res, bypass(reason), PATHS, maxBytes ? { maxBytes } : {});
+    assert.equal(await result.text(), html, reason);
+  }
+
+  // invalid_response: not a Response at all.
+  for (const res of [null, undefined, {}, "<p>x</p>"]) {
+    await assertDecidedPassthrough(request(), res, bypass("invalid_response"));
+  }
+
+  // body_unavailable: used, locked or null bodies.
+  const used = page();
+  await used.text();
+  const { decision: usedDecision } = await decide(request(), used);
+  assert.deepEqual(usedDecision, bypass("body_unavailable"));
+  const locked = page();
+  const reader = locked.body.getReader();
+  assert.deepEqual((await decide(request(), locked)).decision, bypass("body_unavailable"));
+  reader.releaseLock();
+  const nullBody = new Response(null, { headers: { "Content-Type": "text/html", "Cache-Control": "public" } });
+  await assertDecidedPassthrough(request(), nullBody, bypass("body_unavailable"));
+});
+
+test("onDecision: body read fallbacks report bytes actually read, never a final size", async () => {
+  // too_large while streaming: the chunk that crossed the cap is counted.
+  const chunk = "<p>" + "x".repeat(197) + "</p>"; // 204 bytes
+  const big = streamResponse([chunk, chunk, chunk]);
+  const { result: bigResult, decision: bigDecision } = await decide(request(), big, PATHS, { maxBytes: 300 });
+  assert.equal(bigResult, big);
+  assert.equal(big.bodyUsed, false);
+  assert.equal(bigDecision.outcome, "fallback");
+  assert.equal(bigDecision.reason, "too_large");
+  assert.ok(bigDecision.bytesBefore > 300, `bytesBefore ${bigDecision.bytesBefore}`);
+  assert.ok(bigDecision.bytesBefore <= 3 * 204);
+  assert.equal(bigDecision.bytesAfter, null);
+
+  // binary_body: abandoned on the first chunk.
+  const gzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x4b, 0x4c]);
+  const binary = page({ body: gzip, output: { "Content-Type": "text/html" } });
+  await assertDecidedPassthrough(request(), binary, { outcome: "fallback", reason: "binary_body", bytesBefore: gzip.byteLength, bytesAfter: null });
+  const control = streamResponse(["<p>ok</p>", new Uint8Array([0x3c, 0x01, 0x3e])]);
+  await assertDecidedPassthrough(request(), control, { outcome: "fallback", reason: "binary_body", bytesBefore: 12, bytesAfter: null });
+
+  // stream_error: after one chunk, and before any byte.
+  const erroring = n => {
+    let i = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (i++ < n) controller.enqueue(new TextEncoder().encode("<p>"));
+        else controller.error(new Error("boom s3cr3t"));
+      },
+    });
+    return new Response(body, { headers: { "Content-Type": "text/html", "Cache-Control": "public" } });
+  };
+  const afterOne = erroring(1);
+  await assertDecidedPassthrough(request(), afterOne, { outcome: "fallback", reason: "stream_error", bytesBefore: 3, bytesAfter: null });
+  await assert.rejects(afterOne.text(), /boom/);
+  await assertDecidedPassthrough(request(), erroring(0), { outcome: "fallback", reason: "stream_error", bytesBefore: null, bytesAfter: null });
+
+  // empty_body: a readable but empty stream.
+  await assertDecidedPassthrough(request(), page({ body: "" }), { outcome: "fallback", reason: "empty_body", bytesBefore: 0, bytesAfter: 0 });
+});
+
+test("onDecision: decode and charset fallbacks report the full body size", async () => {
+  const latin1 = new Uint8Array([...new TextEncoder().encode("<html><body><p>Caf"), 0xe9, ...new TextEncoder().encode(" pricing for every team today</p><script></script></body></html>")]);
+  const full = n => ({ bytesBefore: n, bytesAfter: n });
+  await assertDecidedPassthrough(request(), page({ body: latin1, output: { "Content-Type": "text/html" } }),
+    { outcome: "fallback", reason: "invalid_utf8", ...full(latin1.byteLength) });
+
+  const euro = html.replace("$19", "€19");
+  await assertDecidedPassthrough(request(), page({ body: euro, output: { "Content-Type": "text/html; charset=us-ascii" } }),
+    { outcome: "fallback", reason: "unsupported_charset", ...full(utf8Bytes(euro)) });
+
+  const meta = `<!doctype html><meta charset="windows-1252">${html}`;
+  await assertDecidedPassthrough(request(), page({ body: meta, output: { "Content-Type": "text/html" } }),
+    { outcome: "fallback", reason: "unsupported_charset", ...full(utf8Bytes(meta)) });
+
+  const metaAscii = `<!doctype html><meta charset="us-ascii">${euro}`;
+  await assertDecidedPassthrough(request(), page({ body: metaAscii, output: { "Content-Type": "text/html" } }),
+    { outcome: "fallback", reason: "unsupported_charset", ...full(utf8Bytes(metaAscii)) });
+});
+
+test("onDecision: HTML transform fallbacks carry inspectHtml's reason", async () => {
+  const malformed = `<!doctype html><title>Pricing</title>${facts}<script>unclosed(`;
+  await assertDecidedPassthrough(request(), page({ body: malformed }),
+    { outcome: "fallback", reason: "malformed_html", bytesBefore: utf8Bytes(malformed), bytesAfter: utf8Bytes(malformed) });
+  const shell = '<div id="root"></div><script src="/bundle.js"></script>';
+  await assertDecidedPassthrough(request(), page({ body: shell }),
+    { outcome: "fallback", reason: "html_shell", bytesBefore: utf8Bytes(shell), bytesAfter: utf8Bytes(shell) });
+});
+
+test("onDecision: an unexpected runtime error reports runtime_error and returns the original", async () => {
+  const res = page();
+  Object.defineProperty(res, "statusText", { get() { throw new Error("s3cr3t runtime"); } });
+  const { result, decision } = await decide(request(), res);
+  assert.equal(result, res);
+  assert.equal(res.bodyUsed, false);
+  assert.deepEqual(decision, { outcome: "fallback", reason: "runtime_error", bytesBefore: null, bytesAfter: null });
+
+  // A throwing option getter after onDecision is read is reported the same way.
+  const decisions = [];
+  const options = { onDecision: d => decisions.push(d), get maxBytes() { throw new Error("s3cr3t"); } };
+  const res2 = page();
+  assert.equal(await optimize(request(), res2, PATHS, options), res2);
+  assert.deepEqual(decisions, [{ outcome: "fallback", reason: "runtime_error", bytesBefore: null, bytesAfter: null }]);
+
+  // A throwing onDecision getter never throws out of optimize().
+  const hostile = { get onDecision() { throw new Error("s3cr3t"); } };
+  const res3 = page();
+  assert.equal(await optimize(request(), res3, PATHS, hostile), res3);
+  assert.equal(res3.bodyUsed, false);
+});
+
+test("onDecision snapshots never carry URLs, headers, user agents, cookies or body text", async () => {
+  const SECRET = "s3cr3t";
+  const cases = [
+    [request({ path: `/pricing?token=${SECRET}` }), page()],
+    [request({ input: { Authorization: `Bearer ${SECRET}` } }), page()],
+    [request({ input: { Cookie: `session=${SECRET}` } }), page()],
+    [request({ agent: `Mozilla/5.0 ${SECRET}` }), page()],
+    [request({ agent: `Claude-User/1.0 ${SECRET}` }), page({ output: { "Set-Cookie": `session=${SECRET}` } })],
+    [request(), page({ body: html.replace("$19 per seat", `$19 per seat ${SECRET}`) })],
+    [request(), page({ body: `<!doctype html><title>${SECRET}</title>${facts}` })],
+    [request(), page({ body: `<div id="root">${SECRET}</div><script src="/${SECRET}.js"></script>` })],
+  ];
+  for (const [req, res] of cases) {
+    const { decision } = await decide(req, res);
+    assert.ok(!JSON.stringify(decision).includes(SECRET), JSON.stringify(decision));
+  }
+  // A callback that throws (with secret text) cannot alter the snapshot it was given.
+  let seen;
+  await optimize(request(), page(), PATHS, { onDecision(d) { seen = d; throw new Error(SECRET); } });
+  assert.deepEqual(Object.keys(seen).sort(), DECISION_KEYS);
+  assert.ok(!JSON.stringify(seen).includes(SECRET));
+});
+
+/** One case per outcome, built fresh each time. */
+const OUTCOME_CASES = () => [
+  ["optimized", request(), page()],
+  ["unchanged", request(), page({ body: `<!doctype html><title>Pricing</title>${facts}` })],
+  ["bypass", request({ agent: "Mozilla/5.0" }), page()],
+  ["fallback", request(), page({ body: '<div id="root"></div><script src="/bundle.js"></script>' })],
+];
+
+test("a synchronously throwing onDecision never affects the result", async () => {
+  for (const [outcome, req, res] of OUTCOME_CASES()) {
+    let calls = 0;
+    const result = await optimize(req, res, PATHS, { onDecision() { calls++; throw new Error("sync-boom"); } });
+    assert.equal(calls, 1, outcome);
+    if (outcome === "optimized") {
+      assert.notEqual(result, res);
+      assert.ok(!(await result.text()).includes("/app.js"));
+    } else {
+      assert.equal(result, res, outcome);
+      assert.equal(res.bodyUsed, false, outcome);
+    }
+  }
+});
+
+test("an async rejecting onDecision causes no unhandled rejection", async () => {
+  const unhandled = [];
+  const listener = reason => unhandled.push(reason);
+  process.on("unhandledRejection", listener);
+  try {
+    for (const [outcome, req, res] of OUTCOME_CASES()) {
+      let calls = 0;
+      const result = await optimize(req, res, PATHS, { onDecision: async () => { calls++; throw new Error("async-boom"); } });
+      assert.equal(calls, 1, outcome);
+      assert.equal(result === res, outcome !== "optimized", outcome);
+      if (outcome !== "optimized") assert.equal(res.bodyUsed, false, outcome);
+    }
+    // Hostile thenables are tolerated too.
+    const thenThrows = { then() { throw new Error("then-boom"); } };
+    const res = page();
+    assert.notEqual(await optimize(request(), res, PATHS, { onDecision: () => thenThrows }), res);
+    await tick();
+    await tick();
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
+  assert.deepEqual(unhandled, []);
+});
+
+test("non-function onDecision values are ignored", async () => {
+  for (const onDecision of [null, undefined, 123, "fn", {}, [], true]) {
+    const res = page();
+    const result = await optimize(request(), res, PATHS, { onDecision });
+    assert.notEqual(result, res);
+    assert.ok(!(await result.text()).includes("/app.js"));
+    const bypassed = page();
+    assert.equal(await optimize(request({ agent: "Mozilla/5.0" }), bypassed, PATHS, { onDecision }), bypassed);
+  }
+});
+
+test("optimize() never forwards onToken to the HTML inspector", async () => {
+  let calls = 0;
+  const res = page();
+  const result = await optimize(request(), res, PATHS, { onToken: () => calls++ });
+  assert.notEqual(result, res);
+  assert.ok(!(await result.text()).includes("/app.js"));
+  assert.equal(calls, 0);
+});
+
+// --- OPT-02 / OPT-03 end to end -------------------------------------------------
+
+const NAV = '<header><nav><a href="/">Aster</a><a href="/product">Product</a><a href="/pricing">Pricing</a><a href="/customers">Customers</a><a href="/docs">Documentation</a><a href="/blog">Blog</a><a href="/login">Sign in</a></nav></header>';
+const FOOTER = '<footer><p>Aster Software Inc. Made for teams that ship. Product, pricing, security, careers, press, legal, privacy, terms, status and contact.</p></footer>';
+const NEXT_DATA_SCRIPT = '<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"plans":[{"name":"Team","price":49}]}}}</script>';
+
+test("OPT-02: a partial app shell falls back through optimize() with html_shell", async () => {
+  const body =
+    `<!doctype html><html><head><title>Pricing</title></head><body>${NAV}` +
+    "<dialog><h2>Cookie preferences</h2><p>We use cookies to improve your experience and measure traffic on our site.</p></dialog>" +
+    `<main><div id="root"></div></main>${FOOTER}${NEXT_DATA_SCRIPT}<script src="/_next/static/chunks/main.js"></script></body></html>`;
+  const res = page({ body });
+  const result = await assertDecidedPassthrough(request(), res,
+    { outcome: "fallback", reason: "html_shell", bytesBefore: utf8Bytes(body), bytesAfter: utf8Bytes(body) });
+  assert.equal(await result.text(), body);
+});
+
+test("OPT-03: an unresolved streamed Suspense boundary falls back through optimize()", async () => {
+  const body =
+    "<!doctype html><html><body><header><h1>Aster pricing</h1><p>Plans for every team, from solo makers to large companies.</p></header>" +
+    '<main><h2>Plans</h2><p>Compare plans and pick the right one for your team.</p><!--$?--><template id="B:0"></template><p>Loading pricing…</p><!--/$--></main>' +
+    '<div hidden id="S:0"><p>Team: $49/seat/mo</p></div><script>$RC("B:0","S:0")</script></body></html>';
+  const res = page({ body });
+  const result = await assertDecidedPassthrough(request(), res,
+    { outcome: "fallback", reason: "streamed_suspense", bytesBefore: utf8Bytes(body), bytesAfter: utf8Bytes(body) });
+  assert.equal(await result.text(), body);
+});
+
+test("a complete SSR React page with hidden dialog and empty modal root is optimized", async () => {
+  const jsonLd = '<script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Aster","offers":{"@type":"Offer","price":"49","priceCurrency":"USD"}}</script>';
+  const agentMeta = '<meta name="agent:pricing" content="/pricing"><meta name="agent:search" content="/search?q={query}">';
+  const searchForm = '<form role="search" action="/search" method="get"><label for="q">Search docs</label><input id="q" name="q" type="search"><button type="submit">Search</button></form>';
+  const contactForm = '<form action="/contact" method="post"><input name="email" type="email" required><button>Talk to sales</button></form>';
+  const body =
+    `<!doctype html><html lang="en"><head><title>Pricing</title>${agentMeta}${jsonLd}` +
+    '<link rel="search" type="application/opensearchdescription+xml" href="/opensearch.xml" title="Aster">' +
+    '<link rel="stylesheet" href="/assets/app.css"></head><body>' +
+    `<div id="__next">${NAV}<main><h1>Pricing</h1><p>Starter $<!-- -->19<!-- -->/seat/mo. Team $<!-- -->49<!-- -->/seat/mo.</p>` +
+    `<p>Annual billing saves 20%. <a href="/guides/migration">Migration guide</a></p>${searchForm}${contactForm}</main>${FOOTER}` +
+    '<dialog id="newsletter"><p>Subscribe to our newsletter for product updates every week.</p></dialog></div>' +
+    '<div id="modal-root"></div>' +
+    `${NEXT_DATA_SCRIPT}<script src="/assets/tools.js" defer></script><script>self.__next_f.push([1,"hydrate"])</script></body></html>`;
+  const res = page({ body });
+  const { result, decision } = await decide(request(), res);
+  assert.notEqual(result, res);
+  const out = await result.text();
+  assert.deepEqual(decision, { outcome: "optimized", reason: "optimized", bytesBefore: utf8Bytes(body), bytesAfter: utf8Bytes(out) });
+  for (const kept of [jsonLd, agentMeta, searchForm, contactForm, '<link rel="search"', 'href="/guides/migration"',
+    "Starter $19/seat/mo", "Team $49/seat/mo", '<dialog id="newsletter">', '<div id="modal-root"></div>']) {
+    assert.ok(out.includes(kept), `keeps ${kept}`);
+  }
+  for (const cut of ["/assets/tools.js", "/assets/app.css", "__NEXT_DATA__", "__next_f", "<!--"]) {
+    assert.ok(!out.includes(cut), `cuts ${cut}`);
+  }
+});
+
+// --- CF-Cache-Status (live Cloudflare OPT-07 rehearsal) ----------------------
+// Cloudflare's edge cache stamps the original HTML with CF-Cache-Status. It
+// describes how that cached representation was served, not a freshly generated
+// private, no-store reader body, so rewrites drop it; every non-rewrite keeps it.
+
+test("CF-Cache-Status is stripped from rewrites and reported as optimized", async () => {
+  for (const status of ["HIT", "MISS"]) {
+    const output = { "CF-Cache-Status": status, Age: "42", "Content-Length": String(utf8Bytes(html)) };
+    const { result, decision } = await decide(request(), page({ output }));
+    assert.equal(decision.outcome, "optimized", status);
+    assert.equal(decision.reason, "optimized", status);
+    const { headers } = result;
+    assert.equal(headers.has("cf-cache-status"), false, status);
+    for (const h of ["age", "etag", "content-length"]) assert.equal(headers.has(h), false, `${status}: ${h}`);
+    assert.equal(headers.get("cache-control"), "private, no-store");
+    assert.match(headers.get("vary"), /\bUser-Agent\b/);
+    const body = await result.text();
+    assert.ok(utf8Bytes(body) < utf8Bytes(html), `${status}: rewrite is smaller`);
+    assert.equal(decision.bytesAfter, utf8Bytes(body));
+    for (const kept of [facts, schema, "<title>Pricing</title>"]) assert.ok(body.includes(kept), `${status}: keeps ${kept}`);
+  }
+});
+
+test("CF-Cache-Status is kept verbatim on every response optimize() does not rewrite", async () => {
+  const noop = `<!doctype html><title>Pricing</title>${facts}`;
+  const malformed = `<!doctype html><title>Pricing</title>${facts}<script>unclosed(`;
+  for (const status of ["HIT", "MISS"]) {
+    const cf = { "CF-Cache-Status": status };
+    for (const [req, res, body, expected] of [
+      [request({ agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" }), page({ output: cf }), html, bypass("not_reader")],
+      [request({ input: { "Cache-Control": "no-transform" } }), page({ output: cf }), html, bypass("request_no_transform")],
+      [request(), page({ output: { ...cf, "Cache-Control": "public, no-transform" } }), html, bypass("cache_control_forbidden")],
+      [request(), page({ output: cf, body: noop }), noop,
+        { outcome: "unchanged", reason: "no_change", bytesBefore: utf8Bytes(noop), bytesAfter: utf8Bytes(noop) }],
+      [request(), page({ output: cf, body: malformed }), malformed,
+        { outcome: "fallback", reason: "malformed_html", bytesBefore: utf8Bytes(malformed), bytesAfter: utf8Bytes(malformed) }],
+    ]) {
+      const label = `${status} ${expected.reason}`;
+      const result = await assertDecidedPassthrough(req, res, expected);
+      assert.equal(result, res, label);
+      assert.equal(result.bodyUsed, false, label);
+      assert.equal(result.headers.get("cf-cache-status"), status, label);
+      assert.equal(await result.text(), body, label);
+    }
+  }
+});
