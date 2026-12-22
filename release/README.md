@@ -6,8 +6,8 @@ registry. Operators get two local artifacts and run them offline.
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.1.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, CLI, adapters, integration suite, agent-discovery example, CI |
-| Core + CLI npm tarball | `npm pack` | `marque-0.1.0.tgz` | Offline `npm install` into a site project, then `npx marque check` |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.1.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, analytics, CLI, adapters, integration suite, agent-discovery example, CI |
+| Core + analytics + CLI npm tarball | `npm pack` | `marque-0.1.0.tgz` | Offline `npm install` into a site project, then `npx marque check` or `npx marque report` |
 
 Both are built from the working tree with no network access, no dependencies and no
 credentials. `release/dist/` and `*.tgz` are git-ignored.
@@ -22,14 +22,16 @@ npm pack                          # marque-0.1.0.tgz in the current directory
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`,
-`analyze.mjs`, `format.mjs`, `transport.mjs`, `README.md`),
-`adapters/cloudflare/verify.mjs` and the integration suites. If any is missing the
+`report.mjs`, `analyze.mjs`, `format.mjs`, `transport.mjs`, `README.md`),
+the analytics modules and guide (`analytics/index.mjs`, `schema.mjs`,
+`sinks.mjs`, `README.md`), `adapters/cloudflare/verify.mjs`,
+`integration/analytics-demo.mjs` and the integration suites. If any is missing the
 build fails before it creates or writes anything. There is no "incomplete" mode.
 
 `npm run release:source -- --check` lists the curated files and the archive digest
 without writing anything. `--out <dir>` writes somewhere else, with these limits:
 
-- never into `core/`, `cli/`, `adapters/`, `integration/`, `examples/`, `scripts/`,
+- never into `core/`, `analytics/`, `cli/`, `adapters/`, `integration/`, `examples/`, `scripts/`,
   `.github/`, `release/` itself or the repository root; an empty `--out=` is rejected
 - a symlinked `--out` is refused, and so is a path whose existing ancestor is a
   symlink that resolves into one of those directories
@@ -40,8 +42,10 @@ without writing anything. `--out <dir>` writes somewhere else, with these limits
 
 The script writes its own POSIX USTAR/PAX stream (sorted paths under
 `marque-source-<version>/`, mtime `2026-01-01T00:00:00Z`, uid/gid 0, empty owner
-names, mode `0755` for `cli/check.mjs`, `adapters/cloudflare/verify.mjs`,
-`adapters/static/build.mjs` and `scripts/release-source.mjs`, `0644` otherwise)
+names, mode `0755` for `cli/check.mjs`, `cli/report.mjs`,
+`adapters/cloudflare/verify.mjs`, `adapters/static/access-log.mjs`,
+`adapters/static/build.mjs`,
+`integration/analytics-demo.mjs` and `scripts/release-source.mjs`, `0644` otherwise)
 instead of calling BSD or GNU `tar`, and normalizes the gzip header (MTIME 0, OS 3).
 What that guarantees:
 
@@ -64,6 +68,7 @@ cd /tmp/marque-check/marque-source-0.1.0
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run demo
+npm run demo:analytics
 npm run verify:edge
 node --test examples/agent-discovery/discovery.test.mjs
 node examples/agent-discovery/transform-check.mjs
@@ -72,7 +77,7 @@ node examples/agent-discovery/transform-check.mjs
 Everything above runs offline in a few seconds on Node 22 or later.
 The full test suite builds an AWS Lambda package, so it needs system `zip` and `unzip`. Some minimal Linux images omit `zip`. Bun is optional for the extra Worker test. Serving Marque needs no runtime npm dependencies.
 
-## Install the core + CLI tarball offline
+## Install the npm tarball offline
 
 ```sh
 mkdir site && cd site && npm init -y
@@ -80,12 +85,15 @@ npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.1.
 node -e 'import("marque").then((m) => console.log(Object.keys(m)))'
 npx marque --help
 npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review, 3 bypass
+npx marque report events.jsonl               # summarize marque.response.v1 events
 ```
 
 The tarball contains only `package.json`, `README.md`, `LICENSE`, `core/*.mjs`,
-`core/README.md`, `cli/*.mjs` and `cli/README.md`: no tests, adapters, examples,
-integration suite or release tooling. `import "marque"` and `import "marque/core"`
-load the Web-API-only core and never import `cli/`.
+`core/README.md`, `analytics/*.mjs`, `analytics/README.md`, `cli/*.mjs` and
+`cli/README.md`: no tests, adapters, examples, integration suite or release
+tooling. `import "marque"` and `import "marque/core"` load the Web-API-only core
+and never import `analytics/` or `cli/`. `import "marque/analytics"` adds the
+optional event collector and never imports `cli/`.
 
 ## What the source archive contains
 
@@ -94,7 +102,7 @@ in `scripts/release-source.mjs`), not `git archive`, so approved files that are 
 committed yet are included and nothing else is:
 
 - root: `LICENSE`, `README.md`, `package.json`, `package-lock.json`, `.gitignore`
-- `core/` (runtime, tests, `scripts/run-tests.mjs`), `cli/`
+- `core/` (runtime, tests, `scripts/run-tests.mjs`), `analytics/` (runtime, tests and guide), `cli/`
 - `adapters/aws/`, `adapters/cloudflare/`, `adapters/static/`, `adapters/vercel/`
   (sources, tests, docs and config templates)
 - `integration/`

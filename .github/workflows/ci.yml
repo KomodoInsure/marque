@@ -30,6 +30,9 @@ jobs:
       - name: Offline demo
         run: npm run demo
 
+      - name: Offline analytics demo
+        run: npm run demo:analytics
+
       - name: Edge verification
         run: npm run verify:edge
 
@@ -39,7 +42,7 @@ jobs:
       - name: Agent-discovery transform check
         run: node examples/agent-discovery/transform-check.mjs
 
-      - name: npm pack smoke test (core + CLI tarball)
+      - name: npm pack smoke test (core + analytics + CLI tarball)
         shell: bash
         run: |
           set -euo pipefail
@@ -53,7 +56,7 @@ jobs:
           for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/README.md package/cli/check.mjs package/cli/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          for f in package/cli/analyze.mjs package/cli/format.mjs package/cli/transport.mjs; do
+          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/README.md package/cli/analyze.mjs package/cli/format.mjs package/cli/report.mjs package/cli/transport.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           if grep -E '^package/(adapters|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
@@ -65,8 +68,9 @@ jobs:
           printf '{"name":"consumer","version":"0.0.0","private":true,"type":"module"}\n' > package.json
           npm install --offline --ignore-scripts --no-audit --no-fund "$tgz"
 
-          # The library must load without cli/: hide it while importing.
+          # The core must load without cli/ or analytics/, and analytics without cli/: hide them while importing.
           mv node_modules/marque/cli node_modules/marque/cli.hidden
+          mv node_modules/marque/analytics node_modules/marque/analytics.hidden
           node --input-type=module -e '
             const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "isReader", "optimize", "optimizeHtml", "shouldOptimize"];
             for (const spec of ["marque", "marque/core"]) {
@@ -80,11 +84,26 @@ jobs:
             if (out.includes("<script") || out.includes("<style") || !out.includes("$15 per seat")) throw new Error("optimizeHtml did not strip page weight: " + out);
             console.log("import ok:", expected.length, "exports from marque and marque/core");
           '
+          mv node_modules/marque/analytics.hidden node_modules/marque/analytics
+          event='{"schema":"marque.response.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":1000,"htmlBytesAfter":400}'
+          EVENT="$event" node --input-type=module -e '
+            const { createAnalyticsCollector, parseEventLine } = await import("marque/analytics");
+            if (typeof createAnalyticsCollector !== "function" || parseEventLine(process.env.EVENT) === null) throw new Error("marque/analytics rejected a valid event");
+            console.log("import ok: marque/analytics");
+          '
           mv node_modules/marque/cli.hidden node_modules/marque/cli
 
           test "$(head -n 1 node_modules/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
+          test "$(head -n 1 node_modules/marque/cli/report.mjs)" = '#!/usr/bin/env node' || { echo "cli/report.mjs lost its shebang"; exit 1; }
           test -x node_modules/.bin/marque
           ./node_modules/.bin/marque --help | grep -q 'marque check'
+          ./node_modules/.bin/marque report --help | grep -q 'marque report'
+          printf '%s\n' "$event" | ./node_modules/.bin/marque report --json > report.json
+          node -e '
+            const { input, totals } = JSON.parse(require("fs").readFileSync("report.json", "utf8"));
+            if (totals.compact !== 1 || totals.compactShare !== 1 || input.invalidLines !== 0) throw new Error("unexpected report: " + JSON.stringify({ input, totals }));
+            console.log("report ok");
+          '
           cat > fixture.html <<'HTML'
           <!doctype html>
           <html lang="en">
@@ -114,6 +133,7 @@ jobs:
           # Already inside an extracted archive: skip the suite's nested re-extraction.
           MARQUE_RELEASE_EXTRACTED=1 npm test
           npm run demo
+          npm run demo:analytics
           npm run verify:edge
           node --test examples/agent-discovery/discovery.test.mjs
           node examples/agent-discovery/transform-check.mjs

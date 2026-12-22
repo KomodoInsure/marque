@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 
+import * as analytics from "../../analytics/index.mjs";
 import * as core from "../../core/index.mjs";
 import {
   assertOptimized, assertPassthrough, makeRequest, registerAcceptanceSuite,
@@ -49,6 +51,20 @@ function recordingUpstream(respond = fetchOrigin) {
     return response;
   };
   return { upstream, calls, returned };
+}
+
+// Collect unhandled rejections for the duration of one test, after letting
+// microtasks and a macrotask turn settle.
+function trackRejections(t) {
+  const seen = [];
+  const listener = (reason) => seen.push(reason);
+  process.on("unhandledRejection", listener);
+  t.after(() => process.off("unhandledRejection", listener));
+  return async () => {
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setTimeout(r, 5));
+    return seen;
+  };
 }
 
 describe("cloudflare: install path (default Worker export, wrangler.toml)", () => {
@@ -461,7 +477,12 @@ describe("cloudflare: Workers runtime portability", () => {
   const graph = [...runtimeGraph(entry)];
 
   test("the Worker's whole import graph uses Web APIs only", () => {
-    assert.ok(graph.some((f) => f.endsWith(join("core", "index.mjs"))), "imports real core");
+    const root = join(here, "..", "..");
+    assert.deepEqual(graph.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")).sort(), [
+      "adapters/cloudflare/index.mjs",
+      "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
+      "core/html.mjs", "core/index.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+    ]);
     for (const file of graph) {
       const source = readFileSync(file, "utf8");
       assert.doesNotMatch(source, /\bimport\s*\(/, `${file} uses dynamic import()`);
@@ -516,20 +537,6 @@ describe("cloudflare: optional onDecision hook", () => {
     headers: [...response.headers].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     body: Buffer.from(await response.arrayBuffer()).toString("hex"),
   });
-
-  // Collect unhandled rejections for the duration of one test, after letting
-  // microtasks and a macrotask turn settle.
-  function trackRejections(t) {
-    const seen = [];
-    const listener = (reason) => seen.push(reason);
-    process.on("unhandledRejection", listener);
-    t.after(() => process.off("unhandledRejection", listener));
-    return async () => {
-      await new Promise((r) => setImmediate(r));
-      await new Promise((r) => setTimeout(r, 5));
-      return seen;
-    };
-  }
 
   const OBSERVERS = {
     "sync throw": () => { throw new Error("observer sync"); },
@@ -768,9 +775,20 @@ describe("cloudflare: optional onDecision hook", () => {
     const withoutOptions = optimizeCalls.filter((args) => args.length === 3);
     assert.equal(withOptions.length, 1, "exactly one optimize call passes a 4th argument");
     assert.equal(withoutOptions.length, 1, "a plain 3-argument optimize call remains");
-    assert.match(withOptions[0][3], /^\{\s*onDecision\s*:\s*safeOnDecision\s*\}$/);
-    assert.match(code, /safeOnDecision\s*\?\s*optimize\(request,\s*originResponse,\s*enrolled,\s*\{\s*onDecision:\s*safeOnDecision\s*\}\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
+    assert.match(withOptions[0][3], /^\{\s*onDecision\s*:\s*observer\s*\}$/);
+    assert.match(code, /observer\s*\?\s*optimize\(request,\s*originResponse,\s*enrolled,\s*\{\s*onDecision:\s*observer\s*\}\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
     assert.doesNotMatch(code, /optimize\([^)]*\bonDecision\s*[,)]/, "raw onDecision never passed to core");
+    // The observer is only ever the isolated one, the tracker's own, or both in that order.
+    const observer = code.match(/const\s+observer\s*=([\s\S]*?);\n\s*let\s+result;/);
+    assert.ok(observer, "composed observer present");
+    assert.match(observer[1], /safeOnDecision\s*&&\s*tracker\s*\?/);
+    assert.match(observer[1], /tracker\.observeDecision\(snapshot\);\s*safeOnDecision\(snapshot\);/);
+    assert.match(observer[1], /safeOnDecision\s*\?\?\s*tracker\?\.observeDecision/);
+    assert.doesNotMatch(observer[1], /\bonDecision\b/, "raw onDecision never composed");
+
+    // Only core and analytics are imported, and requests analytics does not track keep the plain path.
+    assert.deepEqual([...source.matchAll(IMPORT_RE)].map((m) => m[1]), ["../../core/index.mjs", "../../analytics/index.mjs"]);
+    assert.match(code, /if\s*\(\s*!eligible\s*&&\s*!tracker\s*\)\s*return\s+upstream\(request\);/);
 
     // No Node built-ins, diagnostic routes or headers.
     assert.doesNotMatch(source, /["']node:/);
@@ -1069,19 +1087,6 @@ describe("cloudflare: opt-in MARQUE_READER_NO_TRANSFORM", () => {
     }
   });
 
-  // Collect unhandled rejections for one test, after microtasks and a macrotask turn settle.
-  function trackRejections(t) {
-    const seen = [];
-    const listener = (reason) => seen.push(reason);
-    process.on("unhandledRejection", listener);
-    t.after(() => process.off("unhandledRejection", listener));
-    return async () => {
-      await new Promise((r) => setImmediate(r));
-      await new Promise((r) => setTimeout(r, 5));
-      return seen;
-    };
-  }
-
   test('onDecision spy with "true": exact counts and 4-key snapshots', async () => {
     const MINIMAL = "<!doctype html><html><head><title>Kestrel pricing</title></head><body><h1>Pricing</h1><p>Starter is $19 per seat per month, billed monthly on every plan.</p></body></html>";
     const MALFORMED = '<!doctype html><html><head><title>Kestrel pricing</title></head><body><p>Starter is $19/seat/mo on every plan.</p><script>var unclosed = "';
@@ -1126,5 +1131,1094 @@ describe("cloudflare: opt-in MARQUE_READER_NO_TRANSFORM", () => {
     assert.match(toml, /^\s*#\s*MARQUE_READER_NO_TRANSFORM\s*=\s*"true"\s*$/m, "documented as a comment");
     const live = toml.split("\n").map((line) => line.replace(/#.*$/, "")).join("\n");
     assert.ok(!live.includes("MARQUE_READER_NO_TRANSFORM"), "absent from live config");
+  });
+});
+
+// 4. Opt-in response analytics: at most one event per counted reader request, sent
+// only where the programmatic option or that request's own env asks, and never able
+// to change what is served.
+describe("cloudflare: opt-in response analytics", () => {
+  const TS = "2026-12-21T17:51:16Z";
+  const READERS = USER_AGENTS.readers;
+  const FACTS = "<h1>Pricing</h1><p>Starter is $19 per seat per month, billed monthly on every plan.</p>";
+  const MINIMAL = `<!doctype html><html><head><title>Kestrel pricing €</title></head><body>${FACTS}</body></html>`;
+  const MALFORMED = `<!doctype html><html><head><title>Kestrel pricing</title></head><body>${FACTS}<script>var unclosed = "`;
+  const SHELL = '<!doctype html><html><head><title>Kestrel</title></head><body><div id="root"></div><script src="/assets/app.js"></script></body></html>';
+
+  const byteLength = (text) => Buffer.byteLength(text);
+  const reader = (path = "/pricing", headers = {}, ua = READER_UA) => makeRequest({ path, ua, headers });
+  // The Kestrel origin without the request's own headers, optionally edited.
+  const origin = ({ status, set = {} } = {}) => async (request) => {
+    const response = await fetchOrigin(new Request(request.url));
+    const headers = new Headers(response.headers);
+    for (const [n, v] of Object.entries(set)) headers.set(n, v);
+    return new Response(response.body, { status: status ?? response.status, headers });
+  };
+  const htmlOrigin = (body) => async () => new Response(body, {
+    status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" },
+  });
+  const failing = (error) => async () => { throw error; };
+  const goodCtx = () => ({ waitUntil() {}, passThroughOnException() {} });
+
+  const snapshot = async (response) => ({
+    status: response.status,
+    headers: [...response.headers],
+    body: Buffer.from(await response.arrayBuffer()).toString("hex"),
+  });
+
+  // Stands in for a Workers Analytics Engine binding, including its receiver check.
+  class FakeDataset {
+    points = [];
+    writeDataPoint(point) {
+      assert.ok(this instanceof FakeDataset, "called with the binding as receiver");
+      this.points.push(point);
+    }
+  }
+  // Independent copy of the documented layout, so a reordering fails here.
+  function fromPoint({ indexes, blobs, doubles, ...rest }) {
+    assert.deepEqual(rest, {});
+    const [page, family, result, reason, environment, adapter, schema] = blobs;
+    const [count, compact, original, error, measured, before, after, saved] = doubles;
+    assert.equal(blobs.length, 7);
+    assert.equal(doubles.length, 8);
+    assert.deepEqual(indexes, [family]);
+    assert.ok(byteLength(indexes[0]) <= 15);
+    assert.deepEqual([adapter, schema, count], ["cloudflare", "marque.response.v1", 1]);
+    assert.deepEqual([compact, original, error], ["compact", "original", "error"].map((r) => Number(r === result)));
+    assert.equal(saved, before - after);
+    if (!measured) assert.deepEqual([before, after], [0, 0]);
+    return { page, reader: family, result, reason, environment, htmlBytesBefore: measured ? before : null, htmlBytesAfter: measured ? after : null };
+  }
+  function fromEvent(event) {
+    assert.deepEqual(analytics.validateEvent(event), { ok: true });
+    const { schema, ts, adapter, ...rest } = event;
+    assert.equal(adapter, "cloudflare");
+    return rest;
+  }
+  const fromLine = (line) => fromEvent(JSON.parse(line));
+
+  function captureConsole(t) {
+    const lines = [];
+    t.mock.method(console, "log", (line) => { lines.push(line); });
+    return lines;
+  }
+
+  const expected = (overrides = {}) => ({
+    page: "/pricing", reader: "Claude-User", result: "compact", reason: "optimized", environment: "production",
+    htmlBytesBefore: null, htmlBytesAfter: null, ...overrides,
+  });
+
+  // Every way to turn analytics on. Each records normalised events in `seen`, the
+  // origin Response objects in `returned`, and calls in order in `log`.
+  function everyWay(t, respond) {
+    const consoleLines = captureConsole(t);
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const way = (label, build) => {
+      const log = [];
+      const rec = recordingUpstream((request) => { log.push("upstream"); return respond(request); });
+      const ctx = { waitUntil() { log.push("waitUntil"); }, passThroughOnException() { log.push("passThrough"); } };
+      return { label, log, returned: rec.returned, ...build(rec.upstream, ctx) };
+    };
+    const callback = (make) => (upstream, ctx) => {
+      const events = [];
+      return { send: make(upstream, ctx, (e) => { events.push(e); }), seen: () => events.map(fromEvent) };
+    };
+    const dataset = (make) => (upstream, ctx) => {
+      const binding = new FakeDataset();
+      return { send: make(upstream, ctx, binding), seen: () => binding.points.map(fromPoint) };
+    };
+    const paths = ENROLLED_PATHS;
+    return [
+      way("createHandleRequest analytics: fn", callback((upstream, ctx, fn) =>
+        createHandleRequest({ paths, upstream, analytics: fn }))),
+      way("createWorker analytics: fn", callback((upstream, ctx, fn) => {
+        const w = createWorker({ paths, upstream, analytics: fn });
+        return (request, env = {}) => w.fetch(request, env, ctx);
+      })),
+      way("createWorker analytics: { onEvent }, env.MARQUE_PATHS", callback((upstream, ctx, onEvent) => {
+        const w = createWorker({ paths: [], upstream, analytics: { onEvent } });
+        return (request, env = {}) => w.fetch(request, { MARQUE_PATHS: paths.join(","), ...env }, ctx);
+      })),
+      way("createWorker env.MARQUE_ANALYTICS", dataset((upstream, ctx, MARQUE_ANALYTICS) => {
+        const w = createWorker({ paths, upstream });
+        return (request, env = {}) => w.fetch(request, { MARQUE_ANALYTICS, ...env }, ctx);
+      })),
+      way("default export env.MARQUE_ANALYTICS", dataset((upstream, ctx, MARQUE_ANALYTICS) => (request, env = {}) => {
+        globalThis.fetch = upstream;
+        return worker.fetch(request, { MARQUE_ANALYTICS, ...env }, ctx);
+      })),
+      way('createWorker env.MARQUE_ANALYTICS_JSON="true"', (upstream, ctx) => {
+        const w = createWorker({ paths, upstream });
+        const own = [];
+        return {
+          seen: () => own.map(fromLine),
+          async send(request, env = {}) {
+            const from = consoleLines.length;
+            try {
+              return await w.fetch(request, { MARQUE_ANALYTICS_JSON: "true", ...env }, ctx);
+            } finally {
+              own.push(...consoleLines.slice(from));
+            }
+          },
+        };
+      }),
+      way("createWorker analytics: { jsonLog: fn }", (upstream, ctx) => {
+        const lines = [];
+        const w = createWorker({ paths, upstream, analytics: { jsonLog: (line) => { lines.push(line); } } });
+        return { send: (request, env = {}) => w.fetch(request, env, ctx), seen: () => lines.map(fromLine) };
+      }),
+    ];
+  }
+
+  describe("default off", () => {
+    test("no env opt-in and no option: no events, and responses identical to core's", async (t) => {
+      const lines = captureConsole(t);
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = fetchOrigin;
+      t.after(() => { globalThis.fetch = originalFetch; });
+      const ctx = { passThroughOnException() {}, waitUntil() { assert.fail("waitUntil called"); } };
+      const workers = [worker, ...[undefined, null, false, true, 1, "log"].map((option) =>
+        createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: option }))];
+      for (const path of ENROLLED_PATHS) {
+        const want = await snapshot(await core.optimize(reader(path), await fetchOrigin(reader(path)), ENROLLED_PATHS));
+        for (const w of workers) {
+          for (const env of [undefined, null, {}, { MARQUE_ANALYTICS_ENV: "test", MARQUE_ANALYTICS_PAGE_ALIASES: '{"/pricing":"p"}', MARQUE_ANALYTICS_ENABLED: "true" }]) {
+            assert.deepEqual(await snapshot(await w.fetch(reader(path), env, ctx)), want);
+            const browser = { path, ua: BROWSER_UA };
+            await assertPassthrough(await w.fetch(makeRequest(browser), env, ctx), browser);
+          }
+        }
+      }
+      assert.deepEqual(lines, []);
+    });
+
+    test("wrangler.toml documents every analytics setting, all commented out", () => {
+      const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+      const live = toml.replace(/#.*$/gm, "");
+      assert.doesNotMatch(live, /analytics|\[env\b|\[vars\]/i);
+      for (const setting of [
+        /^# \[\[analytics_engine_datasets\]\]\n# binding = "MARQUE_ANALYTICS"\n# dataset = "marque_analytics"$/m,
+        /^# MARQUE_ANALYTICS_ENV = "production"$/m,
+        /^# MARQUE_ANALYTICS_JSON = "true"$/m,
+        /^# MARQUE_ANALYTICS_PAGE_ALIASES = '\{"\/pricing":"pricing"/m,
+        /^# \[env\.staging\]\n# routes = \[$/m,
+        /^# \[env\.staging\.vars\]\n# MARQUE_ANALYTICS_ENV = "test"$/m,
+        /^# \[\[env\.staging\.analytics_engine_datasets\]\]\n# binding = "MARQUE_ANALYTICS"\n# dataset = "marque_analytics_test"$/m,
+      ]) assert.match(toml, setting);
+    });
+
+    test("wrangler.toml keeps the analytics kill switch out of the opt-in [vars] block", () => {
+      const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+      const paragraphs = toml.split(/\n{2,}/);
+      const optIn = paragraphs.filter((p) => /^# \[vars\]$/m.test(p));
+      assert.equal(optIn.length, 1);
+      assert.match(optIn[0], /^# MARQUE_ANALYTICS_JSON = "true"$/m);
+      assert.doesNotMatch(optIn[0], /MARQUE_ANALYTICS_ENABLED/);
+
+      const killSwitch = paragraphs.filter((p) => p.includes("MARQUE_ANALYTICS_ENABLED"));
+      assert.equal(killSwitch.length, 1);
+      assert.match(killSwitch[0], /^# Kill switch\b[\s\S]*Keep commented while collecting[\s\S]*\n# MARQUE_ANALYTICS_ENABLED = "false"$/);
+      // Uncommented where it stands, it must still land in [vars], not in the dataset table.
+      const at = (text) => toml.indexOf(text);
+      assert.ok(at("# [vars]") < at(killSwitch[0]) && at(killSwitch[0]) < at("# [[analytics_engine_datasets]]"));
+    });
+  });
+
+  // [label, request, respond, expected event fields, body whose bytes are reported as both counts]
+  const OUTCOMES = [
+    ["no_change", {}, htmlOrigin(MINIMAL), { result: "original", reason: "no_change" }, MINIMAL],
+    ["private", {}, origin({ set: { "cache-control": "private" } }), { result: "original", reason: "cache_control_forbidden" }],
+    ["Set-Cookie", {}, origin({ set: { "set-cookie": "a=b" } }), { result: "original", reason: "response_set_cookie" }],
+    ["JSON", {}, origin({ set: { "content-type": "application/json" } }), { result: "original", reason: "not_html" }],
+    ["301", {}, async () => new Response(null, { status: 301, headers: { location: "/x" } }), { result: "original", reason: "status_not_200" }],
+    ["malformed HTML", {}, htmlOrigin(MALFORMED), { result: "original", reason: "malformed_html" }, MALFORMED],
+    ["SPA shell", {}, htmlOrigin(SHELL), { result: "original", reason: "html_shell" }, SHELL],
+    ["empty body", {}, htmlOrigin(""), { result: "original", reason: "empty_body" }, ""],
+    ["raw gzip", {}, htmlOrigin(gzipSync(MINIMAL)), { result: "original", reason: "binary_body" }],
+    ["query string", { path: "/pricing?plan=team" }, origin(), { result: "original", reason: "query_string" }],
+    ["Cookie", { headers: { cookie: "a=b" } }, origin(), { result: "original", reason: "unsafe_request_header" }],
+    ["Authorization", { headers: { authorization: "Bearer t" } }, origin(), { result: "original", reason: "unsafe_request_header" }],
+    ["RSC", { headers: { rsc: "1" } }, origin(), { result: "original", reason: "unsafe_request_header" }],
+    ["request no-transform", { headers: { "cache-control": "no-transform" } }, origin(), { result: "original", reason: "request_no_transform" }],
+    ["malformed request Cache-Control", { headers: { "cache-control": 'ext="unclosed, no-transform' } }, origin(),
+      { result: "original", reason: "request_cache_control_malformed" }],
+    ["404", {}, origin({ status: 404 }), { result: "error", reason: "upstream_4xx" }],
+    ["500", {}, origin({ status: 500 }), { result: "error", reason: "upstream_5xx" }],
+    ["404 on a bypassed request", { headers: { cookie: "a=b" } }, origin({ status: 404 }), { result: "error", reason: "upstream_4xx" }],
+    ["500 on a bypassed request", { path: "/pricing?a=1" }, origin({ status: 500 }), { result: "error", reason: "upstream_5xx" }],
+  ];
+
+  describe("one event per counted request", () => {
+    for (const env of [{}, { MARQUE_READER_NO_TRANSFORM: "true" }]) {
+      test(`compact/optimized with exact HTML bytes, for every reader and page ${JSON.stringify(env)}`, async (t) => {
+        for (const { label, send, seen, log } of everyWay(t, fetchOrigin)) {
+          const want = [];
+          for (const path of ENROLLED_PATHS) {
+            const before = byteLength(await (await fetchOrigin(reader(path))).text());
+            for (const [family, ua] of Object.entries(READERS)) {
+              const response = await send(reader(path, {}, ua), env);
+              const noTransform = env.MARQUE_READER_NO_TRANSFORM && !label.startsWith("createHandleRequest");
+              assert.equal(response.headers.get("cache-control"), noTransform ? "private, no-store, no-transform" : "private, no-store", label);
+              assert.ok([...response.headers].every(([name]) => !/marque|analytics|decision/i.test(name)), label);
+              const after = byteLength(await response.text());
+              assert.ok(before > after && after > 0);
+              want.push(expected({ page: path, reader: family, htmlBytesBefore: before, htmlBytesAfter: after }));
+            }
+          }
+          assert.deepEqual(seen(), want, label);
+          assert.ok(!log.includes("waitUntil"), `${label}: synchronous sinks need no waitUntil`);
+        }
+      });
+    }
+
+    for (const [name, spec, respond, fields, body] of OUTCOMES) {
+      test(`${fields.result}/${fields.reason}: ${name} returns the exact origin Response`, async (t) => {
+        const bytes = body === undefined ? null : byteLength(body);
+        for (const { label, send, seen, returned } of everyWay(t, respond)) {
+          const response = await send(makeRequest({ path: "/pricing", ua: READER_UA, ...spec }));
+          assert.equal(returned.length, 1, label);
+          assert.equal(response, returned[0], label);
+          assert.equal(response.bodyUsed, false, label);
+          assert.deepEqual(seen(), [expected({ ...fields, htmlBytesBefore: bytes, htmlBytesAfter: bytes })], label);
+        }
+      });
+    }
+
+    for (const [name, error, reason] of [
+      ["Error", new Error("connect failed"), "upstream_error"],
+      ["DOMException TimeoutError", new DOMException("timed out", "TimeoutError"), "upstream_timeout"],
+    ]) {
+      test(`error/${reason}: a thrown ${name} still rejects, with passThroughOnException armed first`, async (t) => {
+        for (const { label, send, seen, log } of everyWay(t, failing(error))) {
+          for (const spec of [{}, { headers: { cookie: "a=b" } }]) {
+            log.length = 0;
+            await assert.rejects(async () => send(makeRequest({ path: "/pricing", ua: READER_UA, ...spec })), (thrown) => thrown === error, label);
+            assert.deepEqual(log, label.startsWith("createHandleRequest") ? ["upstream"] : ["passThrough", "upstream"], label);
+          }
+          assert.deepEqual(seen(), Array(2).fill(expected({ result: "error", reason })), label);
+        }
+      });
+    }
+
+    test("the exact Analytics Engine data point", async () => {
+      const MARQUE_ANALYTICS = new FakeDataset();
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+      const response = await w.fetch(reader("/guides/migration", {}, READERS["Perplexity-User"]), { MARQUE_ANALYTICS }, goodCtx());
+      const before = byteLength(await (await fetchOrigin(reader("/guides/migration"))).text());
+      const after = byteLength(await response.text());
+      assert.deepEqual(MARQUE_ANALYTICS.points, [{
+        indexes: ["Perplexity-User"],
+        blobs: ["/guides/migration", "Perplexity-User", "compact", "optimized", "production", "cloudflare", "marque.response.v1"],
+        doubles: [1, 1, 0, 0, 1, before, after, before - after],
+      }]);
+    });
+  });
+
+  test("Response.error() from upstream is returned as is and recorded as error/invalid_response", async (t) => {
+    const want = expected({ result: "error", reason: "invalid_response" });
+    for (const way of everyWay(t, async () => Response.error())) {
+      for (const request of [reader(), reader("/pricing?a=1")]) {
+        const response = await way.send(request);
+        assert.equal(response, way.returned.at(-1), way.label);
+        assert.deepEqual([response.type, response.status], ["error", 0], way.label);
+      }
+      assert.deepEqual(way.seen(), [want, want], way.label);
+    }
+  });
+
+  test("ignored traffic: no events and the exact, unread origin Response", async (t) => {
+    const others = { ...USER_AGENTS.browsers, ...USER_AGENTS.searchCrawlers, ...USER_AGENTS.trainingBots, ...USER_AGENTS.ambiguous };
+    const specs = [
+      ...Object.values(others).map((ua) => ({ path: "/pricing", ua })),
+      { path: "/pricing", ua: READER_UA, method: "HEAD" },
+      { path: "/pricing", ua: READER_UA, method: "POST", body: "plan=team" },
+      ...["/app", "/account", "/pricing-estimator", "/pricing/", "/PRICING", "/"].map((path) => ({ path, ua: READER_UA })),
+      { path: "/pricing", ua: READER_UA, headers: { "x-middleware-subrequest": "middleware" } },
+    ];
+    for (const { label, send, seen, returned } of everyWay(t, fetchOrigin)) {
+      for (const spec of specs) {
+        const name = `${label}: ${JSON.stringify(spec)}`;
+        const response = await send(makeRequest(spec));
+        assert.equal(response, returned.at(-1), name);
+        assert.equal(response.bodyUsed, false, name);
+        await assertPassthrough(response, spec);
+      }
+      assert.deepEqual(seen(), [], label);
+    }
+  });
+
+  test("Marque's own subrequests are not counted, and are served as they are without analytics", async (t) => {
+    const plain = createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+    for (const { label, send, seen, returned } of everyWay(t, fetchOrigin)) {
+      for (const name of ["x-marque-bypass", "x-marque-origin-fetch"]) {
+        assert.deepEqual(await snapshot(await send(reader("/pricing", { [name]: "1" }))), await snapshot(await plain(reader("/pricing", { [name]: "1" }))), `${label} ${name}`);
+        const bypassed = await send(reader("/pricing", { [name]: "1", cookie: "a=b" }));
+        assert.equal(bypassed, returned.at(-1), `${label} ${name}`);
+      }
+      assert.deepEqual(seen(), [], label);
+    }
+  });
+
+  test("disabled enrollment (paths: [], MARQUE_PATHS: \"off\") emits nothing", async (t) => {
+    const lines = captureConsole(t);
+    const rec = recordingUpstream();
+    const events = [];
+    const options = { upstream: rec.upstream, analytics: (e) => { events.push(e); } };
+    const env = { MARQUE_ANALYTICS: new FakeDataset(), MARQUE_ANALYTICS_JSON: "true" };
+    for (const run of [
+      createHandleRequest({ paths: [], ...options }),
+      (request) => createWorker({ paths: [], ...options }).fetch(request, env, goodCtx()),
+      (request) => createWorker({ paths: ENROLLED_PATHS, ...options }).fetch(request, { ...env, MARQUE_PATHS: "off" }, goodCtx()),
+    ]) assert.equal(await run(reader()), rec.returned.at(-1));
+    assert.deepEqual([events, lines, env.MARQUE_ANALYTICS.points], [[], [], []]);
+  });
+
+  describe("env gating", () => {
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+    const run = async (env, target = w) => assertOptimized(await target.fetch(reader(), env, goodCtx()), "/pricing");
+    const point = async (env) => {
+      const MARQUE_ANALYTICS = new FakeDataset();
+      await run({ MARQUE_ANALYTICS, ...env });
+      assert.equal(MARQUE_ANALYTICS.points.length, 1);
+      return fromPoint(MARQUE_ANALYTICS.points[0]);
+    };
+
+    test('MARQUE_ANALYTICS_JSON enables only on the exact string "true"', async (t) => {
+      const lines = captureConsole(t);
+      for (const value of ["TRUE", "True", " true", "true ", true, 1, "1", "yes", "false", "", null, {}]) {
+        await run({ MARQUE_ANALYTICS_JSON: value });
+        assert.deepEqual(lines, [], JSON.stringify(value));
+      }
+      await run({ MARQUE_ANALYTICS_JSON: "true" });
+      assert.equal(lines.length, 1);
+      assert.ok(!lines[0].includes("\n"));
+    });
+
+    test("a malformed MARQUE_ANALYTICS binding is ignored", async (t) => {
+      const lines = captureConsole(t);
+      for (const MARQUE_ANALYTICS of [null, undefined, {}, { writeDataPoint: 1 }, "marque_analytics", 1, true, []]) {
+        await run({ MARQUE_ANALYTICS });
+        assert.deepEqual(lines, []);
+        await run({ MARQUE_ANALYTICS, MARQUE_ANALYTICS_JSON: "true" });
+        assert.equal(lines.splice(0).length, 1, "the other destination still works");
+      }
+      await run({ get MARQUE_ANALYTICS() { throw new Error("x"); } });
+    });
+
+    test('MARQUE_ANALYTICS_ENABLED="false" turns off both env destinations, and nothing else', async (t) => {
+      const lines = captureConsole(t);
+      const events = [];
+      const both = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: (e) => { events.push(e); } });
+      for (const [value, count] of [["false", 0], ["true", 1], ["FALSE", 1], [false, 1], ["", 1], [undefined, 1]]) {
+        const env = { MARQUE_ANALYTICS: new FakeDataset(), MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_ENABLED: value };
+        await run(env);
+        assert.deepEqual([env.MARQUE_ANALYTICS.points.length, lines.splice(0).length], [count, count], String(value));
+        await run(env, both);
+        assert.deepEqual([env.MARQUE_ANALYTICS.points.length, lines.splice(0).length], [2 * count, count], String(value));
+        assert.equal(events.splice(0).length, 1, "the programmatic callback stays on");
+      }
+    });
+
+    test('MARQUE_ANALYTICS_ENV: "production" by default, "test" for anything unrecognised', async () => {
+      for (const [value, want] of [
+        [undefined, "production"], [null, "production"], ["", "production"], ["production", "production"],
+        ["test", "test"], ["staging", "test"], ["Production", "test"], ["prod", "test"], [{}, "test"],
+        [0, "test"], [false, "test"],
+      ]) assert.equal((await point({ MARQUE_ANALYTICS_ENV: value })).environment, want, String(value));
+    });
+
+    test("browsers, crawlers and HEAD are dismissed without reading aliases or labels, or reading request.url for analytics", async (t) => {
+      const lines = captureConsole(t);
+      const requests = [
+        ["GET", BROWSER_UA], ["GET", USER_AGENTS.trainingBots.GPTBot], ["HEAD", BROWSER_UA], ["HEAD", READER_UA],
+      ];
+      for (const analyticsOption of [undefined, () => assert.fail("event emitted")]) {
+        const upstreamResponse = new Response("origin");
+        const upstream = async () => upstreamResponse;
+        const plain = createWorker({ paths: ENROLLED_PATHS, upstream });
+        const target = createWorker({ paths: ENROLLED_PATHS, upstream, analytics: analyticsOption });
+        for (const [method, ua] of requests) {
+          let read = null;
+          const MARQUE_ANALYTICS = new FakeDataset();
+          const env = {
+            MARQUE_ANALYTICS, MARQUE_ANALYTICS_JSON: "true",
+            // Recorded as well as thrown: the adapter contains anything a getter throws.
+            get MARQUE_ANALYTICS_PAGE_ALIASES() { read = "aliases"; return assert.fail("aliases were read"); },
+            get MARQUE_ANALYTICS_ENV() { read = "label"; return assert.fail("label was read"); },
+          };
+          // Core's own eligibility check reads the URL, so analytics must add no read to that.
+          const urlReads = async (w, requestEnv) => {
+            let reads = 0;
+            const request = {
+              method, headers: new Headers({ "user-agent": ua }),
+              get url() { reads += 1; return "https://kestrel.example/pricing"; },
+            };
+            assert.equal(await w.fetch(request, requestEnv, goodCtx()), upstreamResponse);
+            return reads;
+          };
+          assert.equal(await urlReads(target, env), await urlReads(plain, {}), `${method} ${ua}`);
+          assert.equal(read, null, `${method} ${ua}`);
+          assert.deepEqual(MARQUE_ANALYTICS.points, []);
+        }
+      }
+      assert.deepEqual(lines, []);
+
+      // Control: a counted reader request does read them.
+      let reads = 0;
+      const env = { MARQUE_ANALYTICS: new FakeDataset(), get MARQUE_ANALYTICS_PAGE_ALIASES() { reads += 1; return '{"/pricing":"plans"}'; } };
+      await run(env);
+      assert.equal(reads, 1);
+      assert.equal(fromPoint(env.MARQUE_ANALYTICS.points[0]).page, "plans");
+    });
+
+    test("with analytics off, neither labels nor aliases are read, even for a reader", async () => {
+      let read = null;
+      for (const off of [{}, { MARQUE_ANALYTICS: new FakeDataset(), MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_ENABLED: "false" }]) {
+        const env = Object.defineProperties({ ...off }, {
+          MARQUE_ANALYTICS_PAGE_ALIASES: { get() { read = "aliases"; } },
+          MARQUE_ANALYTICS_ENV: { get() { read = "label"; } },
+        });
+        await run(env);
+        assert.equal(read, null);
+      }
+    });
+
+    test("MARQUE_ANALYTICS_PAGE_ALIASES: valid aliases are used, everything else is ignored", async () => {
+      for (const [value, page] of [
+        ['{"/pricing":"pricing"}', "pricing"],
+        ['{"/pricing":"plans/v2","/guides/migration":"no spaces allowed"}', "plans/v2"],
+        ['{"/account":"account","/pricing/":"slash"}', "/pricing"],
+        ['{"/pricing":"https://kestrel.example/?token=1"}', "/pricing"],
+        ['{"/pricing":7}', "/pricing"], ['{"/pricing":null}', "/pricing"], ['{"__proto__":{"/pricing":"x"}}', "/pricing"],
+        ['{"/pricing":', "/pricing"], ['["pricing"]', "/pricing"], ['"pricing"', "/pricing"], ["null", "/pricing"], ["", "/pricing"],
+        [{ "/pricing": "pricing" }, "/pricing"], [undefined, "/pricing"],
+      ]) assert.equal((await point({ MARQUE_ANALYTICS_PAGE_ALIASES: value })).page, page, String(value));
+
+      // An alias names a page. It never enrolls one.
+      const MARQUE_ANALYTICS = new FakeDataset();
+      const env = { MARQUE_ANALYTICS, MARQUE_ANALYTICS_PAGE_ALIASES: '{"/account":"account"}' };
+      await assertPassthrough(await w.fetch(reader("/account"), env, goodCtx()), { path: "/account", ua: READER_UA });
+      assert.deepEqual(MARQUE_ANALYTICS.points, []);
+    });
+
+    test("env labels override programmatic ones, invalid env aliases do not, and paths and adapter are fixed", async () => {
+      const events = [];
+      const target = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: {
+        onEvent: (e) => { events.push(e); }, environment: "test", paths: ["/account"], adapter: "aws",
+        pageAliases: new Map([["/pricing", "from-code"]]), now: () => TS,
+      } });
+      await run({}, target);
+      await run({ MARQUE_ANALYTICS_ENV: "production", MARQUE_ANALYTICS_PAGE_ALIASES: '{"/pricing":"from-env"}' }, target);
+      await run({ MARQUE_ANALYTICS_PAGE_ALIASES: '{"/pricing":"not valid"}' }, target);
+      assert.deepEqual(events.map((e) => [e.page, e.environment, e.adapter, e.ts]), [
+        ["from-code", "test", "cloudflare", TS], ["from-env", "production", "cloudflare", TS], ["from-code", "test", "cloudflare", TS],
+      ]);
+    });
+
+    test("a destination set both in code and in env gets each event once", async (t) => {
+      const lines = captureConsole(t);
+      const dataset = new FakeDataset();
+      const target = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: { analyticsEngine: dataset, jsonLog: true } });
+      await run({ MARQUE_ANALYTICS: dataset, MARQUE_ANALYTICS_JSON: "true" }, target);
+      assert.deepEqual([dataset.points.length, lines.length], [1, 1]);
+      const other = new FakeDataset();
+      await run({ MARQUE_ANALYTICS: other }, target);
+      assert.deepEqual([dataset.points.length, other.points.length, lines.length], [2, 1, 2]);
+    });
+  });
+
+  describe("collector reuse", () => {
+    const ALIASES = '{"/pricing":"plans"}';
+    const page = async () => new Response("origin", { headers: { "content-type": "text/plain" } });
+    const COUNTED = [["/pricing", {}], ["/pricing?a=1", {}], ["/pricing", { cookie: "a=b" }]];
+    const send = (w, env, path = "/pricing", headers = {}, ctx = goodCtx()) => w.fetch(reader(path, headers), env, ctx);
+    const brief = (points) => points.splice(0).map(fromPoint).map((e) => [e.page, e.environment, e.reason]);
+    // How often an alias setting was parsed since the last call.
+    function countAliasParses(t) {
+      const { mock } = t.mock.method(JSON, "parse");
+      return (json) => {
+        const count = mock.calls.filter((call) => call.arguments[0] === json).length;
+        mock.resetCalls();
+        return count;
+      };
+    }
+
+    test("stable settings are parsed and built once, for a reused env and for a new env object per request", async (t) => {
+      const paths = Array.from({ length: 150 }, (_, i) => `/docs/page-${i}`);
+      const aliases = JSON.stringify(Object.fromEntries(paths.map((path, i) => [path, `doc-${i}`])));
+      const parses = countAliasParses(t);
+      const events = [];
+      for (const programmatic of [false, true]) {
+        // Every collector built spreads the configured sinks exactly once.
+        let builds = 0;
+        const sinks = new Proxy([(e) => { events.push(e); }], {
+          get(target, key) {
+            if (key === Symbol.iterator) builds += 1;
+            return Reflect.get(target, key);
+          },
+        });
+        for (const reuseEnv of [true, false]) {
+          for (const MARQUE_PATHS of [undefined, paths.join(",")]) {
+            const w = createWorker({ paths, upstream: page, ...(programmatic ? { analytics: { sinks } } : {}) });
+            const MARQUE_ANALYTICS = new FakeDataset();
+            const newEnv = () => ({ MARQUE_ANALYTICS, MARQUE_PATHS, MARQUE_ANALYTICS_PAGE_ALIASES: aliases });
+            const stable = newEnv();
+            const label = JSON.stringify({ programmatic, reuseEnv, override: Boolean(MARQUE_PATHS) });
+            builds = 0;
+            for (let i = 0; i < 30; i++) {
+              const [suffix, headers, reason] = [["", {}, "not_html"], ["?a=1", {}, "query_string"], ["", { cookie: "a=b" }, "unsafe_request_header"]][i % 3];
+              const n = (i * 37) % paths.length;
+              await send(w, reuseEnv ? stable : newEnv(), paths[n] + suffix, headers);
+              assert.equal(parses(aliases), i === 0 ? 1 : 0, `${label} request ${i}`);
+              assert.deepEqual(brief(MARQUE_ANALYTICS.points), [[`doc-${n}`, "production", reason]], `${label} request ${i}`);
+              if (programmatic) assert.equal(events.splice(0).map(fromEvent)[0].page, `doc-${n}`, label);
+            }
+            assert.equal(builds, programmatic ? 1 : 0, label);
+          }
+        }
+      }
+    });
+
+    test("browsers, crawlers and HEAD read no alias or label, before and after a collector is cached", async () => {
+      for (const analyticsOption of [undefined, () => {}]) {
+        const w = createWorker({ paths: ENROLLED_PATHS, upstream: page, analytics: analyticsOption });
+        const reads = [];
+        const MARQUE_ANALYTICS = new FakeDataset();
+        const env = {
+          MARQUE_ANALYTICS,
+          get MARQUE_ANALYTICS_PAGE_ALIASES() { reads.push("aliases"); return ALIASES; },
+          get MARQUE_ANALYTICS_ENV() { reads.push("label"); return "test"; },
+        };
+        const ignored = async () => {
+          for (const spec of [{ ua: BROWSER_UA }, { ua: USER_AGENTS.trainingBots.GPTBot }, { ua: READER_UA, method: "HEAD" }]) {
+            await w.fetch(makeRequest({ path: "/pricing", ...spec }), env, goodCtx());
+          }
+          assert.deepEqual([reads, MARQUE_ANALYTICS.points], [[], []]);
+        };
+        await ignored();
+        for (let i = 0; i < 2; i++) {
+          await send(w, env);
+          assert.deepEqual(reads.splice(0).sort(), ["aliases", "label"], "a counted request reads each once");
+          assert.deepEqual(brief(MARQUE_ANALYTICS.points), [["plans", "test", "not_html"]]);
+          await ignored();
+        }
+      }
+    });
+
+    test("every setting changed in place on one env takes effect on the next request", async (t) => {
+      const lines = captureConsole(t);
+      const parses = countAliasParses(t);
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: page });
+      const a = new FakeDataset();
+      const b = new FakeDataset();
+      const env = { MARQUE_ANALYTICS: a, MARQUE_PATHS: "/pricing", MARQUE_ANALYTICS_PAGE_ALIASES: ALIASES };
+      // Change some settings, send each path, and compare what reached each destination.
+      const step = async (changes, want, paths = ["/pricing"]) => {
+        Object.assign(env, changes);
+        // Twice, so that each state is also checked from the cache.
+        for (let i = 0; i < 2; i++) {
+          for (const path of paths) await send(w, env, path);
+          const got = {
+            a: brief(a.points), b: brief(b.points),
+            json: lines.splice(0).map(fromLine).map((e) => [e.page, e.environment, e.reason]),
+          };
+          const label = `${Object.entries(changes).map(([k, v]) => `${k}=${v}`)} #${i}`;
+          assert.deepEqual(got, { a: [], b: [], json: [], ...want }, label);
+        }
+      };
+      const event = (name, environment = "production") => [[name, environment, "not_html"]];
+
+      await step({}, { a: event("plans") });
+      const renamed = '{"/pricing":"renamed","/guides/migration":"guide"}';
+      parses(renamed);
+      await step({ MARQUE_ANALYTICS_PAGE_ALIASES: renamed }, { a: event("renamed") });
+      assert.equal(parses(renamed), 1);
+      await step({ MARQUE_ANALYTICS_PAGE_ALIASES: undefined }, { a: event("/pricing") });
+      await step({ MARQUE_ANALYTICS_PAGE_ALIASES: renamed }, { a: event("renamed") });
+
+      await step({ MARQUE_ANALYTICS_ENV: "production" }, { a: event("renamed") });
+      await step({ MARQUE_ANALYTICS_ENV: "test" }, { a: event("renamed", "test") });
+      await step({ MARQUE_ANALYTICS_ENV: "production" }, { a: event("renamed") });
+
+      await step({ MARQUE_ANALYTICS_JSON: "true" }, { a: event("renamed"), json: event("renamed") });
+      await step({ MARQUE_ANALYTICS_JSON: "false" }, { a: event("renamed") });
+
+      await step({ MARQUE_ANALYTICS_ENABLED: "false" }, {});
+      await step({ MARQUE_ANALYTICS_ENABLED: undefined }, { a: event("renamed") });
+
+      await step({ MARQUE_ANALYTICS: b }, { b: event("renamed") });
+      await step({ MARQUE_ANALYTICS: null }, {});
+      await step({ MARQUE_ANALYTICS_JSON: "true" }, { json: event("renamed") });
+      await step({ MARQUE_ANALYTICS: b, MARQUE_ANALYTICS_JSON: undefined }, { b: event("renamed") });
+
+      await step({ MARQUE_PATHS: "/guides/migration" }, { b: event("guide") }, ENROLLED_PATHS);
+      await step({ MARQUE_PATHS: "off" }, {}, ENROLLED_PATHS);
+      await step({ MARQUE_PATHS: "" }, { b: [...event("renamed"), ...event("guide")] }, ENROLLED_PATHS);
+      await step({ MARQUE_PATHS: "/pricing" }, { b: event("renamed") }, ENROLLED_PATHS);
+    });
+
+    test("deployments that differ only in their destination never share one, interleaved or overlapping", async (t) => {
+      const lines = captureConsole(t);
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: async () => { await new Promise((r) => setImmediate(r)); return page(); } });
+      const a = new FakeDataset();
+      const b = new FakeDataset();
+      const off = new FakeDataset();
+      const same = { MARQUE_PATHS: "/pricing", MARQUE_ANALYTICS_PAGE_ALIASES: ALIASES };
+      const envs = {
+        a: { ...same, MARQUE_ANALYTICS: a },
+        b: { ...same, MARQUE_ANALYTICS: b },
+        json: { ...same, MARQUE_ANALYTICS_JSON: "true" },
+        off: { ...same, MARQUE_ANALYTICS: off, MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_ENABLED: "false" },
+        none: same,
+      };
+      // Each env sends as its own mix of request kinds, so a stray event shows up.
+      const REASONS = { a: "not_html", b: "query_string", json: "unsafe_request_header" };
+      const kind = { a: 0, b: 1, json: 2, off: 0, none: 1 };
+      const inFlight = [];
+      for (let i = 0; i < 20; i++) {
+        for (const [name, env] of Object.entries(envs)) inFlight.push(send(w, env, ...COUNTED[kind[name]]));
+        if (i % 4 === 0) await inFlight.at(-1);
+      }
+      await Promise.all(inFlight);
+      const want = (name) => Array(20).fill(["plans", "production", REASONS[name]]);
+      assert.deepEqual(brief(a.points), want("a"));
+      assert.deepEqual(brief(b.points), want("b"));
+      assert.deepEqual(lines.map(fromLine).map((e) => [e.page, e.environment, e.reason]), want("json"));
+      assert.deepEqual(off.points, []);
+    });
+
+    test("a cached collector uses only the current request's ctx", async (t) => {
+      const parses = countAliasParses(t);
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: page, analytics: async () => {} });
+      const env = { MARQUE_ANALYTICS: new FakeDataset(), MARQUE_ANALYTICS_PAGE_ALIASES: ALIASES };
+      const calls = [];
+      const ctx = (name) => ({ passThroughOnException() {}, waitUntil() { calls.push(name); } });
+      await send(w, env, "/pricing", {}, ctx("first"));
+      assert.deepEqual(calls.splice(0), ["first"]);
+      await send(w, env, "/pricing", {}, ctx("second"));
+      assert.deepEqual(calls.splice(0), ["second"]);
+      await send(w, env, "/pricing", {}, undefined);
+      assert.deepEqual(calls, [], "no ctx: no earlier one is used instead");
+      assert.equal(parses(ALIASES), 1, "all three used one collector");
+      assert.equal(env.MARQUE_ANALYTICS.points.length, 3);
+    });
+
+    test("the cache is bounded: the oldest settings are dropped, and rebuilt correctly when they return", async (t) => {
+      const lines = captureConsole(t);
+      const parses = countAliasParses(t);
+      const dataset = new FakeDataset();
+      const pages = {
+        dataset: () => brief(dataset.points).map(([name]) => name),
+        json: () => lines.splice(0).map((line) => /"page":"([^"]+)"/.exec(line)[1]),
+      };
+      for (const [destination, settings] of [["dataset", { MARQUE_ANALYTICS: dataset }], ["json", { MARQUE_ANALYTICS_JSON: "true" }]]) {
+        const w = createWorker({ paths: ENROLLED_PATHS, upstream: page });
+        const visit = async (n, built) => {
+          const aliases = `{"/pricing":"alias-${n}"}`;
+          await send(w, { ...settings, MARQUE_ANALYTICS_PAGE_ALIASES: aliases });
+          assert.equal(parses(aliases), built, `${destination} alias-${n}`);
+          assert.deepEqual(pages[destination](), [`alias-${n}`]);
+        };
+        for (let n = 0; n < 40; n++) await visit(n, 1);
+        for (let n = 24; n < 40; n++) await visit(n, 0); // the newest 16 are kept
+        await visit(23, 1); // dropped, so built again, in place of the oldest
+        await visit(23, 0);
+        await visit(25, 0);
+        await visit(24, 1);
+      }
+    });
+
+    test("programmatic aliases are copied at startup, and unreadable ones never break the Worker", async () => {
+      const events = [];
+      const onEvent = (e) => { events.push(e.page); };
+      const pageAliases = new Map([["/pricing", "first"]]);
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: page, analytics: { onEvent, pageAliases } });
+      pageAliases.set("/pricing", "changed");
+      await send(w, {});
+      await send(w, { MARQUE_ANALYTICS_ENV: "test" });
+      assert.deepEqual(events.splice(0), ["first", "first"]);
+
+      const hostile = { get "/pricing"() { throw new Error("alias"); } };
+      await send(createWorker({ paths: ENROLLED_PATHS, upstream: page, analytics: { onEvent, pageAliases: hostile } }), {});
+      assert.deepEqual(events, ["/pricing"]);
+    });
+  });
+
+  for (const programmatic of [false, true]) {
+    test(`overlapping requests on one Worker never cross destinations (${programmatic ? "with" : "without"} a callback)`, async (t) => {
+      const lines = captureConsole(t);
+      const prod = new FakeDataset();
+      const staging = new FakeDataset();
+      const override = new FakeDataset();
+      const disabled = new FakeDataset();
+      const callback = [];
+      const ENVS = {
+        prod: { MARQUE_ANALYTICS: prod },
+        test: { MARQUE_ANALYTICS: staging, MARQUE_ANALYTICS_ENV: "test", MARQUE_READER_NO_TRANSFORM: "true" },
+        json: { MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_PAGE_ALIASES: '{"/pricing":"json-pricing"}' },
+        disabled: { MARQUE_ANALYTICS: disabled, MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_ENABLED: "false" },
+        empty: {},
+        override: { MARQUE_ANALYTICS: override, MARQUE_PATHS: "/pricing" },
+      };
+      const pages = Object.fromEntries(await Promise.all(ENROLLED_PATHS.map(async (path) => [path, await (await fetchOrigin(reader(path))).text()])));
+      // Outcome => request spec and origin answer. Each job pads its body with a
+      // unique number of bytes, so byte counts identify the request they came from.
+      const KINDS = {
+        compact: (pad, path) => ({ body: pages[path].replace("</h1>", `${pad}</h1>`), result: "compact", reason: "optimized" }),
+        unchanged: (pad) => ({ body: MINIMAL.replace("</h1>", `${pad}</h1>`), result: "original", reason: "no_change" }),
+        malformed: (pad) => ({ body: MALFORMED.replace("</h1>", `${pad}</h1>`), result: "original", reason: "malformed_html" }),
+        private: (pad) => ({ body: MINIMAL + pad, cc: "private", result: "original", reason: "cache_control_forbidden", unread: true }),
+        query: (pad) => ({ body: MINIMAL + pad, query: "?plan=team", result: "original", reason: "query_string", unread: true }),
+        cookie: (pad) => ({ body: MINIMAL + pad, headers: { cookie: "a=b" }, result: "original", reason: "unsafe_request_header", unread: true }),
+        500: (pad) => ({ body: `oops${pad}`, status: 500, result: "error", reason: "upstream_5xx", unread: true }),
+        thrown: () => ({ error: new Error("reset"), result: "error", reason: "upstream_error", unread: true }),
+      };
+      const jobs = [];
+      for (const envName of Object.keys(ENVS)) {
+        for (const kind of Object.keys(KINDS)) {
+          for (const path of [...ENROLLED_PATHS, "/app"]) {
+            const enrolled = envName === "override" ? path === "/pricing" : path !== "/app";
+            for (const [family, ua] of [...Object.entries(READERS), [null, BROWSER_UA]]) {
+              const id = jobs.length;
+              const job = { id, envName, path, family, counted: family !== null && enrolled, ...KINDS[kind]("z".repeat(id), path === "/app" ? "/pricing" : path) };
+              job.request = makeRequest({ path: path + (job.query ?? ""), ua, headers: job.headers });
+              jobs.push(job);
+            }
+          }
+        }
+      }
+      assert.equal(jobs.length, 6 * 8 * 3 * 4, "every env, outcome, path and visitor");
+
+      // Barrier: no origin answers until every request is in flight, then they
+      // answer in a scrambled order with event loop turns in between.
+      const byRequest = new Map(jobs.map((job) => [job.request, job]));
+      const originFor = ({ body, status = 200, cc = "public, max-age=300" }) => new Response(body, {
+        status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": cc },
+      });
+      let arrived = 0;
+      let allIn;
+      const barrier = new Promise((r) => { allIn = r; });
+      const upstream = (request) => new Promise((resolveUpstream, rejectUpstream) => {
+        const job = byRequest.get(request);
+        job.answer = () => {
+          if (job.error) return rejectUpstream(job.error);
+          job.origin = originFor(job);
+          return resolveUpstream(job.origin);
+        };
+        if (++arrived === jobs.length) allIn();
+      });
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream, ...(programmatic ? { analytics: (e) => { callback.push(e); } } : {}) });
+      const inFlight = jobs.map((job) => w.fetch(job.request, ENVS[job.envName], goodCtx()).then((value) => ({ value }), (error) => ({ error })));
+      await barrier;
+      const scrambled = [...jobs].sort((a, b) => ((a.id * 53) % 101) - ((b.id * 53) % 101) || b.id - a.id);
+      for (const [i, job] of scrambled.entries()) {
+        job.answer();
+        if (i % 7 === 0) await new Promise((r) => setImmediate(r));
+      }
+      const outcomes = await Promise.all(inFlight);
+
+      const want = { prod: [], test: [], json: [], override: [], callback: [] };
+      for (const [i, job] of jobs.entries()) {
+        const label = `job ${i} ${job.envName} ${job.path} ${job.family} ${job.reason}`;
+        const { value: response, error } = outcomes[i];
+        let served = null;
+        if (job.error) assert.equal(error, job.error, label);
+        else if (job.counted && job.result === "compact") {
+          assert.notEqual(response, job.origin, label);
+          assert.equal(response.headers.get("cache-control"), job.envName === "test" ? "private, no-store, no-transform" : "private, no-store", label);
+          served = await response.text();
+          assert.equal(served, core.optimizeHtml(job.body), label);
+        } else {
+          assert.equal(response, job.origin, label);
+          assert.equal(response.bodyUsed, false, label);
+          served = await response.text();
+          assert.equal(served, job.body, label);
+        }
+        if (!job.counted) continue;
+        const event = expected({
+          page: job.path, reader: job.family, result: job.result, reason: job.reason, environment: job.envName === "test" ? "test" : "production",
+          htmlBytesBefore: job.unread ? null : byteLength(job.body), htmlBytesAfter: job.unread ? null : byteLength(served),
+        });
+        if (job.envName === "json" && job.path === "/pricing") event.page = "json-pricing";
+        want[job.envName]?.push(event);
+        if (programmatic) want.callback.push(event);
+      }
+      const sorted = (events) => events.map((e) => JSON.stringify(Object.entries(e).sort())).sort();
+      assert.deepEqual(sorted(prod.points.map(fromPoint)), sorted(want.prod));
+      assert.deepEqual(sorted(staging.points.map(fromPoint)), sorted(want.test));
+      assert.deepEqual(sorted(override.points.map(fromPoint)), sorted(want.override));
+      assert.deepEqual(sorted(lines.map(fromLine)), sorted(want.json));
+      assert.deepEqual(sorted(callback.map(fromEvent)), sorted(want.callback));
+      assert.deepEqual(disabled.points, []);
+    });
+  }
+
+  test("failing sinks and a broken ctx never change a response or leave a rejection unhandled", async (t) => {
+    const settle = trackRejections(t);
+    const FAILURES = {
+      "sync throw": () => { throw new Error("sink"); },
+      "async reject": async () => { throw new Error("sink"); },
+      "never settles": () => new Promise(() => {}),
+      "hostile thenable": () => ({ then() { throw new Error("then"); } }),
+    };
+    const CTXS = {
+      missing: undefined,
+      null: null,
+      "no methods": {},
+      "not functions": { waitUntil: 1, passThroughOnException: 1 },
+      throwing: { waitUntil() { throw new Error("ctx"); }, passThroughOnException() { throw new Error("ctx"); } },
+      rejecting: { waitUntil: async () => { throw new Error("ctx"); }, passThroughOnException: async () => { throw new Error("ctx"); } },
+      "throwing getters": { get waitUntil() { throw new Error("ctx"); }, get passThroughOnException() { throw new Error("ctx"); } },
+    };
+    const upstreams = { compact: fetchOrigin, unchanged: htmlOrigin(MINIMAL), private: origin({ set: { "cache-control": "private" } }), 500: origin({ status: 500 }) };
+    let calls = 0;
+    for (const [failure, fail] of Object.entries(FAILURES)) {
+      const sink = () => { calls += 1; return fail(); };
+      const consoleLog = t.mock.method(console, "log", sink);
+      for (const [outcome, upstream] of Object.entries(upstreams)) {
+        const plain = createWorker({ paths: ENROLLED_PATHS, upstream });
+        const broken = createWorker({ paths: ENROLLED_PATHS, upstream, analytics: { onEvent: sink, sinks: [sink], jsonLog: sink, now() { throw new Error("clock"); } } });
+        for (const [ctxName, ctx] of Object.entries(CTXS)) {
+          for (const env of [{}, { MARQUE_ANALYTICS: { writeDataPoint: sink }, MARQUE_ANALYTICS_JSON: "true" }]) {
+            for (const spec of [{ ua: READER_UA }, { ua: READER_UA, headers: { cookie: "a=b" } }, { ua: BROWSER_UA }]) {
+              const request = () => makeRequest({ path: "/pricing", ...spec });
+              const want = await snapshot(await plain.fetch(request(), {}, goodCtx()));
+              for (const target of [plain, broken]) {
+                assert.deepEqual(await snapshot(await target.fetch(request(), env, ctx)), want, `${failure}, ${outcome}, ctx ${ctxName}`);
+              }
+            }
+          }
+        }
+      }
+      consoleLog.mock.restore();
+    }
+    assert.ok(calls > 1000, "the failing sinks really ran");
+    assert.deepEqual(await settle(), []);
+  });
+
+  test("an async analytics.now is contained: byte-identical output and valid, current events", async (t) => {
+    const settle = trackRejections(t);
+    const want = await snapshot(await createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin }).fetch(reader(), {}, goodCtx()));
+    for (const now of [async () => { throw new Error("clock"); }, async () => TS]) {
+      const events = [];
+      const MARQUE_ANALYTICS = new FakeDataset();
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: { onEvent: (e) => { events.push(e); }, now } });
+      const before = Math.floor(Date.now() / 1000) * 1000;
+      assert.deepEqual(await snapshot(await w.fetch(reader(), { MARQUE_ANALYTICS }, goodCtx())), want);
+      assert.equal(events.length, 1);
+      const ts = Date.parse(events[0].ts);
+      assert.ok(ts >= before && ts <= Date.now(), events[0].ts);
+      const event = fromEvent(events[0]);
+      assert.deepEqual([event.result, event.reason], ["compact", "optimized"]);
+      assert.deepEqual(MARQUE_ANALYTICS.points.map(fromPoint), [event]);
+    }
+    assert.deepEqual(await settle(), []);
+  });
+
+  test("a throwing upstream still rejects with its own error when the sinks and ctx fail too", async (t) => {
+    const settle = trackRejections(t);
+    const error = new Error("reset");
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: failing(error), analytics: async () => { throw new Error("sink"); } });
+    const ctx = { waitUntil() { throw new Error("ctx"); }, passThroughOnException() { throw new Error("ctx"); } };
+    await assert.rejects(w.fetch(reader(), {}, ctx), (thrown) => thrown === error);
+    assert.deepEqual(await settle(), []);
+  });
+
+  test("ctx.waitUntil gets one promise per event with pending sinks, and the response does not wait for it", async (t) => {
+    captureConsole(t);
+    let finish;
+    const pending = new Promise((r) => { finish = r; });
+    const waited = [];
+    const ctx = { passThroughOnException() {}, waitUntil(promise) { assert.equal(this, ctx); waited.push(promise); } };
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: () => pending });
+    const env = { MARQUE_ANALYTICS: new FakeDataset(), MARQUE_ANALYTICS_JSON: "true" };
+    await assertOptimized(await w.fetch(reader(), env, ctx), "/pricing");
+    await w.fetch(makeRequest({ path: "/pricing", ua: BROWSER_UA }), env, ctx);
+    assert.equal(waited.length, 1);
+    let settled = false;
+    waited[0].then(() => { settled = true; });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(settled, false);
+    finish();
+    await waited[0];
+  });
+
+  test("onDecision keeps its exact 4-key core snapshot next to analytics, even when it throws, rejects or mutates", async (t) => {
+    const settle = trackRejections(t);
+    const OBSERVERS = {
+      spy: () => {},
+      throws: () => { throw new Error("observer"); },
+      rejects: async () => { throw new Error("observer"); },
+      mutates: (snapshot) => { for (const key of Object.keys(snapshot)) snapshot[key] = "mutated"; },
+    };
+    const before = byteLength(await (await fetchOrigin(reader())).text());
+    for (const [label, observe] of Object.entries(OBSERVERS)) {
+      const seen = [];
+      const events = [];
+      const options = {
+        paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: (e) => { events.push(e); },
+        onDecision: (snapshot) => { seen.push({ ...snapshot }); return observe(snapshot); },
+      };
+      const MARQUE_ANALYTICS = new FakeDataset();
+      const viaHandle = await createHandleRequest(options)(reader());
+      const viaWorker = await createWorker(options).fetch(reader(), { MARQUE_ANALYTICS }, goodCtx());
+      await createWorker(options).fetch(reader("/pricing", { cookie: "a=b" }), {}, goodCtx());
+      const after = byteLength(await viaHandle.clone().text());
+      await assertOptimized(viaHandle, "/pricing");
+      await assertOptimized(viaWorker, "/pricing");
+      assert.deepEqual(seen, Array(2).fill({ outcome: "optimized", reason: "optimized", bytesBefore: before, bytesAfter: after }), label);
+      const compact = expected({ htmlBytesBefore: before, htmlBytesAfter: after });
+      assert.deepEqual(events.map(fromEvent), [compact, compact, expected({ result: "original", reason: "unsafe_request_header" })], label);
+      assert.deepEqual(MARQUE_ANALYTICS.points.map(fromPoint), [compact], label);
+    }
+    assert.deepEqual(await settle(), []);
+  });
+
+  test("redaction: no request, response, env or error text reaches any destination", async (t) => {
+    const lines = captureConsole(t);
+    const events = [];
+    const MARQUE_ANALYTICS = new FakeDataset();
+    const canary = (name) => `c4n4ry-${name}`;
+    const ORIGIN = `https://${canary("host")}.example`;
+    const env = {
+      MARQUE_ANALYTICS, MARQUE_ANALYTICS_JSON: "true",
+      MARQUE_ANALYTICS_ENV: canary("env"),
+      MARQUE_ANALYTICS_PAGE_ALIASES: JSON.stringify({ "/pricing": `https://${canary("alias")}/`, [`/${canary("route")}`]: canary("unenrolled") }),
+    };
+    const error = Object.assign(new Error(canary("message"), { cause: new Error(canary("cause")) }), { name: canary("name"), code: canary("code") });
+    error.stack = canary("stack");
+    const body = (await (await fetchOrigin(reader())).text()).replace("</h1>", ` ${canary("body")}</h1>`);
+    const respond = (over = {}) => async () => new Response(over.body ?? body, {
+      status: over.status ?? 200,
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public", "x-trace": canary("header"), ...over.headers },
+    });
+    const send = async (upstream, { query = "", headers = {} } = {}) => {
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream, analytics: (e) => { events.push(e); } });
+      const request = new Request(`${ORIGIN}/pricing${query}`, { headers: { "user-agent": `Claude-User/1.0 (${canary("agent")})`, "x-request-id": canary("id"), ...headers } });
+      return w.fetch(request, env, goodCtx());
+    };
+    await send(respond());
+    await send(respond({ body: MINIMAL + canary("body") }));
+    await send(respond({ body: MALFORMED + canary("body") }));
+    await send(respond({ headers: { "set-cookie": canary("set-cookie") } }));
+    await send(respond({ headers: { "content-type": `text/${canary("type")}` } }));
+    await send(respond({ status: 500, body: canary("body") }));
+    await send(respond(), { query: `?token=${canary("query")}` });
+    await send(respond(), { headers: { cookie: canary("cookie"), authorization: `Bearer ${canary("authorization")}` } });
+    await assert.rejects(send(failing(error)), (thrown) => thrown === error);
+    for (const [name, list] of Object.entries({ events, lines, points: MARQUE_ANALYTICS.points })) {
+      assert.equal(list.length, 9, name);
+      assert.ok(!JSON.stringify(list).includes("c4n4ry"), name);
+    }
+    assert.deepEqual([...new Set(events.map((e) => `${e.page} ${e.environment}`))], ["/pricing test"]);
+  });
+
+  test("aggregates: exact counts, compact share and byte totals, from JSON lines and sample-weighted rows", async (t) => {
+    const lines = captureConsole(t);
+    const MARQUE_ANALYTICS = new FakeDataset();
+    const env = { MARQUE_ANALYTICS, MARQUE_ANALYTICS_JSON: "true" };
+    const [chatgpt, claude, perplexity] = Object.keys(READERS);
+    // [times, reader, path, upstream, headers]
+    const WORKLOAD = [
+      [6, claude, "/pricing", fetchOrigin],
+      [4, chatgpt, "/pricing", fetchOrigin],
+      [2, perplexity, "/guides/migration", fetchOrigin],
+      [2, claude, "/pricing", htmlOrigin(MINIMAL)],
+      [2, chatgpt, "/pricing?plan=team", fetchOrigin],
+      [2, perplexity, "/guides/migration", origin({ set: { "cache-control": "private" } })],
+      [4, claude, "/guides/migration", origin({ status: 500 })],
+      [2, chatgpt, "/pricing", failing(new Error("reset"))],
+      [4, null, "/pricing", fetchOrigin],
+    ];
+    const noise = [BROWSER_UA, USER_AGENTS.trainingBots.GPTBot];
+    for (const [times, family, path, upstream] of WORKLOAD) {
+      const w = createWorker({ paths: ENROLLED_PATHS, upstream });
+      for (let i = 0; i < times; i++) {
+        await w.fetch(makeRequest({ path, ua: family ? READERS[family] : noise[i % 2] }), env, goodCtx()).catch(() => {});
+      }
+    }
+
+    // Stored rows as Analytics Engine samples them: half are kept, and each kept
+    // row says that it stands for two events.
+    const groups = Map.groupBy(MARQUE_ANALYTICS.points, (p) => JSON.stringify(p));
+    const rows = [...groups.values()].flatMap((same) =>
+      same.filter((_, i) => i % 2 === 0).map(({ blobs, doubles }) => ({ _sample_interval: 2, blobs, doubles })));
+    assert.equal(rows.length, 12);
+
+    // The README's SQL: SUM(_sample_interval * doubleN).
+    const fromRows = (where = () => true) => {
+      const kept = rows.filter(({ blobs }) => where({ page: blobs[0], reader: blobs[1] }));
+      const sum = (n) => kept.reduce((total, row) => total + row._sample_interval * row.doubles[n - 1], 0);
+      return { events: sum(1), compact: sum(2), original: sum(3), error: sum(4), measured: sum(5), before: sum(6), after: sum(7), saved: sum(8) };
+    };
+    const parsed = lines.map(fromLine);
+    const fromLines = (where = () => true) => {
+      const kept = parsed.filter(where);
+      const count = (result) => kept.filter((e) => e.result === result).length;
+      const measured = kept.filter((e) => e.htmlBytesBefore !== null);
+      const sum = (key) => measured.reduce((total, e) => total + e[key], 0);
+      const [before, after] = [sum("htmlBytesBefore"), sum("htmlBytesAfter")];
+      return { events: kept.length, compact: count("compact"), original: count("original"), error: count("error"), measured: measured.length, before, after, saved: before - after };
+    };
+    const share = ({ compact, original }) => compact / (compact + original);
+
+    const size = async (path) => {
+      const html = await (await fetchOrigin(reader(path))).text();
+      return [byteLength(html), byteLength(core.optimizeHtml(html))];
+    };
+    const [pricing, pricingAfter] = await size("/pricing");
+    const [guide, guideAfter] = await size("/guides/migration");
+    const minimal = byteLength(MINIMAL);
+    const before = 10 * pricing + 2 * guide + 2 * minimal;
+    const after = 10 * pricingAfter + 2 * guideAfter + 2 * minimal;
+
+    for (const [label, totals] of [["JSON lines", fromLines], ["weighted rows", fromRows]]) {
+      const all = totals();
+      assert.deepEqual(all, { events: 24, compact: 12, original: 6, error: 6, measured: 14, before, after, saved: before - after }, label);
+      assert.equal(share(all), 12 / 18, `${label}: errors are outside the share`);
+      const pick = ({ compact, original, error }) => [compact, original, error];
+      assert.deepEqual(pick(totals((e) => e.page === "/pricing")), [10, 4, 2], label);
+      assert.deepEqual(pick(totals((e) => e.page === "/guides/migration")), [2, 2, 4], label);
+      assert.deepEqual(pick(totals((e) => e.reader === claude)), [6, 2, 4], label);
+      assert.deepEqual(pick(totals((e) => e.reader === chatgpt)), [4, 2, 2], label);
+      assert.deepEqual(pick(totals((e) => e.reader === perplexity)), [2, 2, 0], label);
+    }
+  });
+
+  describe("README", () => {
+    const readme = readFileSync(join(here, "README.md"), "utf8");
+    const section = readme.slice(readme.indexOf("## Opt-in response analytics"), readme.indexOf("## Verification & staging runbook"));
+
+    test("documents the data point layout in the exported order", () => {
+      const columns = Object.fromEntries([...section.matchAll(/`((?:blob|double)\d+)` \| `(\w+)`/g)].map(([, column, field]) => [column, field]));
+      const layout = (prefix, fields) => fields.map((field, i) => [`${prefix}${i + 1}`, field]);
+      assert.deepEqual(columns, Object.fromEntries([
+        ...layout("blob", analytics.ANALYTICS_ENGINE_BLOBS), ...layout("double", analytics.ANALYTICS_ENGINE_DOUBLES),
+      ]));
+    });
+
+    test("every SQL aggregate is weighted by _sample_interval and uses no NULL literal", () => {
+      const queries = [...section.matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]);
+      assert.equal(queries.length, 3);
+      for (const sql of queries) {
+        assert.doesNotMatch(sql, /\b(?:COUNT|AVG)\s*\(/i);
+        const sums = [...sql.matchAll(/\bSUM\(([^)]*)/g)];
+        assert.ok(sums.length > 0);
+        for (const [, body] of sums) assert.match(body, /^_sample_interval \* /);
+        assert.match(sql, /blob5 = 'production'/);
+        // NULL is not a documented Analytics Engine SQL literal.
+        assert.doesNotMatch(sql, /\bNULL\b/i);
+      }
+      const [share] = queries;
+      assert.ok(share.includes("SUM(_sample_interval * double2) AS compact,"));
+      assert.ok(share.includes("SUM(_sample_interval * (double2 + double3)) AS delivered,"));
+      assert.doesNotMatch(share, /\bIF\s*\(/i);
+    });
+
+    test("the example event is valid", () => {
+      const [, line] = /```json\n(.*)\n```/.exec(section);
+      assert.ok(analytics.parseEventLine(line));
+    });
   });
 });

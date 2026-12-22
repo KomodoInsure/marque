@@ -7,7 +7,7 @@ This adapter serves Marque's compact HTML to user-initiated AI retrieval readers
 - Fallback to the original page on any ambiguity
 - Rewritten responses marked `Cache-Control: private, no-store` so shared caches never store them
 
-Marque is licensed `AGPL-3.0-only`. `dist/marque-lambda.zip` bundles the repo root `LICENSE` at the zip root next to unmodified JavaScript source (`handler.mjs`, `package.json`, `core/*.mjs`). The build fails if `LICENSE` is missing.
+Marque is licensed `AGPL-3.0-only`. `dist/marque-lambda.zip` bundles the repo root `LICENSE` at the zip root next to unmodified JavaScript source (`handler.mjs`, `package.json`, `core/*.mjs`, `analytics/*.mjs`). The build fails if `LICENSE` is missing.
 
 Nothing runs continuously. The stack deploys one `cloudfront-js-2.0` viewer-request function and one on-demand arm64 Lambda (`nodejs22.x` or `nodejs24.x`) behind an `AWS_IAM` Function URL restricted to CloudFront Origin Access Control (OAC). There is no ECS, EC2, API Gateway, VPC/NAT, WAF, provisioned concurrency, or custom cache policy.
 
@@ -54,7 +54,7 @@ Keep `--stack-name` at 42 characters or fewer so `${AWS::StackName}-marque-viewe
 | Artifact in `dist/` | Description |
 | --- | --- |
 | `cloudfront-viewer-request.js` | Generated function code (fails the build above 10,240 bytes or outside `cloudfront-js-2.0`) |
-| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/core` imports map), and runtime `core/*.mjs` modules |
+| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/core` and `#marque/analytics` imports map), and the runtime `core/*.mjs` and `analytics/*.mjs` modules |
 | `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of path config |
 | `template.yaml` | Self-contained, deployable SAM/CloudFormation template |
 
@@ -122,6 +122,77 @@ curl -s -o /dev/null -w '%{http_code}\n' "$(aws cloudformation describe-stacks -
   --query "Stacks[0].Outputs[?OutputKey=='ReaderFunctionUrl'].OutputValue" --output text)pricing"   # 403 unsigned direct call
 ```
 
+## Opt-in response analytics
+
+Analytics answers one question: when an assistant fetched an enrolled page for a person, did it get the compact copy? It is off by default. Turn it on with a stack parameter:
+
+```sh
+sam deploy ... --parameter-overrides 'SiteOriginDomain=origin.example.com' 'AnalyticsJson=true'
+```
+
+The Lambda then writes one `marque.response.v1` JSON line per counted request to its log group. Responses do not change and never wait for the log write. Delivery is best effort: a line can arrive late or be lost if Lambda freezes or stops the environment first, so treat counts as estimates.
+
+```json
+{"schema":"marque.response.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"aws","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345}
+```
+
+| Parameter | Lambda variable | Effect |
+| --- | --- | --- |
+| `AnalyticsJson` | `MARQUE_ANALYTICS_JSON` | `true` writes the JSON lines. Default `false`. |
+| `AnalyticsEnv` | `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Use `test` on staging, because smoke tests send real reader requests. |
+| `AnalyticsPageAliases` | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID, such as `{"/pricing":"pricing"}`. Invalid JSON and invalid aliases are ignored. |
+
+Setting `MARQUE_ANALYTICS_ENABLED=false` on the function also turns the lines off.
+
+### What is counted
+
+| Result | Meaning |
+| --- | --- |
+| `compact` | The reader got the compact HTML. |
+| `original` | The reader got your origin's response unoptimized. `reason` says why, for example `no_change` or `cache_control_forbidden`. |
+| `error` | Your origin answered `4xx` or `5xx`, the fetch to it failed or timed out, or the response was over a [size limit](#architecture-and-request-rules) (`too_large`). |
+
+**Only requests that reach the Lambda are counted.** The CloudFront function sends browsers, crawlers, `HEAD`, and any reader request with cookies, credentials, a query string, or another bypass header straight to your site, so none of those appear. Compact share, `compact / (compact + original)`, therefore covers eligible reader requests, not all reader traffic. Requests the Lambda rejects before contacting your origin, such as an unsigned call, are not counted either.
+
+A path containing `<`, `>`, `"`, a backtick, or non-ASCII characters is not a safe page ID, so its requests are not counted even with an alias.
+
+### Read the events
+
+Events contain no URLs, query strings, raw user agents, header values, cookies, IP addresses, request IDs, HTML, or error messages. **The log group itself is not identifier-free:** Lambda writes its own `START`, `END`, and `REPORT` lines there, and those carry request IDs. Export only the `marque.response.v1` lines, as below. `LogRetentionDays` applies to all of them.
+
+Summarize the last 7 days with [`marque report`](../../cli/README.md#marque-report) (needs `jq`):
+
+```sh
+LOG_GROUP=$(aws cloudformation describe-stack-resource --stack-name marque \
+  --logical-resource-id ReaderFunctionLogGroup \
+  --query StackResourceDetail.PhysicalResourceId --output text)
+aws logs filter-log-events --log-group-name "$LOG_GROUP" \
+  --start-time $(( ($(date +%s) - 7 * 86400) * 1000 )) \
+  --filter-pattern '{ $.schema = "marque.response.v1" }' \
+  --query 'events[].message' --output json \
+  | jq -r '.[] | rtrimstr("\n")' \
+  | node ../../cli/check.mjs report
+```
+
+Or in CloudWatch Logs Insights, first the raw lines, then counts by page and reason:
+
+```
+filter @message like /^\{"schema":"marque\.response\.v1"/
+| display @message
+```
+
+```
+filter schema = "marque.response.v1" and environment = "production"
+| stats count(*) as events by page, reader, result, reason
+| sort events desc
+```
+
+The template pins `LoggingConfig: LogFormat: Text`, and the handler writes lines straight to stdout, because `console.log` in Lambda prefixes each line with a timestamp and request ID. If you run the handler with `LogFormat: JSON` and log events through `console.log` yourself, Lambda wraps each one. Use `--filter-pattern '{ $.message = "*marque.response.v1*" }'` and unwrap them with `jq -r '.[] | fromjson | .message'`. Never export the wrapped lines, which carry the request ID.
+
+### In code
+
+A custom handler can pass `analytics` to `createHandler()`: a function that receives each event, or an options object (`onEvent`, `sinks`, `jsonLog`, `pageAliases`, `environment`). `writeLine` replaces the stdout writer. Responses never wait for a sink, and Lambda can freeze as soon as the response is sent, so delivery is best effort. Prefer the JSON lines to a sink that makes its own network call, which has more time to be cut off.
+
 ## Rollback
 
 Every step reverses cleanly with no cache invalidation because nothing Marque served was shared-cached.
@@ -155,7 +226,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 
 ## Unverified live AWS checks
 
-Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these six points on your first live deploy.
+Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these seven points on your first live deploy.
 
 1. Confirm the exact `requestContext.authorizer.iam` fields Lambda populates for OAC-signed calls (the handler requires any one non-empty field among `accountId`, `userArn`, `callerId`, `callerIdentity`, `userId`, or `accessKey`).
 2. Confirm whether Lambda strips `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` alongside `authorization` (the handler never relays them upstream either way).
@@ -163,3 +234,4 @@ Everything above is verified offline against models built from AWS documentation
 4. Check `InvokedViaFunctionUrl: true` on the `lambda:InvokeFunction` permission, and remove that single line if your region or CloudFormation tooling rejects it (the permission stays scoped to your distribution `SourceArn`).
 5. If enrolling `/` on a distribution using `DefaultRootObject`, run alternating `GET /` requests to confirm readers hit the Lambda and browsers hit the site origin.
 6. Confirm your origin's bot rules allow `User-Agent: Marque-Origin-Fetch/1`.
+7. If you turn on analytics, confirm that each event appears in CloudWatch Logs as its own bare JSON line with no prefix, and that the `filter-log-events` and Logs Insights queries above return it.

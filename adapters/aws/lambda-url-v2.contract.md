@@ -18,9 +18,9 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 ## Runtime and packaging
 
 - `export async function handler(event)` is an async single-argument ESM entrypoint with no callback and no npm or native dependencies. It runs on `nodejs22.x` and `nodejs24.x`. Configuration loads lazily from `process.env` on the first call and reloads only when those environment variables change, so importing the module never throws.
-- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, core?, fetch? }`, defaulting `core` to real core and `fetch` to `globalThis.fetch` (resolved per call).
-- Core resolution tries `#marque/core` and `#marque/core/policy` first via `package.json` `imports` (`./core/index.mjs` and `./core/policy.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, and `core/*.mjs` at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs` and `../../core/policy.mjs`. Both modules always load from the same copy, and non-resolution errors are rethrown.
-- Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, and `UNSAFE_REQUEST_HEADERS` from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, and `responseEligibility` from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
+- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, core?, fetch?, analytics?, writeLine? }`, defaulting `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` to off (see [Response analytics](#response-analytics)).
+- Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, and `analytics/*.mjs` at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown.
+- Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, and `UNSAFE_REQUEST_HEADERS` from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, `inspectResponseEligibility`, and `responseEligibility` (the fallback when a core has no `inspectResponseEligibility`) from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
 
 ### Environment variables
 
@@ -32,8 +32,12 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_MAX_RESPONSE_BYTES` | Optional integer from 1 to 4500000 (default 4194304, 4 MiB) |
 | `MARQUE_REQUIRE_SERVICE_AUTH` | Optional `true` (default) or `false` (local development only) |
 | `MARQUE_FUNCTION_URL_DOMAIN` | Optional extra self-loop guard |
+| `MARQUE_ANALYTICS_JSON` | Exactly `true` writes one JSON line per analytics event to stdout (default off) |
+| `MARQUE_ANALYTICS_ENABLED` | Exactly `false` turns those lines off again |
+| `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Any other value is recorded as `test` |
+| `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID. Invalid JSON and invalid aliases are ignored |
 
-Missing or invalid configuration returns `500 config-invalid`, logs one `console.error` message line, and performs zero fetches.
+Missing or invalid configuration returns `500 config-invalid`, logs one `console.error` message line, and performs zero fetches. Analytics variables never cause that error.
 
 ## Event mapping (payload format 2.0 input)
 
@@ -112,7 +116,7 @@ A request is optimized only when every condition below holds, otherwise the orig
 
 - **Adapter request checks.** Method is `GET`, `rawQueryString` is empty, no viewer credentials exist, none of `NON_CREDENTIAL_BYPASS_HEADERS` (derived directly from core's `UNSAFE_REQUEST_HEADERS`, including the 7 Next.js/RSC framework headers, minus credentials) is present, `hasUnsafeRequestCacheControl(cache-control)` is `false` (strict RFC 9111 §5.2 `parseDirectives`, rejecting `no-transform` and any malformed value), and `core.isReader(ua)` is `true`. When `x-marque-variant` is present it must equal `reader`, and when `requireServiceAuth` is `true` (all OAC deployments) `x-marque-variant: reader` is required so the Lambda trusts only requests vetted by the CloudFront viewer-request function before OAC stripped viewer headers.
 - **Core request checks.** `core.shouldOptimize(coreRequest, paths)` returns `true`.
-- **Origin response checks.** `isOptimizableOriginResponse(response, optimizeMaxBytes)` checks core's `responseEligibility` plus strict malformed-directive rejection across `Cache-Control` and all `CDN_CACHE_HEADERS`, refusing `private`, `no-store`, `no-transform`, `Set-Cookie`, `Signature`, and `Signature-Input`.
+- **Origin response checks.** `isOptimizableOriginResponse(response, optimizeMaxBytes)` checks core's `inspectResponseEligibility` plus strict malformed-directive rejection across `Cache-Control` and all `CDN_CACHE_HEADERS`, refusing `private`, `no-store`, `no-transform`, `Set-Cookie`, `Signature`, and `Signature-Input`.
 - **Byte cap and clone safety.** `optimizeMaxBytes = min(core.DEFAULT_MAX_BYTES, maxResponseBytes)`. The handler retains a clone of the original response while invoking `core.optimize(coreRequest, response, paths, { maxBytes: optimizeMaxBytes })`, returning the original clone on decline, exception, or timeout.
 - **Rewrite detection.** `isRewrittenResponse(result)` requires status `200`, `cache-control` containing `private` and `no-store` without `public`, and `vary` containing `User-Agent` or `*`. On a rewrite, the handler keeps core's `cache-control` and `vary` and deletes `CDN_CACHE_HEADERS`, `expires`, `age`, `pragma`, and `set-cookie` as defense in depth. Outside the private partition, unrewritten responses keep their original `cache-control`.
 
@@ -168,6 +172,29 @@ Every error returns `content-type: text/plain; charset=utf-8`, `cache-control: p
 | `upstream-timeout` | 504 |
 | `loop-detected` | 508 |
 
+## Response analytics
+
+With `analytics` or `MARQUE_ANALYTICS_JSON` set, the handler emits at most one `marque.response.v1` event per request, defined by [`analytics/schema.mjs`](../../analytics/schema.mjs). It is recorded once, after the final envelope exists, so a rewrite that then exceeds the envelope cap or times out counts as an error. Core's `onDecision` only supplies the reason and byte counts, because core can still report `optimized` after the handler has answered 504.
+
+| Served | Event |
+| --- | --- |
+| Rewrite | `compact/optimized` |
+| Original, origin response not eligible | `original/<core response reason>` |
+| Original, core declined | `original/<core decision reason>` |
+| Original, core threw | `original/runtime_error` |
+| Original, request not eligible | `original/<core request reason>`, or `original/request_bypass` for an adapter-only check |
+| Origin `4xx` or `5xx` | `error/upstream_4xx` or `error/upstream_5xx` |
+| `502 upstream-error` | `error/upstream_error` |
+| `504 upstream-timeout` | `error/upstream_timeout` |
+| `502 response-too-large` | `error/too_large` |
+
+- Requests rejected before the origin step (`400`, `403`, `404 path-not-enrolled`, `405`, `500`, `508`), `HEAD`, non-reader user agents, and internal subrequests emit nothing.
+- The outcome comes from the handler's own control flow, never from `x-marque-fail-safe`, which an origin could send.
+- `analytics` is a function that receives each event, or `createAnalyticsCollector()` options. `paths` and `adapter` are always set by the handler. When environment variables are used too, their labels win, and one writer never gets the same event twice.
+- JSON lines go through `writeLine(line)`, which defaults to `process.stdout.write(line + "\n")`. `jsonLog: true` also uses `writeLine`, never `console.log`, because Lambda prefixes console output with the request ID.
+- The stdout write is fire and forget: never awaited, and not guaranteed to finish before Lambda freezes the environment.
+- A sink that throws, rejects, or never settles cannot change or delay the response.
+
 ## Template and packaging requirements
 
 These constraints are enforced by [`template.yaml`](template.yaml) and [`scripts/build.mjs`](scripts/build.mjs).
@@ -175,6 +202,7 @@ These constraints are enforced by [`template.yaml`](template.yaml) and [`scripts
 - Configure the Function URL with `AuthType: AWS_IAM` and `InvokeMode: BUFFERED`.
 - Grant both `lambda:InvokeFunctionUrl` (with `FunctionUrlAuthType: AWS_IAM`) and `lambda:InvokeFunction` to `cloudfront.amazonaws.com`, scoped with `ArnLike: { "AWS:SourceArn": "arn:aws:cloudfront::<account>:distribution/<id>" }`.
 - Configure CloudFront OAC with origin type `lambda` and signing behavior `always`.
+- Pin `LoggingConfig: LogFormat: Text` so analytics lines reach CloudWatch Logs unwrapped.
 - Run arm64 Lambda on `nodejs22.x` or `nodejs24.x`, handler `handler.handler`, zero provisioned concurrency, and a Lambda timeout greater than `MARQUE_ORIGIN_TIMEOUT_MS`.
 - Verify extracted zip bundles by running the contract suite with `MARQUE_LAMBDA_URL_V2_SUBJECT` set to the extracted `handler.mjs`.
 

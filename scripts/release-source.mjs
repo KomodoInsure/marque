@@ -41,13 +41,14 @@ export const ROOT_FILES = Object.freeze(["LICENSE", "README.md", "package.json",
 /** Curated directories and the files each may contribute (globs relative to the directory). */
 export const CURATED_DIRS = Object.freeze([
   { dir: "core", patterns: ["*.mjs", "README.md", "scripts/run-tests.mjs"] },
+  { dir: "analytics", patterns: ["*.mjs", "README.md"] },
   { dir: "cli", patterns: ["*.mjs", "README.md"] },
   {
     dir: "adapters/aws",
     patterns: ["*.mjs", "README.md", "lambda-url-v2.contract.md", "package.json", "parameters.example.json", "template.yaml", ".gitignore", "scripts/build.mjs"],
   },
   { dir: "adapters/cloudflare", patterns: ["*.mjs", "README.md", "wrangler.toml"] },
-  { dir: "adapters/static", patterns: ["*.mjs", "README.md", "nginx.conf", "Caddyfile"] },
+  { dir: "adapters/static", patterns: ["*.mjs", "README.md", "nginx.conf", "Caddyfile", "nginx-analytics.conf", "Caddyfile.analytics"] },
   { dir: "adapters/vercel", patterns: ["*.mjs", "README.md", "vercel.json"] },
   { dir: "integration", patterns: ["**/*.mjs", "README.md", "ADAPTER_ROUTES.md"] },
   { dir: "examples/agent-discovery", patterns: ["*.mjs", "README.md", "browser/*.mjs", "browser/README.md"] },
@@ -62,18 +63,30 @@ export const REQUIRED_FILES = Object.freeze([
   "core/index.mjs",
   "core/README.md",
   "core/scripts/run-tests.mjs",
+  "analytics/index.mjs",
+  "analytics/schema.mjs",
+  "analytics/sinks.mjs",
+  "analytics/analytics.test.mjs",
+  "analytics/README.md",
   "cli/check.mjs",
+  "cli/report.mjs",
   "cli/analyze.mjs",
   "cli/format.mjs",
   "cli/transport.mjs",
   "cli/README.md",
   "adapters/cloudflare/verify.mjs",
+  "adapters/static/access-log.mjs",
+  "adapters/static/nginx-analytics.conf",
+  "adapters/static/Caddyfile.analytics",
   "integration/demo.mjs",
+  "integration/analytics-demo.mjs",
   "integration/check.test.mjs",
   "integration/buyer-journey.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
+  "integration/analytics-adapters.test.mjs",
+  "integration/report.test.mjs",
   "examples/agent-discovery/discovery.test.mjs",
   "examples/agent-discovery/transform-check.mjs",
   "scripts/release-source.mjs",
@@ -82,7 +95,15 @@ export const REQUIRED_FILES = Object.freeze([
 ]);
 
 export const EXECUTABLE_FILES = Object.freeze(
-  new Set(["cli/check.mjs", "adapters/cloudflare/verify.mjs", "adapters/static/build.mjs", "scripts/release-source.mjs"]),
+  new Set([
+    "cli/check.mjs",
+    "cli/report.mjs",
+    "adapters/cloudflare/verify.mjs",
+    "adapters/static/access-log.mjs",
+    "adapters/static/build.mjs",
+    "integration/analytics-demo.mjs",
+    "scripts/release-source.mjs",
+  ]),
 );
 
 /** Directory names never descended into (build output, pilot results, dirty-tree scratch space). */
@@ -117,7 +138,7 @@ const DENY_FILE = [
   /^id_(rsa|ed25519|ecdsa)/i,
 ];
 
-const OUTPUT_FORBIDDEN_DIRS = ["core", "cli", "adapters", "integration", "examples", "scripts", ".git", ".github", "node_modules"];
+const OUTPUT_FORBIDDEN_DIRS = ["core", "cli", "analytics", "adapters", "integration", "examples", "scripts", ".git", ".github", "node_modules"];
 
 export class ReleaseError extends Error {
   constructor(message) {

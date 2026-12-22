@@ -30,7 +30,7 @@ The Worker runs only on the exact paths you enroll. When a user-initiated AI ret
 
    Optionally set `MARQUE_READER_NO_TRANSFORM = "true"` in the same `[vars]` block to send generated reader HTML with `Cache-Control: private, no-store, no-transform`. It is off by default and only the exact string `"true"` turns it on. Browser responses and every pass-through response are never changed. See the RUM caveat below before enabling it.
 
-4. **Deploy** from a checkout of the full repository because the Worker imports `../../core/index.mjs`.
+4. **Deploy** from a checkout of the full repository because the Worker imports `../../core/index.mjs` and `../../analytics/index.mjs`.
 
    ```sh
    cd adapters/cloudflare
@@ -92,6 +92,202 @@ curl -s -A "Claude-User/1.0" -H "Cookie: a=b" "$URL" | wc -c # signed-in request
 - Workers Free allows roughly 10 ms of CPU time per request. Remove any page that approaches that budget from the route list without widening routes.
 - The Worker calls `ctx.passThroughOnException()` before running any Marque code so an unhandled exception falls back to the origin. Cloudflare does not document whether `passThroughOnException()` covers CPU-limit errors (1102), so drop slow pages from your routes.
 - See [`core/README.md`](../../core/README.md#user-agents) for provider bot documentation and traffic boundaries.
+
+## Opt-in response analytics
+
+Analytics answers one question: when an assistant fetched an enrolled page for a person, did it get the compact copy? It is off by default. With it off, the Worker creates no collector and serves requests exactly as before. With it on:
+
+- No public HTTP header or body changes, for readers or browsers.
+- A sink that throws or rejects cannot break or change a response. The same goes for a missing or broken `ctx.waitUntil`.
+- A returned promise is handed to `ctx.waitUntil` and never awaited, so async work does not delay the response. The synchronous part of a custom callback runs inline before the response returns, so keep it fast.
+
+### What is counted
+
+Each counted request produces one event with one result, for the response the Worker returned:
+
+| Result | Meaning |
+| --- | --- |
+| `compact` | The reader got the compact HTML. |
+| `original` | The reader got your origin's response unchanged. `reason` says why, for example `no_change`, `query_string`, or `cache_control_forbidden`. |
+| `error` | Your origin answered `4xx` or `5xx`, or the fetch to it failed. |
+
+**Compact share = `compact / (compact + original)`.** Errors are reported separately and are not part of the share.
+
+- **Counted:** `GET` requests whose user agent names `ChatGPT-User`, `Claude-User`, or `Perplexity-User`, on an exact enrolled path. A user agent can be spoofed, so treat counts as an estimate of reader traffic.
+- **Ignored:** browsers, search crawlers, training bots, other methods, paths that are not enrolled, and internal subrequests (`X-Marque-Bypass`, `X-Marque-Origin-Fetch`, `X-Middleware-Subrequest`).
+- **Not counted:** an enrolled path that contains `%`, `\`, `<`, `>`, `"`, a backtick, an empty or dot segment, or non-ASCII characters. It is still optimized, but it is not a safe page ID.
+- **Only requests that reach the Worker are counted.** In normal zone routing, an exact [Workers route](https://developers.cloudflare.com/workers/configuration/routing/routes/) without a `*` wildcard does not match a URL with a query string, so those requests bypass the Worker and go straight to your origin. `query_string` events appear only when such a request does reach the Worker, for example in local testing or with custom routing.
+- **Bytes** are decoded UTF-8 HTML bytes before and after, not compressed bytes on the wire. They are `null` when Marque did not read the page as HTML, such as a private response, a request with a query string, or an error.
+
+### What an event contains
+
+```json
+{"schema":"marque.response.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"cloudflare","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345}
+```
+
+`page` is a path or alias you configured, never the requested URL. Everything else is a timestamp, a byte count, or a value from a fixed list. Events never contain URLs, query strings, raw user agents, header values, cookies, IP addresses, request IDs, HTML, or error messages.
+
+### Turn it on with Workers Analytics Engine
+
+Uncomment the binding in `wrangler.toml` and deploy:
+
+```toml
+[[analytics_engine_datasets]]
+binding = "MARQUE_ANALYTICS"
+dataset = "marque_analytics"
+```
+
+These `[vars]` adjust it. Each is read per request from that deployment's own `env`:
+
+| Variable | Effect |
+| --- | --- |
+| `MARQUE_ANALYTICS_ENV` | `"production"` (default when unset or empty) or `"test"`. Any other value is recorded as `"test"`, so a typo never inflates production numbers. |
+| `MARQUE_ANALYTICS_JSON` | Exactly `"true"` also writes each event as a JSON line. |
+| `MARQUE_ANALYTICS_ENABLED` | Exactly `"false"` turns off the binding and the JSON lines without removing them. It does not turn off an `analytics` option set in code. |
+| `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID, such as `'{"/pricing":"pricing"}'`. Aliases use ASCII letters, digits, and `_ . / -`. Invalid JSON and invalid aliases are ignored. |
+
+Keep staging and `verify.mjs` traffic separate from production, because the verifier sends real reader requests. Set `MARQUE_ANALYTICS_ENV = "test"` on the staging deployment, use a separate dataset, or do both as in the commented `[env.staging]` example in `wrangler.toml`.
+
+If you run `verify.mjs` offline, keep staging in a separate `wrangler.staging.toml` with its own Worker `name`, and deploy it with `wrangler deploy --config wrangler.staging.toml`. The offline checks require the live routes in `wrangler.toml` to equal `DEFAULT_PATHS`, so uncommenting staging routes there makes them fail.
+
+### Data point layout
+
+Positions are fixed, so saved queries keep working. New fields are only ever added at the end.
+
+| Column | Field | Column | Field |
+| --- | --- | --- | --- |
+| `index1` | reader family | `double1` | `count` (always 1) |
+| `blob1` | `page` | `double2` | `compact` (1 or 0) |
+| `blob2` | `reader` | `double3` | `original` (1 or 0) |
+| `blob3` | `result` | `double4` | `error` (1 or 0) |
+| `blob4` | `reason` | `double5` | `htmlBytesMeasured` (1 or 0) |
+| `blob5` | `environment` | `double6` | `htmlBytesBefore` |
+| `blob6` | `adapter` | `double7` | `htmlBytesAfter` |
+| `blob7` | `schema` | `double8` | `htmlBytesSaved` |
+
+Each data point has a single index, the reader family. It is at most 15 bytes, well under the 96-byte limit. The byte columns are `0` when bytes were not measured, so divide byte totals by `htmlBytesMeasured`, not by `count`.
+
+`double8` (`htmlBytesSaved`) is signed: `htmlBytesBefore - htmlBytesAfter` when measured, and `0` when unmeasured. Net savings therefore always match `htmlBytesBefore - htmlBytesAfter`, even if a custom adapter emits larger HTML.
+
+### Query it
+
+Analytics Engine samples data at high volume. A stored row then stands for several events, and `_sample_interval` says how many. A plain `COUNT()` or `SUM(double2)` counts rows, not events, and comes out too low. **Weight every metric by `_sample_interval`**, as these queries do. Run them with the [Analytics Engine SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/).
+
+Compact, original, and error counts by page and reader over the last 7 days:
+
+```sql
+SELECT
+  blob1 AS page,
+  blob2 AS reader,
+  SUM(_sample_interval * double2) AS compact,
+  SUM(_sample_interval * double3) AS original,
+  SUM(_sample_interval * (double2 + double3)) AS delivered,
+  SUM(_sample_interval * double4) AS errors
+FROM marque_analytics
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob5 = 'production'
+  AND blob7 = 'marque.response.v1'
+GROUP BY page, reader
+ORDER BY page, reader
+```
+
+**Compact share = `compact / delivered`** when `delivered > 0`. Errors stay outside the denominator, so a group with only errors has `delivered = 0` and no share.
+
+To run it, save the query as `compact-share.sql` and post it to the SQL API with an API token that has the **Account Analytics: Read** permission. The share is computed from the returned rows:
+
+```sh
+# Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN first.
+(cat compact-share.sql; echo "FORMAT JSON") |
+  curl -sS -X POST "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/analytics_engine/sql" \
+    -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" --data-binary @- |
+  node -e '
+    const { data } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    console.table(data.map((row) => ({ ...row, compact_share: row.delivered > 0 ? row.compact / row.delivered : null })));
+  '
+```
+
+Why readers got the original page or an error:
+
+```sql
+SELECT
+  blob1 AS page,
+  blob3 AS result,
+  blob4 AS reason,
+  SUM(_sample_interval * double1) AS events
+FROM marque_analytics
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob5 = 'production'
+  AND blob7 = 'marque.response.v1'
+  AND blob3 != 'compact'
+GROUP BY page, result, reason
+ORDER BY events DESC
+```
+
+HTML bytes saved per page:
+
+```sql
+SELECT
+  blob1 AS page,
+  SUM(_sample_interval * double5) AS measured_events,
+  SUM(_sample_interval * double6) AS html_bytes_before,
+  SUM(_sample_interval * double7) AS html_bytes_after,
+  SUM(_sample_interval * double8) AS html_bytes_saved
+FROM marque_analytics
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob5 = 'production'
+  AND blob7 = 'marque.response.v1'
+GROUP BY page
+ORDER BY html_bytes_saved DESC
+```
+
+### Without Analytics Engine
+
+The event is plain JSON, so nothing ties you to Cloudflare's storage.
+
+**JSON lines.** Set `MARQUE_ANALYTICS_JSON = "true"` to `console.log` one line per event. `wrangler tail --format json` wraps each line in `.logs[].message[]` next to Cloudflare's request metadata, so a raw tail dump is not valid `marque report` input. For a quick smoke check, unwrap it on the fly from `adapters/cloudflare`. Only Marque's events reach the disk:
+
+```sh
+file=$(mktemp)
+npx wrangler tail --format json | jq --unbuffered -c '.logs[]?.message[]? | strings | fromjson? | objects | select(.schema == "marque.response.v1")' > "$file"
+```
+
+Request an enrolled page as a reader, stop the tail with Ctrl+C, then summarize in the same shell:
+
+```sh
+node ../../cli/check.mjs report "$file"
+rm "$file"
+```
+
+For staging (`MARQUE_ANALYTICS_ENV = "test"`), add `--environment test` to the report. If staging is a Wrangler environment, also add `--env staging` to the tail.
+
+[Real-time logs](https://developers.cloudflare.com/workers/observability/logs/real-time-logs/) (`wrangler tail`) are temporary and can be sampled under high traffic, so they are not a durable history. To store the lines, enable [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) in your `wrangler.toml`:
+
+```toml
+[observability.logs]
+enabled = true
+invocation_logs = false
+```
+
+`invocation_logs = false` drops Cloudflare's per-request logs, which include request URLs. Cloudflare still attaches its own envelope and metadata to each stored line, separate from the fields Marque emits. If your logs are sampled, scale the counts yourself.
+
+**Your own callback.** Replace the last line of `index.mjs`, passing a function or an options object:
+
+```js
+export default createWorker({ analytics: (event) => sendSomewhere(event) });
+```
+
+```js
+export default createWorker({
+  analytics: {
+    onEvent: (event) => sendSomewhere(event),
+    jsonLog: true,
+    pageAliases: { "/pricing": "pricing" },
+    environment: "production",
+  },
+});
+```
+
+Return the promise from async work so the Worker can hand it to `ctx.waitUntil`. The response never waits for it. A callback and the `env` settings can be used together. `MARQUE_ANALYTICS_ENV` and `MARQUE_ANALYTICS_PAGE_ALIASES` then override the labels set in code.
 
 ## Verification & staging runbook
 
@@ -230,7 +426,7 @@ When rolling back a staged verification, leave the test Configuration Rule and e
 node --test adapters/cloudflare/cloudflare.test.mjs
 ```
 
-Runs the shared Kestrel acceptance suite against real core, checks the default Worker export on `/pricing`, verifies that `wrangler.toml` routes match the enrolled paths with no wildcards, tests each bypass header, and checks that the import graph uses Web APIs only. When `bun` is installed, the suite runs under Bun as well.
+Runs the shared Kestrel acceptance suite against real core, checks the default Worker export on `/pricing`, verifies that `wrangler.toml` routes match the enrolled paths with no wildcards, tests each bypass header, runs the opt-in analytics against fake sinks, and checks that the import graph uses Web APIs only. When `bun` is installed, the suite runs under Bun as well.
 
 ```sh
 node --test integration/edge-verify.test.mjs

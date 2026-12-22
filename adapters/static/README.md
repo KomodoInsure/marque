@@ -20,9 +20,11 @@ Use this adapter for prebuilt static pages served by nginx, Caddy, or a Node ser
 
    The script prints `marque: N generated, N pruned, N errors` and exits `1` when any enrolled page fails. Because any previous variant for a failed page is deleted before exit, readers fall back to the original page and never receive a stale copy. Pass `--out <folder>` to change `_marque`.
 
+   `build.mjs` and `index.mjs` import `core/` and `analytics/`. If you copy them out of a checkout, copy `core/`, `analytics/`, and `adapters/static/` together and keep their relative layout. The optional `access-log.mjs` also needs `cli/`.
+
 3. **Add one server snippet.**
 
-   For **nginx**, copy [`nginx.conf`](./nginx.conf). Place the three `map` blocks inside `http {}` and list your enrolled paths in `$marque_variant`. Inside the `server {}` whose `root` points at `dist`, put the `set`/`if` lines at server level (above your own server-level rewrites) and include the three `location` blocks (keeping the `~*` block above your own regex locations). Avoid adding per-path `location` blocks, so every request that skips Marque stays in your existing locations with your existing headers. Inside `location ^~ /_marque/`, `add_header` replaces server-level `add_header` directives for variants, so repeat headers such as HSTS there if your site sends them.
+   For **nginx**, copy [`nginx.conf`](./nginx.conf). Place the three `map` blocks inside `http {}` and list your enrolled paths in `$marque_variant`. Write each one as `"~^1:/pricing\z"`, because plain nginx `map` keys ignore case and would also match `/PRICING`. Escape regex characters, such as the dot in `/v1\.0`. Inside the `server {}` whose `root` points at `dist`, put the `set`/`if` lines at server level (above your own server-level rewrites) and include the three `location` blocks (keeping the `~*` block above your own regex locations). Avoid adding per-path `location` blocks, so every request that skips Marque stays in your existing locations with your existing headers. Inside `location ^~ /_marque/`, `add_header` replaces server-level `add_header` directives for variants, so repeat headers such as HSTS there if your site sends them.
 
    For **Caddy**, copy `@marque` and the `route` block from [`Caddyfile`](./Caddyfile) into your site block before `file_server`, and list your enrolled paths in the `expression` line. To enroll the homepage, include `/` in `--paths` and add `{http.request.orig_uri.path} == "/"` to the `@marque` expression (Caddy normalizes `/_marque//index.html` to `/_marque/index.html` in both `file` and `rewrite`).
 
@@ -46,6 +48,78 @@ Avoid `curl -I` (`-sI` or `--head`) when checking variants because `HEAD` bypass
 
 If a CDN sits in front of your server, repeat browser and `Claude-User/1.0` `GET` requests in alternation and verify that browsers keep receiving the original page. Exclude enrolled paths from any CDN rule that overrides origin `Cache-Control` (such as a forced edge TTL).
 
+## Opt-in response analytics
+
+Analytics answers one question: when an assistant fetched an enrolled page for a person, did it get the compact copy? It is off by default, and `nginx.conf` and `Caddyfile` do not log anything. Turning it on does not change a response. Each counted request becomes one `marque.response.v1` event.
+
+| Result | Reason | Meaning |
+| --- | --- | --- |
+| `compact` | `prebuilt` | The reader got the variant. |
+| `original` | `variant_unavailable` | The request qualified, but the variant file was missing, so the original was served. Run `build.mjs`. |
+| `original` | `request_bypass` | A query string, cookie, or other bypass header kept the original. The Node handler gives finer reasons, such as `query_string`. |
+| `error` | `upstream_4xx`, `upstream_5xx` | The response was `4xx` or `5xx`. |
+
+Only `GET`s from the three readers on enrolled paths are counted. Browsers, crawlers, `HEAD`, other paths, and internal subrequests are not. Events never hold a URL, query string, IP address, header, or raw user agent. Byte counts are always `null` here, because a server log only knows bytes on the wire, not HTML size.
+
+### Node
+
+Pass `analytics` to `createDirHandler`, either a function that receives each event or an options object. No normalizer is needed.
+
+```js
+const handle = createDirHandler({ distDir: "dist", paths: ["/pricing"], analytics: { jsonLog: true } });
+```
+
+`jsonLog: true` prints one JSON line per event with `console.log`. If your server prints other lines to stdout too, use `analytics: (event) => ...` to send events elsewhere.
+
+### nginx
+
+1. Keep `nginx.conf` as installed and add [`nginx-analytics.conf`](./nginx-analytics.conf): its `http {}` part below the Marque maps, and its two `server {}` lines **above** `set $marque_from "";`.
+2. List the same enrolled paths in `$marque_page`, in the same case-sensitive `"~^...\z"` form, and set the log path. The value on the right is the page ID to log. It can be the path or an alias such as `pricing`. Aliases and paths with a colon, such as `/wiki/Help:Pricing`, work without editing `$marque_log`.
+3. Check your own `access_log`. nginx does not combine levels, so an `access_log` in `http {}` stops working for this server once Marque adds one in `server {}`. Repeat yours next to it. A `location` with its own `access_log` needs Marque's line repeated there.
+
+### Caddy
+
+Use [`Caddyfile.analytics`](./Caddyfile.analytics) in place of `@marque` and `route` from `Caddyfile`.
+
+1. **Merge the global block.** It must be the first block in your Caddyfile, and Caddy allows only one. If you already have one, add `exclude http.log.access` to its `log` or `log default` block. If it has neither, copy in `log default { ... }`, keeping the line breaks.
+2. **Copy the site parts:** the matcher snippet, the `log marque` block, the site-level logging lines, and `route`. The serving rules are the same as in `Caddyfile`. Keep the logging lines outside `route`, so they also cover redirects and login prompts.
+3. **List your enrolled paths** in both the `expression` line and the `{marque_page}` map.
+
+By default the only access log this creates is `marque.jsonl`. Caddy would otherwise print every request on the same port, including requests to sibling sites and unknown hosts, to its default log with IP address and URL. The global `exclude` and the site's `log_skip` prevent that.
+
+**Both can silence access logs you already have.** Check these before you reload:
+
+- **Any site on the server.** The global `exclude` stops access logs that go to Caddy's default log, such as a bare `log` line. Give each one you want to keep a name and its own output, such as `log sibling { output file /var/log/caddy/sibling.log }`. Logs like that are not affected.
+- **The Marque site.** `log_skip` turns off its existing access log too. Name that log the same way, such as `log site { ... }`, and replace the `log_name`, `@marque_unlogged`, and `log_skip` lines with this one:
+
+  ```caddyfile
+  log_name @marque_log site marque
+  ```
+
+  Your log then gets every request as before, and reader requests in it gain the Marque fields. If you leave its name out of `log_name`, it loses the reader requests.
+
+It uses stock Caddy only, which has real limits:
+
+- **The log filter removes named fields and cannot keep only named ones.** If your site has its own `log_append`, that field is also written to `marque.jsonl`. The normalizer drops those lines, but the value is already on disk. Add `<field> delete` to the filter for each one.
+- Caddy's error logs are separate and stay on. A handler error, such as an unreachable proxy, is still printed with the request's URL and IP address, once per logger in `log_name`.
+- Lines may be slightly out of order.
+- Caddy cannot label a `4xx` or `5xx` as an error. It logs `status`, and the normalizer converts it.
+
+### Read the log
+
+Run these from a Marque checkout. nginx and Caddy lines both need `access-log.mjs`, which converts timestamps to UTC, turns Caddy's `status` into errors, and drops any line that has an unknown field or is not valid. It prints how many it dropped, never what they said. [`marque report`](../../cli/README.md#marque-report) then summarizes the events.
+
+```sh
+node adapters/static/access-log.mjs /var/log/nginx/marque.jsonl | node cli/check.mjs report
+node adapters/static/access-log.mjs /var/log/caddy/marque.jsonl | node cli/check.mjs report --json
+```
+
+On a staging server, set the environment to `test` in the config so its traffic stays out of production numbers.
+
+### Coverage
+
+Only requests that reach this server are counted. If a CDN in front answers from its cache, that visit is missing from the log, so counts are a lower bound. With nginx, a request answered by a server-level `return` above Marque's lines is missing too. A user agent can be faked, so treat counts as an estimate.
+
 ## Rollback
 
 Remove the server snippet and reload nginx or Caddy, then delete `dist/_marque` (`rm -rf dist/_marque`) and drop the build step. Either step works independently. Without the snippet nothing serves `_marque`, and without `dist/_marque` both snippets fall back to the original files.
@@ -64,7 +138,7 @@ Remove the server snippet and reload nginx or Caddy, then delete `dist/_marque` 
 | `buildVariants({ read, write, remove, listExisting, paths })` | Storage-agnostic build that generates, validates, and prunes variants |
 | `generateStaticDir({ distDir, outDir = "_marque", paths })` | Filesystem build used by `build.mjs` |
 | `selectVariant(request, paths)` | Returns `"/_marque/<path>/index.html"` (or `"/_marque/index.html"` for `"/"`) or `null` |
-| `createHandleRequest({ paths, upstream })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them |
-| `createDirHandler({ distDir, paths })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets |
+| `createHandleRequest({ paths, upstream, analytics })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them |
+| `createDirHandler({ distDir, paths, analytics })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets |
 
-Run adapter tests with `node --test adapters/static/static.test.mjs`.
+Run adapter tests with `node --test adapters/static/*.test.mjs`.

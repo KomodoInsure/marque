@@ -8,6 +8,7 @@
 //
 // Standard Request/Response only. The HTML work is core's: nothing here parses HTML.
 import { optimize, shouldOptimize, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
+import { createAnalyticsCollector } from "../../analytics/index.mjs";
 import { BYPASS_HEADER, FRAMEWORK_HEADERS, ROOT_SEGMENT, assertExactPath } from "./rewrites.mjs";
 
 /**
@@ -68,6 +69,12 @@ const PASSTHROUGH_METHODS = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 // Cloudflare Access headers beyond the three core lists (any `cf-access-*`).
 const hasExtraCfAccess = (request) => [...request.headers.keys()].some((h) => h.startsWith("cf-access-"));
 
+/** The `analytics` option as collector options, or null when off. */
+function analyticsOptions(analytics) {
+  if (typeof analytics === "function") return { onEvent: analytics };
+  return analytics !== null && typeof analytics === "object" ? analytics : null;
+}
+
 function notFound(reason) {
   return new Response("Not found", {
     status: 404,
@@ -111,8 +118,12 @@ export function resolveTarget(requestUrl, prefix, paths) {
  *   the enrolled path ("/" for the homepage: map it to "index.html" yourself).
  * @param {boolean} [options.decodedUpstream] true when upstream transparently decompresses
  *   bodies but keeps Content-Encoding (undici fetch does). Defaults to true only for global fetch.
+ * @param {((event: object) => unknown) | object | null | false} [options.analytics] off by default: a
+ *   function that receives each response event, or createAnalyticsCollector() options
+ * @param {(promise: Promise<unknown>) => void} [options.waitUntil] keeps the function alive for
+ *   an async analytics sink, e.g. Next's `after`
  */
-export function createHandler({ paths, prefix = "/api/marque", upstream, loadPage, decodedUpstream } = {}) {
+export function createHandler({ paths, prefix = "/api/marque", upstream, loadPage, decodedUpstream, analytics, waitUntil } = {}) {
   if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p.startsWith("/"))) {
     throw new TypeError("marque: createHandler needs a non-empty array of exact paths");
   }
@@ -123,6 +134,8 @@ export function createHandler({ paths, prefix = "/api/marque", upstream, loadPag
   const enrolled = Object.freeze([...paths]);
   const fetchUpstream = upstream ?? ((request) => globalThis.fetch(request));
   const stripDecodedEncoding = decodedUpstream ?? upstream === undefined;
+  const collectorOptions = analyticsOptions(analytics);
+  const collector = collectorOptions && createAnalyticsCollector({ ...collectorOptions, paths: enrolled, adapter: "vercel" });
 
   // The request the reader actually made: original URL and headers, no bypass marker.
   function originalRequest(request, target) {
@@ -164,17 +177,20 @@ export function createHandler({ paths, prefix = "/api/marque", upstream, loadPag
   // `Cache-Control: no-transform` and no malformed request Cache-Control) and no
   // `cf-access-*` header. Everything else (HEAD, POST, ?plan=team, Cookie, RSC,
   // Range, no-transform, a browser user-agent, ...) goes to the real app so it
-  // gets the app's real answer.
-  async function source(request, target, passthroughOnly) {
-    if (loadPage && !passthroughOnly) {
-      const orig = originalRequest(request, target);
-      const eligible = shouldOptimize(orig, enrolled) && !hasExtraCfAccess(request);
-      if (eligible) {
-        const page = await loadPage(target, orig);
-        if (page) return page;
-      }
+  // gets the app's real answer. An upstream failure is recorded here, where its
+  // cause is known; handle() records everything else.
+  async function source(request, target, orig, passthroughOnly, tracker) {
+    if (loadPage && !passthroughOnly && shouldOptimize(orig, enrolled) && !hasExtraCfAccess(request)) {
+      // Its own copy: the caller may change it, and `orig` still decides eligibility.
+      const page = await loadPage(target, originalRequest(request, target));
+      if (page) return page;
     }
-    return fetchUpstream(upstreamRequest(request, target));
+    try {
+      return await fetchUpstream(upstreamRequest(request, target));
+    } catch (error) {
+      tracker?.recordError(error);
+      throw error;
+    }
   }
 
   async function handle(request) {
@@ -183,13 +199,36 @@ export function createHandler({ paths, prefix = "/api/marque", upstream, loadPag
     const target = resolveTarget(request.url, prefix, enrolled);
     if (!target) return notFound("not-enrolled");
 
+    const orig = originalRequest(request, target);
+    // Null for anything not counted: analytics off, non-GET, non-reader, internal subrequest.
+    const tracker = collector ? collector.startRequest(request, { path: target, waitUntil }) : null;
+    try {
+      return await respond(request, target, orig, tracker);
+    } catch (error) {
+      // loadPage threw, or a page source returned something that is not a usable Response.
+      // The tracker emits once, so an upstream failure recorded by source() keeps its reason.
+      tracker?.recordError(error, { reason: "adapter_error" });
+      throw error;
+    }
+  }
+
+  async function respond(request, target, orig, tracker) {
     const passthroughOnly =
       request.method !== "GET" || PASSTHROUGH_ONLY.some((h) => request.headers.has(h)) || hasExtraCfAccess(request);
-    const response = await source(request, target, passthroughOnly);
-    if (passthroughOnly) return clean(response);
+    const response = await source(request, target, orig, passthroughOnly, tracker);
+    if (passthroughOnly) {
+      const final = clean(response);
+      // Core names the reason. The fallback covers `cf-access-*` headers core does not list.
+      tracker?.recordBypassResponse(final, orig, enrolled, { fallbackReason: "unsafe_request_header" });
+      return final;
+    }
 
-    const result = await optimize(originalRequest(request, target), response, enrolled);
-    if (result === response) return clean(response);
+    const result = await optimize(orig, response, enrolled, tracker ? { onDecision: tracker.observeDecision } : undefined);
+    if (result === response) {
+      const final = clean(response);
+      tracker?.recordResponse(final, { rewritten: false });
+      return final;
+    }
     // Core already drops CDN cache headers; repeat it here so no Vercel layer can store the variant.
     result.headers.delete("vercel-cdn-cache-control");
     result.headers.delete("cdn-cache-control");
@@ -197,6 +236,7 @@ export function createHandler({ paths, prefix = "/api/marque", upstream, loadPag
     // page arrives with `x-nextjs-cache: HIT`), not this never-stored variant.
     for (const name of CACHE_STATUS_HEADERS) result.headers.delete(name);
     result.headers.set("cache-control", "private, no-store");
+    tracker?.recordResponse(result, { rewritten: true });
     return result;
   }
 

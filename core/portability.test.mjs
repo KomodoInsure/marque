@@ -89,7 +89,7 @@ test("UNSAFE_REQUEST_HEADERS ends with the seven Next.js / RSC framework headers
   ]);
 });
 
-test("discovery finds nested tests under core/, adapters/ and integration/ only", async () => {
+test("discovery finds nested tests under core/, analytics/, adapters/ and integration/ only", async () => {
   const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -99,6 +99,9 @@ test("discovery finds nested tests under core/, adapters/ and integration/ only"
     assert.deepEqual(discoverTestFiles(root), [], "no roots: nothing found, no throw");
     for (const file of [
       "core/a.test.mjs",
+      "analytics/a.test.mjs",
+      "analytics/worker/nested/b.test.mjs",
+      "analytics/node_modules/pkg/x.test.mjs",
       "adapters/aws/nested/foo.test.mjs",
       "integration/sub/bar.test.mjs",
       "integration/deep/er/est/baz.test.mjs",
@@ -112,6 +115,8 @@ test("discovery finds nested tests under core/, adapters/ and integration/ only"
     }
     assert.deepEqual(discoverTestFiles(root), [
       join("adapters", "aws", "nested", "foo.test.mjs"),
+      join("analytics", "a.test.mjs"),
+      join("analytics", "worker", "nested", "b.test.mjs"),
       join("core", "a.test.mjs"),
       join("integration", "deep", "er", "est", "baz.test.mjs"),
       join("integration", "sub", "bar.test.mjs"),

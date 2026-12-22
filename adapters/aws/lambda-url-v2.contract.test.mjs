@@ -5,9 +5,12 @@
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
+import { EVENT_KEYS, parseEventLine, validateEvent } from "../../analytics/index.mjs";
 import * as repoHandler from "./handler.mjs";
 import * as fx from "./lambda-url-v2.fixtures.mjs";
 
@@ -19,7 +22,7 @@ const {
   LOOP_HEADER, VIEWER_CREDENTIALS_SIGNAL_HEADER, FAIL_SAFE_REASON_HEADER, DEFAULT_MAX_BYTES,
   DEFAULT_MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES_LIMIT, UNSAFE_REQUEST_HEADERS,
   NON_CREDENTIAL_BYPASS_HEADERS, ORIGIN_FETCH_USER_AGENT, CDN_CACHE_HEADERS,
-  classifyLambdaUrlAuth, isOptimizableOriginResponse, isRewrittenResponse, configFromEnv, isReader,
+  classifyLambdaUrlAuth, inspectOriginResponseEligibility, isOptimizableOriginResponse, isRewrittenResponse, configFromEnv, isReader,
   validateLambdaUrlConfig, MAX_PUBLIC_PATH_LENGTH,
   VARIANT_HEADER, READER_VARIANT, hasMalformedQuotes, hasUnsafeRequestCacheControl, isRawEncodedBody,
   parseDirectives,
@@ -690,7 +693,8 @@ describe("v2 schema and runtime shape", () => {
 
 describe("env-backed handler(event) entrypoint", () => {
   const KEYS = ["MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
-    "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN"];
+    "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
+    "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES"];
 
   async function withEnv(env, fn) {
     const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
@@ -1430,5 +1434,512 @@ describe("core parity: parseDirectives is the single directive grammar", () => {
   test('OWS around "=" (ext= "a") is valid in every layer and still optimizes', async () => {
     const { res } = await run(createOacSignedEvent({ headers: { "cache-control": 'max-age=0, ext= "a"' } }));
     assertOptimized(res);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Response eligibility reasons
+// ---------------------------------------------------------------------------
+
+describe("inspectOriginResponseEligibility reasons", { skip: corePolicy ? false : "core/policy.mjs not present" }, () => {
+  const html = (headers = {}, body = SAMPLE_HTML) => () => new Response(body, {
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60", ...headers },
+  });
+  // [expected reason (null = eligible), response factory, maxBytes]
+  const CASES = [
+    [null, html()],
+    [null, html({ "content-type": "text/html" })],
+    [null, html({ "content-type": "text/html; charset=us-ascii" })],
+    [null, html({ "cache-control": 'public, ext="a, private"' })],
+    [null, html({ "content-length": String(DEFAULT_MAX_BYTES) })],
+    ["invalid_response", () => null],
+    ["status_not_200", () => createOriginResponse({ status: 404 })],
+    ["not_html", html({ "content-type": "application/json" })],
+    ["unsupported_charset", html({ "content-type": "text/html; charset=shift_jis" })],
+    ["response_set_cookie", () => createOriginResponse({ setCookies: ["a=b"] })],
+    ["response_signed", html({ "signature-input": "sig=()" })],
+    ["cache_control_malformed", html({ "cache-control": 'public, ext="x, private' })],
+    ["cache_control_forbidden", html({ "cache-control": "public, no-transform" })],
+    ["cache_control_not_public", html({ "cache-control": "max-age=60" })],
+    ...CDN_CACHE_HEADERS.flatMap((name) => [
+      ["cdn_cache_control_malformed", html({ [name]: 'max-age=60, ext="x, no-store' })],
+      ["cdn_cache_control_forbidden", html({ [name]: "private" })],
+    ]),
+    ["content_length_invalid", html({ "content-length": "12abc" })],
+    ["too_large", html({ "content-length": String(DEFAULT_MAX_BYTES + 1) })],
+    ["too_large", html({ "content-length": "11" }), 10],
+    ["body_unavailable", html({}, null)],
+  ];
+
+  test("verdict, reason and charset equal core's, and the boolean form agrees", () => {
+    for (const [reason, make, maxBytes] of CASES) {
+      const response = make();
+      const got = inspectOriginResponseEligibility(response, maxBytes);
+      assert.deepEqual(got, corePolicy.inspectResponseEligibility(response, maxBytes), String(reason));
+      assert.equal(got.ok ? null : got.reason, reason);
+      assert.equal(isOptimizableOriginResponse(response, maxBytes), got.ok, String(reason));
+      assert.equal(got.ok, corePolicy.responseEligibility(response, maxBytes) !== null, String(reason));
+    }
+  });
+
+  /** Load a copy of handler.mjs whose "#marque/core/policy" is built from `policySource(corePolicyUrl)`. */
+  async function withPolicy(policySource, fn) {
+    const dir = mkdtempSync(join(tmpdir(), "marque-aws-policy-"));
+    try {
+      const coreUrl = (name) => JSON.stringify(new URL(`../../core/${name}`, import.meta.url).href);
+      mkdirSync(join(dir, "core"));
+      copyFileSync(subjectPath ? resolve(subjectPath) : fileURLToPath(new URL("./handler.mjs", import.meta.url)), join(dir, "handler.mjs"));
+      writeFileSync(join(dir, "package.json"), JSON.stringify({
+        type: "module",
+        imports: {
+          "#marque/core": "./core/index.mjs", "#marque/core/policy": "./core/policy.mjs", "#marque/analytics": "./analytics.mjs",
+        },
+      }));
+      writeFileSync(join(dir, "analytics.mjs"), `export * from ${JSON.stringify(new URL("../../analytics/index.mjs", import.meta.url).href)};\n`);
+      writeFileSync(join(dir, "core", "index.mjs"), `export * from ${coreUrl("index.mjs")};\n`);
+      writeFileSync(join(dir, "core", "policy.mjs"),
+        `export { CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, directives, parseDirectives } from ${coreUrl("policy.mjs")};\n${policySource(coreUrl("policy.mjs"))}\n`);
+      return await fn(await import(pathToFileURL(join(dir, "handler.mjs")).href));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("a core with only responseEligibility still loads, with the same verdicts and one generic reason", async () => {
+    await withPolicy((url) => `export { responseEligibility } from ${url};`, (mod) => {
+      for (const [reason, make, maxBytes] of CASES) {
+        const response = make();
+        const expected = corePolicy.inspectResponseEligibility(response, maxBytes);
+        assert.deepEqual(mod.inspectOriginResponseEligibility(response, maxBytes),
+          expected.ok ? expected : { ok: false, reason: "response_ineligible" }, String(reason));
+        assert.equal(mod.isOptimizableOriginResponse(response, maxBytes), expected.ok, String(reason));
+      }
+    });
+  });
+
+  test("malformed quoting is refused even when core's own checks let everything through", async () => {
+    const LAX = [
+      () => 'export const inspectResponseEligibility = () => ({ ok: true, charset: "utf-8" });',
+      () => 'export const responseEligibility = () => ({ charset: "utf-8" });',
+    ];
+    for (const source of LAX) {
+      await withPolicy(source, (mod) => {
+        assert.deepEqual(mod.inspectOriginResponseEligibility(html()()), { ok: true, charset: "utf-8" });
+        for (const name of ["cache-control", ...CDN_CACHE_HEADERS]) {
+          for (const value of ['public, ext="x, private', 'public, "private"', 'public, ext=a"b, no-store, c"d', 'ext="x\\']) {
+            const response = html({ [name]: value })();
+            assert.deepEqual(mod.inspectOriginResponseEligibility(response), {
+              ok: false, reason: name === "cache-control" ? "cache_control_malformed" : "cdn_cache_control_malformed",
+            }, `${name}: ${value}`);
+            assert.equal(mod.isOptimizableOriginResponse(response), false, `${name}: ${value}`);
+          }
+        }
+      });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The final envelope overrides what core decided
+// ---------------------------------------------------------------------------
+
+describe("failures after core.optimize() has already rewritten", () => {
+  /** Real core, then `replaceBody` swaps the body of its real rewrite. `decisions` records onDecision. */
+  function rewritingCore(replaceBody) {
+    const decisions = [];
+    const core = spyCore({
+      async optimize(request, response, paths, options) {
+        const result = await defaultCore.optimize(request, response, paths, { ...options, onDecision: (d) => decisions.push(d) });
+        return replaceBody ? new Response(replaceBody(await result.text()), { status: result.status, headers: result.headers }) : result;
+      },
+    });
+    return { core, decisions };
+  }
+
+  test("a rewrite whose JSON-escaped envelope exceeds the cap is 502, although its raw body fits maxResponseBytes", async () => {
+    // Only a custom core gets here: see the bound on the real core below.
+    let rewritten;
+    const { core, decisions } = rewritingCore((html) => (rewritten = html.replace("</main>", `${'"'.repeat(3_500_000)}</main>`)));
+    const { res } = await run(createOacSignedEvent(), { core });
+    assertFailSafe(res, 502, "response-too-large");
+    assert.ok(Buffer.byteLength(rewritten) <= DEFAULT_MAX_RESPONSE_BYTES, "the raw body alone is within the cap");
+    assert.ok(Buffer.byteLength(JSON.stringify(rewritten)) > LAMBDA_URL_MAX_ENVELOPE_BYTES, "escaping pushes it over");
+    assert.deepEqual(decisions.map((d) => d.outcome), ["optimized"], "core's decision alone would misreport this request");
+  });
+
+  test("a rewrite body that stalls mid-read is aborted by timeoutMs: 504, body cancelled", async () => {
+    let cancelled = false;
+    const { core, decisions } = rewritingCore((html) => new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(html.slice(0, 40))); },
+      pull() { return new Promise(() => {}); },
+      cancel() { cancelled = true; },
+    }));
+    const { res } = await run(createOacSignedEvent(), { core, timeoutMs: 50 });
+    assertFailSafe(res, 504, "upstream-timeout");
+    assert.equal(cancelled, true);
+    assert.deepEqual(decisions.map((d) => d.outcome), ["optimized"]);
+  });
+
+  test("core can report optimized after the handler has already returned 504", async () => {
+    let finishOrigin;
+    const origin = () => new Response(new ReadableStream({
+      start(c) {
+        const bytes = new TextEncoder().encode(SAMPLE_HTML);
+        c.enqueue(bytes.slice(0, 40));
+        finishOrigin = () => { c.enqueue(bytes.slice(40)); c.close(); };
+      },
+    }), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public" } });
+    let settled;
+    const { core, decisions } = rewritingCore();
+    const inner = core.optimize;
+    core.optimize = (...args) => (settled = inner(...args));
+    const { res } = await run(createOacSignedEvent(), { origin, core, timeoutMs: 50 });
+    assertFailSafe(res, 504, "upstream-timeout");
+    assert.equal(decisions.length, 0, "nothing decided when the response left");
+    finishOrigin();
+    await settled;
+    assert.deepEqual(decisions.map((d) => d.outcome), ["optimized"], "late: must never be attributed to a served response");
+  });
+
+  test("the real core cannot overflow the envelope: its largest, most-escaped rewrite stays under the cap", async () => {
+    const head = '<!doctype html><title>q</title><script src="/a.js"></script><main><h1>Pricing</h1><p>' + "word ".repeat(100);
+    const tail = "</p></main>";
+    const body = head + '"'.repeat(DEFAULT_MAX_BYTES - head.length - tail.length) + tail;
+    assert.equal(Buffer.byteLength(body), DEFAULT_MAX_BYTES);
+    const { core, decisions } = rewritingCore();
+    const { res } = await run(createOacSignedEvent(), { origin: () => createOriginResponse({ body }), core });
+    assert.equal(res.statusCode, 200);
+    assert.equal(decisions[0].outcome, "optimized");
+    assert.ok(Buffer.byteLength(JSON.stringify(res)) < LAMBDA_URL_MAX_ENVELOPE_BYTES / 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in response analytics (marque.response.v1)
+// ---------------------------------------------------------------------------
+
+/** Run `fn` with process.stdout.write captured. The test runner's own output is passed through. */
+async function captureStdout(fn) {
+  const real = process.stdout.write;
+  const realLog = console.log;
+  // Lambda's runtime prefixes console output; plain Node would hide a console.log regression.
+  console.log = (...a) => process.stdout.write(`2026-01-01T00:00:00.000Z\trequest-id\tINFO\t${a.join(" ")}\n`);
+  const writes = [];
+  process.stdout.write = function write(chunk, ...rest) {
+    if (typeof chunk === "string" && chunk.includes("marque.response.v1")) { writes.push(chunk); return true; }
+    return real.call(this, chunk, ...rest);
+  };
+  try { await fn(); } finally { process.stdout.write = real; console.log = realLog; }
+  return writes;
+}
+
+describe("response analytics: outcomes", () => {
+  const BIG_QUOTES = `<!doctype html><title>q</title><p>${'"'.repeat(3_500_000)}</p>`;
+  const PLAIN_HTML = `<!doctype html><html><head><title>Pricing</title></head><body><main><h1>Pricing</h1><p>${"Starter is $19 per seat. ".repeat(20)}</p></main></body></html>`;
+  const oac = (options) => () => createOacSignedEvent(options);
+  const body = (html, headers) => () => createOriginResponse({ body: html, headers });
+  const hang = () => new Promise(() => {});
+  const streamOf = (pull, headers = {}) => () => new Response(new ReadableStream({ pull }), {
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public", ...headers },
+  });
+  /** Real core whose real rewrite then gets `replaceBody` applied. */
+  const rewritten = (replaceBody) => () => spyCore({
+    async optimize(...args) {
+      const result = await defaultCore.optimize(...args);
+      return new Response(replaceBody(await result.text()), { status: result.status, headers: result.headers });
+    },
+  });
+  const utf8 = (text) => Buffer.byteLength(text, "utf8");
+  const SERVED = Symbol("bytes of the served body");
+  const none = [null, null];
+
+  // [name, setup() options, event factory, status, result, reason, [before, after]]
+  const CASES = [
+    ["rewrite", {}, oac(), 200, "compact", "optimized", [utf8(SAMPLE_HTML), SERVED]],
+    ["rewrite by a core without onDecision", { core: () => spyCore({ optimize: (q, r, p, { maxBytes }) => defaultCore.optimize(q, r, p, { maxBytes }) }) },
+      oac(), 200, "compact", "optimized", none],
+    ["nothing to remove", { origin: body(PLAIN_HTML) }, oac(), 200, "original", "no_change", [utf8(PLAIN_HTML), SERVED]],
+
+    // Refused by the origin response.
+    ["private", { origin: body(SAMPLE_HTML, { "cache-control": "private" }) }, oac(), 200, "original", "cache_control_forbidden", none],
+    ["not public", { origin: body(SAMPLE_HTML, { "cache-control": "max-age=60" }) }, oac(), 200, "original", "cache_control_not_public", none],
+    ["malformed", { origin: body(SAMPLE_HTML, { "cache-control": 'public, ext="x, private' }) }, oac(), 200, "original", "cache_control_malformed", none],
+    ["CDN override", { origin: body(SAMPLE_HTML, { "cdn-cache-control": "no-store" }) }, oac(), 200, "original", "cdn_cache_control_forbidden", none],
+    ["set-cookie", { origin: () => createOriginResponse({ setCookies: ["a=b"] }) }, oac(), 200, "original", "response_set_cookie", none],
+    ["not HTML", { origin: body("{}", { "content-type": "application/json" }) }, oac(), 200, "original", "not_html", none],
+    ["redirect", { origin: () => createOriginResponse({ status: 301, headers: { location: "/x" } }) }, oac(), 301, "original", "status_not_200", none],
+    ["HTML over core's 1 MiB, still served", { origin: body(SAMPLE_HTML + "x".repeat(DEFAULT_MAX_BYTES)) }, oac(), 200, "original", "too_large", none],
+
+    // Core declined, or failed, after reading the body.
+    ["empty body", { origin: body("", { "content-length": null }) }, oac(), 200, "original", "empty_body", [0, 0]],
+    ["not UTF-8", { origin: () => createOriginResponse({ body: Buffer.from("<!doctype html><p>caf\xe9</p>", "latin1") }) },
+      oac(), 200, "original", "invalid_utf8", none],
+    ["core throws", { core: () => spyCore({ optimize: async () => { throw new Error("CANARY-core"); } }) }, oac(), 200, "original", "runtime_error", none],
+    ["core reports optimized, but its rewrite is not usable", {
+      core: () => spyCore({ async optimize(q, r, p, o) { await defaultCore.optimize(q, r.clone(), p, o); return r; } }),
+    }, oac(), 200, "original", "not_optimized", none],
+
+    // The request never qualified.
+    ["query string", {}, oac({ rawQueryString: "utm_source=x" }), 200, "original", "query_string", none],
+    ["cookie", {}, oac({ headers: { cookie: "session=x" } }), 200, "original", "unsafe_request_header", none],
+    ["no-transform", {}, oac({ headers: { "cache-control": "no-transform" } }), 200, "original", "request_no_transform", none],
+    ["malformed request Cache-Control", {}, oac({ headers: { "cache-control": 'ext="x' } }), 200, "original", "request_cache_control_malformed", none],
+    ["router did not vet it", {}, oac({ headers: { [VARIANT_HEADER]: "origin" } }), 200, "original", "request_bypass", none],
+    ["viewer-credentials signal", {}, oac({ headers: { [VIEWER_CREDENTIALS_SIGNAL_HEADER]: "1" } }), 200, "original", "request_bypass", none],
+
+    // Errors, whether or not the request qualified.
+    ["origin 404", { origin: () => createOriginResponse({ status: 404 }) }, oac(), 404, "error", "upstream_4xx", none],
+    ["origin 503", { origin: () => createOriginResponse({ status: 503 }) }, oac(), 503, "error", "upstream_5xx", none],
+    ["origin 500 on a bypassed request", { origin: () => createOriginResponse({ status: 500 }) }, oac({ rawQueryString: "a=1" }), 500, "error", "upstream_5xx", none],
+    ["origin 502 that imitates a fail-safe", { origin: () => createOriginResponse({ status: 502, headers: { [FAIL_SAFE_REASON_HEADER]: "response-too-large" } }) },
+      oac(), 502, "error", "upstream_5xx", none],
+    ["origin 200 that imitates a fail-safe", { origin: () => createOriginResponse({ headers: { [FAIL_SAFE_REASON_HEADER]: "upstream-timeout" } }) },
+      oac(), 200, "compact", "optimized", [utf8(SAMPLE_HTML), SERVED]],
+    ["network error", { origin: () => new TypeError("connect 10.0.0.7 CANARY-error") }, oac(), 502, "error", "upstream_error", none],
+    ["broken body", { origin: streamOf((c) => c.error(new Error("CANARY-reset")), { "cache-control": "private" }) }, oac(), 502, "error", "upstream_error", none],
+    ["hanging fetch", { origin: hang, timeoutMs: 40 }, oac(), 504, "error", "upstream_timeout", none],
+    ["hanging body", { origin: streamOf(hang), timeoutMs: 40 }, oac(), 504, "error", "upstream_timeout", none],
+    ["rewrite stalls mid-read", { core: rewritten(() => new ReadableStream({ pull: hang })), timeoutMs: 40 }, oac(), 504, "error", "upstream_timeout", none],
+    ["declared length over the cap", { origin: body(SAMPLE_HTML + "x".repeat(2000)), maxResponseBytes: 1000 }, oac(), 502, "error", "too_large", none],
+    ["streamed over the cap", { origin: streamOf((c) => c.enqueue(new Uint8Array(4096).fill(65))), maxResponseBytes: 10_000 }, oac(), 502, "error", "too_large", none],
+    ["original over the 6 MB envelope", { origin: body(BIG_QUOTES) }, oac(), 502, "error", "too_large", none],
+    ["rewrite over the 6 MB envelope", { core: rewritten((html) => html + '"'.repeat(3_500_000)) }, oac(), 502, "error", "too_large", none],
+  ];
+
+  for (const [name, { core, ...options }, makeEvent, status, result, reason, [before, after]] of CASES) {
+    test(`${name}: ${result}/${reason}`, async () => {
+      const events = [];
+      const withCore = () => ({ ...options, ...(core ? { core: core() } : {}) });
+      const { res } = await run(makeEvent(), { ...withCore(), analytics: (e) => events.push(e) });
+      assert.equal(res.statusCode, status);
+      assert.equal(events.length, 1, "exactly one event");
+      const { ts, ...event } = events[0];
+      assert.match(ts, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+      assert.deepEqual(event, {
+        schema: "marque.response.v1", environment: "production", adapter: "aws", page: "/pricing",
+        reader: createOacSignedEvent().headers["user-agent"].match(/(ChatGPT|Claude|Perplexity)-User/)[0],
+        result, reason, htmlBytesBefore: before, htmlBytesAfter: after === SERVED ? utf8(res.body) : after,
+      });
+      assert.deepEqual(validateEvent(events[0]), { ok: true });
+      // Analytics never changes what is served.
+      assert.deepEqual((await run(makeEvent(), withCore())).res, res);
+    });
+  }
+
+  test("a core decision that arrives after the 504 emits nothing more", async () => {
+    let finishOrigin;
+    const origin = () => new Response(new ReadableStream({
+      start(c) { finishOrigin = () => { c.enqueue(new TextEncoder().encode(SAMPLE_HTML)); c.close(); }; },
+    }), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public" } });
+    let settled;
+    const core = spyCore();
+    const inner = core.optimize;
+    core.optimize = (...args) => (settled = inner(...args));
+    const events = [];
+    const { res } = await run(createOacSignedEvent(), { origin, core, timeoutMs: 40, analytics: (e) => events.push(e) });
+    assertFailSafe(res, 504, "upstream-timeout");
+    finishOrigin();
+    await settled;
+    assert.deepEqual(events.map((e) => `${e.result}/${e.reason}`), ["error/upstream_timeout"]);
+  });
+});
+
+describe("response analytics: what is never counted", () => {
+  test("early rejects, HEAD, non-readers and internal subrequests emit nothing", async () => {
+    const reject = (statusCode, event, options) => ({ statusCode, event, options });
+    const cases = [
+      reject(400, { version: "1.0" }),
+      reject(508, createOacSignedEvent({ headers: { [LOOP_HEADER]: "1" } })),
+      reject(500, createOacSignedEvent({ domainName: "origin.aster.example" })),
+      reject(405, createOacSignedEvent({ method: "POST" })),
+      reject(404, createOacSignedEvent({ rawPath: "/account" })),
+      reject(403, createDirectViewerEvent()),
+      reject(200, createOacSignedEvent({ method: "HEAD" })),
+      ...NON_READER_USER_AGENTS.map((userAgent) => reject(200, createOacSignedEvent({ userAgent }))),
+      reject(200, createOacSignedEvent({ headers: { "x-middleware-subrequest": "1" } })),
+      reject(200, createOacSignedEvent({ headers: { "x-marque-bypass": "1" } })),
+    ];
+    for (const { statusCode, event } of cases) {
+      const events = [];
+      const { res } = await run(event, { analytics: (e) => events.push(e) });
+      assert.equal(res.statusCode, statusCode, JSON.stringify(event.headers));
+      assert.equal(events.length, 0, `${statusCode} ${JSON.stringify(event.headers)}`);
+    }
+  });
+
+  test("off by default: no output, and core is not given an onDecision", async () => {
+    const lines = [];
+    const writes = await captureStdout(async () => {
+      for (const analytics of [undefined, null, false, true, "true", {}, { jsonLog: false }, { pageAliases: { "/pricing": "p" } }]) {
+        const { res, core } = await run(createOacSignedEvent(), { analytics, writeLine: (l) => lines.push(l) });
+        assertOptimized(res);
+        assert.deepEqual(core.calls.optimize[0].options, { maxBytes: DEFAULT_MAX_BYTES });
+        await run(createOacSignedEvent(), { analytics }); // default stdout writer
+      }
+    });
+    assert.deepEqual(lines, []);
+    assert.deepEqual(writes, []);
+  });
+});
+
+describe("response analytics: configuration", () => {
+  const ENV = { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing,/guides/migration" };
+  const JSON_ON = { ...ENV, MARQUE_ANALYTICS_JSON: "true" };
+
+  /** Lines written for one reader GET by a handler configured from `env` plus `deps`. */
+  async function linesFor(env, deps = {}) {
+    const lines = [];
+    const { res } = await run(createOacSignedEvent(), { ...configFromEnv(env), writeLine: (l) => { lines.push(l); }, ...deps });
+    assertOptimized(res);
+    return lines;
+  }
+  const only = (lines) => { assert.equal(lines.length, 1); return parseEventLine(lines[0]); };
+
+  test("MARQUE_ANALYTICS_JSON must be exactly true, and MARQUE_ANALYTICS_ENABLED=false turns it off", async () => {
+    const event = only(await linesFor(JSON_ON));
+    assert.deepEqual(Object.keys(event), [...EVENT_KEYS]);
+    assert.equal(event.adapter, "aws");
+    assert.equal(event.environment, "production");
+    for (const value of [undefined, "", "false", "TRUE", "1", " true"]) {
+      assert.deepEqual(await linesFor({ ...ENV, MARQUE_ANALYTICS_JSON: value }), [], String(value));
+    }
+    assert.deepEqual(await linesFor({ ...JSON_ON, MARQUE_ANALYTICS_ENABLED: "false" }), []);
+    for (const value of ["true", "", "FALSE"]) only(await linesFor({ ...JSON_ON, MARQUE_ANALYTICS_ENABLED: value }));
+  });
+
+  test("MARQUE_ANALYTICS_ENV labels events; a typo is test, never production", async () => {
+    for (const [value, expected] of [["", "production"], ["production", "production"], ["test", "test"], ["prodcution", "test"]]) {
+      assert.equal(only(await linesFor({ ...JSON_ON, MARQUE_ANALYTICS_ENV: value })).environment, expected, value);
+    }
+  });
+
+  test("MARQUE_ANALYTICS_PAGE_ALIASES: valid entries apply, everything else is ignored", async () => {
+    for (const [value, expected] of [
+      ['{"/pricing":"plans"}', "plans"],
+      ['{"/pricing":"https://x.example/?a=b","/guides/migration":"guide"}', "/pricing"],
+      ['{"/pricing":7}', "/pricing"], ['{"/other":"other"}', "/pricing"],
+      ["{not json", "/pricing"], ['["plans"]', "/pricing"], ["null", "/pricing"], ['"plans"', "/pricing"], ["", "/pricing"],
+    ]) {
+      assert.equal(only(await linesFor({ ...JSON_ON, MARQUE_ANALYTICS_PAGE_ALIASES: value })).page, expected, value);
+    }
+  });
+
+  test("the option takes a function or collector options; jsonLog: true uses writeLine, never console.log", async () => {
+    const savedLog = console.log;
+    const logged = [];
+    console.log = (...a) => logged.push(a);
+    try {
+      const seen = [];
+      const lines = await linesFor(ENV, {
+        analytics: { onEvent: (e) => seen.push(e), jsonLog: true, environment: "test", pageAliases: { "/pricing": "plans" } },
+      });
+      assert.deepEqual(only(lines), seen[0]);
+      assert.equal(seen[0].page, "plans");
+      assert.equal(seen[0].environment, "test");
+      const own = [];
+      assert.deepEqual(await linesFor(ENV, { analytics: { jsonLog: (l) => own.push(l) } }), []);
+      only(own);
+    } finally { console.log = savedLog; }
+    assert.deepEqual(logged, []);
+  });
+
+  test("the option and the environment combine: env labels win, one line per writer, paths and adapter are fixed", async () => {
+    const seen = [];
+    const lines = await linesFor(
+      { ...JSON_ON, MARQUE_ANALYTICS_ENV: "test", MARQUE_ANALYTICS_PAGE_ALIASES: '{"/pricing":"env"}' },
+      { analytics: { sinks: [(e) => seen.push(e)], jsonLog: true, environment: "production", pageAliases: { "/pricing": "code" }, paths: ["/x"], adapter: "vercel" } },
+    );
+    const event = only(lines);
+    assert.deepEqual([event.environment, event.page, event.adapter], ["test", "env", "aws"]);
+    assert.deepEqual(seen, [event]);
+    // ENABLED=false silences the env lines only.
+    seen.length = 0;
+    assert.deepEqual(await linesFor({ ...JSON_ON, MARQUE_ANALYTICS_ENABLED: "false" }, { analytics: (e) => seen.push(e) }), []);
+    assert.equal(seen.length, 1);
+  });
+
+  test("handler(event): one bare newline-terminated stdout write per event, and each variable is re-read when it changes", async () => {
+    const keys = [...Object.keys(ENV), "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const savedFetch = globalThis.fetch;
+    const writes = [];
+    const step = async (env) => {
+      Object.assign(process.env, env);
+      globalThis.fetch = createRecordingFetch("public-html");
+      const got = await captureStdout(async () => assertOptimized(await envHandler(createOacSignedEvent())));
+      writes.push(...got);
+      return got.map((w) => { assert.equal(w.indexOf("\n"), w.length - 1); return parseEventLine(w.slice(0, -1)); });
+    };
+    try {
+      for (const k of keys) delete process.env[k];
+      assert.deepEqual(await step(ENV), []);
+      assert.equal((await step({ MARQUE_ANALYTICS_JSON: "true" }))[0].page, "/pricing");
+      assert.equal((await step({ MARQUE_ANALYTICS_ENV: "test" }))[0].environment, "test");
+      assert.equal((await step({ MARQUE_ANALYTICS_PAGE_ALIASES: '{"/pricing":"plans"}' }))[0].page, "plans");
+      assert.deepEqual(await step({ MARQUE_ANALYTICS_ENABLED: "false" }), []);
+      assert.equal(writes.length, 3);
+    } finally {
+      globalThis.fetch = savedFetch;
+      for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    }
+  });
+});
+
+describe("response analytics: privacy and isolation", () => {
+  test("no request, response, platform or error text reaches an event", async () => {
+    const canary = (n) => `CANARY-${n}`;
+    const make = (extra = {}) => {
+      const event = createOacSignedEvent({
+        userAgent: `Mozilla/5.0 Claude-User/1.0 ${canary("ua")}`, rawQueryString: `q=${canary("query")}`,
+        headers: { cookie: `s=${canary("cookie")}`, referer: `https://${canary("ref")}.example/`, "x-forwarded-for": canary("ip"), "accept-language": canary("lang") },
+        ...extra,
+      });
+      event.requestContext.requestId = canary("request-id");
+      event.requestContext.http.sourceIp = canary("source-ip");
+      return event;
+    };
+    const lines = [];
+    const origins = [
+      () => createOriginResponse({ body: SAMPLE_HTML + canary("body"), headers: { "x-secret": canary("header"), etag: `"${canary("etag")}"` } }),
+      () => createOriginResponse({ status: 500, body: canary("error-body") }),
+      () => new TypeError(canary("message")),
+    ];
+    for (const origin of origins) {
+      for (const event of [make(), make({ rawQueryString: "", headers: {} })]) {
+        await run(event, { origin, analytics: { jsonLog: true }, writeLine: (l) => lines.push(l) });
+      }
+    }
+    assert.equal(lines.length, origins.length * 2);
+    for (const line of lines) {
+      assert.ok(parseEventLine(line), line);
+      assert.doesNotMatch(line, /CANARY|aster|https?:|AROA|\d{12}|Mozilla/, line);
+    }
+  });
+
+  test("a throwing, rejecting, hanging or hostile sink changes nothing, and other sinks still run", { timeout: 5000 }, async () => {
+    const expected = (await run(createOacSignedEvent())).res;
+    const unhandled = [];
+    const onUnhandled = (e) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      for (const bad of [
+        () => { throw new Error("sink"); },
+        async () => { throw new Error("sink"); },
+        () => new Promise(() => {}),
+        () => ({ get then() { throw new Error("then"); } }),
+        (e) => { e.page = "tampered"; e.result = "error"; },
+      ]) {
+        const seen = [];
+        const viaSink = await run(createOacSignedEvent(), { analytics: { sinks: [bad, (e) => seen.push(e)] } });
+        assert.deepEqual(viaSink.res, expected);
+        assert.deepEqual([seen.length, seen[0].page, seen[0].result], [1, "/pricing", "compact"]);
+        const viaWriter = await run(createOacSignedEvent(), { analytics: { jsonLog: true }, writeLine: bad });
+        assert.deepEqual(viaWriter.res, expected);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

@@ -24,6 +24,6 @@ Marque never runs JavaScript or CSS, so every important fact must appear in the 
 
 Marque runs on your own hosting and applies only to anonymous requests sending `ChatGPT-User`, `Claude-User`, or `Perplexity-User`.
 
-Setup guides cover [static sites on nginx, Caddy, or Node](adapters/static/README.md), [Vercel and Next.js](adapters/vercel/README.md), [Cloudflare Workers](adapters/cloudflare/README.md), and [AWS CloudFront and Lambda](adapters/aws/README.md).
+Setup guides cover [static sites on nginx, Caddy, or Node](adapters/static/README.md), [Vercel and Next.js](adapters/vercel/README.md), [Cloudflare Workers](adapters/cloudflare/README.md), and [AWS CloudFront and Lambda](adapters/aws/README.md). Optional response reporting is covered in the [analytics guide](analytics/README.md).
 
 More detail lives in the [CLI](cli/README.md), [core](core/README.md), [adapter comparison](integration/ADAPTER_ROUTES.md), and [release](release/README.md) guides. Marque is licensed under [AGPL-3.0-only](LICENSE).

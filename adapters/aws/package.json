@@ -10,7 +10,8 @@
   },
   "imports": {
     "#marque/core": "./core/index.mjs",
-    "#marque/core/policy": "./core/policy.mjs"
+    "#marque/core/policy": "./core/policy.mjs",
+    "#marque/analytics": "./analytics/index.mjs"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

@@ -5,29 +5,29 @@
 // Lambda handler string: handler.handler (zip root) — see "Packaging" in the contract.
 
 // ---------------------------------------------------------------------------
-// Core resolution: "#marque/core" (package.json "imports" -> ./core/, present in the
-// packaged zip) or, in the repository checkout, ../../core/. Both specifiers are resolved
-// together so index and policy always come from the same core copy.
+// Module resolution: "#marque/core" and "#marque/analytics" (package.json "imports" -> ./core/
+// and ./analytics/, present in the packaged zip) or, in the repository checkout, ../../core/
+// and ../../analytics/. All are resolved together so they always come from the same copy.
 // ---------------------------------------------------------------------------
 
 const RESOLUTION_ERRORS = new Set([
   "ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_IMPORT_NOT_DEFINED", "ERR_INVALID_PACKAGE_TARGET",
 ]);
 
-async function loadCore() {
+async function loadModules() {
   try {
-    return await Promise.all([import("#marque/core"), import("#marque/core/policy")]);
+    return await Promise.all([import("#marque/core"), import("#marque/core/policy"), import("#marque/analytics")]);
   } catch (packaged) {
     if (!RESOLUTION_ERRORS.has(packaged?.code)) throw packaged;
     try {
-      return await Promise.all([import("../../core/index.mjs"), import("../../core/policy.mjs")]);
+      return await Promise.all([import("../../core/index.mjs"), import("../../core/policy.mjs"), import("../../analytics/index.mjs")]);
     } catch (checkout) {
-      throw new Error(`Marque core not found via #marque/core (${packaged.code}) or ../../core (${checkout?.code ?? checkout})`);
+      throw new Error(`Marque core and analytics not found via #marque/* (${packaged.code}) or ../../ (${checkout?.code ?? checkout})`);
     }
   }
 }
 
-const [coreModule, policyModule] = await loadCore();
+const [coreModule, policyModule, analyticsModule] = await loadModules();
 
 export const { isReader, shouldOptimize, optimize, DEFAULT_MAX_BYTES } = coreModule;
 export const UNSAFE_REQUEST_HEADERS = coreModule.UNSAFE_REQUEST_HEADERS ?? policyModule.UNSAFE_REQUEST_HEADERS;
@@ -39,6 +39,12 @@ if (typeof parseDirectives !== "function") {
   throw new Error("Marque core is too old: core/policy.mjs must export parseDirectives");
 }
 const responseEligibility = coreModule.responseEligibility ?? policyModule.responseEligibility;
+/** Core's reasoned inspection. An older or custom core without it still decides, with one generic reason. */
+const inspectResponseEligibility = coreModule.inspectResponseEligibility ?? policyModule.inspectResponseEligibility ??
+  ((response, maxBytes) => {
+    const type = responseEligibility(response, maxBytes);
+    return type === null ? { ok: false, reason: "response_ineligible" } : { ok: true, charset: type.charset };
+  });
 
 /** The real core, as the default `deps.core`. */
 export const defaultCore = Object.freeze({ isReader, shouldOptimize, optimize, optimizeHtml: coreModule.optimizeHtml });
@@ -198,6 +204,11 @@ function parseIntegerEnv(name, value) {
  *   MARQUE_MAX_RESPONSE_BYTES    integer bytes (default 4194304)
  *   MARQUE_REQUIRE_SERVICE_AUTH  "true" (default) | "false"
  *   MARQUE_FUNCTION_URL_DOMAIN   optional, extra self-loop guard
+ * Optional response analytics, off by default. Invalid values never affect serving:
+ *   MARQUE_ANALYTICS_JSON          exactly "true" writes one JSON line per event to stdout
+ *   MARQUE_ANALYTICS_ENABLED       exactly "false" turns those lines off again
+ *   MARQUE_ANALYTICS_ENV           "production" (default) | "test"
+ *   MARQUE_ANALYTICS_PAGE_ALIASES  JSON object, enrolled path -> page ID
  */
 export function configFromEnv(env = process.env) {
   const rawPaths = (env.MARQUE_PUBLIC_PATHS ?? "").trim();
@@ -221,7 +232,79 @@ export function configFromEnv(env = process.env) {
   const maxResponseBytes = parseIntegerEnv("MARQUE_MAX_RESPONSE_BYTES", env.MARQUE_MAX_RESPONSE_BYTES);
   if (maxResponseBytes !== undefined) config.maxResponseBytes = maxResponseBytes;
   if (env.MARQUE_FUNCTION_URL_DOMAIN) config.functionUrlDomain = env.MARQUE_FUNCTION_URL_DOMAIN;
+  config.analyticsEnv = {
+    jsonLog: env.MARQUE_ANALYTICS_ENABLED !== "false" && env.MARQUE_ANALYTICS_JSON === "true",
+    environment: env.MARQUE_ANALYTICS_ENV || undefined,
+    pageAliases: envAliasEntries(env.MARQUE_ANALYTICS_PAGE_ALIASES),
+  };
   return config;
+}
+
+// ---------------------------------------------------------------------------
+// Optional response analytics (../../analytics/, marque.response.v1)
+// ---------------------------------------------------------------------------
+
+function aliasEntries(aliases) {
+  if (aliases instanceof Map) return [...aliases];
+  return aliases !== null && typeof aliases === "object" && !Array.isArray(aliases) ? Object.entries(aliases) : [];
+}
+
+/** Valid entries of MARQUE_ANALYTICS_PAGE_ALIASES. Anything else is ignored. */
+function envAliasEntries(json) {
+  if (typeof json !== "string" || json === "") return [];
+  try {
+    return aliasEntries(JSON.parse(json)).filter(([, alias]) => analyticsModule.isSafePageAlias(alias));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Default JSON line writer. Not console.log: Lambda's patched console prefixes every line with
+ * a timestamp and the request ID. Best effort, fire and forget: pipe writes can be asynchronous,
+ * and the response never waits for one, so a line can be late or lost if Lambda freezes first.
+ */
+function writeStdoutLine(line) {
+  process.stdout.write(line + "\n");
+}
+
+/**
+ * The collector for one handler, or null when analytics is off. `analytics` is a function that
+ * receives each event, or createAnalyticsCollector() options; `analyticsEnv` comes from
+ * configFromEnv() and its labels win. JSON lines always go through writeLine, never console.log.
+ */
+function createCollector({ analytics, analyticsEnv, writeLine }, cfg) {
+  const base = typeof analytics === "function" ? { onEvent: analytics }
+    : analytics !== null && typeof analytics === "object" ? analytics : null;
+  if (base === null && !analyticsEnv?.jsonLog) return null;
+  const write = typeof writeLine === "function" ? writeLine : writeStdoutLine;
+  const jsonLog = base?.jsonLog === true ? write : base?.jsonLog;
+  // Skip a writer the programmatic options already use: one event, one line.
+  const envSinks = analyticsEnv?.jsonLog && jsonLog !== write ? [analyticsModule.createJsonLineSink(write)] : [];
+  const collector = analyticsModule.createAnalyticsCollector({
+    ...base,
+    jsonLog,
+    sinks: [...(Array.isArray(base?.sinks) ? base.sinks : []), ...envSinks],
+    environment: analyticsEnv?.environment ?? base?.environment,
+    pageAliases: new Map([...aliasEntries(base?.pageAliases), ...(analyticsEnv?.pageAliases ?? [])]),
+    paths: cfg.paths,
+    adapter: "aws",
+  });
+  return collector.enabled ? collector : null;
+}
+
+/** Analytics reason for each fail-safe that serveFromOrigin() can return. */
+const FAILURE_EVENT_REASONS = Object.freeze({
+  "upstream-error": "upstream_error",
+  "upstream-timeout": "upstream_timeout",
+  "response-too-large": "too_large",
+});
+
+/** Record the request's single event from what serveFromOrigin() says it served. */
+function recordOutcome(tracker, { failure, bypassed, response, rewritten, reason }, coreRequest, cfg) {
+  if (failure) tracker.recordError(null, { reason: FAILURE_EVENT_REASONS[failure] });
+  else if (bypassed) tracker.recordBypassResponse(response, coreRequest, cfg.paths, { fallbackReason: "request_bypass" });
+  else tracker.recordResponse(response, { rewritten, reason });
 }
 
 // ---------------------------------------------------------------------------
@@ -295,13 +378,25 @@ export function hasUnsafeRequestCacheControl(value) {
 }
 
 /**
- * Response-side gates: core's responseEligibility (no duplicated policy), plus a refusal of
- * malformed quoting in Cache-Control or any CDN override header, which core's parser would
- * otherwise read past (e.g. `public, ext="x, private` looks public to directives()).
+ * Response-side gates, with a reason: core's inspectResponseEligibility (no duplicated
+ * policy), plus a refusal of malformed quoting in Cache-Control or any CDN override header in
+ * case the core in use reads past it (e.g. `public, ext="x, private` looks public to
+ * directives()). Reasons are core's codes. Internal: exported for the tests.
+ * @returns {{ ok: true, charset: string | null } | { ok: false, reason: string }}
  */
+export function inspectOriginResponseEligibility(response, maxBytes = DEFAULT_MAX_BYTES) {
+  const verdict = inspectResponseEligibility(response, maxBytes);
+  if (!verdict.ok) return verdict;
+  if (hasMalformedQuotes(response.headers.get("cache-control"))) return { ok: false, reason: "cache_control_malformed" };
+  if (CDN_CACHE_HEADERS.some((n) => hasMalformedQuotes(response.headers.get(n)))) {
+    return { ok: false, reason: "cdn_cache_control_malformed" };
+  }
+  return verdict;
+}
+
+/** Boolean form of inspectOriginResponseEligibility. */
 export function isOptimizableOriginResponse(response, maxBytes = DEFAULT_MAX_BYTES) {
-  if (responseEligibility(response, maxBytes) === null) return false;
-  return !["cache-control", ...CDN_CACHE_HEADERS].some((n) => hasMalformedQuotes(response.headers.get(n)));
+  return inspectOriginResponseEligibility(response, maxBytes).ok;
 }
 
 /**
@@ -508,18 +603,23 @@ async function toLambdaResponse(response, method, cfg, signal, { rewritten, priv
   return out;
 }
 
+/** A fail-safe envelope for a request that reached the origin step, with its outcome. */
+function originFailure(reason, method) {
+  return { envelope: failSafe(reason, method), outcome: { failure: reason } };
+}
+
 function upstreamFailure(error, signal, method) {
-  if (error instanceof ResponseTooLargeError) return failSafe("response-too-large", method);
+  if (error instanceof ResponseTooLargeError) return originFailure("response-too-large", method);
   const timedOut = signal.aborted || error?.name === "TimeoutError" || error?.name === "AbortError" ||
     error?.cause?.name === "TimeoutError";
-  return failSafe(timedOut ? "upstream-timeout" : "upstream-error", method);
+  return originFailure(timedOut ? "upstream-timeout" : "upstream-error", method);
 }
 
 // ---------------------------------------------------------------------------
 // Handler
 // ---------------------------------------------------------------------------
 
-async function handle(event, cfg, core, fetchImpl) {
+async function handle(event, cfg, core, fetchImpl, collector) {
   if (!isLambdaUrlV2Event(event)) return failSafe("invalid-event");
   const method = event.requestContext.http.method.toUpperCase();
   const headers = normalizeEventHeaders(event.headers);
@@ -552,19 +652,45 @@ async function handle(event, cfg, core, fetchImpl) {
       core.shouldOptimize(coreRequest, cfg.paths) === true;
   } catch { eligible = false; }
 
-  // 6. Fixed-origin fetch. The ref'd timer bounds fetch, core and body reads.
+  // 6. Fixed origin URL. This is the last early rejection; none of them is counted.
   const originUrl = new URL(cfg.origin + cfg.pathPrefix + event.rawPath + querySuffix(event.rawQueryString));
   if (originUrl.origin !== cfg.origin) return failSafe("origin-misconfigured", method);
+
+  // 7. Every request that gets this far leaves through this one return. The envelope is final
+  // here: size and timeout failures have already replaced a rewrite with a 502 or 504. So this,
+  // and never core's onDecision, is where the request's one analytics event is recorded.
+  const tracker = collector ? collector.startRequest(coreRequest, { path: event.rawPath }) : null;
+  const { envelope, outcome } = await serveFromOrigin({
+    originUrl, originHeaders: buildOriginHeaders(headers), method, coreRequest, eligible, privatePartition, tracker,
+  }, cfg, core, fetchImpl);
+  if (tracker) recordOutcome(tracker, outcome, coreRequest, cfg);
+  return envelope;
+}
+
+/**
+ * Fetch the origin page, optimize it or pass it through, and build the final Lambda v2
+ * envelope. Upstream, timeout and size failures come back as fail-safe envelopes. `outcome`
+ * says what was served, for recordOutcome(): an origin can send any header, including
+ * x-marque-fail-safe, so the envelope itself cannot.
+ */
+async function serveFromOrigin(
+  { originUrl, originHeaders, method, coreRequest, eligible, privatePartition, tracker }, cfg, core, fetchImpl,
+) {
+  // The ref'd timer bounds fetch, core and body reads.
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(new DOMException("origin fetch timed out", "TimeoutError")), cfg.timeoutMs);
   const { signal } = controller;
+  const serve = async (response, outcome) => ({
+    envelope: await toLambdaResponse(response, method, cfg, signal, { rewritten: outcome.rewritten === true, privatePartition }),
+    outcome: { response, ...outcome },
+  });
   try {
     let origin;
     try {
       origin = await raceAbort(Promise.resolve(fetchImpl(originUrl.href, {
         method,
-        headers: buildOriginHeaders(headers),
+        headers: originHeaders,
         redirect: "manual",
         signal,
       })), signal);
@@ -576,30 +702,35 @@ async function handle(event, cfg, core, fetchImpl) {
       const length = declaredLength(origin);
       if (length !== null && length > cfg.maxResponseBytes) {
         cancelQuietly(origin);
-        return failSafe("response-too-large", method);
+        return originFailure("response-too-large", method);
       }
 
-      // 7. Optimize, or pass the untouched origin response through. A tighter
+      // Optimize, or pass the untouched origin response through. A tighter
       // maxResponseBytes also bounds core's own gate and its internal clone read.
       const optimizeMaxBytes = Math.min(DEFAULT_MAX_BYTES, cfg.maxResponseBytes);
-      if (eligible && isOptimizableOriginResponse(origin, optimizeMaxBytes)) {
-        const original = origin.clone();
-        let result = null;
-        try {
-          result = await raceAbort(Promise.resolve(core.optimize(coreRequest, origin, cfg.paths, { maxBytes: optimizeMaxBytes })), signal);
-        } catch (error) {
-          if (signal.aborted) throw error;
-          result = null; // core failure: fall back to the original
-        }
-        if (isRewrittenResponse(result)) {
-          cancelQuietly(original);
-          return await toLambdaResponse(result, method, cfg, signal, { rewritten: true, privatePartition });
-        }
-        if (result && result !== origin) cancelQuietly(result);
-        cancelQuietly(origin);
-        return await toLambdaResponse(original, method, cfg, signal, { rewritten: false, privatePartition });
+      if (!eligible) return await serve(origin, { bypassed: true });
+      const eligibility = inspectOriginResponseEligibility(origin, optimizeMaxBytes);
+      if (!eligibility.ok) return await serve(origin, { rewritten: false, reason: eligibility.reason });
+
+      const original = origin.clone();
+      const options = { maxBytes: optimizeMaxBytes };
+      // Only remembered: core can still decide after a timeout has already answered 504.
+      if (tracker) options.onDecision = tracker.observeDecision;
+      let result = null;
+      let reason;
+      try {
+        result = await raceAbort(Promise.resolve(core.optimize(coreRequest, origin, cfg.paths, options)), signal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        reason = "runtime_error"; // core failure: fall back to the original
       }
-      return await toLambdaResponse(origin, method, cfg, signal, { rewritten: false, privatePartition });
+      if (isRewrittenResponse(result)) {
+        cancelQuietly(original);
+        return await serve(result, { rewritten: true });
+      }
+      if (result && result !== origin) cancelQuietly(result);
+      cancelQuietly(origin);
+      return await serve(original, { rewritten: false, reason });
     } catch (error) {
       cancelQuietly(origin);
       return upstreamFailure(error, signal, method);
@@ -612,7 +743,10 @@ async function handle(event, cfg, core, fetchImpl) {
 /**
  * Production factory. Validates configuration once.
  * deps: { originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?,
- *         functionUrlDomain?, core? (default: real core), fetch? (default: globalThis.fetch) }
+ *         functionUrlDomain?, core? (default: real core), fetch? (default: globalThis.fetch),
+ *         analytics? (default: off; a function receiving each event, or
+ *         createAnalyticsCollector() options), writeLine? (JSON line writer, default: stdout) }
+ * The result of configFromEnv() can be spread in; its analyticsEnv adds to `analytics`.
  * @returns {(event: object) => Promise<object>}
  */
 export function createHandler(deps = {}) {
@@ -622,14 +756,16 @@ export function createHandler(deps = {}) {
     if (typeof core[fn] !== "function") throw new TypeError(`core.${fn} must be a function`);
   }
   const fetchImpl = deps.fetch ?? ((url, init) => globalThis.fetch(url, init));
+  const collector = createCollector(deps, cfg);
   return async function marqueLambdaUrlHandler(event) {
-    return handle(event, cfg, core, fetchImpl);
+    return handle(event, cfg, core, fetchImpl, collector);
   };
 }
 
 const ENV_KEYS = [
   "MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
   "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
+  "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
 ];
 let cached = { key: null, handler: null, error: null };
 

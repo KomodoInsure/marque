@@ -37,6 +37,7 @@ export const HELP = `Usage:
   marque check <http(s)-url> [options]
   marque check --file <path> [--public] [options]
   marque check --help
+  marque report [file] [--json]   Summarize analytics events (see marque report --help)
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
 would request it, and reports whether enrolling that exact path is safe.
@@ -706,6 +707,15 @@ export async function runCheck(argv, io = {}) {
   return report.exitCode;
 }
 
+/** `marque` entry: `report` is loaded only when asked for; all else is `check`. */
+export async function runCli(argv, io = {}) {
+  if (argv[0] === "report") {
+    const { runReport } = await import("./report.mjs");
+    return runReport(argv.slice(1), io);
+  }
+  return runCheck(argv, io);
+}
+
 function isMain() {
   try {
     return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
@@ -715,7 +725,7 @@ function isMain() {
 }
 
 if (isMain()) {
-  runCheck(process.argv.slice(2)).then(
+  runCli(process.argv.slice(2)).then(
     code => {
       process.exitCode = code;
     },

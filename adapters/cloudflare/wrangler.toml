@@ -17,3 +17,36 @@ routes = [
 # MARQUE_PATHS = "/pricing,/guides/migration"
 # Optional, default off: add no-transform to generated reader HTML only.
 # MARQUE_READER_NO_TRANSFORM = "true"
+# Optional, default off: response analytics settings, also under [vars].
+# MARQUE_ANALYTICS_ENV = "production"
+# MARQUE_ANALYTICS_JSON = "true"
+# MARQUE_ANALYTICS_PAGE_ALIASES = '{"/pricing":"pricing","/guides/migration":"migration-guide"}'
+# ENV: "production" (default) or "test"; any other value counts as "test".
+# JSON: exactly "true" writes one JSON line per event to Workers Logs.
+
+# Kill switch, not part of opting in. Keep commented while collecting; set only to
+# pause env analytics (the binding below and JSON) without removing the binding.
+# It belongs under [vars] above, and only exactly "false" pauses.
+# MARQUE_ANALYTICS_ENABLED = "false"
+
+# Optional, default off: write those events to Workers Analytics Engine.
+# [[analytics_engine_datasets]]
+# binding = "MARQUE_ANALYTICS"
+# dataset = "marque_analytics"
+
+# Optional: keep staging and verification traffic out of production numbers with
+# `wrangler deploy --env staging`. Environments inherit routes but not vars or
+# bindings, so name the staging routes here or staging takes over the live ones.
+# If you run `node adapters/cloudflare/verify.mjs` offline against this file, put
+# staging in a separate wrangler.staging.toml with its own Worker name instead:
+# verify.mjs checks that the live routes in wrangler.toml equal DEFAULT_PATHS.
+# [env.staging]
+# routes = [
+#   { pattern = "staging.kestrel.example/pricing", zone_name = "kestrel.example" },
+#   { pattern = "staging.kestrel.example/guides/migration", zone_name = "kestrel.example" },
+# ]
+# [env.staging.vars]
+# MARQUE_ANALYTICS_ENV = "test"
+# [[env.staging.analytics_engine_datasets]]
+# binding = "MARQUE_ANALYTICS"
+# dataset = "marque_analytics_test"

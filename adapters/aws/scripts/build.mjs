@@ -6,7 +6,8 @@
 //
 // Writes (default adapters/aws/dist/):
 //   cloudfront-viewer-request.js   generated cloudfront-js-2.0 code (<= 10,240 bytes)
-//   lambda/                        handler.mjs, package.json, LICENSE, core/*.mjs  (SAM CodeUri ./lambda)
+//   lambda/                        handler.mjs, package.json, LICENSE, core/*.mjs, analytics/*.mjs
+//                                  (SAM CodeUri ./lambda)
 //   marque-lambda.zip              the same files at the zip root (Handler: handler.handler)
 //   template.yaml                  self-contained template rendered from ONE public-path list:
 //                                  PublicPaths parameter, one exact-path CacheBehavior per
@@ -32,6 +33,7 @@ import {
 export const ADAPTER_DIR = fileURLToPath(new URL("..", import.meta.url));
 export const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 export const CORE_DIR = join(REPO_ROOT, "core");
+export const ANALYTICS_DIR = join(REPO_ROOT, "analytics");
 export const REPO_LICENSE = join(REPO_ROOT, "LICENSE");
 export const SOURCE_TEMPLATE = join(ADAPTER_DIR, "template.yaml");
 export const DEFAULT_OUT_DIR = join(ADAPTER_DIR, "dist");
@@ -55,16 +57,17 @@ export const LAMBDA_PACKAGE_JSON = Object.freeze({
   imports: {
     "#marque/core": "./core/index.mjs",
     "#marque/core/policy": "./core/policy.mjs",
+    "#marque/analytics": "./analytics/index.mjs",
   },
 });
 
 /**
- * handler.mjs falls back to ../../core/ only when "#marque/core" fails to resolve (repo
- * checkout). In the bundle the imports map always resolves, so these are unreachable there;
+ * handler.mjs falls back to ../../core/ and ../../analytics/ only when a "#marque/*" import
+ * fails to resolve (repo checkout). In the bundle the imports map always resolves, so these are unreachable there;
  * the build proves the map targets exist and the e2e test proves nothing outside the
  * extracted directory is loaded.
  */
-export const HANDLER_CHECKOUT_FALLBACKS = Object.freeze(["../../core/index.mjs", "../../core/policy.mjs"]);
+export const HANDLER_CHECKOUT_FALLBACKS = Object.freeze(["../../core/index.mjs", "../../core/policy.mjs", "../../analytics/index.mjs"]);
 
 const IMPORT_RE = [
   /\bimport\s+[^"'`;()]*?\bfrom\s*["']([^"']+)["']/g, // import x from "y"
@@ -90,10 +93,13 @@ export function importSpecifiers(source) {
   return { static: [...found.static], dynamic: [...found.dynamic] };
 }
 
-/** Runtime core files reachable from core/index.mjs plus core/policy.mjs (relative names). */
-export function coreRuntimeClosure(coreDir = CORE_DIR) {
+/**
+ * Runtime core files reachable from core/index.mjs, core/policy.mjs and `extraEntries`
+ * (relative names, such as the core files analytics/ imports).
+ */
+export function coreRuntimeClosure(coreDir = CORE_DIR, extraEntries = []) {
   const seen = new Set();
-  const queue = ["index.mjs", "policy.mjs"];
+  const queue = ["index.mjs", "policy.mjs", ...extraEntries];
   while (queue.length) {
     const name = queue.shift();
     if (seen.has(name)) continue;
@@ -109,6 +115,32 @@ export function coreRuntimeClosure(coreDir = CORE_DIR) {
     }
   }
   return [...seen].sort();
+}
+
+/**
+ * Runtime analytics files reachable from analytics/index.mjs, plus the core files they import.
+ * Only ./ siblings and ../core/<file>.mjs are allowed: no node:*, packages, tests or subfolders.
+ * @returns {{ files: string[], coreFiles: string[] }} relative names in analytics/ and core/
+ */
+export function analyticsRuntimeClosure(analyticsDir = ANALYTICS_DIR) {
+  const seen = new Set();
+  const coreFiles = new Set();
+  const queue = ["index.mjs"];
+  while (queue.length) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    const file = join(analyticsDir, name);
+    if (!existsSync(file)) throw new Error(`analytics file missing: ${file}`);
+    seen.add(name);
+    const specs = importSpecifiers(readFileSync(file, "utf8"));
+    for (const spec of [...specs.static, ...specs.dynamic]) {
+      const m = /^(\.\/|\.\.\/core\/)([\w-]+\.mjs)$/.exec(spec); // one dot, so never *.test.mjs
+      if (!m) throw new Error(`analytics/${name} imports ${spec}: only ./ siblings and ../core/<file>.mjs runtime modules are allowed`);
+      if (m[1] === "./") queue.push(m[2]);
+      else coreFiles.add(m[2]);
+    }
+  }
+  return { files: [...seen].sort(), coreFiles: [...coreFiles].sort() };
 }
 
 function within(root, target) {
@@ -166,8 +198,8 @@ export function verifySelfContained(lambdaDir) {
     }
   }
   if (unreachableFallbacks.length) {
-    // The fallbacks run only if "#marque/core" fails to resolve; require that it cannot.
-    for (const spec of ["#marque/core", "#marque/core/policy"]) {
+    // The fallbacks run only if a "#marque/*" import fails to resolve; require that none can.
+    for (const spec of ["#marque/core", "#marque/core/policy", "#marque/analytics"]) {
       if (!pkg.imports?.[spec] || !existsSync(resolve(lambdaDir, pkg.imports[spec]))) {
         throw new Error(`handler.mjs checkout fallback is reachable: ${spec} is not resolvable in the bundle`);
       }
@@ -371,11 +403,12 @@ export async function buildAwsPackage({
   if (cfBytes > MAX_CLOUDFRONT_FUNCTION_BYTES) throw new Error(`CloudFront Function is ${cfBytes} bytes (> ${MAX_CLOUDFRONT_FUNCTION_BYTES})`);
   compileCloudFrontViewerRequest(code); // syntax + cloudfront-js-2.0 subset check
   const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code });
+  const analytics = analyticsRuntimeClosure();
 
   // 1. Clean.
   rmSync(outDir, { recursive: true, force: true });
   const lambdaDir = join(outDir, "lambda");
-  mkdirSync(join(lambdaDir, "core"), { recursive: true });
+  for (const dir of ["core", "analytics"]) mkdirSync(join(lambdaDir, dir), { recursive: true });
 
   // 2. CloudFront Function code.
   const cfPath = join(outDir, "cloudfront-viewer-request.js");
@@ -383,8 +416,9 @@ export async function buildAwsPackage({
 
   // 3. Stage the Lambda bundle.
   writeFileSync(join(lambdaDir, "handler.mjs"), readFileSync(join(ADAPTER_DIR, "handler.mjs")));
-  const coreFiles = coreRuntimeClosure();
+  const coreFiles = coreRuntimeClosure(CORE_DIR, analytics.coreFiles);
   for (const name of coreFiles) writeFileSync(join(lambdaDir, "core", name), readFileSync(join(CORE_DIR, name)));
+  for (const name of analytics.files) writeFileSync(join(lambdaDir, "analytics", name), readFileSync(join(ANALYTICS_DIR, name)));
   writeFileSync(join(lambdaDir, "package.json"), JSON.stringify(LAMBDA_PACKAGE_JSON, null, 2) + "\n");
   writeFileSync(join(lambdaDir, "LICENSE"), readFileSync(licensePath));
   const selfContained = verifySelfContained(lambdaDir);

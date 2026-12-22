@@ -7,7 +7,7 @@ adapters/vercel/
   rewrites.mjs     marqueRewrites(paths) exact beforeFiles rules (16-header missing clause),
                    marqueHeaders(paths, headers) guard for existing headers() rules,
                    matchRewrite / compileHasValue offline model of Next's matcher
-  handler.mjs      createHandler({ paths, upstream?, loadPage? }) -> { GET, HEAD, ... }
+  handler.mjs      createHandler({ paths, upstream?, loadPage?, analytics?, waitUntil? }) -> { GET, HEAD, ... }
   index.mjs        re-exports plus createHandleRequest test hook
   vercel.json      identical rules for non-Next deployments
   vercel.test.mjs  offline test suite (node --test adapters/vercel/vercel.test.mjs)
@@ -28,7 +28,7 @@ Safety checks enforced in tests cover recursion blocking (`x-marque-bypass` retu
 
 ## Setup for Next.js App Router
 
-Copy `adapters/vercel/` and `core/` into your repository (for example under `lib/marque/`). Next 16 builds with Turbopack, which rejects imports outside the project root, so referencing a Marque checkout elsewhere on disk fails during `next build`.
+Copy `core/`, `analytics/`, and `adapters/vercel/` into your repository, keeping their relative layout (for example `lib/marque/{core,analytics,adapters/vercel}`). `handler.mjs` imports all three, so when you upgrade an older copy, add `analytics/` too or the build fails, even with analytics off. Next 16 builds with Turbopack, which rejects imports outside the project root, so referencing a Marque checkout elsewhere on disk fails during `next build`.
 
 ```js
 // next.config.mjs
@@ -136,6 +136,40 @@ On non-Next deployments, Vercel's route table evaluates `{ "handle": "filesystem
 
 Each rewrite rule uses all 16 allowed `missing` entries (`maxItems: 16`), so avoid appending extra items. Each enrolled path consumes 1 route out of Vercel's 2,048 routes per deployment (plus 17 per path when guarding existing headers with `marqueHeaders`).
 
+## Opt-in response analytics
+
+Analytics records whether each reader visit that reached the handler got the compact page. It is off by default, and turning it on never changes a response. Pass `analytics` to `createHandler`, either a function that receives each event or an options object.
+
+```js
+export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
+  paths: ["/pricing", "/guides/migration"],
+  analytics: {
+    jsonLog: true, // one JSON line per event through console.log, into Vercel's runtime logs
+    environment: process.env.VERCEL_ENV, // previews are recorded as "test"
+  },
+});
+```
+
+`jsonLog: true` is synchronous and needs nothing else. To summarize the events, export the log messages, one JSON event per line, and run `node cli/check.mjs report events.jsonl` from a Marque checkout.
+
+If your own sink is async, return its promise and pass `waitUntil` so Vercel does not suspend the function before the send finishes. The response never waits for it.
+
+```js
+import { after } from "next/server";
+
+export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
+  paths: ["/pricing", "/guides/migration"],
+  analytics: (event) => fetch("https://collector.example/events", { method: "POST", body: JSON.stringify(event) }),
+  waitUntil: (promise) => after(() => promise),
+});
+```
+
+Each counted request produces one event whose `result` is `compact`, `original`, or `error`, with a `reason`. An event holds your configured path (or its `pageAliases` entry), the reader family, a timestamp, and byte counts. It never holds URLs, query strings, raw user agents, headers, IP addresses, HTML, or error messages. A sink that throws or rejects never affects serving.
+
+- **Coverage is partial.** The 15 unsafe headers in the rewrite's `missing` clause (`Cookie`, `Authorization`, `RSC`, and so on) keep those requests off the handler, so they produce no event. Request-bypass counts are therefore lower than on adapters that see every request. On non-Next deployments, a static file served by the `filesystem` step never reaches the handler either.
+- **Not counted:** browsers, crawlers, methods other than `GET`, the handler's own `404`s, and requests carrying `x-marque-bypass` or `x-middleware-subrequest`.
+- **Vercel's own request logs can show one visit twice.** The self-fetch forwards the reader's `User-Agent`, so it looks like a second reader request. Marque events count the visit once, and `loadPage` avoids the self-fetch.
+
 ## Verify on a deployment
 
 Alternate browser and reader `GET` requests to confirm cache isolation.
@@ -175,4 +209,4 @@ Remove `marqueRewrites(...)` from `beforeFiles` (or the Marque entries from `ver
 node --test adapters/vercel/vercel.test.mjs
 ```
 
-Runs the shared Kestrel acceptance suite (`integration/acceptance/harness.mjs`) through the offline rewrite matcher and handler against real `core/index.mjs`, plus unit tests covering the 16-header `missing` cap, handler-only bypass headers, `loadPage` gating and homepage `/` mapping, flag-free Next regex compilation, `marqueHeaders` complement rules, internal routing header stripping, loop blocking, open-proxy `404`s, `vercel.json` parity, and stale header removal.
+Runs the shared Kestrel acceptance suite (`integration/acceptance/harness.mjs`) through the offline rewrite matcher and handler against real `core/index.mjs`, plus unit tests covering the 16-header `missing` cap, handler-only bypass headers, `loadPage` gating and homepage `/` mapping, flag-free Next regex compilation, `marqueHeaders` complement rules, internal routing header stripping, loop blocking, open-proxy `404`s, `vercel.json` parity, stale header removal, and opt-in analytics (outcomes, uncounted traffic, sink isolation, and redaction).

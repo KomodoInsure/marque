@@ -6,6 +6,9 @@ exact path is ready to enroll. It covers markup and policy only, so verify live
 cache and staging behavior separately. It never rewrites HTML itself, never publishes,
 never writes to Git, and needs nothing beyond Node 22+.
 
+The same binary also has [`marque report`](#marque-report), which summarizes
+the analytics events a deployed adapter records.
+
 ```sh
 marque check <http(s)-url> [options]
 marque check --file <path> [--public] [options]
@@ -224,3 +227,27 @@ records your own manual check and is never inferred.
   It checks before doing any work and creates the file exclusively (`wx`).
 - Nothing is opened in a browser, rendered or executed. The HTML is written
   as text and nothing more.
+
+## marque report
+
+Summarizes recorded `marque.response.v1` events, one JSON object per line, from
+one local file or stdin: how often each assistant got the compact page.
+
+```sh
+marque report [file] [--json] [--environment production|test|all]
+
+# try it offline from a checkout
+node integration/analytics-demo.mjs --jsonl | node cli/check.mjs report
+```
+
+`--json` prints the full report as JSON. `--environment` defaults to
+`production`.
+
+| Exit code | Meaning |
+|-----:|---------|
+| 0 | Report printed, even if some lines were invalid |
+| 4 | Input missing, unreadable or not a regular file |
+| 5 | Bad arguments |
+
+For recording events, what the numbers mean, limits and privacy, see the
+[analytics guide](../analytics/README.md).

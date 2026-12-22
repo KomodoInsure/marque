@@ -4,8 +4,12 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { describe, test } from "node:test";
+import { gzipSync } from "node:zlib";
 
+import { parseEventLine, validateEvent } from "../../analytics/index.mjs";
+import { aggregateStream } from "../../cli/report.mjs";
 import * as core from "../../core/index.mjs";
 import {
   assertOptimized, assertPassthrough, makeRequest, registerAcceptanceSuite,
@@ -917,5 +921,506 @@ describe("vercel: README never recommends forcing Cache-Control: public", () => 
     assert.match(readme, /maxItems: 16/);
     assert.match(readme, /2,048/);
     assert.match(readme, /"handle": "filesystem"/);
+  });
+});
+
+describe("vercel: page source failures and ineligible prerendered pages", () => {
+  const NEXT_PRERENDERED = Object.freeze({
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "s-maxage=31536000", // what Next emits for a static page.js: no `public`
+    etag: '"next-prerender"',
+    vary: "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch",
+    "x-nextjs-cache": "HIT",
+    "x-nextjs-prerender": "1",
+    "x-nextjs-stale-time": "300",
+    "x-vercel-cache": "HIT",
+  });
+
+  test("fetchUpstream throwing (sync or async) rejects with the same error after one attempt", async () => {
+    const boom = new Error("upstream down");
+    const cases = [
+      ["GET", {}], // optimizable reader request
+      ["GET", { "user-agent": BROWSER_UA }],
+      ["GET", { range: "bytes=0-9" }], // passthrough-only
+      ["HEAD", {}],
+      ["POST", {}],
+    ];
+    for (const fail of [() => { throw boom; }, async () => { throw boom; }]) {
+      for (const [method, headers] of cases) {
+        let calls = 0;
+        const handlers = createHandler({ paths: ENROLLED_PATHS, upstream: (request) => { calls++; return fail(request); } });
+        const label = `${method} ${JSON.stringify(headers)}`;
+        await assert.rejects(handlers[method](handlerRequest("/api/marque/pricing", headers, method)), (e) => e === boom, label);
+        assert.equal(calls, 1, `${label}: no retry`);
+      }
+    }
+  });
+
+  test("an app failure propagates through host routing too, with one app hit", async () => {
+    const boom = new Error("app crashed");
+    const upstream = spy(() => { throw boom; });
+    const route = createHandleRequest({ paths: ENROLLED_PATHS, upstream });
+    await assert.rejects(route(makeRequest({ path: "/pricing", ua: READER_UA })), (e) => e === boom);
+    assert.equal(upstream.calls.length, 1);
+    assert.equal(upstream.calls[0].headers.get(BYPASS_HEADER), "1");
+  });
+
+  test("loadPage returning null or undefined falls back to one bypass self-fetch, still optimized", async () => {
+    for (const empty of [null, undefined]) {
+      let loads = 0;
+      const upstream = spy();
+      const { GET } = createHandler({ paths: ENROLLED_PATHS, upstream, loadPage: () => { loads++; return empty; } });
+      await assertOptimized(await GET(handlerRequest("/api/marque/pricing")), "/pricing");
+      assert.equal(loads, 1, String(empty));
+      assert.equal(upstream.calls.length, 1, String(empty));
+      assert.equal(upstream.calls[0].url, ORIGIN_URL + "/pricing");
+      assert.equal(upstream.calls[0].headers.get(BYPASS_HEADER), "1");
+    }
+  });
+
+  test("loadPage throwing (sync or async) rejects with the same error and never self-fetches", async () => {
+    const boom = new Error("bundle read failed");
+    for (const loadPage of [() => { throw boom; }, async () => { throw boom; }]) {
+      const upstream = spy();
+      const { GET } = createHandler({ paths: ENROLLED_PATHS, upstream, loadPage });
+      await assert.rejects(GET(handlerRequest("/api/marque/pricing")), (e) => e === boom);
+      assert.equal(upstream.calls.length, 0, "only null/undefined means \"use the self-fetch\"");
+    }
+  });
+
+  test("reader GET on a static prerendered page.js (s-maxage without public) passes through unchanged", async () => {
+    const upstream = spy(async () => new Response(PRICING_HTML, { headers: NEXT_PRERENDERED }));
+    const handlers = createHandler({ paths: ENROLLED_PATHS, upstream });
+    const route = createHandleRequest({ paths: ENROLLED_PATHS, upstream });
+    for (const [label, response] of [
+      ["handler", await handlers.GET(handlerRequest("/api/marque/pricing"))],
+      ["routed", await route(makeRequest({ path: "/pricing", ua: READER_UA }))],
+    ]) {
+      assert.equal(response.status, 200, label);
+      // Every header, including the cache-status ones removed only from optimized responses.
+      assert.deepEqual(Object.fromEntries(response.headers), { ...NEXT_PRERENDERED }, label);
+      assert.equal(await response.text(), PRICING_HTML, label);
+    }
+    assert.equal(upstream.calls.length, 2, "one self-fetch each");
+  });
+});
+
+describe("vercel: opt-in response analytics", () => {
+  const TS = "2026-12-21T17:51:16Z";
+  const FACTS = "<h1>Pricing</h1><p>Starter is $19 per seat per month, billed monthly on every plan.</p>";
+  const MINIMAL = `<!doctype html><html><head><title>Kestrel pricing €</title></head><body>${FACTS}</body></html>`;
+  const MALFORMED = `<!doctype html><html><head><title>Kestrel pricing</title></head><body>${FACTS}<script>var unclosed = "`;
+  const SHELL = '<!doctype html><html><head><title>Kestrel</title></head><body><div id="root"></div><script src="/assets/app.js"></script></body></html>';
+  const PRICING_BYTES = Buffer.byteLength(PRICING_HTML);
+  const COMPACT_BYTES = Buffer.byteLength(core.optimizeHtml(PRICING_HTML));
+
+  const html = (body, { status = 200, ...headers } = {}) => async () => new Response(body, {
+    status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300", ...headers },
+  });
+  const failing = (error) => async () => { throw error; };
+  const snapshot = async (response) => ({
+    status: response.status,
+    headers: [...response.headers],
+    body: Buffer.from(await response.arrayBuffer()).toString("hex"),
+  });
+  const event = (fields = {}) => ({
+    schema: "marque.response.v1", ts: TS, environment: "production", adapter: "vercel", page: "/pricing", reader: "Claude-User",
+    result: "compact", reason: "optimized", htmlBytesBefore: null, htmlBytesAfter: null, ...fields,
+  });
+  const PRICING_EVENT = event({ htmlBytesBefore: PRICING_BYTES, htmlBytesAfter: COMPACT_BYTES });
+
+  // Handlers whose events land in `events`; `...rest` goes to createHandler.
+  function recorded(rest = {}) {
+    const events = [];
+    const analytics = { onEvent: (e) => { events.push(e); }, now: () => TS };
+    return { events, handlers: createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics, ...rest }) };
+  }
+
+  // Unhandled rejections seen during one test, once microtasks and timers settle.
+  function trackRejections(t) {
+    const seen = [];
+    const listener = (reason) => seen.push(reason);
+    process.on("unhandledRejection", listener);
+    t.after(() => process.off("unhandledRejection", listener));
+    return async () => {
+      await new Promise((r) => setTimeout(r, 5));
+      return seen;
+    };
+  }
+
+  test("off by default: nothing logged, waitUntil never called, responses identical with analytics on", async (t) => {
+    const log = t.mock.method(console, "log", () => {});
+    const waitUntil = () => assert.fail("waitUntil called");
+    const requests = () => [
+      handlerRequest("/api/marque/pricing"), handlerRequest("/api/marque/guides/migration"),
+      handlerRequest("/api/marque/pricing", { "user-agent": BROWSER_UA }), handlerRequest("/api/marque/pricing", { range: "bytes=0-9" }),
+      handlerRequest("/api/marque/pricing?plan=team"), handlerRequest("/api/marque/account"),
+      handlerRequest("/api/marque/pricing", {}, "HEAD"), handlerRequest("/api/marque/pricing", {}, "POST"),
+    ];
+    const run = async (handlers) => {
+      const out = [];
+      for (const r of requests()) out.push(await snapshot(await handlers[r.method](r)));
+      return out;
+    };
+    const want = await run(createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin }));
+    for (const analytics of [undefined, null, false, true, 1, "log", {}, { environment: "test" }]) {
+      const handlers = createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics, waitUntil });
+      assert.deepEqual(await run(handlers), want, String(analytics));
+    }
+    assert.equal(log.mock.callCount(), 0);
+
+    const { events, handlers } = recorded();
+    assert.deepEqual(await run(handlers), want, "analytics on changes no response");
+    assert.deepEqual(events.map((e) => e.reason), ["optimized", "optimized", "unsafe_request_header", "query_string"]);
+  });
+
+  test("compact/optimized: one event with exact HTML bytes, per page and reader, directly and through routing", async () => {
+    for (const routed of [false, true]) {
+      const events = [];
+      const options = { paths: ENROLLED_PATHS, upstream: spy(), analytics: { sink: (e) => { events.push(e); }, now: () => TS } };
+      const { GET } = createHandler(options);
+      const route = createHandleRequest(options);
+      const want = [];
+      for (const path of ENROLLED_PATHS) {
+        const before = Buffer.byteLength(await (await fetchOrigin(makeRequest({ path }))).text());
+        for (const [reader, ua] of Object.entries(USER_AGENTS.readers)) {
+          const response = await (routed ? route(makeRequest({ path, ua })) : GET(handlerRequest("/api/marque" + path, { "user-agent": ua })));
+          want.push(event({ page: path, reader, htmlBytesBefore: before, htmlBytesAfter: Buffer.byteLength(await response.clone().text()) }));
+          await assertOptimized(response, path);
+        }
+      }
+      // The bypass self-fetch goes back through routing and must not add an event.
+      assert.deepEqual(events, want, `routed: ${routed}`);
+      assert.equal(options.upstream.calls.length, want.length);
+      for (const e of events) assert.deepEqual(validateEvent(e), { ok: true });
+    }
+  });
+
+  test("the homepage and loadPage pages are counted under their public path or alias", async () => {
+    const seen = [];
+    const { GET } = createHandler({
+      paths: ["/", "/pricing"], loadPage: html(PRICING_HTML), upstream: () => assert.fail("no self-fetch"),
+      // paths and adapter always come from the handler.
+      analytics: { onEvent: (e) => { seen.push(e); }, now: () => TS, environment: "preview", pageAliases: { "/pricing": "plans" }, paths: ["/account"], adapter: "aws" },
+    });
+    await GET(handlerRequest("/api/marque/__root"));
+    await GET(handlerRequest("/api/marque/pricing"));
+    assert.deepEqual(seen, ["/", "plans"].map((page) => ({ ...PRICING_EVENT, page, environment: "test" })));
+  });
+
+  // [label, request path suffix, request headers, upstream, result, reason, body whose size is reported]
+  const OUTCOMES = [
+    ["nothing to remove", "", {}, html(MINIMAL), "original", "no_change", MINIMAL],
+    ["prerendered page.js without public", "", {}, html(PRICING_HTML, { "cache-control": "s-maxage=31536000" }), "original", "cache_control_not_public"],
+    ["private", "", {}, html(PRICING_HTML, { "cache-control": "private, no-store" }), "original", "cache_control_forbidden"],
+    ["Set-Cookie", "", {}, html(PRICING_HTML, { "set-cookie": "a=b" }), "original", "response_set_cookie"],
+    ["JSON", "", {}, html("{}", { "content-type": "application/json" }), "original", "not_html"],
+    ["redirect", "", {}, html(null, { status: 307, location: "/x" }), "original", "status_not_200"],
+    ["malformed HTML", "", {}, html(MALFORMED), "original", "malformed_html", MALFORMED],
+    ["SPA shell", "", {}, html(SHELL), "original", "html_shell", SHELL],
+    ["raw gzip", "", {}, html(gzipSync(MINIMAL)), "original", "binary_body"],
+    ["query", "?plan=team", {}, html(PRICING_HTML), "original", "query_string"],
+    ["request no-transform", "", { "cache-control": "no-transform" }, html(PRICING_HTML), "original", "request_no_transform"],
+    ["malformed request Cache-Control", "", { "cache-control": 'a="x' }, html(PRICING_HTML), "original", "request_cache_control_malformed"],
+    ["empty Cookie", "", { cookie: "" }, html(PRICING_HTML), "original", "unsafe_request_header"],
+    ["cf-access-* header core does not list", "", { "cf-access-other": "x" }, html(PRICING_HTML), "original", "unsafe_request_header"],
+    ["query and unsafe header", "?a=1", { range: "bytes=0-9" }, html(PRICING_HTML), "original", "query_string"],
+    ["404", "", {}, html("gone", { status: 404 }), "error", "upstream_4xx"],
+    ["503", "", {}, html("down", { status: 503 }), "error", "upstream_5xx"],
+    ["503 on a bypassed request", "", { range: "bytes=0-9" }, html("down", { status: 503 }), "error", "upstream_5xx"],
+    ...EXPECTED_HANDLER_ONLY.filter((h) => h !== "x-middleware-subrequest")
+      .map((h) => [`handler-only ${h}`, "", { [h]: "1" }, html(PRICING_HTML), "original", "unsafe_request_header"]),
+  ];
+  for (const [label, search, headers, respond, result, reason, body] of OUTCOMES) {
+    test(`${result}/${reason}: ${label}, with the app's response untouched`, async () => {
+      const bytes = body === undefined ? null : Buffer.byteLength(body);
+      const { events, handlers } = recorded({ upstream: respond });
+      const response = await handlers.GET(handlerRequest("/api/marque/pricing" + search, headers));
+      assert.deepEqual(events, [event({ result, reason, htmlBytesBefore: bytes, htmlBytesAfter: bytes })]);
+      assert.deepEqual(await snapshot(response), await snapshot(await respond()));
+    });
+  }
+
+  test("a decoded upstream body is counted once and still loses its stale Content-Encoding", async () => {
+    const { events, handlers } = recorded({ upstream: html(MINIMAL, { "content-encoding": "gzip" }), decodedUpstream: true });
+    for (const headers of [{}, { range: "bytes=0-9" }]) {
+      const response = await handlers.GET(handlerRequest("/api/marque/pricing", headers));
+      assert.equal(response.headers.has("content-encoding"), false);
+      assert.equal(await response.text(), MINIMAL);
+    }
+    assert.deepEqual(events.map((e) => e.reason), ["no_change", "unsafe_request_header"]);
+  });
+
+  test("page source failures: one error event, then the same error", async () => {
+    const boom = new Error("connect ECONNREFUSED");
+    const timeout = new DOMException("timed out", "TimeoutError");
+    const abort = new DOMException("aborted", "AbortError");
+    for (const [label, options, headers, thrown, reason] of [
+      ["upstream", { upstream: failing(boom) }, {}, boom, "upstream_error"],
+      ["upstream, sync throw", { upstream: () => { throw boom; } }, {}, boom, "upstream_error"],
+      ["upstream, bypassed request", { upstream: failing(boom) }, { range: "bytes=0-9" }, boom, "upstream_error"],
+      ["upstream timeout", { upstream: failing(timeout) }, {}, timeout, "upstream_timeout"],
+      ["upstream abort", { upstream: failing(abort) }, {}, abort, "upstream_timeout"],
+      ["upstream after loadPage null", { loadPage: () => null, upstream: failing(boom) }, {}, boom, "upstream_error"],
+      ["loadPage", { loadPage: failing(boom) }, {}, boom, "adapter_error"],
+      ["loadPage, sync throw", { loadPage: () => { throw boom; } }, {}, boom, "adapter_error"],
+      ["loadPage timeout", { loadPage: failing(timeout) }, {}, timeout, "adapter_error"],
+    ]) {
+      const { events, handlers } = recorded(options);
+      await assert.rejects(handlers.GET(handlerRequest("/api/marque/pricing", headers)), (e) => e === thrown, label);
+      assert.deepEqual(events, [event({ result: "error", reason })], label);
+    }
+  });
+
+  describe("failures after the page source returned", () => {
+    const ADAPTER_ERROR = event({ result: "error", reason: "adapter_error" });
+    const rejection = (promise) => promise.then(() => assert.fail("resolved"), (error) => error);
+    const RANGE = { range: "bytes=0-9" };
+    // [label, createHandler options, request headers]: clean() throws on each.
+    const UNUSABLE = [
+      ["loadPage returns a string", { loadPage: async () => PRICING_HTML }, {}],
+      ["upstream returns null", { upstream: async () => null }, {}],
+      ["upstream returns null, bypassed request", { upstream: async () => null }, RANGE],
+      ["upstream returns a string, bypassed request", { upstream: async () => PRICING_HTML }, RANGE],
+    ];
+
+    for (const [label, options, headers] of UNUSABLE) {
+      test(`${label}: one adapter_error, and the same TypeError as without analytics`, async () => {
+        const { events, handlers } = recorded({ ...options, decodedUpstream: true });
+        const off = createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin, ...options, decodedUpstream: true });
+        const get = (target) => rejection(target.GET(handlerRequest("/api/marque/pricing", headers)));
+        const [error, want] = [await get(handlers), await get(off)];
+        assert.ok(error instanceof TypeError);
+        assert.equal(error.message, want.message);
+        assert.deepEqual(events, [ADAPTER_ERROR]);
+      });
+    }
+
+    test("the thrown object itself is rethrown, whatever its name says", async () => {
+      for (const boom of [new Error("headers"), new DOMException("late", "TimeoutError")]) {
+        const broken = { status: 200, get headers() { throw boom; } };
+        for (const headers of [{}, RANGE]) {
+          const { events, handlers } = recorded({ upstream: async () => broken, decodedUpstream: true });
+          assert.equal(await rejection(handlers.GET(handlerRequest("/api/marque/pricing", headers))), boom);
+          assert.deepEqual(events, [ADAPTER_ERROR]);
+        }
+      }
+    });
+
+    test("header cleanup failing after a rewrite is an error, not a compact response", async (t) => {
+      const boom = new TypeError("immutable headers");
+      const { delete: original } = Headers.prototype;
+      // Only the handler deletes the cache-status headers, so core's rewrite still succeeds.
+      const mock = t.mock.method(Headers.prototype, "delete", function (name) {
+        if (name === CACHE_STATUS_HEADERS[0]) throw boom;
+        return original.call(this, name);
+      });
+      const { events, handlers } = recorded();
+      const error = await rejection(handlers.GET(handlerRequest("/api/marque/pricing")));
+      mock.mock.restore();
+      assert.equal(error, boom);
+      assert.deepEqual(events, [ADAPTER_ERROR]);
+    });
+
+    test("every sink gets the one event, even next to a throwing or rejecting one", async (t) => {
+      const rejections = trackRejections(t);
+      const seen = { a: [], b: [], onEvent: [], jsonLog: [] };
+      const { handlers } = recorded({
+        upstream: async () => null, decodedUpstream: true,
+        analytics: {
+          now: () => TS,
+          sink: () => { throw new Error("sink"); },
+          sinks: [(e) => { seen.a.push(e); }, async () => { throw new Error("sink"); }, (e) => { seen.b.push(e); }],
+          onEvent: (e) => { seen.onEvent.push(e); },
+          jsonLog: (line) => { seen.jsonLog.push(parseEventLine(line)); },
+        },
+      });
+      const error = await rejection(handlers.GET(handlerRequest("/api/marque/pricing")));
+      assert.ok(error instanceof TypeError);
+      for (const [name, events] of Object.entries(seen)) assert.deepEqual(events, [ADAPTER_ERROR], name);
+      assert.deepEqual(await rejections(), []);
+    });
+
+    test("page source failures keep their own reason and are recorded once by every sink", async () => {
+      const boom = new Error("connect ECONNREFUSED");
+      const timeout = new DOMException("timed out", "TimeoutError");
+      for (const [options, thrown, reason] of [
+        [{ upstream: failing(boom) }, boom, "upstream_error"],
+        [{ upstream: failing(timeout) }, timeout, "upstream_timeout"],
+        [{ loadPage: failing(timeout) }, timeout, "adapter_error"],
+      ]) {
+        const [a, b] = [[], []];
+        const analytics = { now: () => TS, sinks: [(e) => { a.push(e); }, (e) => { b.push(e); }] };
+        const { handlers } = recorded({ ...options, decodedUpstream: true, analytics });
+        assert.equal(await rejection(handlers.GET(handlerRequest("/api/marque/pricing"))), thrown);
+        assert.deepEqual([a, b], Array(2).fill([event({ result: "error", reason })]));
+      }
+    });
+
+    test("requests that are not counted still reject, with no event", async () => {
+      const { events, handlers } = recorded({ upstream: async () => null, decodedUpstream: true });
+      for (const request of [
+        handlerRequest("/api/marque/pricing", {}, "HEAD"), handlerRequest("/api/marque/pricing", { "user-agent": BROWSER_UA }),
+        handlerRequest("/api/marque/pricing", { "x-middleware-subrequest": "middleware" }),
+      ]) assert.ok(await rejection(handlers[request.method](request)) instanceof TypeError);
+      assert.deepEqual(events, []);
+    });
+  });
+
+  test("not counted: non-readers, other methods, internal subrequests and the handler's own 404s", async () => {
+    const { events, handlers } = recorded();
+    for (const ua of Object.values(NON_READER_USER_AGENTS)) await handlers.GET(handlerRequest("/api/marque/pricing", { "user-agent": ua }));
+    for (const method of ["HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) await handlers[method](handlerRequest("/api/marque/pricing", {}, method));
+    for (const path of ["/account", "/pricing/", "/PRICING", "/..%2faccount", ""]) {
+      const response = await handlers.GET(handlerRequest("/api/marque" + path));
+      assert.equal(response.headers.get("x-marque"), "not-enrolled", path);
+    }
+    assert.equal((await handlers.GET(handlerRequest("/api/marque/pricing", { [BYPASS_HEADER]: "1" }))).headers.get("x-marque"), "loop-blocked");
+    await handlers.GET(handlerRequest("/api/marque/pricing", { "x-middleware-subrequest": "middleware" }));
+    const failingHandlers = recorded({ upstream: failing(new Error("down")) });
+    await assert.rejects(failingHandlers.handlers.GET(handlerRequest("/api/marque/pricing", { "user-agent": BROWSER_UA })));
+    assert.deepEqual([...events, ...failingHandlers.events], []);
+  });
+
+  test("coverage boundary: the 15 routed headers and unenrolled paths never reach the handler, so no event", async () => {
+    const events = [];
+    const route = createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics: (e) => { events.push(e); } });
+    for (const name of MISSING_HEADERS) await route(makeRequest({ path: "/pricing", ua: READER_UA, headers: { [name]: "1" } }));
+    for (const spec of [{ path: "/app", ua: READER_UA }, { path: "/pricing", ua: BROWSER_UA }]) await assertPassthrough(await route(makeRequest(spec)), spec);
+    assert.deepEqual(events, []);
+    await route(makeRequest({ path: "/pricing?plan=team", ua: READER_UA }));
+    assert.deepEqual(events.map((e) => [e.page, e.reason]), [["/pricing", "query_string"]]);
+  });
+
+  test("loadPage changing its request affects neither eligibility nor the recorded reason", async () => {
+    const { events, handlers } = recorded({
+      upstream: () => assert.fail("no self-fetch"),
+      loadPage: (path, request) => {
+        request.headers.delete("user-agent");
+        request.headers.set("range", "bytes=0-9");
+        return html(PRICING_HTML)();
+      },
+    });
+    const response = await handlers.GET(handlerRequest("/api/marque/pricing"));
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(events, [PRICING_EVENT]);
+  });
+
+  test("a sink or waitUntil that throws, rejects or never settles cannot change or delay a response", async (t) => {
+    const rejections = trackRejections(t);
+    const want = await snapshot(await createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin }).GET(handlerRequest("/api/marque/pricing")));
+    const bad = {
+      throws: () => { throw new Error("sink"); },
+      rejects: async () => { throw new Error("sink"); },
+      hangs: () => new Promise(() => {}),
+      mutates: (e) => { for (const k of Object.keys(e)) delete e[k]; },
+    };
+    const boom = new Error("origin");
+    for (const [name, sink] of Object.entries(bad)) {
+      for (const waitUntil of [undefined, null, () => { throw new Error("waitUntil"); }, async () => { throw new Error("waitUntil"); }]) {
+        for (const analytics of [sink, { sink, onEvent: sink, sinks: [sink], jsonLog: sink, now: bad.throws }]) {
+          const options = { paths: ENROLLED_PATHS, analytics, waitUntil };
+          assert.deepEqual(await snapshot(await createHandler({ ...options, upstream: fetchOrigin }).GET(handlerRequest("/api/marque/pricing"))), want, name);
+          await assert.rejects(createHandler({ ...options, upstream: failing(boom) }).GET(handlerRequest("/api/marque/pricing")), (e) => e === boom, name);
+        }
+      }
+    }
+    assert.deepEqual(await rejections(), []);
+  });
+
+  test("waitUntil gets one promise per async event, through createHandleRequest too, and the response does not wait", async () => {
+    let finish;
+    const sent = [];
+    const pending = [];
+    const options = {
+      paths: ENROLLED_PATHS, upstream: fetchOrigin,
+      analytics: (e) => new Promise((resolve) => { finish = () => { sent.push(e.page); resolve(); }; }),
+      waitUntil: (promise) => { pending.push(promise); },
+    };
+    await assertOptimized(await createHandler(options).GET(handlerRequest("/api/marque/pricing")), "/pricing");
+    await assertOptimized(await createHandleRequest(options)(makeRequest({ path: "/pricing", ua: READER_UA })), "/pricing");
+    assert.equal(pending.length, 2);
+    assert.deepEqual(sent, [], "served before the sink finished");
+    finish();
+    await pending[1];
+    assert.deepEqual(sent, ["/pricing"]);
+  });
+
+  test("redaction: no request, response or error text reaches an event", async (t) => {
+    const lines = [];
+    t.mock.method(console, "log", (line) => { lines.push(line); });
+    const CANARY = "canary7f3a";
+    const headers = {
+      "user-agent": `${READER_UA} ${CANARY}`, referer: `https://x.example/${CANARY}`, "x-forwarded-for": CANARY, "x-vercel-id": CANARY,
+      ...Object.fromEntries(EXPECTED_HANDLER_ONLY.filter((h) => h !== "x-middleware-subrequest").map((h) => [h, CANARY])),
+    };
+    const page = html(PRICING_HTML.replace("<h1>", `<h1>${CANARY} `), { "x-request-id": CANARY, etag: `"${CANARY}"` });
+    const down = failing(Object.assign(new Error(CANARY), { cause: CANARY, stack: CANARY }));
+    const get = (options, path, h) => createHandler({ paths: ENROLLED_PATHS, analytics: { jsonLog: true }, ...options }).GET(handlerRequest(path, h));
+    const plain = { "user-agent": headers["user-agent"], referer: headers.referer };
+    await get({ upstream: page }, "/api/marque/pricing", plain);
+    await get({ upstream: page }, `/api/marque/pricing?token=${CANARY}`, plain);
+    await get({ upstream: page }, "/api/marque/pricing", headers);
+    await get({ upstream: html(CANARY, { status: 500 }) }, "/api/marque/pricing", plain);
+    await assert.rejects(get({ upstream: down }, "/api/marque/pricing", plain));
+    await assert.rejects(get({ loadPage: down }, "/api/marque/pricing", plain));
+    assert.deepEqual(lines.map((l) => parseEventLine(l).reason),
+      ["optimized", "query_string", "unsafe_request_header", "upstream_5xx", "upstream_error", "adapter_error"]);
+    for (const line of lines) assert.ok(!line.includes(CANARY) && !line.includes("kestrel.example"), line);
+  });
+
+  test("end to end: jsonLog lines aggregate in `marque report`", async (t) => {
+    const lines = [];
+    t.mock.method(console, "log", (line) => { lines.push(line); });
+    let respond = fetchOrigin;
+    const make = (environment) => createHandleRequest({ paths: ENROLLED_PATHS, upstream: (r) => respond(r), analytics: { jsonLog: true, environment } });
+    const route = make("production");
+    const get = (path, ua = READER_UA) => route(makeRequest({ path, ua }));
+    await get("/pricing");
+    await get("/pricing", USER_AGENTS.readers["ChatGPT-User"]);
+    await get("/guides/migration");
+    await get("/pricing?plan=team");
+    await get("/pricing", BROWSER_UA);
+    respond = html("down", { status: 503 });
+    await get("/pricing");
+    respond = failing(new Error("down"));
+    await assert.rejects(get("/guides/migration"));
+    respond = fetchOrigin;
+    await make("preview")(makeRequest({ path: "/pricing", ua: READER_UA }));
+
+    assert.equal(lines.length, 7);
+    for (const line of lines) assert.ok(parseEventLine(line), line);
+    const report = await aggregateStream(Readable.from(lines.map((l) => l + "\n")));
+    assert.equal(report.input.invalidLines, 0);
+    assert.equal(report.input.excludedByEnvironment, 1);
+    const pick = ({ requests, compact, original, errors, compactShare }) => ({ requests, compact, original, errors, compactShare });
+    assert.deepEqual(pick(report.totals), { requests: 6, compact: 3, original: 1, errors: 2, compactShare: 0.75 });
+    assert.deepEqual(report.byPage.map((p) => [p.page, p.requests]), [["/pricing", 4], ["/guides/migration", 2]]);
+  });
+
+  test("handler.mjs and everything it imports use Web APIs only", async () => {
+    const seen = new Map();
+    const visit = async (url) => {
+      if (seen.has(url.href)) return;
+      const source = await readFile(url, "utf8");
+      seen.set(url.href, source);
+      for (const [, spec] of source.matchAll(/^\s*(?:import\s*|(?:import|export)\b[^;'"()=]*?\bfrom\s*)["']([^"']+)["']/gm)) {
+        assert.match(spec, /^\.\.?\//, `${url.pathname} imports ${spec}`);
+        await visit(new URL(spec, url));
+      }
+    };
+    await visit(new URL("./handler.mjs", import.meta.url));
+    const root = new URL("../../", import.meta.url).href;
+    assert.deepEqual([...seen.keys()].map((href) => href.slice(root.length).split("/").slice(0, -1).join("/")).filter((d, i, all) => all.indexOf(d) === i).sort(),
+      ["adapters/vercel", "analytics", "core"], "exactly the three folders the README says to copy");
+    for (const [href, source] of seen) {
+      for (const nodeOnly of ['"node:', "process.", "Buffer", "require(", "import("]) assert.ok(!source.includes(nodeOnly), `${href}: ${nodeOnly}`);
+    }
+  });
+
+  test("README documents the copied folders, the opt-in and its limits", async () => {
+    const readme = await readFile(new URL("./README.md", import.meta.url), "utf8");
+    for (const text of ["lib/marque/{core,analytics,adapters/vercel}", "jsonLog: true", "waitUntil: (promise) => after(() => promise)",
+      "Coverage is partial", "`filesystem`", "loadPage` avoids the self-fetch"]) assert.ok(readme.includes(text), text);
   });
 });

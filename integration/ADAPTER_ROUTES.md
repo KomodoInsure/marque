@@ -69,7 +69,10 @@ adapters/static/
   build.mjs         CLI (node adapters/static/build.mjs --dist dist --paths /pricing,/guides/migration)
   nginx.conf        nginx server snippet
   Caddyfile         Caddy v2 snippet
-  static.test.mjs   offline test suite
+  nginx-analytics.conf    optional nginx event log, added to nginx.conf
+  Caddyfile.analytics     optional Caddy v2 event log, same serving rules as Caddyfile
+  access-log.mjs          converts either log to marque.response.v1 JSON lines
+  static.test.mjs, access-log.test.mjs   offline test suites
   README.md
 ```
 
@@ -142,6 +145,28 @@ Each enrolled path gets one exact-path CloudFront `CacheBehaviors` entry configu
 - Add Marque to an existing distribution (`ExistingDistributionId`, recommended) or deploy a standalone `*.cloudfront.net` test stack.
 - Enrolled behaviors use `Managed-AllViewerExceptHostHeader`, so your site origin receives `Host: <SiteOriginDomain>` and the Lambda receives its Function URL domain. Sites requiring the viewer `Host` header on an enrolled path are unsupported.
 - CloudFront defaults to 25 cache behaviors per distribution (one per enrolled path) and caps CloudFront Functions at 10,240 bytes (checked at build time).
+
+## Response analytics (`marque.response.v1`)
+
+Every adapter can record which version of an enrolled page a reader got. It is off by default and never changes a response. All adapters use the contract in [`analytics/schema.mjs`](../analytics/schema.mjs), so one [`marque report`](../cli/README.md#marque-report) reads them all. The result is `compact`, `original`, or `error`, and compact share is `compact / (compact + original)`.
+
+Only `GET`s from the three reader tokens on enrolled paths are counted. The page is your configured path or alias. Events never hold a URL, query string, IP address, header, raw user agent, or HTML.
+
+| Adapter | Where the event is written | How to turn it on | Reader requests it does not see |
+| --- | --- | --- | --- |
+| `static`, Node | `createDirHandler` | `analytics` option | Anything a CDN in front answers from cache |
+| `static`, nginx | nginx access log | [`nginx-analytics.conf`](../adapters/static/nginx-analytics.conf), read through `access-log.mjs` | Same as Node, plus locations with their own `access_log` unless the line is repeated |
+| `static`, Caddy | Caddy access log | [`Caddyfile.analytics`](../adapters/static/Caddyfile.analytics), read through `access-log.mjs` | Same as Node |
+| `vercel` | Route Handler | `analytics` option on `createHandler` | Requests that the rewrite's `missing` headers keep off the handler, and static files served first on non-Next deployments |
+| `cloudflare` | Worker | `MARQUE_ANALYTICS` Analytics Engine binding, `MARQUE_ANALYTICS_JSON = "true"`, or the `analytics` option on `createWorker` | Requests with query parameters (Cloudflare exact routes without `*` do not invoke the Worker on them) |
+| `aws` | Lambda | `AnalyticsJson=true` stack parameter | Every bypass (query string, credentials, framework headers) that the CloudFront function sends straight to your site |
+
+**Do not compare compact share between adapters.** `cloudflare` and `static` count bypassed requests as `original`, `vercel` sees only some of them, and `aws` sees almost none, so the same traffic gives a higher share on `aws`.
+
+- **Bytes.** `vercel`, `cloudflare`, and `aws` report decoded HTML bytes when they read the page. `static` always reports `null`, because its variants are built ahead of time.
+- **Normalizer.** nginx and Caddy lines are not strict events: nginx writes local time offsets, and Caddy adds `status`. `access-log.mjs` converts them and drops every line with an unknown field. The other adapters write strict events directly.
+- **Page IDs.** A path with characters that are not safe in a page ID, such as `%` or non-ASCII letters, is still optimized but not counted.
+- **Staging.** Set the environment to `test` wherever smoke tests run. `marque report` counts only `production` by default.
 
 ## Acceptance matrix (`registerAcceptanceSuite`)
 

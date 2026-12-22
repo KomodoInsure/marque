@@ -1,5 +1,5 @@
 // Development helper, not part of the runtime: discovers *.test.mjs under
-// core/, adapters/ and integration/ (recursively, skipping missing
+// core/, analytics/, adapters/ and integration/ (recursively, skipping missing
 // directories) and runs them with the built-in Node test runner.
 // examples/ is skipped: its prototypes use Bun (examples/agent-edge) and
 // Python/uv with jsonschema (examples/portable-history). Zero tests is a failure.
@@ -8,7 +8,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const TEST_ROOTS = Object.freeze(["core", "adapters", "integration"]);
+export const TEST_ROOTS = Object.freeze(["core", "analytics", "adapters", "integration"]);
 const SKIP = new Set(["node_modules", ".git"]);
 
 function collect(dir, found) {

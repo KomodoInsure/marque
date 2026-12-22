@@ -1,10 +1,23 @@
 // Marque Cloudflare Worker adapter. Standard Web APIs only, so it runs natively
 // on Workers (and under Node 22+ / Bun for tests). All optimisation and policy
-// decisions come from core; this file only wires them to a Worker.
+// decisions come from core, and optional response analytics from analytics/; this
+// file only wires them to a Worker.
 import { optimize, shouldOptimize } from "../../core/index.mjs";
+import {
+  createAnalyticsCollector,
+  createAnalyticsEngineSink,
+  createJsonLineSink,
+  isSafePageAlias,
+  normalizeEnvironment,
+  readerFamily,
+} from "../../analytics/index.mjs";
 
 // Exact URL paths. Never wildcards or prefixes. Keep in step with wrangler.toml routes.
 export const DEFAULT_PATHS = Object.freeze(["/pricing", "/guides/migration"]);
+
+// Collectors kept per Analytics Engine binding, and for all env objects without
+// one. A deployment needs one; more only appear when its settings change.
+const MAX_COLLECTOR_CACHE = 16;
 
 // Framework navigation / RSC / server-action requests (RSC, Next-Router-*, Next-Action,
 // X-Nextjs-Data, X-Middleware-Subrequest) are bypassed by core's unsafe request
@@ -49,15 +62,146 @@ function wrapOnDecision(onDecision) {
 }
 
 /**
- * Build the request handler for one enrolled path list. `readerNoTransform` is
- * passed per request, so one handler serves requests with different env flags.
+ * The programmatic `analytics` option as collector options, or null when off.
+ * @param {unknown} analytics
+ * @returns {object | null}
+ */
+function analyticsOptions(analytics) {
+  if (typeof analytics === "function") return { onEvent: analytics };
+  return analytics !== null && typeof analytics === "object" ? { ...analytics } : null;
+}
+
+const createCollector = (options, enrolled) =>
+  createAnalyticsCollector({ ...options, paths: enrolled, adapter: "cloudflare" });
+
+/** A copy of an alias map's entries. Never throws: an unreadable map has none. */
+function aliasEntries(aliases) {
+  try {
+    if (aliases instanceof Map) return [...aliases];
+    return aliases !== null && typeof aliases === "object" && !Array.isArray(aliases) ? Object.entries(aliases) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Valid entries of env.MARQUE_ANALYTICS_PAGE_ALIASES. Anything else is ignored. */
+function envAliasEntries(json) {
+  if (json === "") return [];
+  try {
+    return aliasEntries(JSON.parse(json)).filter(([, alias]) => isSafePageAlias(alias));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether this `env` turns on an analytics destination. Allocates nothing.
+ * @param {Record<string, unknown> | null | undefined} env
+ * @returns {boolean}
+ */
+function hasEnvAnalytics(env) {
+  if (!env || env.MARQUE_ANALYTICS_ENABLED === "false") return false;
+  if (env.MARQUE_ANALYTICS_JSON === "true") return true;
+  const dataset = env.MARQUE_ANALYTICS;
+  return dataset !== null && typeof dataset === "object" && typeof dataset.writeDataPoint === "function";
+}
+
+/**
+ * Per-Worker collector lookup: the programmatic options plus whatever this `env`
+ * turns on. A collector is built on the first counted request for its settings
+ * and reused while every one of them is unchanged. All of them are read again on
+ * each call, so an edited or different `env` never gets another one's sink, label
+ * or aliases. Collectors hold no request state, and nothing about a request or
+ * its ctx is kept here.
+ * @param {object | null} base from analyticsOptions()
+ * @returns {(route: { enrolled: string[] }, override: string, env: Record<string, unknown> | null | undefined) => object | null}
+ */
+function createCollectorCache(base) {
+  const baseAliases = aliasEntries(base?.pageAliases);
+  const byDataset = new WeakMap(); // weak, so a binding is not kept alive from here
+  const withoutDataset = new Map();
+
+  return function collectorFor(route, override, env) {
+    const disabled = Boolean(env && env.MARQUE_ANALYTICS_ENABLED === "false");
+    // Skip a destination the programmatic options already write to: one event, one row.
+    const binding = disabled ? null : env?.MARQUE_ANALYTICS;
+    const isDataset = binding !== null && typeof binding === "object" && typeof binding.writeDataPoint === "function";
+    const dataset = isDataset && binding !== base?.analyticsEngine ? binding : null;
+    const json = !disabled && env?.MARQUE_ANALYTICS_JSON === "true" && base?.jsonLog !== true;
+    if (base === null && dataset === null && !json) return null;
+
+    // The deployment's own label wins. Only an unset or empty one falls back: 0 and
+    // false are unrecognised, so "test".
+    const label = env?.MARQUE_ANALYTICS_ENV;
+    const hasEnvLabel = label !== undefined && label !== null && label !== "";
+    const environment = normalizeEnvironment(hasEnvLabel ? label : base?.environment);
+    const aliases = env?.MARQUE_ANALYTICS_PAGE_ALIASES;
+    const aliasesJson = typeof aliases === "string" ? aliases : "";
+
+    let bucket = dataset === null ? withoutDataset : byDataset.get(dataset);
+    if (!bucket) {
+      bucket = new Map();
+      byDataset.set(dataset, bucket);
+    }
+    const key = `${override}\0${json ? 1 : 0}\0${environment}\0${aliasesJson}`;
+    let collector = bucket.get(key);
+    if (!collector) {
+      collector = createCollector({
+        ...base,
+        sinks: [
+          ...(Array.isArray(base?.sinks) ? base.sinks : []),
+          dataset && createAnalyticsEngineSink(dataset),
+          json && createJsonLineSink(),
+        ].filter(Boolean),
+        environment,
+        pageAliases: new Map([...baseAliases, ...envAliasEntries(aliasesJson)]),
+      }, route.enrolled);
+      if (bucket.size >= MAX_COLLECTOR_CACHE) bucket.delete(bucket.keys().next().value); // oldest first
+      bucket.set(key, collector);
+    }
+    return collector;
+  };
+}
+
+/**
+ * This request's analytics tracker, or null when analytics is off or the request
+ * is not counted. Never throws. Cheapest checks first: with analytics off neither
+ * the request nor any label is read, and with it on, browsers and crawlers are
+ * dismissed before labels or aliases are read or a collector is looked up.
+ */
+function startTracker(request, route, override, base, collectorFor, env, ctx) {
+  try {
+    if (base === null && !hasEnvAnalytics(env)) return null;
+    if (route.enrolled.length === 0 || request == null || request.method !== "GET") return null;
+    if (readerFamily(request.headers?.get?.("user-agent")) === null) return null;
+    const collector = collectorFor(route, override, env);
+    if (collector === null) return null;
+    const waitUntil = ctx && typeof ctx.waitUntil === "function"
+      ? (promise) => {
+        try {
+          return ctx.waitUntil(promise); // returned so that a rejection is contained too
+        } catch {
+          return undefined;
+        }
+      }
+      : undefined;
+    return collector.startRequest(request, { waitUntil });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build the request handler for one enrolled path list. `readerNoTransform` and
+ * `tracker` are passed per request, so one handler serves requests with different
+ * env flags and analytics destinations.
  * @param {string[]} enrolled
  * @param {(request: Request) => Promise<Response>} upstream
  * @param {((snapshot: unknown) => void) | undefined} safeOnDecision
- * @returns {(request: Request, readerNoTransform?: boolean) => Promise<Response>}
+ * @returns {(request: Request, readerNoTransform?: boolean, tracker?: object | null) => Promise<Response>}
  */
 function makeHandler(enrolled, upstream, safeOnDecision) {
-  return async function handleRequest(request, readerNoTransform = false) {
+  return async function handleRequest(request, readerNoTransform = false, tracker = null) {
     let eligible = false;
     try {
       eligible = enrolled.length > 0 && shouldOptimize(request, enrolled);
@@ -65,16 +209,35 @@ function makeHandler(enrolled, upstream, safeOnDecision) {
       eligible = false;
     }
     // Browsers and every ineligible request: stream straight through, no buffering.
-    if (!eligible) return upstream(request);
+    if (!eligible && !tracker) return upstream(request);
 
-    const originResponse = await upstream(request);
+    let originResponse;
+    try {
+      originResponse = await upstream(request);
+    } catch (error) {
+      tracker?.recordError(error);
+      throw error;
+    }
+    if (!eligible) {
+      tracker.recordBypassResponse(originResponse, request, enrolled);
+      return originResponse;
+    }
+
+    // The tracker goes first: it copies the snapshot before user code sees it.
+    const observer = safeOnDecision && tracker
+      ? (snapshot) => {
+        tracker.observeDecision(snapshot);
+        safeOnDecision(snapshot);
+      }
+      : (safeOnDecision ?? tracker?.observeDecision);
     let result;
     try {
-      result = await (safeOnDecision
-        ? optimize(request, originResponse, enrolled, { onDecision: safeOnDecision })
+      result = await (observer
+        ? optimize(request, originResponse, enrolled, { onDecision: observer })
         : optimize(request, originResponse, enrolled));
     } catch {
       // Fail toward the original. optimize reads a clone, so the body is intact.
+      tracker?.recordResponse(originResponse, { rewritten: false, reason: "runtime_error" });
       return originResponse;
     }
     // core returns the untouched origin object on every bypass or no-op, and a
@@ -87,20 +250,25 @@ function makeHandler(enrolled, upstream, safeOnDecision) {
         // Keep the valid reader response with its default private, no-store.
       }
     }
+    tracker?.recordResponse(result, { rewritten: result !== originResponse });
     return result;
   };
 }
 
 /**
- * The test hook shared by every Marque adapter.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown }} options
+ * The test hook shared by every Marque adapter. `analytics` is off by default:
+ * pass a function to receive each event, or createAnalyticsCollector() options.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false }} options
  * @returns {(request: Request) => Promise<Response>}
  */
-export function createHandleRequest({ paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision } = {}) {
+export function createHandleRequest({ paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics } = {}) {
+  const enrolled = normalizePaths(paths);
   // Only core's own decision snapshot reaches the observer; this adapter adds nothing.
-  const handler = makeHandler(normalizePaths(paths), upstream, wrapOnDecision(onDecision));
+  const handler = makeHandler(enrolled, upstream, wrapOnDecision(onDecision));
+  const options = analyticsOptions(analytics);
+  const collector = options && createCollector(options, enrolled);
   return function handleRequest(request) {
-    return handler(request);
+    return handler(request, false, collector ? collector.startRequest(request) : null);
   };
 }
 
@@ -109,11 +277,21 @@ export function createHandleRequest({ paths = DEFAULT_PATHS, upstream = (request
  * overrides `paths` when set. `onDecision` is optional and off by default.
  * `env.MARQUE_READER_NO_TRANSFORM` set to the exact string "true" adds
  * `no-transform` to generated reader output only. Default off.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown }} options
+ *
+ * Response analytics is off by default. `analytics` turns it on for the whole
+ * Worker; per env, a `MARQUE_ANALYTICS` Analytics Engine binding or
+ * `MARQUE_ANALYTICS_JSON` set to the exact string "true" does. See README.md.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false }} options
  */
-export function createWorker({ paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision } = {}) {
+export function createWorker({ paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics } = {}) {
   const safeOnDecision = wrapOnDecision(onDecision);
-  const fallback = makeHandler(normalizePaths(paths), upstream, safeOnDecision);
+  const baseAnalytics = analyticsOptions(analytics);
+  const collectorFor = createCollectorCache(baseAnalytics);
+  const enroll = (list) => {
+    const enrolled = normalizePaths(list);
+    return { enrolled, handler: makeHandler(enrolled, upstream, safeOnDecision) };
+  };
+  const fallback = enroll(paths);
   const byEnv = new Map();
   return {
     fetch(request, env, ctx) {
@@ -121,19 +299,23 @@ export function createWorker({ paths = DEFAULT_PATHS, upstream = (request) => fe
       // origin instead of returning an error page (1101). Called first, so it is set
       // before any Marque code can throw.
       try {
-        if (ctx && typeof ctx.passThroughOnException === "function") ctx.passThroughOnException();
+        if (ctx && typeof ctx.passThroughOnException === "function") {
+          ctx.passThroughOnException()?.then?.(undefined, () => {});
+        }
       } catch {
         // A ctx without a working passThroughOnException must never break the request.
       }
       const readerNoTransform = Boolean(env && env.MARQUE_READER_NO_TRANSFORM === "true");
       const override = env && typeof env.MARQUE_PATHS === "string" ? env.MARQUE_PATHS.trim() : "";
-      if (!override) return fallback(request, readerNoTransform);
-      let handler = byEnv.get(override);
-      if (!handler) {
-        handler = makeHandler(normalizePaths(override), upstream, safeOnDecision);
-        byEnv.set(override, handler);
+      let route = fallback;
+      if (override) {
+        route = byEnv.get(override);
+        if (!route) {
+          route = enroll(override);
+          byEnv.set(override, route);
+        }
       }
-      return handler(request, readerNoTransform);
+      return route.handler(request, readerNoTransform, startTracker(request, route, override, baseAnalytics, collectorFor, env, ctx));
     },
   };
 }

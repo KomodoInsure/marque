@@ -1,0 +1,196 @@
+# Marque static adapter for Caddy v2 with response analytics. Optional: use it in
+# place of the `@marque` and `route` blocks from Caddyfile. Pages are served by the
+# same rules; the additions only write a log. Stock Caddy, no plugins.
+#
+# Writes one marque.response.v1 JSON line per GET from ChatGPT-User, Claude-User
+# or Perplexity-User to an enrolled page. Read the log with:
+#   node adapters/static/access-log.mjs marque.jsonl | node cli/check.mjs report
+#
+# Know these Caddy limits before you turn it on:
+#   - `format filter` removes named fields; it cannot keep only named fields. If
+#     your site has its own `log_append`, that field is ALSO written to
+#     marque.jsonl. access-log.mjs rejects such lines, but the value is already on
+#     disk. Add `<field> delete` to the `fields` list below for each one.
+#   - One `log` block turns on access logging for every request on the same port,
+#     sibling sites and unknown hosts included, with IP addresses and URLs. The global block and `log_skip` below keep all of that
+#     out of Caddy's default log. Both also affect access logs you already have:
+#     see the notes there for how to keep yours. A log you keep on this site gains
+#     the Marque fields on reader requests.
+#   - Error logs are separate and stay on. A handler error, such as an unreachable
+#     proxy, is still printed with the request's URL and IP address, once per
+#     logger in `log_name`.
+#   - Lines are not strictly in request order.
+#   - Caddy cannot turn a 4xx/5xx into an error event by itself. The line carries
+#     `status`, and access-log.mjs converts it, so do not skip that step.
+
+# Global options. This must be the first block in your Caddyfile, and there can be
+# only one. If you already have one, add the `exclude` line to its `log` or
+# `log default` block, or copy `log default` into it if it has neither.
+#
+# This applies to the whole server: no site prints access logs to Caddy's default
+# log any more. A sibling site with a bare `log` line goes quiet. To keep its log,
+# give it a name and its own output: log <name> { output file <path> }
+{
+	log default {
+		exclude http.log.access
+	}
+}
+
+# Every condition from `@marque` in Caddyfile except the variant file. Edit the
+# enrolled paths here, in the `{marque_page}` map below, and in `--paths`.
+(marque_conditions) {
+	expression `({http.request.orig_uri.path} == "/pricing" || {http.request.orig_uri.path} == "/guides/migration") && {http.request.orig_uri.query} == ""`
+	method GET
+	# Same token boundaries as core isReader().
+	header_regexp User-Agent `(?i)(?:^|[\s(;])(?:ChatGPT-User|Claude-User|Perplexity-User)(?:[/\s;)]|$)`
+	not header Cookie *
+	not header Authorization *
+	not header Proxy-Authorization *
+	not header Range *
+	not header If-Range *
+	not header If-Match *
+	not header If-None-Match *
+	not header If-Modified-Since *
+	not header If-Unmodified-Since *
+	not header Poppy-Session *
+	not header X-Prerender-Revalidate *
+	not header X-Prerender-Revalidate-If-Generated *
+	not header X-Vercel-Protection-Bypass *
+	not header X-Vercel-Set-Bypass-Cookie *
+	not header X-Draft-Mode *
+	not header X-Preview *
+	not header X-Preview-Token *
+	not header Cf-Access-Jwt-Assertion *
+	not header Cf-Access-Client-Id *
+	not header Cf-Access-Client-Secret *
+	not header Rsc *
+	not header Next-Router-State-Tree *
+	not header Next-Router-Prefetch *
+	not header Next-Router-Segment-Prefetch *
+	not header Next-Action *
+	not header X-Nextjs-Data *
+	not header X-Middleware-Subrequest *
+	not header Cache-Control *
+}
+
+example.com {
+	root * /srv/dist
+	try_files {path} {path}/index.html {path}.html   # your existing clean URLs
+
+	# The only access log this file writes.
+	log marque {
+		no_hostname   # receives only the requests `log_name` sends it
+		output file /var/log/caddy/marque.jsonl
+		format filter {
+			fields {
+				request delete   # IP addresses, URL, headers, TLS
+				resp_headers delete
+				user_id delete
+				bytes_read delete
+				duration delete
+				size delete
+			}
+			wrap json {
+				time_format 2006-01-02T15:04:05Z
+				level_key ""
+				message_key ""
+				name_key ""
+			}
+		}
+	}
+
+	# Keep these at site level, outside `route`. Caddy then runs them before `redir`,
+	# `basic_auth` and your other handlers, so `log_skip` covers those requests too.
+	#
+	# The leftmost reader token wins, the same as core readerFamily().
+	map {http.request.header.User-Agent} {marque_token} {
+		"~(?i)(?:^|[\s(;])(ChatGPT-User|Claude-User|Perplexity-User)(?:[/\s;)]|$)" "${1}"
+		default ""
+	}
+	map {marque_token} {marque_reader} {
+		"~(?i)^chatgpt-user$" ChatGPT-User
+		"~(?i)^claude-user$" Claude-User
+		"~(?i)^perplexity-user$" Perplexity-User
+		default ""
+	}
+	# Enrolled path, then the page ID to log. For the homepage add: / /
+	map {http.request.orig_uri.path} {marque_page} {
+		/pricing /pricing
+		/guides/migration /guides/migration
+		default ""
+	}
+	@marque_log {
+		method GET
+		expression `{marque_reader} != "" && {marque_page} != ""`
+		# Internal subrequests are not reader visits.
+		not header X-Marque-Bypass *
+		not header X-Marque-Origin-Fetch *
+		not header X-Middleware-Subrequest *
+	}
+	vars @marque_log {
+		marque_result original
+		marque_reason request_bypass
+	}
+	# Do you already have an access log for this site? These three lines would turn
+	# it off. Give your `log` block a name and an `output`, for example
+	# `log site { output file <path> }`, and replace all three with:
+	#   log_name @marque_log site marque
+	log_name @marque_log marque
+	@marque_unlogged vars {http.vars.marque_result} ""
+	log_skip @marque_unlogged
+	log_append @marque_log schema marque.response.v1
+	log_append @marque_log environment production   # "test" on a staging server
+	log_append @marque_log adapter static
+	log_append @marque_log page {marque_page}
+	log_append @marque_log reader {marque_reader}
+	log_append @marque_log result {http.vars.marque_result}
+	log_append @marque_log reason {http.vars.marque_reason}
+	log_append @marque_log htmlBytesBefore {http.vars.marque_null}   # never set: logs null
+	log_append @marque_log htmlBytesAfter {http.vars.marque_null}
+
+	@marque_eligible {
+		import marque_conditions
+	}
+	@marque {
+		import marque_conditions
+		file /_marque{http.request.orig_uri.path}/index.html
+	}
+
+	route {
+		# Variants have no public URL. The path matcher is case-insensitive and
+		# cleans the path, so //_marque/, /x/../_marque/ and /_MARQUE/ are caught too.
+		@marque_direct path /_marque /_marque/*
+		respond @marque_direct 404
+
+		# Headers first: the matcher must see the original path.
+		header @marque {
+			Cache-Control "private, no-store"
+			Vary User-Agent
+			X-Robots-Tag noindex
+			X-Content-Type-Options nosniff
+			-ETag
+			-Last-Modified
+			-Accept-Ranges
+			# Site-level CDN/shared-cache lifetimes must not ride along on a variant.
+			-CDN-Cache-Control
+			-Cloudflare-CDN-Cache-Control
+			-Vercel-CDN-Cache-Control
+			-Surrogate-Control
+			-Edge-Control
+			-Expires
+			-Pragma
+			defer
+		}
+		rewrite @marque /_marque{http.request.orig_uri.path}/index.html
+
+		# Analytics: after the rewrite, which decided the page.
+		vars @marque_eligible marque_reason variant_unavailable
+		@marque_served path /_marque/*
+		vars @marque_served {
+			marque_result compact
+			marque_reason prebuilt
+		}
+	}
+
+	file_server
+}

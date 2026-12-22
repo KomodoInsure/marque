@@ -11,6 +11,7 @@
   "exports": {
     ".": "./core/index.mjs",
     "./core": "./core/index.mjs",
+    "./analytics": "./analytics/index.mjs",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -20,12 +21,16 @@
     "core/*.mjs",
     "!core/*.test.mjs",
     "core/README.md",
+    "analytics/*.mjs",
+    "!analytics/*.test.mjs",
+    "analytics/README.md",
     "cli/*.mjs",
     "!cli/*.test.mjs",
     "cli/README.md"
   ],
   "scripts": {
     "demo": "node integration/demo.mjs",
+    "demo:analytics": "node integration/analytics-demo.mjs",
     "release:source": "node scripts/release-source.mjs",
     "test": "node core/scripts/run-tests.mjs",
     "verify:edge": "node adapters/cloudflare/verify.mjs"

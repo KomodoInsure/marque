@@ -1,5 +1,5 @@
 // Release engineering contract for Marque 0.1.0: package metadata, the npm
-// core + CLI tarball, the curated reproducible source archive and the CI workflow.
+// core + analytics + CLI tarball, the curated reproducible source archive and the CI workflow.
 //
 // Everything is written under os.tmpdir() and removed in `finally`; nothing is
 // left in the checkout. Offline only: npm runs with --offline and a temp cache.
@@ -39,6 +39,7 @@ import {
   buildTarGz,
   collectReleaseFiles,
 } from "../scripts/release-source.mjs";
+import { createEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const VERSION = "0.1.0";
@@ -46,17 +47,34 @@ const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
 /** Set when this suite runs inside an extracted source archive (no nested re-extraction). */
 const EXTRACTED_RUN = process.env.MARQUE_RELEASE_EXTRACTED === "1";
-const EXECUTABLES = ["cli/check.mjs", "adapters/cloudflare/verify.mjs", "adapters/static/build.mjs", "scripts/release-source.mjs"];
-const CLI_FILES = ["cli/check.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/transport.mjs", "cli/README.md"];
+const EXECUTABLES = [
+  "cli/check.mjs",
+  "cli/report.mjs",
+  "adapters/cloudflare/verify.mjs",
+  "adapters/static/access-log.mjs",
+  "adapters/static/build.mjs",
+  "integration/analytics-demo.mjs",
+  "scripts/release-source.mjs",
+];
+const ANALYTICS_FILES = ["analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "analytics/README.md"];
+const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/transport.mjs", "cli/README.md"];
 /** Shipped files that must always be in the curated source archive. */
 const SHIPPED = [
   ...CLI_FILES,
+  ...ANALYTICS_FILES,
+  "analytics/analytics.test.mjs",
+  "integration/analytics-demo.mjs",
   "adapters/cloudflare/verify.mjs",
+  "adapters/static/access-log.mjs",
+  "adapters/static/nginx-analytics.conf",
+  "adapters/static/Caddyfile.analytics",
   "integration/buyer-journey.test.mjs",
   "integration/check.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
+  "integration/analytics-adapters.test.mjs",
+  "integration/report.test.mjs",
 ];
 const CORE_EXPORTS = [
   "DEFAULT_MAX_BYTES",
@@ -76,6 +94,17 @@ const FIXTURE_HTML = `<!doctype html>
 </html>
 `;
 
+/** Valid marque.response.v1 lines: 2 compact, 1 original and 1 error in production, 1 compact test probe. */
+const REPORT_JSONL = [
+  { result: "compact", reason: "optimized", htmlBytesBefore: 1000, htmlBytesAfter: 400 },
+  { result: "compact", reason: "optimized", htmlBytesBefore: 1000, htmlBytesAfter: 400, page: "pricing-page" },
+  { result: "original", reason: "cache_control_forbidden" },
+  { result: "error", reason: "upstream_5xx" },
+  { result: "compact", reason: "optimized", environment: "test" },
+]
+  .map((over) => `${serializeEvent(createEvent({ ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/pricing", reader: "Claude-User", ...over }))}\n`)
+  .join("");
+
 const readJson = (p) => JSON.parse(readFileSync(p, "utf8"));
 const tmp = (label) => mkdtempSync(path.join(os.tmpdir(), `marque-release-${label}-`));
 
@@ -84,7 +113,15 @@ function run(cmd, args, { cwd = ROOT, env = {}, input } = {}) {
     cwd,
     input,
     encoding: "utf8",
-    env: { ...process.env, npm_config_update_notifier: "false", npm_config_fund: "false", npm_config_audit: "false", ...env },
+    env: {
+      ...process.env,
+      // Inherited from this test process, it makes a nested `node --test` run no files and still exit 0.
+      NODE_TEST_CONTEXT: undefined,
+      npm_config_update_notifier: "false",
+      npm_config_fund: "false",
+      npm_config_audit: "false",
+      ...env,
+    },
     maxBuffer: 64 * 1024 * 1024,
   });
   if (r.error) throw r.error;
@@ -165,12 +202,20 @@ test("package.json and package-lock.json release invariants", () => {
   assert.ok(Number(/^>=\s*(\d+)/.exec(pkg.engines.node)[1]) >= 22, pkg.engines.node);
 
   assert.deepEqual(pkg.bin, { marque: "./cli/check.mjs" });
-  assert.deepEqual(pkg.exports, { ".": "./core/index.mjs", "./core": "./core/index.mjs", "./package.json": "./package.json" });
+  assert.deepEqual(pkg.exports, {
+    ".": "./core/index.mjs",
+    "./core": "./core/index.mjs",
+    "./analytics": "./analytics/index.mjs",
+    "./package.json": "./package.json",
+  });
   for (const target of Object.values(pkg.exports)) assert.ok(!target.includes("cli/"), `exports must not expose cli/: ${target}`);
 
   assert.ok(pkg.files.includes("core/*.mjs"));
   assert.ok(pkg.files.includes("!core/*.test.mjs"));
   assert.ok(pkg.files.includes("core/README.md"));
+  assert.ok(pkg.files.includes("analytics/*.mjs"));
+  assert.ok(pkg.files.includes("!analytics/*.test.mjs"));
+  assert.ok(pkg.files.includes("analytics/README.md"));
   assert.ok(pkg.files.includes("cli/*.mjs"));
   assert.ok(pkg.files.includes("!cli/*.test.mjs"));
   assert.ok(pkg.files.includes("cli/README.md"));
@@ -183,6 +228,7 @@ test("package.json and package-lock.json release invariants", () => {
   }
 
   assert.equal(pkg.scripts.demo, "node integration/demo.mjs");
+  assert.equal(pkg.scripts["demo:analytics"], "node integration/analytics-demo.mjs");
   assert.equal(pkg.scripts.test, "node core/scripts/run-tests.mjs");
   assert.equal(pkg.scripts["release:source"], "node scripts/release-source.mjs");
   assert.equal(pkg.scripts["verify:edge"], "node adapters/cloudflare/verify.mjs");
@@ -195,7 +241,7 @@ test("package.json and package-lock.json release invariants", () => {
   assert.deepEqual(Object.keys(lock.packages), [""], "zero dependencies");
 });
 
-test("npm pack ships only the core + CLI and installs offline", async (t) => {
+test("npm pack ships only the core, analytics and CLI and installs offline", async (t) => {
   const dir = tmp("pack");
   try {
     const env = { npm_config_cache: path.join(dir, "npm-cache") };
@@ -205,7 +251,7 @@ test("npm pack ships only the core + CLI and installs offline", async (t) => {
     assert.equal(info.filename, `marque-${VERSION}.tgz`);
     const files = info.files.map((f) => f.path).sort();
 
-    for (const f of ["LICENSE", "README.md", "package.json", "core/index.mjs", "core/README.md", "core/html.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", ...CLI_FILES]) {
+    for (const f of ["LICENSE", "README.md", "package.json", "core/index.mjs", "core/README.md", "core/html.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", ...ANALYTICS_FILES, ...CLI_FILES]) {
       assert.ok(files.includes(f), `tarball missing ${f}`);
     }
     assert.ok(!files.some((f) => f.startsWith("core/scripts/")), "tarball must not ship core/scripts/");
@@ -213,14 +259,14 @@ test("npm pack ships only the core + CLI and installs offline", async (t) => {
       assert.doesNotMatch(f, /^(adapters|examples|integration|release|scripts)\//, `tarball must not ship ${f}`);
       assert.doesNotMatch(f, /\.test\.mjs$/, `tarball must not ship tests: ${f}`);
       assert.doesNotMatch(f, /^core\/scripts\//, `tarball must not ship ${f}`);
-      assert.match(f, /^(LICENSE|README\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cli\/[^/]+\.mjs|cli\/README\.md)$/, `unexpected tarball file ${f}`);
+      assert.match(f, /^(LICENSE|README\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|analytics\/[^/]+\.mjs|analytics\/README\.md|cli\/[^/]+\.mjs|cli\/README\.md)$/, `unexpected tarball file ${f}`);
     }
 
     const extracted = path.join(dir, "extracted");
     mkdirSync(extracted);
     const listing = ok(run("tar", ["-tzf", tgz]), "tar -tzf").stdout.split("\n").filter(Boolean);
     assert.ok(!listing.some((p) => p.startsWith("package/core/scripts")), "package/core/scripts is not in the tarball");
-    for (const f of CLI_FILES) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
+    for (const f of [...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
     ok(run("tar", ["-xzf", tgz, "-C", extracted]), "tar -xzf");
     assert.ok(readFileSync(path.join(extracted, "package", "LICENSE")).equals(ROOT_LICENSE), "LICENSE in tarball is byte-identical");
 
@@ -230,27 +276,53 @@ test("npm pack ships only the core + CLI and installs offline", async (t) => {
     ok(run("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", tgz], { cwd: consumer, env }), "npm install --offline");
     const installed = path.join(consumer, "node_modules", "marque");
 
-    await t.test("marque and marque/core load the Web-API core without cli/", () => {
-      const cliDir = path.join(installed, "cli");
-      const hidden = path.join(installed, "cli.hidden");
-      assert.ok(existsSync(cliDir), "installed package ships cli/");
-      renameSync(cliDir, hidden);
+    /** Run `fn` with some installed directories renamed away. */
+    const withHidden = (dirs, fn) => {
+      const moved = [];
       try {
-        const script = `
-          const out = {};
-          for (const spec of ["marque", "marque/core"]) out[spec] = Object.keys(await import(spec)).sort();
-          const { optimizeHtml } = await import("marque");
-          out.html = optimizeHtml(${JSON.stringify(FIXTURE_HTML)});
-          console.log(JSON.stringify(out));`;
-        const r = ok(run(process.execPath, ["--input-type=module", "-e", script], { cwd: consumer }), "consumer import");
-        const out = JSON.parse(r.stdout);
-        assert.deepEqual(out.marque, CORE_EXPORTS);
-        assert.deepEqual(out["marque/core"], CORE_EXPORTS);
-        assert.ok(!out.html.includes("<script") && !out.html.includes("<style") && !out.html.includes("site.css"), out.html);
-        assert.ok(out.html.includes("$15 per seat per month"), out.html);
+        for (const name of dirs) {
+          const from = path.join(installed, name);
+          assert.ok(existsSync(from), `installed package ships ${name}/`);
+          renameSync(from, `${from}.hidden`);
+          moved.push(from);
+        }
+        return fn();
       } finally {
-        renameSync(hidden, cliDir);
+        for (const from of moved) renameSync(`${from}.hidden`, from);
       }
+    };
+    const evaluate = (script, what) => JSON.parse(ok(run(process.execPath, ["--input-type=module", "-e", script], { cwd: consumer }), what).stdout);
+
+    await t.test("marque and marque/core load the Web-API core without cli/ or analytics/", () => {
+      const script = `
+        const out = {};
+        for (const spec of ["marque", "marque/core"]) out[spec] = Object.keys(await import(spec)).sort();
+        const { optimizeHtml } = await import("marque");
+        out.html = optimizeHtml(${JSON.stringify(FIXTURE_HTML)});
+        console.log(JSON.stringify(out));`;
+      const out = withHidden(["cli", "analytics"], () => evaluate(script, "consumer import"));
+      assert.deepEqual(out.marque, CORE_EXPORTS);
+      assert.deepEqual(out["marque/core"], CORE_EXPORTS);
+      assert.ok(!out.html.includes("<script") && !out.html.includes("<style") && !out.html.includes("site.css"), out.html);
+      assert.ok(out.html.includes("$15 per seat per month"), out.html);
+    });
+
+    await t.test("marque/analytics loads without cli/ and validates events", () => {
+      const script = `
+        const { createAnalyticsCollector, parseEventLine, validateEvent } = await import("marque/analytics");
+        const event = parseEventLine(${JSON.stringify(REPORT_JSONL.split("\n")[0])});
+        console.log(JSON.stringify({
+          collector: typeof createAnalyticsCollector,
+          schema: event?.schema,
+          valid: validateEvent(event),
+          forged: validateEvent({ ...event, extra: 1 }).ok,
+        }));`;
+      assert.deepEqual(withHidden(["cli"], () => evaluate(script, "import marque/analytics")), {
+        collector: "function",
+        schema: "marque.response.v1",
+        valid: { ok: true },
+        forged: false,
+      });
     });
 
     await t.test("marque bin runs check --file", () => {
@@ -267,6 +339,26 @@ test("npm pack ships only the core + CLI and installs offline", async (t) => {
       const r = ok(run(bin, ["check", "--file", fixture, "--public", "--expect-text", "$15 per seat per month"], { cwd: consumer }), "marque check --file");
       assert.ok((r.stdout + r.stderr).trim().length > 0, "check prints a report");
     });
+
+    await t.test("marque bin runs report --help", () => {
+      const installedReport = path.join(installed, "cli", "report.mjs");
+      assert.ok(readFileSync(installedReport, "utf8").startsWith("#!/usr/bin/env node\n"), "installed cli/report.mjs starts with a node shebang");
+      assert.notEqual(statSync(installedReport).mode & 0o111, 0, "installed cli/report.mjs is executable");
+      const bin = path.join(consumer, "node_modules", ".bin", "marque");
+      const help = ok(run(bin, ["report", "--help"], { cwd: consumer }), "marque report --help");
+      assert.ok(help.stdout.includes("marque report"), help.stdout);
+    });
+
+    await t.test("marque bin reports piped marque.response.v1 lines", () => {
+      const bin = path.join(consumer, "node_modules", ".bin", "marque");
+      const r = ok(run(bin, ["report", "--json"], { cwd: consumer, input: REPORT_JSONL }), "marque report --json");
+      const { environment, input, totals, byPage } = JSON.parse(r.stdout);
+      assert.equal(environment, "production");
+      assert.deepEqual([totals.compact, totals.original, totals.errors, totals.compactShare], [2, 1, 1, 0.6667]);
+      assert.deepEqual(input.environments, { production: 4, test: 1 });
+      assert.deepEqual([input.excludedByEnvironment, input.invalidLines], [1, 0]);
+      assert.deepEqual(byPage.map((p) => p.page), ["/pricing", "pricing-page"]);
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -282,7 +374,7 @@ test("source release fails closed on any missing shipped file and writes nothing
     assert.equal(collectReleaseFiles(ws).files.find((f) => f.path === "cli/check.mjs").mode, 0o755);
     for (const rel of SHIPPED) assert.ok(REQUIRED_FILES.includes(rel), `REQUIRED_FILES lists ${rel}`);
 
-    for (const rel of ["cli/check.mjs", "cli/analyze.mjs", "adapters/cloudflare/verify.mjs", "integration/buyer-journey.test.mjs"]) {
+    for (const rel of ["cli/check.mjs", "cli/analyze.mjs", "analytics/schema.mjs", "adapters/cloudflare/verify.mjs", "integration/buyer-journey.test.mjs"]) {
       const abs = path.join(ws, ...rel.split("/"));
       const saved = readFileSync(abs);
       rmSync(abs);
@@ -337,7 +429,7 @@ test("source release fails closed on any missing shipped file and writes nothing
     writeFileSync(path.join(ws, "LICENSE"), ROOT_LICENSE);
 
     // Output-path guards.
-    for (const bad of [ws, path.join(ws, "core"), path.join(ws, "adapters", "aws"), path.join(ws, "integration"), path.join(ws, "cli", "out"), path.join(ws, "release")]) {
+    for (const bad of [ws, path.join(ws, "core"), path.join(ws, "analytics"), path.join(ws, "adapters", "aws"), path.join(ws, "integration"), path.join(ws, "cli", "out"), path.join(ws, "release")]) {
       assert.throws(() => buildSourceRelease({ rootDir: ws, outDir: bad }), /refusing to write/, bad);
     }
     assert.equal(buildSourceRelease({ rootDir: ws, outDir: path.join(ws, "release", "dist"), dryRun: true }).written, false, "release/dist is allowed");
@@ -464,6 +556,8 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       "integration/tmp/capture.mjs",
       "integration/scratch/transcript.mjs",
       "cli/node_modules/x/index.mjs",
+      "analytics/events.jsonl",
+      "analytics/notes.txt",
       "scripts/other.mjs",
       ".github/workflows/deploy.yml",
       "coverage/lcov.info",
@@ -644,12 +738,18 @@ test("source archive extracts cleanly and runs offline", () => {
     if (!EXTRACTED_RUN) ok(run("npm", ["test"], { cwd: tree, env: { ...env, MARQUE_RELEASE_EXTRACTED: "1" } }), "npm test (extracted, no .git)");
     const demo = ok(run("npm", ["run", "demo"], { cwd: tree, env }), "npm run demo (extracted)");
     assert.match(demo.stdout, /All checks passed/);
+    const analyticsDemo = ok(run("npm", ["run", "demo:analytics"], { cwd: tree, env }), "npm run demo:analytics (extracted)");
+    assert.match(analyticsDemo.stdout, /^marque report \(environment: production\)$/m);
+    const jsonl = ok(run(process.execPath, ["integration/analytics-demo.mjs", "--jsonl"], { cwd: tree }), "analytics-demo --jsonl (extracted)");
+    const report = ok(run(process.execPath, ["cli/check.mjs", "report", "--json"], { cwd: tree, input: jsonl.stdout }), "marque report (extracted)");
+    const { input, totals } = JSON.parse(report.stdout);
+    assert.deepEqual([totals.compact, totals.original, totals.errors, totals.compactShare, input.excludedByEnvironment], [6, 3, 2, 0.6667, 1]);
     ok(run("npm", ["run", "verify:edge"], { cwd: tree, env }), "npm run verify:edge (extracted)");
     ok(run(process.execPath, ["--test", "examples/agent-discovery/discovery.test.mjs"], { cwd: tree }), "discovery.test.mjs (extracted)");
     const transform = ok(run(process.execPath, ["examples/agent-discovery/transform-check.mjs"], { cwd: tree }), "transform-check.mjs (extracted)");
     assert.match(transform.stdout, /"ok": true/);
 
-    // The core + CLI tarball packs from the extracted tree and installs offline.
+    // The npm tarball packs from the extracted tree and installs offline.
     const packDir = path.join(work, "pack");
     mkdirSync(packDir);
     const pack = ok(run("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", packDir], { cwd: tree, env }), "npm pack (extracted)");
@@ -681,6 +781,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "npm ci --offline --ignore-scripts --no-audit --no-fund",
     "npm test",
     "npm run demo",
+    "npm run demo:analytics",
     "npm run verify:edge",
     "node --test examples/agent-discovery/discovery.test.mjs",
     "node examples/agent-discovery/transform-check.mjs",
@@ -690,6 +791,8 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "#!/usr/bin/env node",
     "test -x node_modules/.bin/marque",
     "marque --help",
+    'import("marque/analytics")',
+    "marque report --json",
     "npm run release:source",
     "sha256sum -c",
     "cmp -s",
@@ -700,7 +803,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   // Inside the extracted source tree: offline install, then the full suite, demo and edge verification.
   const extracted = code.slice(code.indexOf("tar -xzf"));
   assert.ok(extracted.length > "tar -xzf".length, "ci.yml extracts the source archive");
-  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run verify:edge"]) {
+  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge"]) {
     assert.ok(extracted.includes(step), `ci.yml must run inside the extracted tree: ${step}`);
   }
   assert.ok(extracted.indexOf("npm ci --offline") < extracted.indexOf("npm test"), "npm ci before npm test in the extracted tree");
@@ -709,7 +812,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   // npm pack smoke test rejects core/scripts and every non-runtime directory.
   const pack = code.slice(code.indexOf("npm pack smoke test"), code.indexOf("Reproducible source release"));
   assert.ok(pack.includes("grep -E '^package/(adapters|examples|integration|scripts|release|core/scripts)/|\\.test\\.mjs$'"), "pack smoke test rejects package/core/scripts/");
-  for (const f of CLI_FILES) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
+  for (const f of [...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
   assert.doesNotMatch(yml, /allow-incomplete/, "ci.yml never uses an incomplete release mode");
   assert.doesNotMatch(code, /npm publish|--chrome|secrets\.|GITHUB_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN|registry-url/);
   assert.doesNotMatch(code, /\bcurl\b|\bwget\b/);

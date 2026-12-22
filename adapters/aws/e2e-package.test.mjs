@@ -28,7 +28,9 @@ import {
   LAMBDA_PACKAGE_JSON,
   PUBLIC_PATHS_PLACEHOLDER,
   PUBLIC_PATH_PLACEHOLDER,
+  analyticsRuntimeClosure,
   buildAwsPackage,
+  coreRuntimeClosure,
   extractFunctionCode,
   templatePathPatterns,
   templatePublicPathsParameter,
@@ -65,6 +67,7 @@ import {
 } from "./lambda-url-v2.fixtures.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
 import { optimize as repoOptimize } from "../../core/index.mjs";
+import { parseEventLine } from "../../analytics/index.mjs";
 
 const ADAPTER_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
@@ -74,7 +77,8 @@ const READER_UA = READER_USER_AGENTS["Claude-User"];
 const BROWSER_UA = NON_READER_USER_AGENTS.Chrome;
 const SPDX = "AGPL-3.0-only";
 const EXPECTED_BUNDLE = [
-  "LICENSE", "core/html.mjs", "core/index.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+  "LICENSE", "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
+  "core/html.mjs", "core/index.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
   "handler.mjs", "package.json",
 ];
 /** Independent literal regression list (not read from core). */
@@ -272,13 +276,37 @@ describe("1. isolated local build and artifacts", () => {
     // because the bundle's imports map resolves (proven at runtime in section 4).
     assert.deepEqual(build.unreachableFallbacks, [
       'handler.mjs: import("../../core/index.mjs")', 'handler.mjs: import("../../core/policy.mjs")',
+      'handler.mjs: import("../../analytics/index.mjs")',
     ]);
   });
 
-  test("staged files are byte-identical copies of handler.mjs and core runtime modules", () => {
+  test("staged files are byte-identical copies of handler.mjs and the core and analytics runtime modules", () => {
     assert.deepEqual(readFileSync(p("lambda", "handler.mjs")), readFileSync(path.join(ADAPTER_DIR, "handler.mjs")));
-    for (const f of EXPECTED_BUNDLE.filter((x) => x.startsWith("core/"))) {
+    for (const f of EXPECTED_BUNDLE.filter((x) => /^(core|analytics)\//.test(x))) {
       assert.deepEqual(readFileSync(p("lambda", f)), readFileSync(path.join(REPO_ROOT, f)), f);
+    }
+  });
+
+  test("analyticsRuntimeClosure follows ./ siblings and ../core/ files, and refuses everything else", () => {
+    const { files, coreFiles } = analyticsRuntimeClosure();
+    assert.deepEqual(files.map((f) => `analytics/${f}`), EXPECTED_BUNDLE.filter((f) => f.startsWith("analytics/")));
+    assert.deepEqual(coreFiles, ["policy.mjs", "reader.mjs"]);
+    assert.deepEqual(coreRuntimeClosure(undefined, coreFiles).map((f) => `core/${f}`), EXPECTED_BUNDLE.filter((f) => f.startsWith("core/")));
+    assert.throws(() => coreRuntimeClosure(undefined, ["nope.mjs"]), /core file missing/);
+
+    const dir = mkdtempSync(path.join(TMP, "marque-aws-closure-"));
+    try {
+      const closure = (index) => { writeFileSync(path.join(dir, "index.mjs"), index); return analyticsRuntimeClosure(dir); };
+      writeFileSync(path.join(dir, "a.mjs"), 'import "./index.mjs";\nexport { x } from "../core/html.mjs";\n'); // cycle
+      assert.deepEqual(closure('import {\n  x,\n} from "./a.mjs";\n'), { files: ["a.mjs", "index.mjs"], coreFiles: ["html.mjs"] });
+      for (const spec of ["node:fs", "fs", "lodash", "#marque/core", "./a.test.mjs", "../core/html.test.mjs", "./sub/a.mjs",
+        "../core/scripts/run-tests.mjs", "../cli/report.mjs", "../../core/index.mjs", "../core/../cli/x.mjs", "/etc/x.mjs", "https://x.example/x.mjs"]) {
+        assert.throws(() => closure(`import x from "${spec}";`), /only \.\/ siblings/, spec);
+        assert.throws(() => closure(`await import("${spec}");`), /only \.\/ siblings/, `dynamic ${spec}`);
+      }
+      assert.throws(() => closure('import "./missing.mjs";'), /analytics file missing/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -527,6 +555,28 @@ describe("3. rendered template.yaml structure", () => {
     assert.ok(Number(scalar(parameter("MaxResponseBytes"), "Default")) <= maxBytes);
   });
 
+  test("analytics parameters: optional, off by default, wired to the handler's env vars, with LogFormat: Text", () => {
+    const fn = resource("ReaderFunction");
+    assert.match(fn, /^      LoggingConfig:\n        LogFormat: Text$/m);
+    assert.equal(templateText.split("LoggingConfig:").length - 1, 1);
+    for (const [name, env, def, allowed] of [
+      ["AnalyticsJson", "MARQUE_ANALYTICS_JSON", "'false'", ["'false'", "'true'"]],
+      ["AnalyticsEnv", "MARQUE_ANALYTICS_ENV", "'production'", ["'production'", "'test'"]],
+      ["AnalyticsPageAliases", "MARQUE_ANALYTICS_PAGE_ALIASES", "''", null],
+    ]) {
+      assert.match(fn, new RegExp(`^          ${env}: !Ref ${name}$`, "m"));
+      const b = parameter(name);
+      assert.equal(scalar(b, "Type"), "String");
+      assert.equal(scalar(b, "Default"), def, `${name} stays a quoted YAML string`);
+      if (allowed) assert.deepEqual(listValues(b, /^\s*AllowedValues:\s*$/), allowed);
+    }
+    assert.equal(parameterProblem(templateText, "AnalyticsJson", "true"), null);
+    assert.notEqual(parameterProblem(templateText, "AnalyticsJson", "yes"), null);
+    assert.equal(parameterProblem(templateText, "AnalyticsPageAliases", '{"/pricing":"pricing"}'), null);
+    // The template's defaults leave analytics off.
+    assert.equal(extracted.configFromEnv({ MARQUE_ANALYTICS_JSON: "false", MARQUE_ANALYTICS_ENV: "production", MARQUE_ANALYTICS_PAGE_ALIASES: "" }).analyticsEnv.jsonLog, false);
+  });
+
   test("parameters.example.json is a clean parameter array with no secrets or real hosts", () => {
     const params = JSON.parse(readFileSync(path.join(ADAPTER_DIR, "parameters.example.json"), "utf8"));
     const map = Object.fromEntries(params.map((x) => [x.ParameterKey, x.ParameterValue]));
@@ -624,7 +674,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.ok(rel.startsWith("..") || path.isAbsolute(rel), `extract dir ${extractDir} must not be inside ${REPO_ROOT}`);
   });
 
-  test("zip root: handler.mjs (Handler: handler.handler), package.json, LICENSE, core/*.mjs only", () => {
+  test("zip root: handler.mjs (Handler: handler.handler), package.json, LICENSE, core/*.mjs, analytics/*.mjs only", () => {
     assert.deepEqual(listFilesRecursive(extractDir), EXPECTED_BUNDLE);
     assert.ok(!listFilesRecursive(extractDir).some((f) => /\.test\.mjs$|README|scripts\//.test(f)), "no tests, docs or scripts");
     const pkg = JSON.parse(readFileSync(path.join(extractDir, "package.json"), "utf8"));
@@ -661,13 +711,16 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     const out = JSON.parse(run.stdout);
     const root = pathToFileURL(extractDir + path.sep).href;
     const fileUrls = out.seen.map((s) => s.url).filter((u) => u.startsWith("file:"));
-    assert.ok(fileUrls.length >= 6, `expected handler + 5 core modules, saw ${fileUrls.length}`);
+    const modules = new Set(fileUrls);
+    assert.equal(modules.size, 9, `expected handler + 5 core + 3 analytics modules, saw ${[...modules].join(", ")}`);
     for (const u of fileUrls) assert.ok(u.startsWith(root), `module resolved outside the extract dir: ${u}`);
     for (const u of out.seen.map((s) => s.url)) assert.ok(u.startsWith("file:") || u.startsWith("node:"), u);
     assert.ok(!JSON.stringify(out.seen).includes(REPO_ROOT), "no reference back into the checkout");
     assert.ok(out.seen.some((s) => s.specifier === "#marque/core" && s.url === `${root}core/index.mjs`));
     assert.ok(out.seen.some((s) => s.specifier === "#marque/core/policy" && s.url === `${root}core/policy.mjs`));
-    assert.ok(!out.seen.some((s) => s.specifier.startsWith("../")), "checkout fallback never attempted");
+    assert.ok(out.seen.some((s) => s.specifier === "#marque/analytics" && s.url === `${root}analytics/index.mjs`));
+    // analytics/ imports ../core/ inside the bundle; only ../../ would leave it.
+    assert.ok(!out.seen.some((s) => s.specifier.startsWith("../../")), "checkout fallback never attempted");
     assert.equal(out.sameCore, true);
     assert.ok(out.exports.includes("handler") && out.exports.includes("createHandler"));
   });
@@ -723,6 +776,96 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
         else process.env[k] = savedEnv[k];
       }
     }
+  });
+});
+
+describe("4b. response analytics from the extracted zip", () => {
+  const PAGE = "<!doctype html><html><head><title>Pricing</title><style>p{color:red}</style></head><body><main><h1>Pricing</h1>" +
+    `<p>${"Starter is $19 per seat. ".repeat(20)}</p></main><script src="/CANARY.js"></script></body></html>`;
+  const page = (over = {}) => ({ status: 200, body: PAGE, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" }, ...over });
+  const event = (options = {}) => createOacSignedEvent({ rawPath: "/pricing", userAgent: `${READER_UA} CANARY-ua`, ...options });
+
+  /** [event, origin response (null = network error)] in the order they are invoked. */
+  const INVOCATIONS = [
+    [event(), page()],
+    [event({ userAgent: READER_USER_AGENTS["ChatGPT-User"] }), page()],
+    [event({ rawPath: "/guides/migration" }), page({ headers: { "content-type": "text/html", "cache-control": "private" } })],
+    [event({ rawQueryString: "email=CANARY%40x.example" }), page()],
+    [event(), page({ status: 503, body: "CANARY" })],
+    [event(), null],
+    [event(), page({ body: '"'.repeat(3_500_000) })],
+    // Never counted.
+    [event({ method: "HEAD" }), page()],
+    [event({ userAgent: BROWSER_UA }), page()],
+    [event({ rawPath: "/account" }), page()],
+    [event({ iam: {} }), page()],
+  ];
+
+  /** Invoke the extracted handler in a fresh process, with only `env` set, and return its raw output. */
+  function invokeExtracted(env) {
+    const script = `
+      import { readFileSync } from "node:fs";
+      // Like Lambda's runtime in Text log format: console output is prefixed, raw stdout is not.
+      for (const level of ["log", "info", "debug", "warn", "error"]) {
+        console[level] = (...a) => process.stdout.write(["2026-01-01T00:00:00.000Z", "CANARY-request-id", level, ...a].join("\\t") + "\\n");
+      }
+      const { handler } = await import(process.env.MARQUE_EXTRACTED_HANDLER_URL);
+      const statuses = [];
+      for (const [event, origin] of JSON.parse(readFileSync(0, "utf8"))) {
+        globalThis.fetch = async () => {
+          if (!origin) throw new TypeError("connect CANARY-host");
+          return new Response(origin.body, { status: origin.status, headers: origin.headers });
+        };
+        statuses.push((await handler(event)).statusCode);
+      }
+      process.stderr.write(JSON.stringify(statuses));`;
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: extractDir,
+      encoding: "utf8",
+      input: JSON.stringify(INVOCATIONS),
+      env: {
+        PATH: process.env.PATH,
+        MARQUE_EXTRACTED_HANDLER_URL: pathToFileURL(path.join(extractDir, "handler.mjs")).href,
+        MARQUE_ORIGIN_BASE_URL: ORIGIN_URL,
+        MARQUE_PUBLIC_PATHS: JSON.stringify(["/pricing", "/guides/migration"]),
+        MARQUE_REQUIRE_SERVICE_AUTH: "true",
+        ...env,
+      },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stderr), [200, 200, 200, 200, 503, 502, 502, 200, 200, 404, 403]);
+    return run.stdout;
+  }
+
+  test("off by default: the template's default values write nothing to stdout", () => {
+    assert.equal(invokeExtracted({}), "");
+    assert.equal(invokeExtracted({ MARQUE_ANALYTICS_JSON: "false", MARQUE_ANALYTICS_ENV: "production", MARQUE_ANALYTICS_PAGE_ALIASES: "" }), "");
+  });
+
+  test("MARQUE_ANALYTICS_JSON=true: stdout is bare marque.response.v1 JSONL that marque report aggregates", () => {
+    const stdout = invokeExtracted({ MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_PAGE_ALIASES: '{"/guides/migration":"migration-guide"}' });
+    assert.ok(stdout.endsWith("\n"));
+    assert.doesNotMatch(stdout, /CANARY|kestrel|https?:|@|AROA/i);
+    const events = stdout.slice(0, -1).split("\n").map((line) => { const e = parseEventLine(line); assert.ok(e, line); return e; });
+    assert.deepEqual(events.map((e) => `${e.page} ${e.reader} ${e.result}/${e.reason}`), [
+      "/pricing Claude-User compact/optimized",
+      "/pricing ChatGPT-User compact/optimized",
+      "migration-guide Claude-User original/cache_control_forbidden",
+      "/pricing Claude-User original/query_string",
+      "/pricing Claude-User error/upstream_5xx",
+      "/pricing Claude-User error/upstream_error",
+      "/pricing Claude-User error/too_large",
+    ]);
+
+    const report = spawnSync(process.execPath, [path.join(REPO_ROOT, "cli", "report.mjs"), "--json"], { input: stdout, encoding: "utf8" });
+    assert.equal(report.status, 0, report.stderr);
+    const { input, totals, byPage } = JSON.parse(report.stdout);
+    assert.deepEqual([input.validEvents, input.invalidLines, input.countedEvents], [7, 0, 7]);
+    assert.deepEqual([totals.compact, totals.original, totals.errors, totals.compactShare], [2, 2, 3, 0.5]);
+    assert.equal(totals.bytes.before, 2 * Buffer.byteLength(PAGE));
+    assert.ok(totals.bytes.saved > 0);
+    assert.deepEqual(totals.reasons.error, { too_large: 1, upstream_5xx: 1, upstream_error: 1 });
+    assert.deepEqual(byPage.map((row) => row.page).sort(), ["/pricing", "migration-guide"]);
   });
 });
 

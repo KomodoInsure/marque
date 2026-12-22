@@ -2,9 +2,11 @@
 //
 // The HTML transform and every eligibility rule come from core/index.mjs. This
 // file only decides which files to write, which to prune, and which file a
-// request should be served. Node 22+, no dependencies, no network.
+// request should be served, and optionally reports what it served (analytics/;
+// request time only, never during a build). Node 22+, no dependencies, no network.
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { createAnalyticsCollector } from "../../analytics/index.mjs";
 import { isReader, optimize, optimizeHtml, shouldOptimize } from "../../core/index.mjs";
 
 export const DEFAULT_OUT_DIR = "_marque";
@@ -357,6 +359,31 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
 // ---------------------------------------------------------------------------
 // Request handling
 
+/**
+ * A collector for the `analytics` option, or null when it is off. Off by
+ * default: pass a function to receive each event, or createAnalyticsCollector()
+ * options. A configured path that can never have a variant (isEnrollablePath) is
+ * not an enrolled page, so it is not counted.
+ */
+function createCollector(analytics, paths) {
+  const options = typeof analytics === "function" ? { onEvent: analytics } : analytics;
+  if (options === null || typeof options !== "object") return null;
+  const enrollable = Array.isArray(paths) ? paths.filter(isEnrollablePath) : [];
+  return createAnalyticsCollector({ ...options, paths: enrollable, adapter: "static" });
+}
+
+/**
+ * Record an original page. When selectVariant accepted the request, only the
+ * variant itself was missing or unreadable. Otherwise core names the reason, and
+ * the fallback covers COARSE_HEADERS and CONDITIONAL_HEADERS.
+ */
+function recordOriginal(tracker, response, request, paths, selected) {
+  if (selected) tracker?.recordResponse(response, { rewritten: false, reason: "variant_unavailable" });
+  else tracker?.recordBypassResponse(response, request, paths, { fallbackReason: "request_bypass" });
+}
+
+const recordVariant = (tracker, response) => tracker?.recordResponse(response, { rewritten: true, reason: "prebuilt" });
+
 function buildRequest(origin, p) {
   return new Request(origin + p, {
     method: "GET",
@@ -369,27 +396,39 @@ function buildRequest(origin, p) {
  * request, keeps only the ones that pass core's checks, then serves a variant
  * only to a request selectVariant accepts. Everything else, and anything that
  * goes wrong, goes to `upstream` unchanged.
- * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string }} options
+ * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, analytics?: ((event: object) => unknown) | object | null | false }} options
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
-export async function createHandleRequest({ paths, upstream, origin = PROBE_ORIGIN }) {
+export async function createHandleRequest({ paths, upstream, origin = PROBE_ORIGIN, analytics }) {
   if (typeof upstream !== "function") throw new TypeError("createHandleRequest: upstream is required");
   const base = String(origin).replace(/\/+$/, "");
   const { variants, errors } = await buildVariants({
     paths,
     read: p => upstream(buildRequest(base, p)),
   });
-  const enrolled = [...variants.keys()];
+  // Every configured path, not only the built ones: a page whose build failed is still counted.
+  // Created after the build, so nothing above can emit an event.
+  const configured = [...paths];
+  const collector = createCollector(analytics, configured);
 
   async function handleRequest(request) {
-    let html;
-    try {
-      if (selectVariant(request, enrolled)) html = variants.get(new URL(request.url).pathname);
-    } catch {
-      html = undefined;
+    const tracker = collector ? collector.startRequest(request) : null;
+    const selected = selectVariant(request, configured) !== null; // implies a parseable URL
+    const html = selected ? variants.get(new URL(request.url).pathname) : undefined;
+    if (typeof html === "string") {
+      const response = variantResponse(html, request.method);
+      recordVariant(tracker, response);
+      return response;
     }
-    if (typeof html !== "string") return upstream(request);
-    return variantResponse(html, request.method);
+    let response;
+    try {
+      response = await upstream(request);
+    } catch (error) {
+      tracker?.recordError(error);
+      throw error;
+    }
+    recordOriginal(tracker, response, request, configured, selected);
+    return response;
   }
   handleRequest.errors = errors;
   handleRequest.variants = variants;
@@ -402,12 +441,13 @@ const CONTENT_TYPE = "text/html; charset=utf-8";
  * Serve a static dist folder the way nginx.conf and Caddyfile do: the variant
  * when selectVariant matches and the file exists, otherwise the original page.
  * A reference for node:http servers and for tests. HTML pages only.
- * @param {{ distDir: string, outDir?: string, paths: string[] }} options
+ * @param {{ distDir: string, outDir?: string, paths: string[], analytics?: ((event: object) => unknown) | object | null | false }} options
  * @returns {(request: Request) => Promise<Response>}
  */
-export function createDirHandler({ distDir, outDir = DEFAULT_OUT_DIR, paths }) {
+export function createDirHandler({ distDir, outDir = DEFAULT_OUT_DIR, paths, analytics }) {
   const dist = path.resolve(distDir);
   const outRoot = path.join(dist, outDir);
+  const collector = createCollector(analytics, paths);
   return async function handleRequest(request) {
     const { pathname } = new URL(request.url);
     // Case-insensitive, like the snippets: on macOS/Windows filesystems
@@ -417,11 +457,15 @@ export function createDirHandler({ distDir, outDir = DEFAULT_OUT_DIR, paths }) {
     if (lower === reserved || lower.startsWith(`${reserved}/`)) {
       return new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
     }
-    if (selectVariant(request, paths)) {
+    const tracker = collector ? collector.startRequest(request) : null;
+    const selected = selectVariant(request, paths) !== null;
+    if (selected) {
       const file = variantFile(dist, outDir, pathname);
       if (inside(outRoot, file) && (await isFile(file))) {
         try {
-          return variantResponse(await readFile(file, "utf8"), request.method);
+          const response = variantResponse(await readFile(file, "utf8"), request.method);
+          recordVariant(tracker, response);
+          return response;
         } catch {
           // fall through to the original page
         }
@@ -429,13 +473,23 @@ export function createDirHandler({ distDir, outDir = DEFAULT_OUT_DIR, paths }) {
     }
     const source = isEnrollablePath(pathname) ? await findSource(dist, pathname) : null;
     if (!source || inside(outRoot, source)) {
-      return new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+      const missing = new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+      tracker?.recordResponse(missing);
+      return missing;
     }
-    const body = await readFile(source);
-    return new Response(request.method === "HEAD" ? null : body, {
+    let body;
+    try {
+      body = await readFile(source);
+    } catch (error) {
+      tracker?.recordError(error, { reason: "adapter_error" });
+      throw error;
+    }
+    const response = new Response(request.method === "HEAD" ? null : body, {
       status: 200,
       headers: { "content-type": CONTENT_TYPE, "cache-control": "public, max-age=300" },
     });
+    recordOriginal(tracker, response, request, paths, selected);
+    return response;
   };
 }
 
