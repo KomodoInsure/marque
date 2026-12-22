@@ -29,14 +29,15 @@ npm pack                                   # writes marque-0.1.0.tgz
 npm install /path/to/marque/marque-0.1.0.tgz
 ```
 
-The `marque-0.1.0.tgz` tarball ships two things.
+The `marque-0.1.0.tgz` tarball ships three things.
 
 - The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`), excluding tests and `core/scripts/`.
+- Optional analytics: `analytics/*.mjs`, excluding tests, exposed at the `"marque/analytics"` subpath.
 - The `marque` CLI: `cli/*.mjs`, excluding tests, wired as `bin.marque` at `./cli/check.mjs`.
 
-It also includes `core/README.md`, `cli/README.md`, root `README.md`, `package.json`, and `LICENSE`. Hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
+It also includes `core/README.md`, `analytics/README.md`, `cli/README.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`. Hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
 
-`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same eight portable Web-API exports, with no imports from `cli/` or `node:*`. The CLI is reachable only through the `marque` bin. The package has zero runtime dependencies and no native add-ons.
+`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same eight portable Web-API exports and never imports `analytics/`, `cli/`, or `node:*`. Analytics has its own `"marque/analytics"` specifier, and the CLI is reachable only through the `marque` bin. The package has zero runtime dependencies and no native add-ons.
 
 ## User-agents
 

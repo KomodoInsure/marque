@@ -53,13 +53,24 @@ jobs:
           tgz="$pack/marque-$(node -p 'require("./package.json").version').tgz"
           tar -tzf "$tgz" | sort > "$pack/files.txt"
           cat "$pack/files.txt"
+          # The only files allowed under package/assets/.
+          node --input-type=module -e '
+            import { HOST_ASSET_FILES } from "./scripts/release-source.mjs";
+            for (const f of HOST_ASSET_FILES) console.log(`package/assets/hosts/${f}`);
+          ' > "$pack/assets.txt"
+          for f in package/CONTRIBUTING.md $(cat "$pack/assets.txt"); do
+            grep -qxF "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
+          done
+          if grep '^package/assets/' "$pack/files.txt" | grep -vxFf "$pack/assets.txt"; then
+            echo "tarball contains unexpected assets"; exit 1
+          fi
           for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/README.md package/cli/check.mjs package/cli/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/README.md package/cli/analyze.mjs package/cli/format.mjs package/cli/report.mjs package/cli/transport.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          if grep -E '^package/(adapters|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
+          if grep -E '^package/(\.github|adapters|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
             echo "tarball contains files it must not ship"; exit 1
           fi
           cmp LICENSE <(tar -xzOf "$tgz" package/LICENSE)
@@ -137,3 +148,6 @@ jobs:
           npm run verify:edge
           node --test examples/agent-discovery/discovery.test.mjs
           node examples/agent-discovery/transform-check.mjs
+          # The extracted tree must rebuild the archive it came from, byte for byte.
+          npm run release:source -- --out "$RUNNER_TEMP/rebuilt"
+          cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name" || { echo "extracted tree does not rebuild the same archive"; exit 1; }

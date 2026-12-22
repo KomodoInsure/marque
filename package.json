@@ -26,7 +26,16 @@
     "analytics/README.md",
     "cli/*.mjs",
     "!cli/*.test.mjs",
-    "cli/README.md"
+    "cli/README.md",
+    "CONTRIBUTING.md",
+    "assets/hosts/README.md",
+    "assets/hosts/aws.svg",
+    "assets/hosts/caddy.svg",
+    "assets/hosts/cloudflare.svg",
+    "assets/hosts/nextjs.svg",
+    "assets/hosts/nginx.svg",
+    "assets/hosts/nodejs.svg",
+    "assets/hosts/vercel.svg"
   ],
   "scripts": {
     "demo": "node integration/demo.mjs",

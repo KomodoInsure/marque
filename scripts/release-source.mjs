@@ -36,7 +36,10 @@ export const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** 2026-01-01T00:00:00Z: every entry gets this mtime. */
 export const FIXED_MTIME = 1767225600;
 
-export const ROOT_FILES = Object.freeze(["LICENSE", "README.md", "package.json", "package-lock.json", ".gitignore"]);
+export const ROOT_FILES = Object.freeze(["LICENSE", "README.md", "CONTRIBUTING.md", "package.json", "package-lock.json", ".gitignore"]);
+
+/** Host icons used by README.md, plus their credits: exact names only, so no other asset can slip in. */
+export const HOST_ASSET_FILES = Object.freeze(["README.md", "aws.svg", "caddy.svg", "cloudflare.svg", "nextjs.svg", "nginx.svg", "nodejs.svg", "vercel.svg"]);
 
 /** Curated directories and the files each may contribute (globs relative to the directory). */
 export const CURATED_DIRS = Object.freeze([
@@ -52,6 +55,7 @@ export const CURATED_DIRS = Object.freeze([
   { dir: "adapters/vercel", patterns: ["*.mjs", "README.md", "vercel.json"] },
   { dir: "integration", patterns: ["**/*.mjs", "README.md", "ADAPTER_ROUTES.md"] },
   { dir: "examples/agent-discovery", patterns: ["*.mjs", "README.md", "browser/*.mjs", "browser/README.md"] },
+  { dir: "assets/hosts", patterns: HOST_ASSET_FILES },
   { dir: "scripts", patterns: ["release-source.mjs"] },
   { dir: "release", patterns: ["README.md"] },
   { dir: ".github/workflows", patterns: ["ci.yml"] },
@@ -60,6 +64,7 @@ export const CURATED_DIRS = Object.freeze([
 /** Files every release must contain; any one missing fails the build before anything is written. */
 export const REQUIRED_FILES = Object.freeze([
   ...ROOT_FILES,
+  ...HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`),
   "core/index.mjs",
   "core/README.md",
   "core/scripts/run-tests.mjs",
@@ -138,7 +143,7 @@ const DENY_FILE = [
   /^id_(rsa|ed25519|ecdsa)/i,
 ];
 
-const OUTPUT_FORBIDDEN_DIRS = ["core", "cli", "analytics", "adapters", "integration", "examples", "scripts", ".git", ".github", "node_modules"];
+const OUTPUT_FORBIDDEN_DIRS = ["core", "cli", "analytics", "adapters", "integration", "examples", "assets", "scripts", ".git", ".github", "node_modules"];
 
 export class ReleaseError extends Error {
   constructor(message) {
@@ -510,7 +515,7 @@ export function buildSourceRelease(options = {}) {
 
 const USAGE = `usage: node scripts/release-source.mjs [--out <dir>] [--check|--dry-run] [--help]
 
-  --out <dir>          output directory (default release/dist; never core/, cli/, adapters/, integration/, release/ itself,
+  --out <dir>          output directory (default release/dist; never core/, cli/, adapters/, integration/, assets/, release/ itself,
                        the repo root, a symlink, or a path that resolves into one of those through a symlink)
   --check, --dry-run   list the curated files and the archive digest without writing anything
   --help               show this help`;

@@ -33,6 +33,7 @@ import { gunzipSync } from "node:zlib";
 
 import {
   FIXED_MTIME,
+  HOST_ASSET_FILES,
   REQUIRED_FILES,
   ReleaseError,
   buildSourceRelease,
@@ -58,8 +59,13 @@ const EXECUTABLES = [
 ];
 const ANALYTICS_FILES = ["analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "analytics/README.md"];
 const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/transport.mjs", "cli/README.md"];
+/** The only files either artifact may ship from assets/. */
+const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
+const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
 /** Shipped files that must always be in the curated source archive. */
 const SHIPPED = [
+  "CONTRIBUTING.md",
+  ...HOST_ASSETS,
   ...CLI_FILES,
   ...ANALYTICS_FILES,
   "analytics/analytics.test.mjs",
@@ -219,7 +225,11 @@ test("package.json and package-lock.json release invariants", () => {
   assert.ok(pkg.files.includes("cli/*.mjs"));
   assert.ok(pkg.files.includes("!cli/*.test.mjs"));
   assert.ok(pkg.files.includes("cli/README.md"));
+  for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) assert.ok(pkg.files.includes(f), `package.json files lists ${f}`);
+  assert.ok(HOST_ASSET_FILES.length > 0, "HOST_ASSET_FILES is not empty");
+  assert.deepEqual(pkg.files.filter((f) => /^!?assets\b/.test(f)).sort(), [...HOST_ASSETS].sort(), "package.json files lists exactly the host assets");
   for (const entry of pkg.files) {
+    assert.doesNotMatch(entry, /^!?assets\/.*[*?]/, entry);
     assert.doesNotMatch(entry, /^!?(adapters|examples|integration|scripts|release)\b/, entry);
     assert.doesNotMatch(entry, /results|parameters\.json/, entry);
     if (!entry.startsWith("!") && entry.endsWith("*.mjs")) {
@@ -251,24 +261,29 @@ test("npm pack ships only the core, analytics and CLI and installs offline", asy
     assert.equal(info.filename, `marque-${VERSION}.tgz`);
     const files = info.files.map((f) => f.path).sort();
 
-    for (const f of ["LICENSE", "README.md", "package.json", "core/index.mjs", "core/README.md", "core/html.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", ...ANALYTICS_FILES, ...CLI_FILES]) {
+    for (const f of ["LICENSE", "README.md", "package.json", "core/index.mjs", "core/README.md", "core/html.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", "CONTRIBUTING.md", ...HOST_ASSETS, ...ANALYTICS_FILES, ...CLI_FILES]) {
       assert.ok(files.includes(f), `tarball missing ${f}`);
     }
     assert.ok(!files.some((f) => f.startsWith("core/scripts/")), "tarball must not ship core/scripts/");
     for (const f of files) {
-      assert.doesNotMatch(f, /^(adapters|examples|integration|release|scripts)\//, `tarball must not ship ${f}`);
+      assert.doesNotMatch(f, /^(\.github|adapters|examples|integration|release|scripts)\//, `tarball must not ship ${f}`);
       assert.doesNotMatch(f, /\.test\.mjs$/, `tarball must not ship tests: ${f}`);
       assert.doesNotMatch(f, /^core\/scripts\//, `tarball must not ship ${f}`);
-      assert.match(f, /^(LICENSE|README\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|analytics\/[^/]+\.mjs|analytics\/README\.md|cli\/[^/]+\.mjs|cli\/README\.md)$/, `unexpected tarball file ${f}`);
+      if (HOST_ASSETS.includes(f)) continue;
+      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|analytics\/[^/]+\.mjs|analytics\/README\.md|cli\/[^/]+\.mjs|cli\/README\.md)$/, `unexpected tarball file ${f}`);
     }
 
     const extracted = path.join(dir, "extracted");
     mkdirSync(extracted);
     const listing = ok(run("tar", ["-tzf", tgz]), "tar -tzf").stdout.split("\n").filter(Boolean);
     assert.ok(!listing.some((p) => p.startsWith("package/core/scripts")), "package/core/scripts is not in the tarball");
-    for (const f of [...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
+    for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
     ok(run("tar", ["-xzf", tgz, "-C", extracted]), "tar -xzf");
     assert.ok(readFileSync(path.join(extracted, "package", "LICENSE")).equals(ROOT_LICENSE), "LICENSE in tarball is byte-identical");
+    for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) {
+      const parts = f.split("/");
+      assert.ok(readFileSync(path.join(extracted, "package", ...parts)).equals(readFileSync(path.join(ROOT, ...parts))), `${f} in tarball is byte-identical`);
+    }
 
     const consumer = path.join(dir, "consumer");
     mkdirSync(consumer);
@@ -374,7 +389,7 @@ test("source release fails closed on any missing shipped file and writes nothing
     assert.equal(collectReleaseFiles(ws).files.find((f) => f.path === "cli/check.mjs").mode, 0o755);
     for (const rel of SHIPPED) assert.ok(REQUIRED_FILES.includes(rel), `REQUIRED_FILES lists ${rel}`);
 
-    for (const rel of ["cli/check.mjs", "cli/analyze.mjs", "analytics/schema.mjs", "adapters/cloudflare/verify.mjs", "integration/buyer-journey.test.mjs"]) {
+    for (const rel of ["CONTRIBUTING.md", "assets/hosts/cloudflare.svg", "cli/check.mjs", "cli/analyze.mjs", "analytics/schema.mjs", "adapters/cloudflare/verify.mjs", "integration/buyer-journey.test.mjs"]) {
       const abs = path.join(ws, ...rel.split("/"));
       const saved = readFileSync(abs);
       rmSync(abs);
@@ -429,7 +444,7 @@ test("source release fails closed on any missing shipped file and writes nothing
     writeFileSync(path.join(ws, "LICENSE"), ROOT_LICENSE);
 
     // Output-path guards.
-    for (const bad of [ws, path.join(ws, "core"), path.join(ws, "analytics"), path.join(ws, "adapters", "aws"), path.join(ws, "integration"), path.join(ws, "cli", "out"), path.join(ws, "release")]) {
+    for (const bad of [ws, path.join(ws, "core"), path.join(ws, "analytics"), path.join(ws, "adapters", "aws"), path.join(ws, "integration"), path.join(ws, "cli", "out"), path.join(ws, "assets"), path.join(ws, "assets", "hosts"), path.join(ws, "release")]) {
       assert.throws(() => buildSourceRelease({ rootDir: ws, outDir: bad }), /refusing to write/, bad);
     }
     assert.equal(buildSourceRelease({ rootDir: ws, outDir: path.join(ws, "release", "dist"), dryRun: true }).written, false, "release/dist is allowed");
@@ -560,6 +575,11 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       "analytics/notes.txt",
       "scripts/other.mjs",
       ".github/workflows/deploy.yml",
+      ".github/pull_request_template.md",
+      "assets/logo.png",
+      "assets/hosts/extra.svg",
+      "assets/hosts/banner.png",
+      "assets/other/pic.svg",
       "coverage/lcov.info",
       "node_modules/marque/index.mjs",
     ];
@@ -728,6 +748,7 @@ test("source archive extracts cleanly and runs offline", () => {
     assert.ok(readFileSync(path.join(tree, "LICENSE")).equals(ROOT_LICENSE), "LICENSE matches the repository root byte for byte");
     assert.ok(!existsSync(path.join(tree, ".git")));
     assert.ok(!existsSync(path.join(tree, "node_modules")));
+    assert.ok(!existsSync(path.join(tree, ".github", "pull_request_template.md")), "the PR template stays out of the source release");
     assert.ok(!existsSync(path.join(tree, "examples", "agent-discovery", "results")));
     for (const rel of EXECUTABLES) accessSync(path.join(tree, ...rel.split("/")), constants.X_OK);
     for (const rel of SHIPPED) assert.ok(existsSync(path.join(tree, ...rel.split("/"))), `extracted tree has ${rel}`);
@@ -749,6 +770,13 @@ test("source archive extracts cleanly and runs offline", () => {
     const transform = ok(run(process.execPath, ["examples/agent-discovery/transform-check.mjs"], { cwd: tree }), "transform-check.mjs (extracted)");
     assert.match(transform.stdout, /"ok": true/);
 
+    // The extracted tree rebuilds the very archive it came from.
+    const rebuilt = path.join(work, "rebuilt");
+    ok(run("npm", ["run", "release:source", "--", "--out", rebuilt], { cwd: tree, env }), "npm run release:source (extracted)");
+    const rebuiltBytes = readFileSync(path.join(rebuilt, ARCHIVE));
+    assert.equal(createHash("sha256").update(rebuiltBytes).digest("hex"), r.sha256, "rebuilt archive has the same SHA-256");
+    assert.ok(rebuiltBytes.equals(readFileSync(r.archivePath)), "rebuilt archive is byte-identical");
+
     // The npm tarball packs from the extracted tree and installs offline.
     const packDir = path.join(work, "pack");
     mkdirSync(packDir);
@@ -765,6 +793,22 @@ test("source archive extracts cleanly and runs offline", () => {
     rmSync(dest, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("README host icon references match packaged assets", () => {
+  const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+  const sources = [
+    ...readme.matchAll(/<img\b[^>]*?\ssrc="(assets\/hosts\/[^"]+)"[^>]*>/gi),
+    ...readme.matchAll(/!\[[^\]]*\]\((assets\/hosts\/[^)\s]+)[^)]*\)/g),
+  ].map((m) => m[1]);
+  const released = collectReleaseFiles().files.map((f) => f.path);
+  for (const src of sources) {
+    assert.ok(existsSync(path.join(ROOT, ...src.split("/"))), `${src} exists`);
+    assert.ok(HOST_ASSETS.includes(src), `${src} is a packaged host asset`);
+    assert.ok(released.includes(src), `${src} is in the source release`);
+  }
+  for (const icon of HOST_ICONS) assert.ok(sources.includes(icon), `README.md shows ${icon}`);
+  for (const target of ["assets/hosts/README.md", "CONTRIBUTING.md"]) assert.ok(readme.includes(`](${target})`), `README.md links to ${target}`);
 });
 
 test("CI workflow is offline, read-only and covers the release checks", () => {
@@ -803,7 +847,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   // Inside the extracted source tree: offline install, then the full suite, demo and edge verification.
   const extracted = code.slice(code.indexOf("tar -xzf"));
   assert.ok(extracted.length > "tar -xzf".length, "ci.yml extracts the source archive");
-  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge"]) {
+  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge", 'npm run release:source -- --out "$RUNNER_TEMP/rebuilt"', 'cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name"']) {
     assert.ok(extracted.includes(step), `ci.yml must run inside the extracted tree: ${step}`);
   }
   assert.ok(extracted.indexOf("npm ci --offline") < extracted.indexOf("npm test"), "npm ci before npm test in the extracted tree");
@@ -811,7 +855,11 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
 
   // npm pack smoke test rejects core/scripts and every non-runtime directory.
   const pack = code.slice(code.indexOf("npm pack smoke test"), code.indexOf("Reproducible source release"));
-  assert.ok(pack.includes("grep -E '^package/(adapters|examples|integration|scripts|release|core/scripts)/|\\.test\\.mjs$'"), "pack smoke test rejects package/core/scripts/");
+  assert.ok(pack.includes("grep -E '^package/(\\.github|adapters|examples|integration|scripts|release|core/scripts)/|\\.test\\.mjs$'"), "pack smoke test rejects package/core/scripts/");
+  assert.ok(pack.includes(`grep '^package/assets/' "$pack/files.txt" | grep -vxFf "$pack/assets.txt"`), "pack smoke test rejects unexpected package/assets/ files");
+  assert.ok(pack.includes("HOST_ASSET_FILES"), "pack smoke test derives host assets from the manifest");
+  assert.ok(pack.includes("package/CONTRIBUTING.md"), "pack smoke test checks CONTRIBUTING.md");
+  assert.ok(pack.includes("package/assets/"), "pack smoke test checks package/assets/");
   for (const f of [...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
   assert.doesNotMatch(yml, /allow-incomplete/, "ci.yml never uses an incomplete release mode");
   assert.doesNotMatch(code, /npm publish|--chrome|secrets\.|GITHUB_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN|registry-url/);

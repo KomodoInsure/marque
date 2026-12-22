@@ -6,7 +6,7 @@ registry. Operators get two local artifacts and run them offline.
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.1.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, analytics, CLI, adapters, integration suite, agent-discovery example, CI |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.1.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, analytics, CLI, adapters, integration suite, agent-discovery example, contributing guide, host icons, CI |
 | Core + analytics + CLI npm tarball | `npm pack` | `marque-0.1.0.tgz` | Offline `npm install` into a site project, then `npx marque check` or `npx marque report` |
 
 Both are built from the working tree with no network access, no dependencies and no
@@ -25,13 +25,14 @@ Every curated file is required, including the whole CLI (`cli/check.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `transport.mjs`, `README.md`),
 the analytics modules and guide (`analytics/index.mjs`, `schema.mjs`,
 `sinks.mjs`, `README.md`), `adapters/cloudflare/verify.mjs`,
-`integration/analytics-demo.mjs` and the integration suites. If any is missing the
+`integration/analytics-demo.mjs`, the integration suites, `CONTRIBUTING.md` and the
+eight `assets/hosts/` files (seven icons and their `README.md`). If any is missing the
 build fails before it creates or writes anything. There is no "incomplete" mode.
 
 `npm run release:source -- --check` lists the curated files and the archive digest
 without writing anything. `--out <dir>` writes somewhere else, with these limits:
 
-- never into `core/`, `analytics/`, `cli/`, `adapters/`, `integration/`, `examples/`, `scripts/`,
+- never into `core/`, `analytics/`, `cli/`, `adapters/`, `integration/`, `examples/`, `assets/`, `scripts/`,
   `.github/`, `release/` itself or the repository root; an empty `--out=` is rejected
 - a symlinked `--out` is refused, and so is a path whose existing ancestor is a
   symlink that resolves into one of those directories
@@ -72,6 +73,7 @@ npm run demo:analytics
 npm run verify:edge
 node --test examples/agent-discovery/discovery.test.mjs
 node examples/agent-discovery/transform-check.mjs
+npm run release:source -- --out /tmp/marque-rebuilt    # same SHA-256 on the same Node
 ```
 
 Everything above runs offline in a few seconds on Node 22 or later.
@@ -88,9 +90,11 @@ npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review
 npx marque report events.jsonl               # summarize marque.response.v1 events
 ```
 
-The tarball contains only `package.json`, `README.md`, `LICENSE`, `core/*.mjs`,
-`core/README.md`, `analytics/*.mjs`, `analytics/README.md`, `cli/*.mjs` and
-`cli/README.md`: no tests, adapters, examples, integration suite or release
+The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICENSE`, `core/*.mjs`,
+`core/README.md`, `analytics/*.mjs`, `analytics/README.md`, `cli/*.mjs`,
+`cli/README.md`, and the host icons and their credits, listed by exact name in
+`package.json` (`assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
+`cloudflare.svg`, `nextjs.svg`, `nginx.svg`, `nodejs.svg`, `vercel.svg`): no tests, adapters, examples, integration suite or release
 tooling. `import "marque"` and `import "marque/core"` load the Web-API-only core
 and never import `analytics/` or `cli/`. `import "marque/analytics"` adds the
 optional event collector and never imports `cli/`.
@@ -101,17 +105,19 @@ The archive is an explicit allowlist read from the working tree (see `CURATED_DI
 in `scripts/release-source.mjs`), not `git archive`, so approved files that are not
 committed yet are included and nothing else is:
 
-- root: `LICENSE`, `README.md`, `package.json`, `package-lock.json`, `.gitignore`
+- root: `LICENSE`, `README.md`, `CONTRIBUTING.md`, `package.json`, `package-lock.json`, `.gitignore`
 - `core/` (runtime, tests, `scripts/run-tests.mjs`), `analytics/` (runtime, tests and guide), `cli/`
 - `adapters/aws/`, `adapters/cloudflare/`, `adapters/static/`, `adapters/vercel/`
   (sources, tests, docs and config templates)
 - `integration/`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
+- `assets/hosts/`: the same eight files as the npm tarball, by exact name
 - `scripts/release-source.mjs`, `release/README.md`, `.github/workflows/ci.yml`
 
 Never included: `.git`, `node_modules`, any `dist/`, `coverage/`, `tmp/`, `temp/`,
 `scratch/` or `.cache/` directory, pilot outputs under `results/`, `adapters/aws/parameters.json`, `.env*`, `*.tgz`, `*.zip`, `*.log`,
-`.DS_Store`, key material, other `examples/` prototypes, and any untracked file
+`.DS_Store`, key material, other `examples/` prototypes, any other
+file under `assets/`, `.github/pull_request_template.md`, and any untracked file
 outside the allowlist. A symlink that would be released fails the build. The script
 also fails closed if `package.json` is not `AGPL-3.0-only` and `private`, if
 `package-lock.json` disagrees on the version, or if `LICENSE` is not the AGPL v3 text.
