@@ -56,6 +56,17 @@ function isAlpha(c) {
  * Attribute names are lowercased; the first occurrence of a name wins.
  */
 export function parseTag(s, i) {
+  const tag = scanTag(s, i, false);
+  return tag && { name: tag.name, end: tag.end, attrs: tag.attrs, selfClosing: tag.selfClosing, next: tag.next };
+}
+
+/**
+ * parseTag plus `styles`: with `captureStyles`, every `style` attribute on a
+ * start tag as a flat [sepStart, attrStart, attrEnd, value, ...] list (null when
+ * there is none). s[sepStart, attrStart) is the whitespace or "/" run before the
+ * attribute, possibly empty.
+ */
+function scanTag(s, i, captureStyles) {
   const end = s[i + 1] === "/";
   let j = i + (end ? 2 : 1);
   const nameStart = j;
@@ -63,22 +74,26 @@ export function parseTag(s, i) {
   const name = s.slice(nameStart, j).toLowerCase();
   const attrs = new Map();
   let selfClosing = false;
+  let styles = null;
   for (;;) {
+    const sepStart = j;
     while (j < s.length && (WS.has(s[j]) || s[j] === "/")) {
       selfClosing = s[j] === "/" && s[j + 1] === ">";
       j++;
     }
     if (j >= s.length) return null;
-    if (s[j] === ">") return { name, end, attrs, selfClosing, next: j + 1 };
+    if (s[j] === ">") return { name, end, attrs, selfClosing, next: j + 1, styles };
     selfClosing = false;
     const attrStart = j;
     j++; // the first character (even "=") always belongs to the name
     while (j < s.length && !WS.has(s[j]) && s[j] !== "/" && s[j] !== ">" && s[j] !== "=") j++;
     const attr = s.slice(attrStart, j).toLowerCase();
-    while (j < s.length && WS.has(s[j])) j++;
+    // Whitespace after a name belongs to the attribute only when "=" follows.
+    let k = j;
+    while (k < s.length && WS.has(s[k])) k++;
     let value = "";
-    if (s[j] === "=") {
-      j++;
+    if (s[k] === "=") {
+      j = k + 1;
       while (j < s.length && WS.has(s[j])) j++;
       const q = s[j];
       if (q === '"' || q === "'") {
@@ -93,7 +108,225 @@ export function parseTag(s, i) {
       }
     }
     if (!attrs.has(attr)) attrs.set(attr, value);
+    if (captureStyles && !end && attr === "style") (styles ??= []).push(sepStart, attrStart, j, value);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Inline style classifier. Everything here fails closed: a style attribute is
+// dropped only when every declaration is on the allowlist below with a value
+// known to be decoration. Any other property (unknown, future or prefixed) keeps it.
+
+const ALLOWED = new Map(); // property -> value category checked by classifyStyle
+const allow = (kind, props) => {
+  for (const prop of props.split(" ")) ALLOWED.set(prop, kind);
+};
+const words = list => new Set(list.split(" "));
+
+// The value cannot hide, reveal, reorder or change content, whatever var() yields.
+allow(
+  "decorative",
+  "background background-color background-position background-repeat background-size background-clip background-origin " +
+    "background-attachment border border-top border-right border-bottom border-left border-width border-top-width " +
+    "border-right-width border-bottom-width border-left-width border-style border-top-style border-right-style " +
+    "border-bottom-style border-left-style border-color border-top-color border-right-color border-bottom-color " +
+    "border-left-color border-collapse border-spacing border-radius border-top-left-radius border-top-right-radius " +
+    "border-bottom-left-radius border-bottom-right-radius corner-shape outline outline-color outline-style outline-width " +
+    "outline-offset box-shadow text-shadow accent-color caret-color fill stroke column-rule-color font-family font-weight " +
+    "font-style font-variant font-variant-numeric font-feature-settings font-variation-settings letter-spacing word-spacing " +
+    "text-align text-transform text-overflow text-wrap overflow-wrap word-break hyphens padding padding-top padding-right " +
+    "padding-bottom padding-left padding-inline padding-block gap row-gap column-gap box-sizing aspect-ratio object-fit " +
+    "object-position image-rendering justify-content justify-items justify-self align-items align-content align-self " +
+    "place-items place-content place-self flex-wrap flex-grow flex-shrink grid-template-columns grid-template-rows " +
+    "list-style list-style-type list-style-position will-change cursor user-select",
+);
+allow("color", "color");
+allow("opacity", "opacity");
+allow("overflow", "overflow overflow-x overflow-y");
+allow("offset", "left right top bottom inset margin margin-top margin-right margin-bottom margin-left margin-inline margin-block z-index");
+allow("min-size", "min-width min-height min-inline-size min-block-size");
+allow("box-size", "width height max-width max-height inline-size block-size max-inline-size max-block-size");
+allow("text-size", "font-size line-height");
+allow("keyword", "display position flex-direction white-space transform");
+
+const SAFE_KEYWORDS = {
+  display: words(
+    "block inline inline-block flex inline-flex grid inline-grid contents flow-root table inline-table table-row " +
+      "table-cell table-row-group table-header-group table-footer-group table-column table-column-group table-caption list-item",
+  ),
+  position: words("static relative absolute fixed sticky"),
+  "flex-direction": words("row column"),
+  "white-space": words("normal nowrap"),
+  transform: words("none"),
+};
+const SAFE_SIZE = words("auto none fit-content max-content min-content");
+const SAFE_OVERFLOW = words("visible auto scroll hidden clip");
+const COLOR_FN = words("rgb rgba hsl hsla hwb lab lch oklab oklch color");
+const HIDDEN_COLOR = /\btransparent\b|#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)(?![0-9a-z_-])/;
+const HIDING_NAME = /[-_](?:display|visibility|visible|hidden|hide|opacity|clip|content|speak)(?:$|[-_])/;
+const MAYBE_HIDING_NAME = /[-_](?:display|visib|hid|opacity|clip|content|speak)/; // for a whole style attribute
+const HIDING_WORD = /\b(?:hidden|collapse|line-through)\b/;
+const ASSET_FN = /(?:^|[^a-z0-9_-])(?:url|env|attr)\s*\(/;
+const NON_NEGATIVE = /^\+?(\d+(?:\.\d+)?|\.\d+)([a-z]+|%)?$/; // one plain number, no exponent
+// A character reference that could spell CSS syntax. "&amp;" and a bare "&"
+// cannot; they are only ever text.
+const OPAQUE_ENTITY = /&(?!amp;)(?:#|quot|[a-z][a-z0-9]*;)/i;
+// Styles in foreign content are always kept: could this one read a custom property?
+const FOREIGN_VAR = /var\(|\\|\/\*|&(?!(?:amp|quot|apos|#3[49]);)(?:#|quot|[a-z][a-z0-9]*;)/i;
+
+// classifyStyle results, as bits.
+const DROPPABLE = 1;
+const HAS_CUSTOM = 2; // droppable, and defines a custom property
+const MAY_USE_VAR = 4; // kept, and may read a custom property where it matters
+
+const isSpace = c => c === 32 || (c >= 9 && c <= 13 && c !== 11);
+const isNameChar = c => (c >= 97 && c <= 122) || c === 45 || (c >= 48 && c <= 57) || c === 95; // [a-z0-9_-]
+
+/**
+ * Classify a raw `style` attribute value. DROPPABLE only when it is
+ * unambiguously presentation: nothing that hides, reveals, generates, reorders
+ * or strikes text, no assets, and nothing this scanner cannot read with
+ * certainty. With `keepCustom`, a style that defines a custom property is kept.
+ */
+function classifyStyle(raw, selfHidden, keepCustom) {
+  if (raw.includes("\\") || raw.includes("/*") || raw.includes("*/")) return MAY_USE_VAR;
+  let css = raw;
+  let ok = true;
+  if (raw.includes("&")) {
+    // Quotes are the only references decoded, before lowercasing: "&Quot;" is not one.
+    css = raw.replace(/&(?:quot|QUOT|#34|#[xX]22);/g, '"').replace(/&(?:apos|#39|#[xX]27);/g, "'");
+    if (css.includes("&")) {
+      if (OPAQUE_ENTITY.test(css)) return MAY_USE_VAR;
+      ok = false; // an "&" in a quoted URL or string: kept, but readable
+    }
+  }
+  css = css.toLowerCase();
+  const hasParen = css.includes("(");
+  const hasVar = hasParen && css.includes("var(");
+  const scanAll = hasVar && !keepCustom; // a later declaration may still need custom properties
+  if (hasParen && ASSET_FN.test(css)) ok = false;
+  if (!ok && !scanAll) return 0;
+
+  const hasCustom = css.includes("--");
+  const maybeHidingName = hasCustom && MAYBE_HIDING_NAME.test(css);
+  const maybeHidingWord = hasCustom && HIDING_WORD.test(css);
+  const maybeDecoration = hasVar && hasCustom && css.includes("text-decoration");
+  let customSeen = false;
+  let overflowClip = false;
+  let tinyBox = false;
+
+  let paren = 0;
+  let start = 0;
+  let colon = -1;
+  let bang = -1; // "!" outside quotes in this declaration
+  for (let i = 0; i <= css.length; i++) {
+    const c = i < css.length ? css.charCodeAt(i) : 59; // the end closes the last declaration
+    // Letters, digits, "-", ".", "," and spaces are the bulk of any style.
+    if ((c >= 97 && c <= 122) || (c >= 44 && c <= 57) || c === 32) continue;
+    if (c === 58 /* : */) {
+      if (colon === -1 && paren === 0) colon = i;
+    } else if (c === 40 /* ( */) paren++;
+    else if (c === 41 /* ) */) {
+      if (--paren < 0) return MAY_USE_VAR;
+    } else if (c === 34 || c === 39 /* quotes */) {
+      for (i++; ; i++) {
+        const q = css.charCodeAt(i); // NaN at the end
+        if (q === c) break;
+        // CSS ends an unclosed string at a newline and resumes parsing after it.
+        if (q !== q || q === 10 || q === 12 || q === 13) return MAY_USE_VAR;
+      }
+    } else if (c === 33 /* ! */) {
+      if (bang !== -1) return MAY_USE_VAR;
+      bang = i;
+    } else if (c === 38 || c === 64 || c === 91 || c === 93 || c === 123 || c === 125 /* & @ [ ] { } */) return MAY_USE_VAR;
+    else if (c === 59 /* ; */) {
+      if (paren > 0) {
+        if (i === css.length) return MAY_USE_VAR;
+        continue;
+      }
+      let nameStart = start;
+      start = i + 1;
+      while (nameStart < i && isSpace(css.charCodeAt(nameStart))) nameStart++;
+      if (nameStart === i) continue; // empty declaration
+      if (colon === -1) return MAY_USE_VAR;
+      let to = i;
+      if (bang !== -1) {
+        if (bang < colon || css.slice(bang + 1, i).trim() !== "important") return MAY_USE_VAR;
+        to = bang;
+      }
+      let nameEnd = colon;
+      while (nameEnd > nameStart && isSpace(css.charCodeAt(nameEnd - 1))) nameEnd--;
+      let from = colon + 1;
+      while (from < to && isSpace(css.charCodeAt(from))) from++;
+      while (to > from && isSpace(css.charCodeAt(to - 1))) to--;
+      colon = bang = -1;
+
+      let safe = from < to;
+      if (safe && css.charCodeAt(nameStart) === 45 && css.charCodeAt(nameStart + 1) === 45) {
+        if (keepCustom) return 0;
+        // Inert once stylesheets are gone, unless it records hiding or meaning
+        // or a kept style reads it (see keepCustomProps in tokenize).
+        customSeen = true;
+        safe = nameEnd > nameStart + 2;
+        for (let k = nameStart + 2; safe && k < nameEnd; k++) safe = isNameChar(css.charCodeAt(k));
+        if (safe && maybeHidingName) safe = !HIDING_NAME.test(css.slice(nameStart, nameEnd));
+        if (safe && maybeHidingWord) safe = !HIDING_WORD.test(css.slice(from, to));
+        if (safe && maybeDecoration) {
+          safe = !(css.slice(nameStart, nameEnd).includes("text-decoration") && css.slice(from, to).includes("var("));
+        }
+      } else if (safe) {
+        const prop = css.slice(nameStart, nameEnd);
+        const value = css.slice(from, to);
+        const kind = ALLOWED.get(prop);
+        safe = kind === "decorative" || (kind !== undefined && isDecorative(kind, prop, value, selfHidden));
+        if (safe && kind === "box-size" && parseFloat(value) <= 1) tinyBox = true; // in any unit
+        else if (safe && kind === "overflow" && (value.includes("hidden") || value.includes("clip"))) overflowClip = true;
+      }
+      if (!safe) {
+        if (!scanAll) return 0;
+        if (css.slice(from, to).includes("var(")) return MAY_USE_VAR;
+        ok = false;
+      }
+    }
+  }
+  if (!ok || (overflowClip && tinyBox)) return 0; // the visually-hidden 1px box
+  return customSeen ? DROPPABLE | HAS_CUSTOM : DROPPABLE;
+}
+
+/** Whether a lowercased value is safe for an allowed property that is not decorative outright. */
+function isDecorative(kind, prop, value, selfHidden) {
+  if (kind === "color") return isVisibleColor(value);
+  if (value.includes("(")) return false; // var(), calc()...: not evaluated
+  switch (kind) {
+    case "keyword":
+      // Author display overrides the `hidden` attribute and a closed <dialog>.
+      return SAFE_KEYWORDS[prop].has(value) && !(selfHidden && prop === "display");
+    case "offset":
+      return !value.includes("-"); // no negative offset, margin or layer
+    case "overflow": {
+      const parts = value.split(/\s+/);
+      return parts.length <= 2 && parts.every(part => SAFE_OVERFLOW.has(part));
+    }
+  }
+  if (kind === "text-size" ? prop === "line-height" && value === "normal" : kind !== "opacity" && SAFE_SIZE.has(value)) return true;
+  const m = NON_NEGATIVE.exec(value);
+  if (!m) return false;
+  const n = Number(m[1]);
+  if (kind === "opacity") return m[2] === undefined ? n > 0.05 : m[2] === "%" && n > 5;
+  return n > 0 || kind === "min-size";
+}
+
+/** False for a text color that is transparent, or that is not a plain literal: var() is never resolved. */
+function isVisibleColor(value) {
+  if (HIDDEN_COLOR.test(value)) return false;
+  const open = value.indexOf("(");
+  if (open === -1) return true;
+  if (!value.endsWith(")") || !COLOR_FN.has(value.slice(0, open))) return false;
+  const args = value.slice(open + 1, -1);
+  if (args.includes("(")) return false; // var(), calc() or a second function
+  const slash = args.lastIndexOf("/");
+  const alpha = slash === -1 ? args.split(",")[3] : args.slice(slash + 1);
+  return alpha === undefined || parseFloat(alpha) > 0;
 }
 
 function endTagAt(s, i, name) {
@@ -338,6 +571,12 @@ function tokenize(s, minText, stats, emit) {
   let swapIds = null;
   let boundaryIds = null;
   let copied = 0; // s[copied, i) is pending output
+  // Inline custom properties are inert only while no kept inline style reads
+  // one through var(). The first that may do so keeps them all, page-wide:
+  // removals already made are undone from `customDrops` at the end.
+  let keepCustomProps = false;
+  let customDrops = null; // flat [slot in `out`, from, to, ...]
+  let otherDrops = false;
   let i = 0;
 
   const notify = emit
@@ -377,6 +616,40 @@ function tokenize(s, minText, stats, emit) {
     if (inert) return; // inert template content is preserved as written
     out.push(s.slice(copied, from));
     copied = to;
+    otherDrops = true;
+  };
+  const dropCustom = (from, to) => {
+    out.push(s.slice(copied, from), "");
+    (customDrops ??= []).push(out.length - 1, from, to);
+    copied = to;
+  };
+  // Remove a start tag's `style` attributes, all or none: dropping only some
+  // could promote a duplicate that browsers ignore.
+  const dropStyles = (styles, selfHidden) => {
+    let droppable = true;
+    let custom = false;
+    for (let m = 0; m < styles.length; m += 4) {
+      const verdict = classifyStyle(styles[m + 3], selfHidden, keepCustomProps);
+      if (verdict & MAY_USE_VAR) keepCustomProps = true;
+      if (!(verdict & DROPPABLE)) droppable = false;
+      if (verdict & HAS_CUSTOM) custom = true;
+      // A stray "=" next starts an attribute name; without this attribute in
+      // between it would become the previous attribute's value.
+      let k = styles[m + 2];
+      while (WS.has(s[k])) k++;
+      if (s[k] === "=") droppable = false;
+    }
+    if (!droppable) return;
+    const remove = custom ? dropCustom : drop;
+    for (let m = 0; m < styles.length; m += 4) {
+      const sepStart = styles[m];
+      const attrStart = styles[m + 1];
+      while (m + 4 < styles.length && styles[m + 4] === styles[m + 2]) m += 4;
+      const to = styles[m + 2];
+      // Keep the leading separator unless whitespace or ">" follows, so the
+      // neighbours never merge (class=a style="x"/> or hidden style="x"id=b).
+      remove(s[to] === ">" || WS.has(s[to]) ? sepStart : attrStart, to);
+    }
   };
   // End tag closing a raw/script element; throws on EOF.
   const closeOf = (close) => {
@@ -496,7 +769,7 @@ function tokenize(s, minText, stats, emit) {
       continue;
     }
 
-    const tag = parseTag(s, i);
+    const tag = scanTag(s, i, !foreign && !inert);
     if (!tag) throw new Fallback(); // EOF inside a tag
     const { name } = tag;
 
@@ -591,6 +864,13 @@ function tokenize(s, minText, stats, emit) {
     const isHtml = !foreign && !inert && name !== "svg" && name !== "math";
     const hasHidden = isHtml && hiddenAttr(tag.attrs);
     const selfHidden = hasHidden || (isHtml && name === "dialog" && !tag.attrs.has("open"));
+    if (isHtml) {
+      if (tag.styles) dropStyles(tag.styles, selfHidden);
+    } else if (!inert && !keepCustomProps) {
+      // <svg>, <math> and everything inside them keep their styles.
+      const style = tag.attrs.get("style");
+      if (style && FOREIGN_VAR.test(style)) keepCustomProps = true;
+    }
 
     if (name === "plaintext" && !foreign) {
       if (inert) throw new Fallback(); // the template can never close
@@ -661,12 +941,18 @@ function tokenize(s, minText, stats, emit) {
     if (nonChromeCount < 200 && JS_NOTICE.test(nonChromeText.replace(NEGATED_JS, " "))) throw new Fallback("html_shell");
   }
 
-  return copied === 0 ? s : out.join("");
+  if (copied === 0) return s;
+  if (keepCustomProps && customDrops) {
+    if (!otherDrops) return s;
+    for (let k = 0; k < customDrops.length; k += 3) out[customDrops[k]] = s.slice(customDrops[k + 1], customDrops[k + 2]);
+  }
+  return out.join("");
 }
 
 /**
  * Remove page weight from an approved public HTML page: scripts (except
- * JSON-LD), styles, stylesheet/preload/modulepreload links and comments.
+ * JSON-LD), styles, presentation-only inline `style` attributes,
+ * stylesheet/preload/modulepreload links and comments.
  * Returns `html` unchanged when it cannot be transformed safely.
  * @param {string} html
  * @param {{ maxBytes?: number, minTextLength?: number }} [options]

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { optimize, optimizeHtml } from "./index.mjs";
-import { inspectHtml, transformHtml } from "./html.mjs";
+import { inspectHtml, parseTag, transformHtml } from "./html.mjs";
 
 // Enough visible text that the shell heuristic never interferes with the
 // tokenizer cases below.
@@ -918,4 +918,359 @@ test("onToken text flags match the enclosing raw-text tag's hidden flag", () => 
   inspectHtml(`${BODY}<plaintext>pt-ok`, { onToken: t => shown.push(t) });
   const ok = shown.find(x => x.kind === "text" && x.text === "pt-ok");
   assert.deepEqual({ visible: ok.visible, hidden: ok.hidden }, { visible: true, hidden: false });
+});
+
+// ---------------------------------------------------------------------------
+// Inline style attributes: presentation goes, anything that hides, reveals,
+// strikes or generates content (or that cannot be read with certainty) stays.
+
+/** The transform of `inner`, placed after enough visible text to never be a shell. */
+const strip = inner => {
+  const { html, reason } = inspectHtml(BODY + inner);
+  assert.ok(html?.startsWith(BODY), `${reason}: ${inner}`);
+  return html.slice(BODY.length);
+};
+const attr = css => (css.includes('"') ? `style='${css}'` : `style="${css}"`);
+const assertDropped = css => assert.equal(strip(`<p class="a" ${attr(css)} id="b">x</p>`), '<p class="a" id="b">x</p>', css);
+const assertKept = css => {
+  const html = wrap(`<p class="a" ${attr(css)} id="b">x</p>`);
+  const r = inspectHtml(html);
+  assert.equal(r.reason, "no_change", css);
+  assert.equal(r.html, html, css);
+};
+
+test("presentation-only inline styles are removed", () => {
+  for (const css of [
+    "color:red",
+    "COLOR: Red; Margin: 0",
+    "color:#112233;background:#fff;border:1px solid rgb(0, 0, 0)",
+    "color:rgb(0, 0, 0)",
+    "color:rgba(0, 0, 0, 0.8);color:hsl(0 0% 0% / 50%)",
+    "color:#1230ff;color:#123;color:#1234",
+    "position:absolute;top:0;left:0;right:0;bottom:0;inset:0",
+    "left:20px;margin:0 auto 8px;margin-left:+4px;z-index:2;min-height:0;min-width:fit-content",
+    "width:100%;height:320px;max-width:1200px;min-height:0;line-height:1.5;font-size:16px",
+    "width:1px;height:20px",
+    "width:300px;height:200px;overflow:hidden",
+    "height:fit-content;width:max-content;max-width:none;height:auto",
+    "transform:none;will-change:transform",
+    "position:relative;flex-direction:column;flex-direction:row;white-space:normal;white-space:nowrap",
+    "overflow:auto hidden;text-overflow:ellipsis;line-height:normal",
+    "color:currentcolor;color:oklch(0.5 0.1 20 / 0.4)",
+    "font-family:&quot;Inter Display&quot;, sans-serif",
+    "font-family:&#34;Inter&#34;, &#x22;A;b:c&#X22;, &QUOT;C&QUOT;",
+    "font-family:&apos;Inter&apos;, &#39;A&#39;, &#x27;B&#X27;",
+    "font-family:'a{b}@c!d;e'",
+    "grid-template-columns:1fr auto;grid-template-rows:repeat(2, minmax(0, 1fr))",
+    "background-color:var(--token-1, rgb(255, 255, 255));border-color:var(--line, rgba(0, 0, 0, 0))",
+    "padding:var(--p);gap:var(--g);border-radius:var(--r)",
+    "color:red !important;margin:0 ! IMPORTANT",
+    "opacity:0.8;opacity:.5;opacity:1;opacity:100%",
+    ...["flex", "block", "grid", "contents", "inline-block", "table-cell", "list-item"].map(d => `display:${d}`),
+    "--framer-font-size:16px;--Mixed_Case-1:initial;--extracted:var(--token, var(--other))",
+    "--framer-text-decoration:none;--framer-text-transform:none",
+    "",
+    "  \t\n ",
+    ";;;",
+    "color:red;\n\tmargin:0;\r\n",
+  ]) assertDropped(css);
+  assert.equal(strip('<p style class="a">x</p>'), '<p class="a">x</p>');
+});
+
+test("removing inline styles leaves every other attribute, link, form and word alone", () => {
+  const S = ' style="padding:4px;color:#333"';
+  const inner =
+    `<section class="card" id="team" data-plan="team" aria-labelledby="t" role="region"${S}><h2 id="t"${S}>Team</h2>` +
+    `<p${S}>Costs $49 &amp; up; < 5 seats excluded.</p><a href="/docs?a=1&b=2"${S} rel="nofollow">Docs</a>` +
+    `<img src="/c.png"${S} alt="a > b"/><form action="/q" method="get" toolname="quote" tooldescription="Get a quote"${S}>` +
+    `<label for="s"${S}>Seats</label><input id="s" name="s" required${S}><button${S}>Go</button></form>` +
+    `<table${S}><tr${S}><th scope="col"${S}>Plan</th></tr></table></section>` +
+    `<script type="application/ld+json">{"html":"<p style=\\"color:red\\">"}</script>`;
+  assert.equal(strip(inner), inner.split(S).join(""));
+});
+
+test("inline styles that hide, or might hide, content are preserved", () => {
+  for (const css of [
+    "display:none", "DISPLAY : NONE", "color:red;display:none !important;margin:0", "display:var(--d)", "display:unset", "display:initial", "display:revert", "display:-webkit-box",
+    "visibility:hidden", "visibility:collapse", "visibility:visible", "content-visibility:hidden", "content-visibility:auto",
+    "opacity:0", "opacity:0.0", "opacity:.0", "opacity:0%", "opacity:0.001", "opacity:0.05", "opacity:1e-5", "opacity:-1", "opacity:var(--o)", "opacity:calc(1 - 1)",
+    "clip:rect(0, 0, 0, 0)", "clip-path:inset(50%)", "-webkit-clip-path:circle(0)",
+    "height:0;overflow:hidden", "width:0", "max-height:0px", "inline-size:0.0em", "height:0e3px", "font-size:0", "font-size:0px", "line-height:0", "font:0/0 a", "width:var(--w)",
+    "width:1px;height:1px;overflow:hidden", "overflow-x:clip;max-width:0.5px", "overflow:auto clip;height:0.01em", "width:calc(0px)", "height:calc(1px - 1px)", "height:-1px", "width:inherit",
+    "transform:scale(0)", "transform:scaleX(0.0)", "transform:rotate(3deg) scale3d(1, 0, 1)", "transform:var(--t)", "transform:matrix(0, 0, 0, 0, 0, 0)", "transform:translateX(-24px)", "transform:rotate(180deg)", "transform:scale(1.05)", "transform:none none", "-webkit-transform:scale(0)", "scale:1 0", "zoom:0",
+    "transform:translateX(-9999px)", "transform:translate(0, -100em)", "transform:translate3d(-300%, 0, 0)", "transform:translateX(calc(-9999px))", "translate:-9999px",
+    "left:-9999px", "left:-999em", "right:-200vw", "top:-500px", "left:-1px", "margin:-8px 0 0", "margin-top:calc(-1 * 9999px)", "z-index:-1", "inset:0 0 0 -9999px", "margin:0 0 0 -9999px", "margin-inline-start:-9999px",
+    "text-indent:-9999px", "text-indent:-99pt", "text-indent:100%",
+    "color:transparent", "color:rgba(0, 0, 0, 0)", "color:rgb(0 0 0 / 0)", "color:rgb(0 0 0 / 0%)", "color:hsla(0, 0%, 0%, 0.0)", "color:#0000", "color:#FFFFFF00", "color:var(--c, transparent)", "color:var(--c, rgba(0, 0, 0, 0))", "color:rgba(var(--rgb), 0)", "color:rgba(0, 0, 0, var(--a))", "color:rgb(0 0 0 / var(--a))", "color:rgb(0 0 0 / none)", "color:rgb(0 0 0 / calc(0))", "color:var(--c, #0000)",
+    "color:var(--ink, black)", "color:var(--ink, rgb(0, 0, 0))", "color:var(--hsl)", "color:rgb(0, 0, 0) var(--x)", "color:var(--x) rgb(0, 0, 0)", "color:rgb(0, 0, 0) rgb(0, 0, 0)", "color:calc(1)", "color:#ff000000", "color:rgba(0,0,0,0)",
+    "color:color-mix(in srgb, red 0%, var(--c))", "-webkit-text-fill-color:transparent",
+    "filter:opacity(0)", "-webkit-filter:blur(9px)", "mask:url(#m)", "-webkit-mask-image:linear-gradient(red, blue)", "mask-size:0", "-webkit-text-security:disc",
+    "background-image:url(/price.png)", "background:URL ('/price.png')", "background:url(a'b);display:none;x:'c'", "--bg:url(/price.png)",
+    'content:"Sale"', "all:unset", "direction:rtl", "unicode-bidi:bidi-override", "writing-mode:vertical-rl", "-webkit-line-clamp:2", "line-clamp:2", "contain:strict", "counter-reset:a", "speak:none", "voice-volume:silent",
+  ]) assertKept(css);
+});
+
+test("inline styles that carry meaning are preserved", () => {
+  for (const css of [
+    "text-decoration:line-through", "text-decoration-line:line-through", "text-decoration:red line-through !important", "text-decoration:var(--td)", "text-decoration:inherit",
+    "text-decoration:none", "text-decoration-line:none", "-webkit-text-decoration:none",
+    "vertical-align:super", "vertical-align:sub", "vertical-align:0.4em",
+    "white-space:pre", "white-space:pre-wrap", "white-space:pre-line", "white-space:break-spaces",
+    "order:-1", "order:2", "grid-row:1", "grid-column:2 / 3", "grid-area:price", "flex-direction:row-reverse", "flex-direction:column-reverse",
+    "--framer-text-decoration:line-through", "--framer-text-decoration:var(--td)", "--display:none", "--visibility:hidden", "--opacity:0", "--is-hidden:1", "--state:collapse", "--v:hidden",
+  ]) assertKept(css);
+});
+
+test("only allowlisted properties are removed: unknown, future and interaction CSS stays", () => {
+  for (const css of [
+    "interactivity:inert", "reading-flow:grid-order", "unknown-prop:1", "color:red;foo:bar", "-webkit-color:red", "toString:1", "constructor:1",
+    "font:400 16px Arial", "text-indent:1em", "scale:1", "translate:0", "zoom:1", "pointer-events:none", "\u00a0color:red",
+  ]) assertKept(css);
+  for (const kept of [
+    '<a href="/buy" style="pointer-events:none">Buy</a>',
+    '<button style="color:red;pointer-events:none">Buy</button>',
+    '<del style="text-decoration:none">$49</del>',
+    '<s style="text-decoration:none">$49</s>',
+  ]) assert.equal(strip(kept), kept);
+});
+
+test("inline custom properties stay, page-wide, while a kept inline style may read them", () => {
+  const drops = ' style="background-color:var(--hsl);border-color:var(--line);padding:var(--p)"'; // removable whatever happens to custom properties
+  const plain = '<i style="--size:14px">x</i>'; // a custom property nothing reads: still kept, conservatively
+  for (const [parent, reader] of [
+    ["--state:none", '<p style="display:var(--state,block)">Retired</p>'],
+    ["--alpha:0", '<p style="opacity:var(--alpha,1)">Retired</p>'],
+    ["--alpha:0", '<p style="color:rgba(0,0,0,var(--alpha))">Retired</p>'],
+    ["--alpha:0", '<p style="color:rgb(0 0 0 / var(--alpha))">Retired</p>'],
+    ["--c:rgba(0,0,0,0)", '<p style="color:var(--c, transparent)">Retired</p>'],
+    // A var() text color is never resolved, so its fallback proves nothing.
+    ["--ink:transparent", '<p style="color:var(--ink, black)">Retired price</p>'],
+    ["--ink:#ff000000", '<p style="color:var(--ink, black)">Retired price</p>'],
+    ["--hsl:transparent", '<p style="color:var(--hsl)">Retired</p>'],
+    ["--x:0", '<p style="color:rgb(0, 0, 0) var(--x)">Retired</p>'],
+    ["--v:none", '<p style="VISIBILITY:VAR(--v)">Retired</p>'],
+    ["--w:0", '<p style="width:var(--w)">Retired</p>'],
+    ["--td:underline", '<p style="text-decoration:var(--td)">Retired</p>'],
+    ["--bar:none", '<p style="foo:var(--bar)">Retired</p>'],
+    ["--x:none", '<p style="--display:var(--x)">Retired</p>'],
+    ["--d:block", '<div hidden style="display:var(--d)">Shown</div>'],
+    ["--a:none", '<div style="--b:var(--a)"><p style="display:var(--b)">Retired</p></div>'],
+    // A later declaration, after one that already keeps the style.
+    ["--state:none", '<p style="pointer-events:none;color:red;display:var(--state)">Retired</p>'],
+    ["--state:none", '<p style="mask:url(/a.png);display:var(--state)">Retired</p>'],
+    ["--state:none", '<p style="color:red" style="display:var(--state)">Retired</p>'],
+    // Styles the scanner cannot read may hide a var().
+    ["--state:none", '<p style="\\64 isplay:var(--state)">Retired</p>'],
+    ["--state:none", '<p style="display:v\\61 r(--state)">Retired</p>'],
+    ["--state:none", '<p style="display:var(/**/--state)">Retired</p>'],
+    ["--state:none", '<p style="display:var&#40;--state)">Retired</p>'],
+    ["--state:none", '<p style="font-family:\'a&#039;;display:var(--state);b:\'c\'">Retired</p>'],
+    ["--state:none", '<p style="color:red;}display:var(--state)">Retired</p>'],
+    // Foreign content always keeps its styles.
+    ["--a:0", '<svg style="opacity:var(--a)"><text>Retired</text></svg>'],
+    ["--a:0", '<svg><text style="opacity:VAR(--a)">Retired</text></svg>'],
+    ["--a:0", '<math style="opacity:v\\61 r(--a)"><mi>x</mi></math>'],
+    ["--a:0", '<svg style="opacity:var&lpar;--a)"><text>Retired</text></svg>'],
+  ]) {
+    const kept = `${plain}<div style="${parent}">${reader}</div>${plain}`;
+    const r = inspectHtml(wrap(kept));
+    assert.equal(r.reason, "no_change", reader);
+    assert.equal(r.html, wrap(kept), reader);
+    // Everything else is still removed, before, between and after.
+    for (const extra of ["<script>x</script>", "<!-- c -->", `<b${drops}>y</b>`]) {
+      const out = strip(extra + kept + extra);
+      const left = extra.startsWith("<b") ? "<b>y</b>" : "";
+      assert.equal(out, left + kept + left, reader);
+      assert.equal(strip(out), out, reader);
+    }
+  }
+  for (const ink of ["transparent", "#ff000000"]) {
+    const section = `<section style="--ink:${ink}"><p style="color:var(--ink, black)">Retired price</p></section>`;
+    assert.equal(strip(section), section);
+  }
+  // All removed spans of a tag come back together, custom property or not.
+  const duplicate = '<div class=a style="color:red"style="--state:none" id="b" style="margin:0"><p style="display:var(--state)">Retired</p></div>';
+  assert.equal(strip(duplicate), duplicate);
+  assert.equal(strip(`<script>x</script>${duplicate}`), duplicate);
+});
+
+test("custom properties are removed when only decoration, or removed styles, read them", () => {
+  const S = ' style="--tok:red;--state:none"';
+  for (const reader of [
+    "<p>x</p>",
+    '<p style="display:none">x</p>',
+    '<p style="background-color:var(--tok);opacity:0">x</p>',
+    '<p style="opacity:0;background-color:var(--tok)">x</p>',
+    '<p style="--b:var(--tok);pointer-events:none">x</p>',
+    "<p style=\"mask:url('/m.png?width=132&amp;height=48')\">x</p>",
+    "<p style=\"mask:url('/m.png?width=132&height=48');background-color:var(--tok)\">x</p>",
+    '<svg style="fill:red"><path style="mask:url(&quot;/m.png?a=1&amp;b=2&quot;)"/></svg>',
+    '<template><p style="display:var(--state)">x</p></template>',
+  ]) assert.equal(strip(`<div${S}>${reader}</div>`), `<div>${reader}</div>`, reader);
+  for (const css of ["background-color:var(--tok)", "border-color:var(--tok);padding:var(--p)", "background-color:var(--ink, rgb(0, 0, 0));--b:var(--tok)"]) {
+    assert.equal(strip(`<div${S}><p style="${css}">x</p></div>`), "<div><p>x</p></div>", css);
+  }
+});
+
+test("inline styles that cannot be read with certainty are preserved", () => {
+  for (const css of [
+    "dis/*x*/play:none", "color:red/*", "*/color:red", "\\64 isplay:none", "color:r\\65 d",
+    "&#100;isplay:none", "display&#58;none", "color:red&#59;display:none", "color:red&amp;", "font-family:&amp;quot;A&amp;quot;", "font-family:'a&#039;;display:none;b:'c'", "font-family:'a&amp;b'", "font-family:'a&b'", "font-family:&quot A", "color:red&nbsp;",
+    "font-family:'Inter", "font-family:&quot;Inter", "font-family:'a\n;display:none;x:'", "color:rgb(0,0,0", "color:rgb(0,0,0))", "width:calc((1px)", "grid-area:[a)", "grid-area:(a]", "grid-template-columns:[start] 1fr [end]",
+    "color", "color red;margin:0", "color:", "color:;margin:0", ":red", "color:!important", "co lor:red", "1color:red",
+    "{color:red}", "color:red}", "@media print{color:red}", "color:red !x", "color:red ! important !important", "!important color:red", "color:red !important blue",
+  ]) assertKept(css);
+});
+
+test("duplicate style attributes are dropped together or not at all", () => {
+  for (const kept of [
+    '<div style="color:red" style="display:none">x</div>',
+    '<div style="display:none" style="color:red">x</div>',
+    '<div style="color:red" id="a" STYLE="display:none">x</div>',
+  ]) assert.equal(strip(kept), kept);
+  assert.equal(strip('<div style="color:red" style="margin:0">x</div>'), "<div>x</div>");
+  assert.equal(strip('<div style="color:red" class="a" style="margin:0">x</div>'), '<div class="a">x</div>');
+  assert.equal(strip('<div class=a style="color:red"style="margin:0"id="b">x</div>'), '<div class=a id="b">x</div>');
+  assert.equal(strip('<div class=a style="color:red" style="margin:0"/>x</div>'), "<div class=a />x</div>");
+});
+
+test("neighbouring attributes never merge when a style attribute is removed", () => {
+  for (const [input, expected] of [
+    ['<div class="a"style="color:red"id="b">', '<div class="a"id="b">'],
+    ['<div class=a style="color:red"id="b">', '<div class=a id="b">'],
+    ['<div hidden style="color:red"id="b">', '<div hidden id="b">'],
+    ['<div class=a style="color:red"/>', "<div class=a />"],
+    ['<div style="color:red"id="b">', '<div id="b">'],
+    ['<div style="color:red"/>', "<div />"],
+    ['<div style="color:red"  >', "<div  >"],
+    ['<div/style="color:red">', "<div>"],
+    ['<div style id="b">', '<div id="b">'],
+    ["<div style>", "<div>"],
+    ["<div id=b style=color:red>", "<div id=b>"],
+    ["<div style = 'color:red' id=b>", "<div id=b>"],
+    ['<DIV STYLE="color:red" Style="margin:0" Class="a">', '<DIV Class="a">'],
+    ['<div\n\tstyle="color:red;\n\tmargin:0"\n\tid="b"\n>', '<div\n\tid="b"\n>'],
+    ['<div title="a>b" style="font-family:\'>\'" data-x=\'>\'>', "<div title=\"a>b\" data-x='>'>"],
+    ['<img src="/a.png" style="width:100%" />', '<img src="/a.png" />'],
+    // Not a style attribute, or not one that can be removed safely.
+    ['<div style= class="x">', '<div style= class="x">'],
+    ['<div data-style="color:red" xstyle="color:red">', '<div data-style="color:red" xstyle="color:red">'],
+    ['<div a style="color:red" ="x">', '<div a style="color:red" ="x">'],
+    ['<div a style="color:red"="x">', '<div a style="color:red"="x">'],
+  ]) assert.equal(strip(input), expected, input);
+});
+
+test("style removal changes no other parsed attribute, for every small attribute sequence", () => {
+  const parts = ["hidden", "class=a", 'id="b"', 'style="color:red"', "style='display:none'", "style", '="x"'];
+  const seps = [" ", "", "/", "\n "];
+  let changed = 0;
+  for (const a of parts) for (const b of parts) for (const c of parts) for (const s1 of seps) for (const s2 of seps) for (const tail of ["", " ", "/"]) {
+    const input = `<p ${a}${s1}${b}${s2}${c}${tail}>`;
+    const out = strip(input);
+    const before = parseTag(input, 0);
+    const after = parseTag(out, 0);
+    assert.equal(after.next, out.length, input);
+    if (out !== input) {
+      changed++;
+      before.attrs.delete("style");
+    }
+    assert.deepEqual([...after.attrs], [...before.attrs], `${input} -> ${out}`);
+    assert.equal(strip(out), out, input);
+  }
+  assert.ok(changed > 1000);
+});
+
+test("inline styles in foreign content, raw text and inert templates are untouched", () => {
+  for (const kept of [
+    '<svg style="width:100%"><path style="fill:red"/><foreignObject><p style="color:red">x</p></foreignObject></svg>',
+    '<math style="color:red"><mi style="color:red">x</mi></math>',
+    '<svg><![CDATA[<div style="color:red">]]></svg>',
+    '<textarea><b style="color:red">x</b></textarea>',
+    '<xmp><b style="color:red">x</b></xmp>',
+    '<iframe><b style="color:red">x</b></iframe>',
+    '<title><b style="color:red"></title>',
+    '<template style="color:red"><p style="color:red">x</p></template>',
+    '<link rel="icon" href="/i" style="color:red">',
+    '</p style="color:red">',
+  ]) assert.equal(strip(kept), kept);
+
+  assert.equal(strip('<svg><path style="fill:red"/></svg><p style="color:red">x</p>'), '<svg><path style="fill:red"/></svg><p>x</p>');
+  const inner = '<b style="color:red">x</b>';
+  assert.equal(strip(`<textarea style="padding:4px" name="q">${inner}</textarea>`), `<textarea name="q">${inner}</textarea>`);
+  assert.equal(strip(`<xmp style="color:red">${inner}</xmp>`), `<xmp>${inner}</xmp>`);
+  assert.equal(optimizeHtml(`${BODY}<plaintext style="color:red">${inner}`), `${BODY}<plaintext>${inner}`);
+  assert.equal(
+    strip('<x-card><template shadowrootmode="open" style="color:red"><p style="color:red">x</p></template></x-card>'),
+    '<x-card><template shadowrootmode="open" style="color:red"><p>x</p></template></x-card>',
+  );
+});
+
+test("hidden subtrees lose decoration but stay exactly as hidden", () => {
+  const S = ' style="color:red"';
+  const html = wrap(
+    `<div hidden id="m"${S}><p${S}>modal</p><p style="display:none">x</p></div><dialog${S}><p${S}>closed</p></dialog><dialog open${S}>open</dialog>`,
+  );
+  const r = inspectHtml(html);
+  assert.equal(r.html, html.split(S).join(""));
+  assert.deepEqual(r.stats, inspectHtml(r.html).stats);
+  // Author display overrides the hidden attribute and a closed <dialog>.
+  for (const kept of ['<div hidden style="display:block">x</div>', '<dialog style="color:red;DISPLAY:flex">x</dialog>']) assert.equal(strip(kept), kept);
+  assert.equal(strip('<div hidden="until-found" style="display:block">x</div>'), '<div hidden="until-found">x</div>');
+  assert.equal(strip(`<div hidden style="font-family:'Inter Display'">x</div>`), "<div hidden>x</div>");
+});
+
+test("inline styles alone decide optimized or no_change, idempotently, and fallbacks keep them", () => {
+  const S = ' style="color:red"';
+  const mixed = wrap(`<p${S}>a</p><p style="display:none">b</p><script>x</script><i${S}>c</i>`);
+  const once = optimizeHtml(mixed);
+  assert.equal(once, wrap('<p>a</p><p style="display:none">b</p><i>c</i>'));
+  assert.equal(optimizeHtml(once), once);
+  assert.equal(inspectHtml(once).reason, "no_change");
+  assert.equal(inspectHtml(wrap(`<p${S}>a</p>`)).reason, "optimized");
+
+  assertFallback(wrap(`<p${S}>a</p>`) + "<script>never closed", "malformed_html");
+  assertFallback(wrap(`<p${S}>a</p>`) + `<textarea${S}>never closed`, "malformed_html");
+  assertFallback(`<div id="root"${S}></div><script src="/a.js"></script>`, "html_shell");
+  assertFallback(wrap(`<p${S}>\u0000</p>`), "nul_byte");
+  const page = wrap(`<p${S}>a</p>`);
+  assert.equal(inspectHtml(page, { maxBytes: 10 }).reason, "too_large");
+  assert.equal(optimizeHtml(page, { maxBytes: 10 }), page);
+});
+
+test("observers see input style attributes; stats and parseTag keep their shapes", () => {
+  const tokens = [];
+  const html = wrap('<p style="color:red" id="b">x</p><textarea style="padding:0">y</textarea><p style="display:none">z</p>');
+  const r = inspectHtml(html, { onToken: t => tokens.push(t) });
+  assert.equal(r.html, optimizeHtml(html));
+  assert.deepEqual(tokens.filter(t => t.attrs?.style !== undefined).map(t => t.attrs), [
+    { style: "color:red", id: "b" },
+    { style: "padding:0" },
+    { style: "display:none" },
+  ]);
+  assert.deepEqual(Object.keys(tokens.find(t => t.name === "p")), ["kind", "name", "end", "selfClosing", "attrs", "inert", "hidden"]);
+  assert.deepEqual(Object.keys(r.stats), [
+    "visibleChars", "nonChromeChars", "droppedScripts", "keptJsonLd", "droppedStyles", "droppedLinks", "droppedComments",
+  ]);
+  assert.equal(r.stats.droppedStyles, 0, "counts <style> elements only");
+  assert.deepEqual(parseTag('<p style="color:red" b />', 0), {
+    name: "p", end: false, attrs: new Map([["style", "color:red"], ["b", ""]]), selfClosing: true, next: 25,
+  });
+  assert.equal(parseTag("<p style", 0), null);
+});
+
+test("hostile inline styles are classified in linear time", () => {
+  const n = 200_000;
+  const started = performance.now();
+  for (const css of [
+    `color:${" ".repeat(n)}x`, `color:${"!".repeat(n)}`, `width:${"0".repeat(n)}!`, `width:${"1".repeat(n)}_`, `transform:${"scale(".repeat(n / 10)}`,
+    `transform:${"scale(1 ".repeat(n / 10)}${")".repeat(n / 10)}`, `transform:${"a".repeat(n)}`, `color:${"(".repeat(n / 2)}${")".repeat(n / 2)}`,
+    `color:${"var ".repeat(n / 4)}`, ";".repeat(n), "a:b;".repeat(n / 4), `--${"-hidden".repeat(n / 10)}x:y`, "&quot;".repeat(n / 6),
+    `color:${"var(--a,".repeat(n / 10)}${")".repeat(n / 10)}`, `color:${"a".repeat(n)} b()`, `color:var(${"rgb(0,0,0)".repeat(n / 10)})`,
+    "display:none;color:var(--a);".repeat(n / 20), "&a".repeat(n / 2), `&${"a".repeat(n)}`, `width:0${".0".repeat(n / 2)}`, "url ".repeat(n / 4) + "(",
+  ]) strip(`<p style="${css}">x</p>`);
+  strip(`<p${" style".repeat(n / 10)}>x</p>`);
+  strip(`<p a${" ".repeat(n)}b>x</p>`);
+  const many = '<p style="--state:none">x</p>'.repeat(n / 20) + '<p style="display:var(--state)">x</p>'.repeat(n / 20);
+  assert.equal(strip(many), many);
+  assert.ok(performance.now() - started < 5000);
 });

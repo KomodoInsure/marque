@@ -418,6 +418,7 @@ function walk(tokens, { own, ext, baseUrl }) {
     mounts: [], // { label, chars }
     scripts: [], // { label, kind, srcPath, registrationHint, hydration, suspense }
     stylesCount: 0,
+    inlineStyleAttrsCount: 0, // style="" on ordinary elements; values are never kept
     stylesheetLinks: [],
     preloadLinks: [],
     canonical: [], // resolve keys
@@ -596,11 +597,15 @@ function walk(tokens, { own, ext, baseUrl }) {
       templates.push(Boolean(t.inert));
       if (t.inert) inert++;
       if (wasInert) return;
+      if (attrs.has("style")) doc.inlineStyleAttrsCount++;
       if (/^B:[0-9a-f]+$/i.test(attrs.get("id") ?? "")) doc.suspenseMarkers.push("template B: boundary");
       push({ name, hide: false, ext: "", chrome: false, main: false, quiet: false, disabledSet: false, foreign: false, mount: null, form: null });
       return;
     }
     if (inert) return;
+    // <script>, <style> and <link> are separate token kinds, so dropping one of
+    // those elements never counts as removing an inline style attribute.
+    if (attrs.has("style")) doc.inlineStyleAttrsCount++;
     if (name === "html") return;
     if (name === "head") {
       inHead = true;
@@ -786,6 +791,7 @@ export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE } 
     unparsedHidingRules: unparsed,
     scripts: doc.scripts,
     stylesCount: doc.stylesCount,
+    inlineStyleAttrsCount: doc.inlineStyleAttrsCount,
     stylesheetLinks: doc.stylesheetLinks,
     preloadLinks: doc.preloadLinks,
     canonical: doc.canonical,
@@ -871,7 +877,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   };
 
   const emptyActions = { forms: [], declarativeTools: [], linksCount: 0, hasCanonical: false, jsonLdCount: 0, hasAgentSearchMeta: false };
-  const emptyAssets = { scripts: [], stylesCount: 0, stylesheetLinks: [], preloadLinksCount: 0 };
+  const emptyAssets = { scripts: [], stylesCount: 0, inlineStyleAttrsCount: 0, stylesheetLinks: [], preloadLinksCount: 0 };
   const failAll = (reason) => {
     for (const [kind, key] of [
       ["expect-text", "expectText"], ["forbid-text", "forbidText"], ["expect-link", "expectLink"],
@@ -910,6 +916,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   const removedAssets = {
     scripts: removedScripts.map((x) => x.label),
     stylesCount: Math.max(0, orig.stylesCount - trans.stylesCount),
+    inlineStyleAttrsCount: Math.max(0, orig.inlineStyleAttrsCount - trans.inlineStyleAttrsCount),
     stylesheetLinks: removedFrom(orig.stylesheetLinks, trans.stylesheetLinks),
     preloadLinksCount: removedFrom(orig.preloadLinks, trans.preloadLinks).length,
   };
@@ -997,7 +1004,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
       add(
         "css_hidden_content_revealed",
         "review",
-        `Text hidden by the page's inline style rules becomes visible once styles are removed: ${brief(flagged)}. Readers may see conditional or retired copy.`,
+        `Text hidden by CSS in removed style blocks becomes visible (${brief(flagged)}). Readers may see conditional or retired copy.`,
       );
     }
   }
@@ -1006,7 +1013,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     add(
       "unparsed_inline_hiding_css",
       "review",
-      `Removed inline style block(s) hide content with conditional, compound or at-rule CSS this check does not evaluate (${brief(unparsedRemoved)}); copy they hid may now be visible to readers.`,
+      `Marque can't evaluate these CSS rules in the removed style blocks (${brief(unparsedRemoved)}). Readers may see text those rules hid.`,
     );
   }
 

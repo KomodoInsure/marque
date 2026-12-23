@@ -123,6 +123,12 @@ Rewritten HTML appears only when you ask for it with `--preview` or
 each review finding on the page. For `pass` it covers this exact path only:
 the checks verify markup, not live cache isolation or staging behavior.
 
+`removedAssets` covers removed scripts, `<style>` blocks (`stylesCount`),
+inline `style` attributes (`inlineStyleAttrsCount`), stylesheet links and
+preload links. The human `removed` line shows the `<style>` count as
+`style blocks`. It adds `style attributes` when any were removed. Inline
+`style` attributes appear only as a count, and their values are never printed.
+
 `decision` is core's own `onDecision` snapshot (`source: "core"`), passed
 through unchanged. `reason` is core's snake_case code, for example
 `cache_control_not_public`, `response_set_cookie`, `html_shell`,

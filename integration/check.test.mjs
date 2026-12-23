@@ -1266,3 +1266,79 @@ describe("Wave 3 regressions (CLI subprocess)", () => {
     assert.ok(!finding(r.report, "unfinished_suspense_stream"));
   });
 });
+
+// ===========================================================================
+// 11. Inline style attribute reporting and summary-first output
+
+describe("inline style attribute reporting", () => {
+  // Any tag except the literal <url> placeholder in the CLI's next-step text.
+  const RAW_TAG = /<!doctype|<\/?(?!url>)[a-z][a-z0-9-]*(?:[\s>]|\/>)/i;
+  const BODY_STYLE = ' style="background:#abcdef; padding:17px"';
+  const P_STYLE = ' style="margin:9px"';
+  const page = (body, head = "", bodyStyle = BODY_STYLE) =>
+    `<!doctype html><html lang="en"><head><title>Osprey plans</title>${head}</head><body${bodyStyle}><main><h1>Osprey Pro</h1>${body}</main></body></html>`;
+  const PRICE = `<p${P_STYLE}>Pro costs $49 per month.</p>`;
+
+  function assertNoLeak(...outputs) {
+    for (const output of outputs) {
+      assert.doesNotMatch(output, RAW_TAG);
+      for (const value of ["#abcdef", "padding:17px", "margin:9px", "display:none"]) assert.ok(!output.includes(value), `leaks ${value}`);
+    }
+  }
+
+  test("style attributes are counted apart from <style> blocks, and their values never appear", async () => {
+    const file = await fixtureFile(page(`${PRICE}<p style="display:none">Hidden secret tier</p>`), "style-only");
+    const args = ["check", "--file", file, "--public"];
+    const human = await cli(args);
+    assert.equal(human.code, EXIT_CODES.pass, human.out + human.err);
+    assert.match(human.out, /\bstyle blocks 0, style attributes 2\b/);
+    const json = await cli([...args, "--json", "--expect-text", "Hidden secret tier"]);
+    assert.equal(json.report.removedAssets.stylesCount, 0);
+    assert.equal(json.report.removedAssets.inlineStyleAttrsCount, 2);
+    assert.equal(assertionOf(json.report, "expect-text")[0].reason, "only_in_hidden_content");
+    assertNoLeak(human.out, human.err, json.out, json.err);
+    assert.match((await cli([...args, "--preview"])).out, /<p style="display:none">Hidden secret tier/);
+
+    // Attributes on dropped elements are not inline styles.
+    const head = '<style style="color:red">h1 { color: red }</style><link rel="stylesheet" style="color:red" href="/a.css"><script style="color:red">window.osprey = 1;</script>';
+    const control = await checkFile(page("<p>Pro costs $49 per month.</p>", head, ""), `${KESTREL}/plans`);
+    assert.equal(control.report.removedAssets.stylesCount, 1);
+    assert.equal(control.report.removedAssets.inlineStyleAttrsCount, 0);
+    assert.doesNotMatch(formatHuman(control.report), /style attributes/);
+  });
+
+  test("CLI output is summary-only unless a preview flag asks for the HTML", async () => {
+    const file = await fixtureFile(page(PRICE, "<style>h1 { color: #123456 }</style><script>window.osprey = 1;</script>"), "summary");
+    const out = join(workDir, "summary-preview.html");
+    const run = (...flags) => cli(["check", "--file", file, "--public", ...flags]);
+    const [plain, json, saved, piped] = [await run(), await run("--json"), await run("--preview-out", out), await run("--preview")];
+    for (const r of [plain, json, saved, piped]) assert.equal(r.code, EXIT_CODES.pass, r.err);
+    for (const r of [plain, saved]) {
+      assert.match(r.out, /^marque check: PASS/);
+      assert.equal(r.err, "");
+    }
+    assert.match(plain.out, /\bstyle blocks 1, style attributes 2\b/);
+    assert.equal(json.report.verdict, "pass");
+    assert.equal(json.report.removedAssets.stylesCount, 1);
+    assert.equal(json.report.removedAssets.inlineStyleAttrsCount, 2);
+    assert.match(piped.err, /^marque check: PASS/);
+    assertNoLeak(plain.out, json.out, saved.out, piped.err);
+
+    const html = await readFile(out, "utf8");
+    assert.match(html, /^<!doctype html>.*Pro costs \$49 per month\./s);
+    assert.doesNotMatch(html, /<style|<script/);
+    assert.equal(piped.out.trimEnd(), html.trimEnd());
+  });
+
+  test("CLI still asks for review when a removed @media rule hid content", async () => {
+    const head = "<style>@media (min-width: 600px) { .mobile-only { display: none } }</style>";
+    const file = await fixtureFile(page(`${PRICE}<p class="mobile-only">Tap to compare plans.</p>`, head), "summary-risk");
+    const r = await cli(["check", "--file", file, "--public"]);
+    assert.equal(r.code, EXIT_CODES.review, r.out + r.err);
+    assert.match(r.out, /^marque check: REVIEW \(exit 2\)/);
+    assert.match(r.out, /\bstyle blocks 1, style attributes 2\b/);
+    assert.match(r.out, /\[review\] unparsed_inline_hiding_css\b/);
+    assert.match(r.out, /^next: .*when style blocks are removed/m);
+    assertNoLeak(r.out, r.err);
+  });
+});

@@ -1230,3 +1230,33 @@ test("CF-Cache-Status is kept verbatim on every response optimize() does not rew
     }
   }
 });
+
+// --- Inline style attributes ---------------------------------------------------
+
+test("presentation-only inline styles are optimized end to end; hiding ones are left alone", async () => {
+  const S = ' style="padding:32px;color:rgb(20, 22, 40)"';
+  const body = (style, extra = "") =>
+    `<!doctype html><title>Pricing</title><main${style}><h1${style}>Pricing</h1><p class="price"${style}>Team €49 per seat</p>${extra}</main>`;
+  const retired = '<p style="display:none">Legacy $15 per seat</p>';
+
+  const { result, decision } = await decide(request(), page({ body: body(S, retired) }));
+  const out = await result.text();
+  assert.equal(out, body("", retired));
+  assert.deepEqual(decision, {
+    outcome: "optimized", reason: "optimized", bytesBefore: utf8Bytes(body(S, retired)), bytesAfter: utf8Bytes(out),
+  });
+  assert.ok(decision.bytesAfter < decision.bytesBefore);
+  assert.equal(result.headers.get("cache-control"), "private, no-store");
+  assert.equal(result.headers.get("vary"), "Accept-Encoding, User-Agent");
+  assert.equal(result.headers.has("etag"), false);
+
+  const kept = body("", retired);
+  await assertDecidedPassthrough(request(), page({ body: kept }), {
+    outcome: "unchanged", reason: "no_change", bytesBefore: utf8Bytes(kept), bytesAfter: utf8Bytes(kept),
+  });
+  const shell = `<div id="root"${S}></div><script src="/bundle.js"></script>`;
+  const original = await assertDecidedPassthrough(request(), page({ body: shell }), {
+    outcome: "fallback", reason: "html_shell", bytesBefore: utf8Bytes(shell), bytesAfter: utf8Bytes(shell),
+  });
+  assert.equal(await original.text(), shell);
+});

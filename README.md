@@ -6,15 +6,15 @@ A buyer asks an assistant, "How much is Pro for a team of ten?" Your `/pricing` 
 
 Run Marque on your existing host and choose where, if anywhere, to send analytics. You don't need a Marque account or a separate server.
 
-## Preview a page
+## Check a page
 
 With Node.js 22+, run this from the repository root. Replace the example URL with a public page on your own site. There's nothing to install.
 
 ```sh
-node cli/check.mjs check https://example.com/pricing --preview
+node cli/check.mjs check https://example.com/pricing
 ```
 
-It makes one read-only request and prints the smaller page, or why Marque skipped it.
+It makes one read-only request and prints a report showing what Marque removed, how many bytes it saved, what needs review, or why it skipped the page. Use `--preview-out page.html` to save the compact HTML to a file or `--preview` to print it to stdout.
 
 ## Install
 

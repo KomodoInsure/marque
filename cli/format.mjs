@@ -99,9 +99,11 @@ export function formatHuman(report) {
   }
   if (r.removedAssets) {
     const x = r.removedAssets;
+    const inlineStyleAttrs = count(x.inlineStyleAttrsCount);
     lines.push(
-      `  removed     scripts ${count(x.scripts)}, styles ${fmtInt(x.stylesCount)}, ` +
-        `stylesheet links ${count(x.stylesheetLinks)}, preload links ${fmtInt(x.preloadLinksCount)}`,
+      `  removed     scripts ${count(x.scripts)}, style blocks ${fmtInt(x.stylesCount)}` +
+        (inlineStyleAttrs > 0 ? `, style attributes ${fmtInt(inlineStyleAttrs)}` : "") +
+        `, stylesheet links ${count(x.stylesheetLinks)}, preload links ${fmtInt(x.preloadLinksCount)}`,
     );
     if (Array.isArray(x.scripts) && x.scripts.length > 0) {
       const shown = x.scripts.slice(0, MAX_LISTED_SCRIPTS).map(label => sanitize(label, 80));

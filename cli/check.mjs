@@ -344,7 +344,7 @@ const NEXT_ACTIONS = {
 // codes on one page combine into one line.
 const REVIEW_GUIDANCE = {
   css_hidden_content_revealed:
-    "CSS-hidden text may show once inline styles are removed: check it and add --forbid-text for retired or conditional copy",
+    "CSS-hidden text may show when style blocks are removed: check it and add --forbid-text for retired or conditional copy",
   partial_hydration_empty_mount:
     "the app mount is empty without JavaScript: confirm the server HTML is complete with --expect-text",
   visible_text_reduced: "find out why visible text shrank after the rewrite",

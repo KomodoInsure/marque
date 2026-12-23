@@ -35,12 +35,12 @@ const web = handle => async userAgent => {
 
 // Each entry sends one /pricing visit and resolves to the complete response, ready to compare.
 // This is the one place to register an adapter: every test below runs whatever it returns.
-async function buildAdapters(analytics) {
-  const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics };
+async function buildAdapters(analytics, upstream = fetchOrigin) {
+  const options = { paths: ENROLLED_PATHS, upstream, analytics };
   const aws = createAws({
     originBaseUrl: ORIGIN_URL,
     paths: ENROLLED_PATHS,
-    fetch: (url, init) => fetchOrigin(new Request(url, init)),
+    fetch: (url, init) => upstream(new Request(url, init)),
     analytics,
   });
   return {
@@ -230,4 +230,39 @@ test("analytics records each reader visit once, and no destination changes a res
   await settle();
   assert.deepEqual(unhandled, []);
   assert.deepEqual(fetches, [], "no implicit network calls");
+});
+
+test("every adapter strips presentation-only inline styles for readers and leaves browsers the original", async () => {
+  // Synthetic, in the shape Framer exports: inline styles are the only thing core can remove.
+  const original = `<!doctype html>
+<html lang="en"><head><title>Kestrel pricing</title><link rel="canonical" href="https://kestrel.example/pricing"></head>
+<body class="framer-body" style="--framer-canvas-bg:rgb(250, 250, 252);background-color:rgb(250, 250, 252)">
+<main class="framer-card" data-framer-name="PlanCard" style="padding:32px;border-radius:16px;box-shadow:0px 4px 16px rgba(20, 22, 40, 0.06)">
+<p class="framer-price" data-framer-name="TeamPrice" style="--framer-text-color:rgb(38, 70, 220);color:rgb(38, 70, 220)">Team plan: $49/seat/mo</p>
+<p class="framer-retired" style="display:none">Legacy plan $15/seat/mo</p>
+<p class="framer-text" style="color:rgb(82, 86, 110)">Annual billing for teams over 10 seats. 30-day cancellation notice.</p>
+<a class="framer-cta" data-framer-name="TermsLink" href="/docs/terms" style="padding:12px 20px;border-radius:10px">Read the terms</a>
+<form class="framer-form" method="GET" action="/quote" style="padding:24px"><input name="company" aria-label="Company" style="border-radius:10px"><button type="submit" style="background-color:rgb(38, 70, 220)">Request quote</button></form>
+</main></body></html>
+`;
+  const expected = original.replace(/ style="(?!display:none")[^"]*"/g, "");
+  const headers = { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" };
+  const styleOrigin = async request =>
+    new URL(request.url).pathname === "/pricing" ? new Response(original, { status: 200, headers }) : fetchOrigin(request);
+
+  const events = [];
+  const adapters = await buildAdapters({ onEvent: event => events.push(event) }, styleOrigin);
+  assert.equal(events.length, 0, "build-time reads are not visits");
+  for (const [name, visit] of Object.entries(adapters)) {
+    const reader = await visit(READER_UA);
+    assert.deepEqual([reader.status ?? reader.statusCode, reader.body], [200, expected], `${name} reader`);
+    const browser = await visit(BROWSER_UA);
+    assert.deepEqual([browser.status ?? browser.statusCode, browser.body], [200, original], `${name} browser`);
+  }
+  assert.equal(events.length, Object.keys(adapters).length, "one event per reader visit");
+  for (const event of events) {
+    assert.deepEqual([validateEvent(event), event.result], [{ ok: true }, "compact"], event.adapter);
+    const bytes = PREBUILT_UNMEASURED.has(event.adapter) ? [null, null] : [Buffer.byteLength(original), Buffer.byteLength(expected)];
+    assert.deepEqual([event.htmlBytesBefore, event.htmlBytesAfter], bytes, event.adapter);
+  }
 });

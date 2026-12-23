@@ -1,6 +1,6 @@
 # Marque core
 
-Marque core is a portable optimizer for approved public HTML pages. When a user-initiated AI retrieval reader (`ChatGPT-User`, `Claude-User`, or `Perplexity-User`) requests an enrolled page, it removes scripts other than JSON-LD, inline styles, stylesheet and preload links, and HTML comments. Text, tables, links, metadata, canonical tags, and JSON-LD stay intact. The repository demo measures sample HTML bytes on offline fixtures, and there is no evidence that Marque increases citations.
+Marque core is a portable optimizer for approved public HTML pages. When a user-initiated AI retrieval reader (`ChatGPT-User`, `Claude-User`, or `Perplexity-User`) requests an enrolled page, it removes scripts other than JSON-LD, `<style>` blocks, presentation-only inline `style` attributes, stylesheet and preload links, and HTML comments. Text, tables, links, metadata, canonical tags, and JSON-LD stay intact. The repository demo measures sample HTML bytes on offline fixtures, and there is no evidence that Marque increases citations.
 
 The runtime is plain ESM JavaScript with zero dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`), so it runs unchanged on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun, and AWS Lambda. It makes no network calls, no AI calls, and no telemetry. The same input always produces the same output.
 
@@ -66,7 +66,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 
 ### SSR and prerendered React versus client-rendered content
 
-- **Server-rendered and prerendered or static React pages work** when prices and caveats are present in the initial HTML. React SSR often inserts `<!-- -->` comment nodes between adjacent expressions (for example `$<!-- -->49<!-- -->/seat/mo`). Removing comments collapses that cleanly to `$49/seat/mo` while stripping hydration chunks, `<script id="__NEXT_DATA__" type="application/json">`, Next.js App Router `self.__next_f.push(...)` payloads, inline styles, and stylesheet links. `<script type="application/ld+json">` stays intact.
+- **Server-rendered and prerendered or static React pages work** when prices and caveats are present in the initial HTML. React SSR often inserts `<!-- -->` comment nodes between adjacent expressions (for example `$<!-- -->49<!-- -->/seat/mo`). Removing comments collapses that cleanly to `$49/seat/mo` while stripping hydration chunks, `<script id="__NEXT_DATA__" type="application/json">`, Next.js App Router `self.__next_f.push(...)` payloads, `<style>` blocks, presentation-only inline `style` attributes, and stylesheet links. `<script type="application/ld+json">` stays intact.
 - **Client-only SPA shells fall back at runtime.** An empty root like `<div id="root"></div>` with `<noscript>` text returns the original HTML because its visible text is under `minTextLength` (20 characters). Text inside a `hidden` element (unless `hidden="until-found"`), a closed `<dialog>` (no `open` attribute), an inert `<template>`, or `<noscript>` never counts as visible, so a cookie banner or newsletter dialog cannot mask an empty page.
 - **Partial app shells fall back at runtime (OPT-02).** Only pages that load a script Marque would remove qualify, so static pages never trip these checks. "Non-chrome text" below means visible text outside `<header>`, `<nav>`, and `<footer>`, and an app mount is an element with `id="root"`, `"__next"`, or `"app"`. Such a page falls back (`html_shell`) when any of these holds.
   - A `<main>` has fewer than `minTextLength` visible characters, and either the non-chrome text is also under `minTextLength` or an app mount is near-empty too.
@@ -77,7 +77,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 - **Unresolved streamed React Suspense boundaries fall back at runtime (OPT-03).** When React 18 or 19 flushes a `Loading…` placeholder and sends the resolved block later in `<div hidden id="S:0">` swapped in by `<script>$RC("B:0","S:0")</script>`, removing the script would leave the placeholder in place. Marque falls back (`streamed_suspense`) whenever a removed script calls `$RC`, `$RS`, or `$RX` with a string id that matches a `<template id>` or a hidden element's `id` on the page. Mentions of `$RC(...)` in text, JSON-LD, or kept markup do not count.
 - **Some cases remain outside runtime detection.** Marque runs no JavaScript and no CSS cascade, and it keeps no per-page script allowlist, so these need operator preflight checks and route exclusion instead:
   - Mixed SSR/CSR pages. If `<main>` already has at least 20 visible characters (headings, base tiers, copy) while a single add-on price, regional currency, or billing caveat arrives in `useEffect`, Marque rewrites the page and the JS-only fact disappears silently.
-  - CSS-hidden prices and caveats. Stripping `<style>` blocks and stylesheet links removes `.hidden` and `display: none` rules, so retired tiers or monthly/annual prices hidden with CSS appear side by side in document order. Inline `style="display:none"` text also remains in the raw HTML source.
+  - CSS-hidden prices and caveats. Stripping `<style>` blocks and stylesheet links removes rules like `.hidden` and `display: none`, so retired tiers or monthly/annual prices hidden with CSS appear side by side in document order. An inline `style` attribute that could affect visibility, such as `style="display:none"`, stays on its element. Marque never deletes responsive duplicate copies or CSS-hidden elements, so that copy stays in the HTML source, and Marque does not promise rendered visibility.
   - Mandatory JavaScript actions. Calculators, configurators, checkout steps, and buttons that only work with script lose that behavior. Ordinary `<a href>` links and `<form action>` submissions keep working.
 
 ### Local preview check
@@ -229,14 +229,15 @@ After building the rewrite, `optimize` cancels the original response body to rel
 
 The transform uses a small deterministic tokenizer implementing the WHATWG tokenizer states required for safe stripping (data, tags with quoted attributes where `>` inside quotes stays inside the tag, comments including `<!-->`, `<!--->` and `--!>`, RCDATA `title`/`textarea`, RAWTEXT `style`/`xmp`/`iframe`/`noembed`/`noframes`, `plaintext`, and script data including escaped and double-escaped states).
 
-It removes four kinds of markup.
+It removes five kinds of markup.
 
 - `<script>` elements, except when `type` is `application/ld+json` (matched case-insensitively, trimmed, allowing `;` parameters). JSON-LD stays byte for byte even if its strings contain `<!--`, `<style>`, or `</style>`.
 - `<style>` elements.
+- Inline `style` attributes that contain only allowlisted presentation rules. Marque keeps the whole attribute if a rule is unknown or could affect meaning, such as `display:none` or `color:var(--ink)`. If a retained rule may use a CSS variable, Marque keeps inline variable definitions across the page. It leaves inline styles on and inside SVG, MathML and inert templates alone. It does not run the CSS cascade.
 - `<link>` elements whose whitespace-separated `rel` token list contains `stylesheet`, `preload`, or `modulepreload` (including `rel="alternate stylesheet"`).
 - HTML comments in normal content. Comment-like text inside `<title>`, `<textarea>`, RAWTEXT elements, JSON-LD, and attribute values stays untouched.
 
-Everything else stays verbatim, including the doctype, `<title>`, `<meta>`, `<link rel="canonical">`, headings, tables, lists, `<details>`, `<small>`, `<noscript>`, and all element attributes (`href`, `alt`, `aria-*`). A literal `<` or `>` in text (`< 5 seats`, `> $100`) stays as text.
+All other markup and attributes stay intact, including the doctype, `<title>`, `<meta>`, `<link rel="canonical">`, headings, tables, lists, `<details>`, `<small>`, `<noscript>`, and `class`, `id`, `data-*`, `href`, `alt`, `aria-*`, `hidden`, and semantic attributes. Marque never deletes responsive duplicate copies. A literal `<` or `>` in text (`< 5 seats`, `> $100`) stays as text.
 
 The transform returns the input unchanged in four cases.
 
@@ -247,7 +248,7 @@ The transform returns the input unchanged in four cases.
 
 A plain `<template>` is inert because browsers never render its contents without script. Its contents (including scripts, styles, stylesheet links, and comments) stay byte for byte and never count toward visible text, so `<div id="root"></div><template>…prices…</template><script src="/app.js">` still falls back as a shell. An unclosed `<template>` also falls back. A Declarative Shadow DOM `<template shadowrootmode="open|closed">` renders without script, so Marque treats it as normal content when `shadowrootmode` is ASCII case-insensitively equal to `open` or `closed` (no whitespace padding), unless it sits inside an inert template.
 
-Text inside a `hidden` element (any value except `until-found`) or a `<dialog>` without `open` never counts as visible text either, though the markup itself stays byte for byte.
+Text inside a `hidden` element (any value except `until-found`) or a `<dialog>` without `open` never counts as visible text either, though the text itself stays in the page.
 
 `<svg>` and `<math>` receive lightweight foreign-content handling. CDATA sections stay intact, `<title>` is ordinary markup there, and self-closing `<script/>` and `<style/>` are removed. Non-self-closing `<style>` and `<script>` inside `<svg>` or `<math>` search for their closing tag outside CDATA sections and comments, and unclosed CDATA or comments fall back. HTML integration points (`foreignObject`), foreign-content breakout tags, and character reference decoding in `type` or `rel` attributes are outside scope.
 
