@@ -1,6 +1,6 @@
 # Marque on Vercel and Next.js
 
-Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static sites use a small one, described in [Static sites](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static sites.
+Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static pages use a small one, added to an [existing Vercel build](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or to a [static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static pages.
 
 ```
 adapters/vercel/
@@ -13,13 +13,16 @@ adapters/vercel/
   contracts.mjs    path check and header names shared by every entry point
   index.mjs        re-exports plus createHandleRequest test hook
   vercel.json      identical rules for non-Next deployments
+  overlay.mjs      CLI and marque/vercel/overlay API that add Marque to an existing .vercel/output,
+                   take it out again, or build one from static files (buildNativeStaticOutput)
   prebuilt.mjs     CLI that optimizes enrolled pages and builds .vercel/output for a static site,
                    plus an offline model of its routing
+  prebuilt-bundle.mjs    function bundle, page optimization and routes shared by overlay.mjs and prebuilt.mjs
   prebuilt-runtime.mjs   createPrebuiltMiddleware, the Edge runtime that serves those compact pages
   middleware.mjs   createMiddleware({ paths, loadPage, analytics?, responseHeaders? }) for custom Edge
                    middleware that loads and optimizes original HTML per request
   verify-pilot.mjs preview verifier for one enrolled path and one control path, with an offline rehearsal
-  vercel.test.mjs, cache.test.mjs, prebuilt.test.mjs, verify-pilot.test.mjs   offline test suites
+  vercel.test.mjs, cache.test.mjs, overlay.test.mjs, prebuilt.test.mjs, verify-pilot.test.mjs   offline test suites
 ```
 
 Before enrolling a Next.js or React route, run the raw-response check in [`core/README.md`](../../core/README.md#checking-a-page-before-enrolling) to confirm prices and caveats exist in pre-hydration HTML and are free of streamed Suspense fallbacks or CSS-hidden conflicts.
@@ -141,7 +144,7 @@ An enrolled homepage `/` maps to `api/marque/__root.mjs`. Wrap any existing `ver
 node --input-type=module -e 'import {marqueRewrites} from "./adapters/vercel/rewrites.mjs"; console.log(JSON.stringify({rewrites: marqueRewrites(["/pricing","/guides/migration"])}, null, 2))'
 ```
 
-On non-Next deployments, Vercel's route table evaluates `{ "handle": "filesystem" }` before `vercel.json` `rewrites`, so a static file such as `pricing.html` or `index.html` is served before the rewrite runs. Enroll rendered routes, use the Next.js setup where `beforeFiles` runs before the filesystem, or build a static site as described in the next section.
+On non-Next deployments, Vercel's route table evaluates `{ "handle": "filesystem" }` before `vercel.json` `rewrites`, so a static file such as `pricing.html` or `index.html` is served before the rewrite runs. Enroll rendered routes, use the Next.js setup where `beforeFiles` runs before the filesystem, [add Marque to the build output](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay), or [build a static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs).
 
 Each rewrite rule uses all 16 allowed `missing` entries (`maxItems: 16`), so avoid appending extra items. Each enrolled path consumes 1 route out of Vercel's 2,048 routes per deployment (plus 17 per path when guarding existing headers with `marqueHeaders`).
 
@@ -159,7 +162,7 @@ export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
 - **Stored pages.** The self-fetched page must be a `200` that core can optimize, with `Cache-Control: public` and either an explicit lifetime (`s-maxage`, `max-age`, or `Expires`) or an `ETag`. `Set-Cookie` prevents storage. So does a `Vary` that names anything beyond `Accept`, `Accept-Language`, `Accept-Encoding`, and the Next.js framework headers. A nonce in `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, or `Link` prevents storing that variant completely. The cache never drops `Content-Security-Policy` to store a page, and the compact response is served directly with those headers intact.
 - **Freshness.** A stored page is reused for the upstream lifetime that remains, up to 5 minutes. After that, a page with an `ETag` is revalidated with `If-None-Match`, and a `304` renews it. Cacheable fetches request `Accept-Encoding: identity` when the reader permits it, because a compressed `200` and an uncompressed `304` can carry different `ETag`s, and [`CACHE.md`](./CACHE.md#uncompressed-fetches) explains the `requestIdentityEncoding` option (default `true`) that controls this. A page without an `ETag` is fetched again. Upstream errors reach the reader as they are.
 - **Public headers.** Compact responses keep `Cache-Control: private, no-store`, `User-Agent` in `Vary`, and no CDN cache or cache-status headers, so shared caches never store them. A reused page repeats a fixed list of safe headers, including `Content-Security-Policy`, `Strict-Transport-Security`, and `X-Robots-Tag`. It omits custom headers outside that list.
-- **Scope.** Memory belongs to one instance and is lost when Vercel recycles it or you redeploy. The cache never stores pages returned by `loadPage` in `createHandler` or pages served by a custom `createMiddleware({ loadPage })`. If `loadPage` returns `null`, the handler self-fetches the page and may cache it. Sites built with [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) have their compact bytes compiled at build time and do not use this option.
+- **Scope.** Memory belongs to one instance and is lost when Vercel recycles it or you redeploy. The cache never stores pages returned by `loadPage` in `createHandler` or pages served by a custom `createMiddleware({ loadPage })`. If `loadPage` returns `null`, the handler self-fetches the page and may cache it. Sites built with [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) have their compact bytes compiled at build time and do not use this option.
 
 `cache` also accepts an options object, or a cache made with `createCompactHtmlCache()`, which `handler.mjs` exports. Create that cache once at module scope to call its `stats()`, `invalidate(url)`, `invalidatePath(pathname)`, or `clear()`. In memory, each call returns at once and affects only the instance that runs it.
 
@@ -191,9 +194,262 @@ See [`CACHE.md`](./CACHE.md#share-pages-between-instances) for details and [`cac
 4. Change the page and confirm that readers get the new version once the upstream lifetime has passed. With a shared store, also `await` a purge and confirm that the next reader request gets the new version.
 5. To roll back, set `cache: false` or remove `cache`, then redeploy. Readers still get compact pages, optimized on each request.
 
+## Augmenting an existing Vercel build (`overlay.mjs` / `marque/vercel/overlay`)
+
+Use this for a site that already runs `vercel build`, or whose framework writes `.vercel/output` itself, and serves the pages you want to enroll as static HTML. `overlay.mjs` adds Marque to that Build Output API v3 folder and keeps everything else the build produced.
+
+| | `overlay.mjs` (`overlayBuildOutput`) | [`buildNativeStaticOutput`](#building-the-output-from-static-files-buildnativestaticoutput) | [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) |
+| --- | --- | --- | --- |
+| Starts from | An existing `.vercel/output` | A folder of static files | A folder of static files |
+| Produces | A **final** output folder, changed in place | An **intermediate** `<siteDir>/.vercel/output` that Vercel's own build finishes | A **final** output in a new, dedicated folder |
+| Deploy with | `vercel build`, then the overlay, then `vercel deploy --prebuilt` | Vercel's Git or CLI build, which runs your build script. Never `--prebuilt` on this folder as emitted | `vercel deploy --prebuilt` |
+| Redirects, headers, and functions such as `/api/*` | Kept | Merged in by Vercel afterwards | Not carried over. Headers go in `--headers-json` |
+| Custom `404.html` | Kept | Kept | Refused |
+
+Use one of the three. The overlay refuses a folder that `prebuilt.mjs` built. All of them serve compact pages with the same Edge function, so [What runs where](#what-runs-where) applies here too.
+
+A page that a function or prerender serves, such as most Next.js routes, cannot be enrolled this way. Use the [Next.js setup](#setup-for-nextjs-app-router) for those.
+
+### Running it
+
+Run the overlay after `vercel build` and before `vercel deploy --prebuilt`, from the site's root.
+
+```sh
+vercel build
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/
+vercel deploy --prebuilt
+```
+
+Repeat all three steps every time the site changes, because compact pages are made at build time. The overlay has to be part of whatever produces the deployment. A build that ends with `vercel build` deploys the site without Marque, unless the site's own build script calls [`buildNativeStaticOutput`](#building-the-output-from-static-files-buildnativestaticoutput).
+
+```
+node .../adapters/vercel/overlay.mjs --output-dir .vercel/output (--paths /a/,/b/ | --paths-file paths.json | --off) [options]
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--output-dir <dir>` | Required. An existing Build Output API v3 folder, usually `.vercel/output` |
+| `--paths <list>` | Exact enrolled paths, comma-separated |
+| `--paths-file <file>` | The same as a JSON array of strings, instead of `--paths` |
+| `--off` | Remove Marque and restore the original `config.json`. Paths are ignored |
+| `--analytics-json` | Log one `marque.response.v1` JSON line per reader visit. Off by default |
+| `--analytics-http` | POST each event to your own HTTPS collector, with or without `--analytics-json`. Off by default. The deployment reads `MARQUE_ANALYTICS_URL` and `MARQUE_ANALYTICS_TOKEN`, and the build never does |
+| `--analytics-env <env>` | `production` (default) or `test`, for both kinds of analytics |
+| `--preview-oidc-self-access` | For a [collector in the same protected preview](#a-collector-in-the-same-protected-preview---preview-oidc-self-access). Needs `--analytics-http` and `--analytics-env test` |
+| `--profile` | Add `Server-Timing` and `X-Marque-Region` to compact pages, for [measuring a preview](#function-region-optional-experiment). Off by default |
+| `--middleware-path <name>` | Function name, one plain path segment. Default `_marque_middleware` |
+| `--quiet` | Print nothing on success |
+| `--help`, `-h` | Show the usage text |
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Done, including when there was nothing to change |
+| `1` | Refused or failed. This includes a flag value the build rejects, such as an invalid path or `--analytics-env` |
+| `2` | Bad arguments: an unknown flag, no `--output-dir`, no paths without `--off`, or both `--paths` and `--paths-file` |
+
+[Analytics](#analytics) under the static site setup describes both analytics switches and how to roll out a collector. They work the same way here.
+
+### From an installed package
+
+The overlay runs from a Marque checkout, an extracted source archive, or a `node_modules/marque` install, including pnpm's symlinked layout. Marque is not on the public npm registry, so install the tarball as described in [`release/README.md`](../../release/README.md#vendor-and-pin-the-package-in-a-separate-site-repository).
+
+The target is normally the `.vercel/output` of the site that has Marque installed. The overlay refuses an output folder that is inside the Marque package or that contains it.
+
+The npm tarball holds exactly five files from this folder: `overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, and `contracts.mjs`. They need `core/` and `analytics/` beside `adapters/` in their usual layout, so keep it if you copy them. `prebuilt.mjs`, `handler.mjs`, and the other adapter files come with the checkout and source archive only.
+
+### Calling it from a build script
+
+```js
+import { overlayBuildOutput } from "marque/vercel/overlay";
+
+const summary = await overlayBuildOutput({
+  outputDir: ".vercel/output",
+  paths: ["/pricing/"],
+  quiet: true,
+});
+```
+
+- **`overlayBuildOutput(options)`** adds or removes the overlay and resolves to a summary. It throws when it refuses. The options are `outputDir`, `paths`, `enabled` (default `true`, and `false` is `--off`), `analytics` (`--analytics-json`), `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `middlewarePath`, and `quiet`. It prints a report unless `quiet` is `true`.
+- **`buildNativeStaticOutput(options)`** builds a whole `.vercel/output` from static files. It has [its own section](#building-the-output-from-static-files-buildnativestaticoutput).
+- **`findOutputStaticSource(outputDir, config, enrolledPath)`** returns the static file Vercel serves for a path as `{ file, rel, contentType }`, or `null`. `config` is the parsed `config.json`, whose `overrides` are applied. It throws if the file is ambiguous, behind a symlink, or not UTF-8 HTML.
+- **`stateFileForOutput(outputDir)`** returns the path of the [state file](#running-it-again-and-the-state-file).
+- **`main(argv, log)`** is the CLI. It resolves to the exit code.
+
+The `overlayBuildOutput` summary has these fields.
+
+| Field | Value |
+| --- | --- |
+| `outputDir`, `stateFile` | Absolute paths |
+| `enabled` | `false` for a rollback |
+| `changed` | Whether this run changed `config.json` or the function |
+| `staleState` | Whether the state file was left from before the site was built again |
+| `middlewarePath` | The function's name. After a rollback, the name of the one removed |
+| `paths` | Enrolled paths, empty for a rollback |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile` | The settings in effect. All but `analyticsEnv` are `false` for a rollback |
+| `routesBefore`, `routesAfter` | Number of routes in `config.json` before and after this run. `routesBefore` includes Marque's own when an earlier overlay is still in place |
+| `funcBytes`, `funcGzipBytes` | Size of the function, `0` for a rollback |
+| `edgeLimitBytes` | The limit on `funcGzipBytes`, `1048576` |
+| `enrolledSummary` | One entry per page with `path`, `source` (file under `static/`), `rawBytes`, `compactBytes`, and `responseHeaders` (the site's own headers its compact page carries). Empty for a rollback |
+
+### What it keeps, and where its routes go
+
+The overlay changes two things in the output folder: `routes` in `config.json`, and `functions/_marque_middleware.func/`. It never touches `static/`, the site's other `functions/`, `builds.json`, or `diagnostics/`. Every other top-level key in `config.json`, such as `overrides`, `crons`, or `daemons`, keeps its value. The file is formatted again, and `--off` restores its original bytes.
+
+The routes end up in this order.
+
+1. An internal `404` for `/_marque_middleware` and everything under it, at index 0.
+2. The site's own routes from before the filesystem step, unchanged. `vercel build` puts redirects and header rules there, so they still run before Marque.
+3. One `middlewarePath` route per enrolled path. It matches the exact path, case-sensitively, for `GET` requests from a reader `User-Agent` with none of the [14 `missing` headers](#what-runs-where).
+4. `{ "handle": "filesystem" }` and the rest of the site's routes, unchanged. If the build has no filesystem step, the overlay adds one.
+
+**Your headers are inherited.** The overlay reads the site's header rules from before the filesystem step and from the `hit` phase. Headers from unconditional rules that match an enrolled path are copied onto its compact page, and a later rule wins. In the `hit` phase, a matching rule without `continue: true` ends the phase for that path, as it does on Vercel, so later `hit` rules add nothing there. There is no `--headers-json` here.
+
+The overlay checks everything before it writes, so a refused run changes nothing. It refuses:
+
+- **Headers a compact page must not carry.** These are the same ones [`--headers-json`](#keeping-your-sites-headers---headers-json) refuses, such as `Cache-Control`, `Vary`, `Set-Cookie`, and `ETag`. Limit the rule to other paths. Header values that use `$` captures, such as `$1`, are refused too.
+- **Paths Marque's route would never reach.** An earlier redirect, rewrite, or other route that ends routing for an enrolled path stops the build. Enroll the final URL of the page. The one exception is a route with `has` or `missing` conditions that sets a `status` and no `dest`, such as a redirect from `www` to the main host. It runs before Marque, and other requests go on. A conditional route that sets `dest`, with or without a `status`, is refused.
+- **Conditional header rules.** Marque cannot evaluate `has` or `missing` for the compact page, and leaving the header out would lose it silently. A header rule with such conditions is refused, before the filesystem step and in the `hit` phase, if it matches an enrolled path and could apply to an eligible reader. So is a conditional `hit` route without `continue: true`. Make the rule unconditional, or limit it to other paths. A rule that can never apply to an eligible reader, such as one that needs a cookie, is allowed.
+- **Routes it cannot read.** In the same two phases, a `src` that is invalid or uses PCRE-only syntax, such as `\A` or `[[:alpha:]]`, is refused on any path, because JavaScript would not match it as Vercel does. A route that matches an enrolled path and has a field the overlay does not know, such as `transforms`, `mitigate`, `locale`, or `check`, is refused too.
+- **Paths with other middleware.** If your site's own Edge middleware runs on an enrolled path, the overlay does not combine the two.
+- **Unclear sources.** Each path needs exactly one static UTF-8 HTML file, with no symlink on the way to it and no invalid `overrides` entry. A path that a function or prerender also serves is refused, and so is a page that core cannot optimize.
+- **A name that is taken.** If the site already uses `_marque_middleware`, choose another with `--middleware-path`.
+- **Vercel's limits.** `config.json` may have at most 2,048 routes, and the function must fit in 1 MB after gzip, the Edge limit on the Hobby plan.
+
+### Running it again, and the state file
+
+The original `config.json` is kept in a state file beside the output folder, where Vercel does not upload it. For a folder named `output` that is `.vercel/.marque-overlay.json`. For any other name it is `.marque-overlay.<name>.json`.
+
+- **Same options, same output.** A second run starts from the original `config.json`, so routes never pile up. If the output is already as asked, it writes nothing and reports `changed: false`.
+- **After a fresh `vercel build`.** The old state file no longer matches, so the overlay ignores it and starts from the new `config.json`. The summary reports `staleState: true`.
+- **After an edit to the augmented `config.json`.** Both a new run and `--off` stop, because the original can no longer be restored safely. Run `vercel build` again. Make lasting changes in `vercel.json` or your framework's config, not in the output.
+- **If a run fails.** New files are prepared under temporary names and renamed into place, and an error puts back what was there. If the process is killed partway, the next run finds the leftover, stops, and asks for a fresh `vercel build`.
+
+### Rolling back (`--off`)
+
+```sh
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --off
+```
+
+This restores the original `config.json` byte for byte and removes the function and the state file. Then deploy the folder. You can also run `vercel build` without the overlay step and deploy that. Neither changes a deployment that is already live.
+
+`--off` succeeds when there is nothing to remove. If the output still has Marque's routes or function but the state file is missing or from an earlier build, `--off` and a new overlay both refuse, whatever `--middleware-path` name was used. The original `config.json` is unknown then, so run `vercel build` again.
+
+### A collector in the same protected preview (`--preview-oidc-self-access`)
+
+A preview's analytics collector can be a function in the same deployment, such as `/api/marque-events/`. Deployment Protection then blocks the POST that Marque's function sends to it. This option lets that POST through with Vercel's own OIDC token, using Trusted Sources, and needs no bypass secret.
+
+```sh
+vercel build
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+  --analytics-http --analytics-env test --preview-oidc-self-access
+vercel deploy --prebuilt
+```
+
+It is off by default and for previews only. The build refuses it without `--analytics-http` and `--analytics-env test`, so it cannot be combined with `production`. A build without the flag contains none of this code.
+
+- **Root-relative URL.** `MARQUE_ANALYTICS_URL` may be a path such as `/api/marque-events/`, because a preview's host name is not known in advance. It is resolved at runtime against `VERCEL_URL`, never against the request, and only when `VERCEL_ENV` is `preview`. Anywhere else a path is an invalid URL, and the delivery fails. A full HTTPS URL still works.
+- **What is sent.** The function reads the `x-vercel-oidc-token` header that Vercel adds to the request and sends its value as `x-vercel-trusted-oidc-idp-token`. No other request header is forwarded. It checks only that the value has the shape of a JWT, not its signature or claims. It relies on Vercel to set or overwrite that header at the edge, and to verify the token on the deployment that receives it.
+- **Where it is sent.** Only to `https://` on the deployment's exact `VERCEL_URL` host with the default port. A collector on any other host gets the event without the token. Redirects are not followed (`redirect: "manual"`).
+- **One request at a time.** Each request gets its own sink, which alone holds that request's token. No token is shared between requests or kept in module scope.
+- **Your token still applies.** Every POST also carries `Authorization: Bearer` with `MARQUE_ANALYTICS_TOKEN`, and the collector must check it.
+
+**Check this on a real preview.** Vercel may not add `x-vercel-oidc-token` to requests that reach Edge Routing Middleware on a given deployment. The function then sends the event without the header, and Deployment Protection can reject it. Pages are served as usual, and a failed delivery logs one `analytics_http_error` line. If that happens, use a separate HTTPS collector that is not behind Deployment Protection and authenticates requests with `MARQUE_ANALYTICS_TOKEN`.
+
+### Building the output from static files (`buildNativeStaticOutput`)
+
+Use this when Vercel builds the site itself and the site's build script produces plain files, such as Astro's `dist/`. The script calls `buildNativeStaticOutput` last, which writes `<siteDir>/.vercel/output` with Marque already in it. Vercel then merges in the site's `api/*` functions and the redirects and headers from `vercel.json`. No separate overlay step is needed.
+
+**Never deploy this output directly with `vercel deploy --prebuilt`.** It is an intermediate for Vercel's own Git or CLI build, not a finished site. `headerRules` are left out of its `config.json` on purpose, so browsers would lose those headers, including security headers. The `api/*` functions and `vercel.json` redirects would be missing too. For a final folder, run [`overlay.mjs`](#running-it) after `vercel build`.
+
+Marque does not read `vercel.json` or any environment variable here. Your script decides what to enroll and when Marque is on, and passes it in.
+
+**Derive `headerRules` from `vercel.json` in the script.** Do not copy them by hand. Browsers get their headers from `vercel.json` and compact pages get theirs from `headerRules`, so a hand-kept copy lets security headers drift apart without an error. This example converts them with `@vercel/routing-utils`, a dependency of your site and not of Marque.
+
+```js
+// scripts/marque.mjs, run after the site's own build
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { getTransformedRoutes } from "@vercel/routing-utils";
+import { buildNativeStaticOutput } from "marque/vercel/overlay";
+
+const siteDir = path.resolve(import.meta.dirname, "..");
+const { headers = [] } = JSON.parse(readFileSync(path.join(siteDir, "vercel.json"), "utf8"));
+const { routes, error } = getTransformedRoutes({ headers });
+if (error) throw new Error(error.message);
+// A rule with has or missing keeps those keys, so buildNativeStaticOutput refuses it.
+const headerRules = routes.map(({ continue: _, ...rule }) => rule);
+
+await buildNativeStaticOutput({
+  siteDir,
+  staticDir: path.join(siteDir, "dist"),
+  paths: ["/pricing/"],
+  enabled: process.env.MARQUE_ENABLED === "1", // your own switch
+  headerRules,
+  assetRoutes: [{ src: "^/_astro/.*$", headers: { "Cache-Control": "public, max-age=31536000, immutable" }, continue: true }],
+});
+```
+
+| Option | Value |
+| --- | --- |
+| `siteDir` | Required. Absolute path of the site's root, which holds `.vercel` |
+| `staticDir` | Required. Absolute path of the built files, which are copied and never modified. It must not contain `.vercel` or be inside it |
+| `paths` | Exact enrolled paths. Ignored when `enabled` is `false` |
+| `enabled` | Default `true`. `false` [turns Marque off](#turning-it-off-and-what-it-will-replace) |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `middlewarePath` | The same as for [`overlayBuildOutput`](#calling-it-from-a-build-script) |
+| `headerRules` | The header rules in your `vercel.json`, derived from it by your script. Each is exactly `{ src, headers }`, with `src` a regular expression. Those that match an enrolled path are built into its compact page. None are written to `config.json`, because Vercel adds them from `vercel.json` itself |
+| `assetRoutes` | Header routes to write to `config.json`, each exactly `{ src, headers, continue: true }` |
+| `crons` | `{ path, schedule }` entries to write to `config.json`. `schedule` is a five-field cron expression that Vercel accepts: numbers only, without setting both day of month and day of week |
+| `quiet` | Default `false`. `true` prints nothing on success |
+
+**Matching.** `src` is tested without case sensitivity and is not anchored for you, so write `^` and `$`. A `headerRules` or `assetRoutes` entry that matches an enrolled path must follow the [header rules above](#what-it-keeps-and-where-its-routes-go), so a `Cache-Control` rule that reaches one stops the build. PCRE-only syntax in `src` is refused here too.
+
+**Clean URLs.** Every `*.html` file under `staticDir` gets an override without its extension. `foo/index.html` becomes `{ path: "foo/index" }`, and `404.html` becomes `{ path: "404" }`. The build refuses a file named only `.html`, and an HTML file next to an extensionless file of the same name, such as `about.html` and `about`, because both would have the same URL.
+
+**Files it refuses to publish.** The build stops if `staticDir` holds a symlink or a private file, such as `.env*`, `.netrc`, `.npmrc`, `.git`, or `*.pem`. It also refuses a top-level `_marque`, or one named after the function when Marque is on.
+
+#### Turning it off, and what it will replace
+
+The build records its output in `.vercel/.marque-native-static.json`, which Vercel does not upload. What `enabled: false` does depends on `crons`.
+
+- **No crons.** There is nothing to emit. An output this function built is removed with its marker, and so is `.vercel/` if that leaves it empty. `project.json`, `.env*`, and an output it did not build are left alone.
+- **With crons.** It writes the static files, clean URLs, `assetRoutes`, and `crons`, with no function and no Marque routes.
+
+[`overlay.mjs --off`](#rolling-back---off) does not undo this build. Set `enabled: false` and build again.
+
+It never replaces or deletes an output it cannot recognize. It refuses:
+
+- **An output without its marker,** when there is something to emit.
+- **A `.vercel` folder with `.marque-prebuilt.json` or `.marque-overlay.json`.** Those belong to `prebuilt.mjs` and `overlayBuildOutput`. Use one of the three.
+- **An output that changed since.** Running `vercel build` locally does this, because Vercel merges its own routes and functions into the folder. Delete `.vercel/output` and `.vercel/.marque-native-static.json`, then build again. The check covers `config.json` and any added files beside it or in `functions/`. Edits inside `static/` or the function are not detected, and the next build overwrites them.
+
+The new output is prepared beside the old one and swapped in when complete. A failed build puts the old output and marker back. If even that fails, the old output is kept as `.vercel/.marque-native-prev-*`, and the error names it.
+
+#### What it returns
+
+| Field | Value |
+| --- | --- |
+| `outputDir`, `markerFile` | Absolute paths |
+| `emitted` | Whether this run wrote an output |
+| `cleaned` | Whether it removed an earlier output or marker instead |
+| `changed` | `true` if either happened. Every emitting run replaces the output, so this does not compare contents |
+| `enabled`, `middlewarePath` | As passed in, or the defaults |
+| `paths` | Enrolled paths, empty when off |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile` | The settings in effect. All but `analyticsEnv` are `false` when off |
+| `overrideCount`, `routesCount` | Number of clean-URL overrides, and of routes in the emitted `config.json` before Vercel merges its own |
+| `crons` | The checked `crons` |
+| `funcBytes`, `funcGzipBytes`, `edgeLimitBytes`, `enrolledSummary` | The same as in the [`overlayBuildOutput` summary](#calling-it-from-a-build-script) |
+
+#### Route order after Vercel merges
+
+Vercel does not keep the emitted order. When it merges `vercel.json`, it moves the output's `continue: true` routes, including Marque's `middlewarePath` routes, ahead of the redirects and headers from `vercel.json`. Other routes, such as the internal `404`, go after them.
+
+- **Pass `headerRules`.** Marque answers a reader before the `vercel.json` header rules run, so the compact page carries only the headers built into it. Derive them from `vercel.json` on every build, because Marque cannot tell when the two differ.
+- **Do not count on a `vercel.json` redirect for an enrolled path.** Marque's route comes first, so readers get the compact page and browsers get the redirect. The build does not see `vercel.json` and cannot warn you. Redirects set on a domain in the Vercel project still run earlier.
+- **The function stays private.** With `trailingSlash: true`, `/_marque_middleware` answers `308` to `/_marque_middleware/`, which answers `404`. The function is never reachable at either URL.
+
 ## Static sites via Build Output API v3 (`prebuilt.mjs` + `prebuilt-runtime.mjs`)
 
-Use this for a site that is only files, such as an Astro or Eleventy build. A `vercel.json` rewrite cannot help there, because Vercel serves the static file at the `filesystem` step before it looks at rewrites. A Build Output API v3 route with `middlewarePath` runs before `{ "handle": "filesystem" }`, so it can answer a reader first.
+Use this for a site that is only files, such as an Astro or Eleventy build. If the site already runs `vercel build` and needs what that build produces, [add Marque to it](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) instead. A `vercel.json` rewrite cannot help there, because Vercel serves the static file at the `filesystem` step before it looks at rewrites. A Build Output API v3 route with `middlewarePath` runs before `{ "handle": "filesystem" }`, so it can answer a reader first.
 
 Run this from a Marque checkout, with your built site as `--static-dir` and one of its pages in `--paths`.
 
@@ -210,7 +466,7 @@ The build also runs `core.optimize()` on each enrolled page, verifies the exact 
 
 `--trailing-slash` and `--clean-urls` add `308` redirects like the `vercel.json` settings of the same names. Use the ones your site uses today. The trailing-slash redirect also applies to files without an extension, including those under `/.well-known/`. With both options, every page must be a `<name>/index.html` file. The build refuses flat files such as `about.html`, because Vercel's Build Output overrides cannot serve them at a trailing-slash URL.
 
-**Static files only.** The deployment is your files plus the generated `config.json`. Your `vercel.json` is not read, and custom redirects and rewrites and serverless functions are not carried over. A custom `404.html` is not supported either, so the build refuses a site that has one, with or without `--off`. If your site needs any of them, do not deploy it this way.
+**Static files only.** The deployment is your files plus the generated `config.json`. Your `vercel.json` is not read, and custom redirects and rewrites and serverless functions are not carried over. A custom `404.html` is not supported either, so the build refuses a site that has one, with or without `--off`. If your site needs any of them, use [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay).
 
 ### Keeping your site's headers (`--headers-json`)
 
@@ -384,7 +640,7 @@ const handle = createMiddleware({ paths: ["/pricing/"], loadPage, analytics: { o
 export default (request, context) => handle(request, context);
 ```
 
-Static sites built with `prebuilt.mjs` get the same sink from [`--analytics-http`](#analytics).
+Builds made with `overlay.mjs` or `prebuilt.mjs` get the same sink from [`--analytics-http`](#analytics).
 
 - **Request.** Each POST carries one event as JSON, `Authorization: Bearer <token>`, and a random `Idempotency-Key` that stays the same on every retry.
 - **Acknowledgement.** An event counts as delivered when the collector answers `200`, `201`, or `204` and echoes the `Idempotency-Key` header. The collector must store the event first and drop repeats of the same key.
@@ -436,21 +692,25 @@ Browsers should keep your normal `cache-control`, show `x-vercel-cache: HIT` aft
 - Vercel Deployment Protection rejects unauthenticated self-fetches on protected previews. Test on production or use `loadPage`, keeping protection-bypass tokens excluded from the rewrite.
 - Path matching is exact and case-sensitive. Raw files in `public/` may serve before `beforeFiles` rewrites, so enroll rendered routes.
 - Each reader request costs one function invocation plus one internal fetch (zero internal fetches with `loadPage` or a fresh page from `cache: true`), while browsers incur zero extra invocations.
+- `overlay.mjs` copies only unconditional header rules onto compact pages. A header rule with `has` or `missing` conditions stops the build, in either phase, if it matches an enrolled path and could apply to an eligible reader. Conditional redirects and other status routes without `dest`, such as `www` to the main host, are allowed and run before Marque.
+- With `overlay.mjs`, the site's own routes from `vercel build` run in their original order before Marque's reader routes. Only the internal `404` for `/_marque_middleware` comes before them. The overlay checks these routes offline, so confirm redirects, headers, and functions such as `/api/*` on a preview. With `buildNativeStaticOutput`, [Vercel's merge changes that order](#route-order-after-vercel-merges).
 - Avoid downstream CDN rules that force a TTL on enrolled paths.
 
 ## Rollback
 
-Remove `marqueRewrites(...)` from `beforeFiles` (or the Marque entries from `vercel.json` `rewrites`) and redeploy. Readers return to the original page immediately. The `/api/marque` route can stay or be deleted later because direct requests return only the public page or `404`. Static sites rebuild with [`--off`](#turning-it-off---off). To turn off only the cache, see [its rollback step](#enabling-checking-and-rolling-back).
+Remove `marqueRewrites(...)` from `beforeFiles` (or the Marque entries from `vercel.json` `rewrites`) and redeploy. Readers return to the original page immediately. The `/api/marque` route can stay or be deleted later because direct requests return only the public page or `404`. For an existing Vercel build, run [`overlay.mjs --off`](#rolling-back---off) or leave the overlay step out, then redeploy. For a site that calls `buildNativeStaticOutput`, [build with `enabled: false`](#turning-it-off-and-what-it-will-replace) and redeploy. Static sites rebuild with [`prebuilt.mjs --off`](#turning-it-off---off). To turn off only the cache, see [its rollback step](#enabling-checking-and-rolling-back).
 
 ## Tests
 
 ```sh
-node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapters/vercel/prebuilt.test.mjs adapters/vercel/verify-pilot.test.mjs
+node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapters/vercel/overlay.test.mjs adapters/vercel/prebuilt.test.mjs adapters/vercel/verify-pilot.test.mjs
 ```
 
 `vercel.test.mjs` runs the shared Kestrel acceptance suite (`integration/acceptance/harness.mjs`) through the offline rewrite matcher and handler against real `core/index.mjs`, plus unit tests covering the 16-header `missing` cap, handler-only bypass headers, `loadPage` gating and homepage `/` mapping, flag-free Next regex compilation, `marqueHeaders` complement rules, internal routing header stripping, loop blocking, open-proxy `404`s, `vercel.json` parity, stale header removal, and opt-in analytics (outcomes, uncounted traffic, sink isolation, and redaction).
 
 `cache.test.mjs` covers the compact page cache's freshness, revalidation, variants, isolation, bounds, and concurrency through the real handler, core, and analytics. It also covers instances that share a store, deployments kept apart by `version`, stores that fail, and a second installed copy of `marque/cache`.
+
+`overlay.test.mjs` covers `overlayBuildOutput` on synthetic Vercel builds: what it keeps, route order, inherited headers, every refusal, repeated runs, stale, edited, and orphaned output, restoring after a failed write, the `--off` rollback, the command line, and preview self-access. It covers `buildNativeStaticOutput` the same way: what it emits and serves, its marker, turning it off, the files and options it refuses, and restoring the old output after a failure. Regression tests cover conditional header rules, conditional routes with `dest`, the end of the `hit` phase, and routes the overlay cannot read. Both functions also run from npm and pnpm `node_modules` layouts.
 
 `prebuilt.test.mjs` covers both `createMiddleware` and `createPrebuiltMiddleware`. It runs the same acceptance suite, then builds a synthetic static site with `--analytics-json`, `--analytics-http`, both, analytics off, and Marque off, and checks what each visitor gets, that compact pages are prepared once and served unchanged, the files in the function, every refused build, and that a failed build leaves the previous output intact.
 

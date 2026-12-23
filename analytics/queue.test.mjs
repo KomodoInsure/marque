@@ -507,6 +507,7 @@ test("every HTTP sink outcome maps to one action", async () => {
     ["retry", "timeout", status(408)], ["retry", "rate_limited", status(429)],
     ...[500, 502, 503, 504].map(code => ["retry", "server_error", status(code)]),
     ["retry", "timeout", timeout], ["retry", "network_error", boom],
+    ["retry", "aborted", status(200), { call: { signal: AbortSignal.abort() } }],
     ["retry", "budget_exhausted", status(200), { now: jumpingClock() }],
     ["retry", "retry_after_exceeds_budget", status(429, { "Retry-After": "3600" }), { maxRetries: 1 }, 3_600_000],
     ["retry", "rate_limited", status(429, { "Retry-After": "7" }), {}, 7000],
@@ -664,6 +665,18 @@ test("retries back off by delivery count or Retry-After, then exhaust maxDeliver
   assert.deepEqual([uncapped.action, uncapped.exhausted, uncapped.retryable], ["retry", false, true]);
 });
 
+test("a delivery aborted on this side never exhausts maxDeliveries, and does not wait", async () => {
+  const aborted = diagnostic("aborted", null, { retryable: true, retryAfterMs: 9000 });
+  for (const deliveryCount of [1, 2, 3, 900]) {
+    const { action, reason, exhausted, retryable, poison, delayMs } = await createQueueDeliverer({ sink: aborted, maxDeliveries: 2 }).deliver(message("m", { deliveryCount }));
+    assert.deepEqual({ action, reason, exhausted, retryable, poison, delayMs }, { action: "retry", reason: "aborted", exhausted: false, retryable: true, poison: false, delayMs: 0 });
+  }
+  const batch = await createQueueDeliverer({ sink: aborted, maxDeliveries: 1 }).deliverBatch([message("a")], { onDeadLetter: () => assert.fail("dead-lettered") });
+  assert.deepEqual([counts(batch), batch.failedIds], [[1, 0, 1, 0, 0, 1], ["a"]]);
+  // Only a retryable answer counts as one.
+  assert.equal((await createQueueDeliverer({ sink: diagnostic("aborted", null) }).deliver(message("m"))).action, "defer");
+});
+
 test("a custom sink that throws or leaks cannot lose an event or a secret", () => withoutUnhandledRejections(async () => {
   for (const sink of [boom, reject]) {
     const decision = await createQueueDeliverer({ sink }).deliver(message("m"));
@@ -779,6 +792,38 @@ test("stopOnDefer, an abort and an expired lease leave the rest unstarted", asyn
   }
 });
 
+test("unstarted messages count as failed, and as retried unless onUnstarted released them", () => withoutUnhandledRejections(async () => {
+  const deferring = () => ({ options: { stopOnDefer: true }, sink: scripted({ b: unauthorized }).sink });
+  const aborting = () => {
+    const controller = new AbortController();
+    return { options: { signal: controller.signal }, sink: scripted({ b: (...args) => { controller.abort(); return acked(...args); } }).sink };
+  };
+  const expiring = () => {
+    let clock = START;
+    return { options: { leaseMs: 30_000 }, sink: (...args) => { clock += 15_000; return acked(...args); }, now: () => clock };
+  };
+  const hooks = [
+    [undefined, 2], // as with SQS: the queue delivers them again, and counts it
+    [() => ({ ok: true, released: true }), 0],
+    ...[reject, boom, okHook, () => undefined, () => ({ ok: true, released: "yes" }), () => ({ ok: false, released: false })].map(hook => [hook, 2]),
+  ];
+  for (const [scenario, reason, delivered, deferred] of [[deferring, "batch_aborted_on_defer", 1, 1], [aborting, "aborted", 2, 0], [expiring, "lease_expired", 2, 0]]) {
+    for (const [hook, retried] of hooks) {
+      const { options, ...deliverer } = scenario();
+      const seen = [];
+      const batch = await createQueueDeliverer(deliverer).deliverBatch([..."abcd"].map(id => message(id)), {
+        onRetry: () => assert.fail("settled an unstarted message"), ...options,
+        ...(hook ? { onUnstarted: (original, decision) => { seen.push([original.id, decision.reason]); return hook(); } } : {}),
+      });
+      const label = `${reason}, ${hook}`;
+      assert.deepEqual(counts(batch), [4, delivered, retried, deferred, 0, 4 - delivered], label);
+      assert.deepEqual([batch.acknowledgedIds, batch.failedIds], delivered === 1 ? [["a"], ["b", "c", "d"]] : [["a", "b"], ["c", "d"]], label);
+      assert.deepEqual(seen, hook ? [["c", reason], ["d", reason]] : [], label);
+    }
+  }
+  await assert.rejects(createQueueDeliverer({ sink: acked }).deliverBatch([message("a")], { onUnstarted: 1 }), /onUnstarted/);
+}));
+
 test("concurrency is bounded and results keep the input order", async () => {
   const ids = Array.from({ length: 9 }, (_, i) => `m${i}`);
   let [active, peak] = [0, 0];
@@ -882,7 +927,7 @@ test("drainOnce claims, receives without waiting, removes repeats and settles th
   assert.equal(batch.results[0].deliveryCount, 4, "kept the claimed copy");
   assert.deepEqual(keys, [..."abcd"].map(keyOf));
   assert.deepEqual(memory.log, [
-    ["receive", 4, 0], ["ack", "a"], ["dead", "b"], ["nack", "c", { delayMs: 1000, reason: "server_error", action: "retry", deliveryCount: 1 }], ["ack", "d"],
+    ["receive", 4, 0], ["ack", "a"], ["dead", "b"], ["nack", "c", { delayMs: 1000, reason: "server_error", status: 503, action: "retry", deliveryCount: 1 }], ["ack", "d"],
   ]);
   assert.deepEqual(batches, [batch]);
   assert.ok(Object.isFrozen(batch) && inits[0].signal instanceof AbortSignal);
@@ -1048,6 +1093,36 @@ test("stop with a timeout abandons a hung delivery for good", () => withoutUnhan
   await assert.rejects(worker.stop({ timeoutMs: -1 }), /timeoutMs/);
 }));
 
+test("a batch given up on still reports what was settled before", () => withoutUnhandledRejections(async () => {
+  const drainUntilHung = async (ids, replies, overrides) => {
+    const memory = memoryQueue(ids.map(id => message(id)), overrides);
+    const { sink, keys } = scripted({ ...replies, [ids.at(-1)]: never });
+    const batches = [];
+    const worker = createQueueWorker({ queue: memory.queue, sink, onBatch: b => { batches.push(b); } });
+    const drained = worker.drainOnce();
+    await until(() => keys.length === ids.length, "the hung delivery");
+    assert.deepEqual(await worker.stop({ timeoutMs: 10 }), { ok: false });
+    assert.deepEqual([batches, worker.stats().total], [[], 0], "an abandoned batch is not in the stats");
+    return drained;
+  };
+  const batch = await drainUntilHung([..."abc"], {});
+  assert.deepEqual([counts(batch), batch.acknowledgedIds, batch.failedIds, batch.results], [[3, 2, 0, 0, 0, 1], ["a", "b"], ["c"], []]);
+  for (const value of [batch, batch.acknowledgedIds, batch.failedIds, batch.results]) assert.ok(Object.isFrozen(value));
+
+  // Each outcome counts once, also a dead letter that is acknowledged separately.
+  const replies = { b: conflict, c: unavailable, d: unauthorized };
+  for (const [deadLetter, want, acknowledged] of [
+    [async () => ({ ok: true }), [5, 1, 1, 1, 1, 3], ["a", "b"]], [async () => ({ ok: true, acked: true }), [5, 1, 1, 1, 1, 3], ["a", "b"]],
+    [async () => ({ ok: false }), [5, 1, 1, 1, 0, 4], ["a"]],
+  ]) {
+    const mixed = await drainUntilHung([..."abcde"], replies, { deadLetter });
+    assert.deepEqual([counts(mixed), mixed.acknowledgedIds], [want, acknowledged]);
+    assert.deepEqual(mixed.failedIds, [..."abcde"].filter(id => !acknowledged.includes(id)));
+  }
+  const refusedAck = await drainUntilHung([..."ab"], {}, { ack: async () => ({ ok: false, reason: "queue_lease_lost" }) });
+  assert.deepEqual([counts(refusedAck), refusedAck.failedIds], [[2, 0, 0, 0, 0, 2], ["a", "b"]]);
+}));
+
 /** Whatever `promise` settles to, or a failure if that takes far longer than the timeouts used here. */
 async function promptly(promise) {
   let timer;
@@ -1140,6 +1215,71 @@ test("drainOnce's signal stops new work but not the ACK of a delivery in flight"
   assert.deepEqual([batch.ok, batch.acknowledgedIds, batch.results[1].reason], [true, ["a"], "aborted"]);
 });
 
+test("messages without an answer are released, or delayed by nack after a deferral", async () => {
+  const run = async (overrides, sink, options = {}, drainOptions = {}) => {
+    const released = [];
+    const memory = memoryQueue([..."abc"].map(id => message(id)), {
+      release: async (original, { signal, ...rest }) => { assert.ok(signal instanceof AbortSignal); released.push([original.id, rest]); return { ok: true }; }, ...overrides,
+    });
+    const batch = await createQueueWorker({ queue: memory.queue, sink, deferDelayMs: 250, ...options }).drainOnce(drainOptions);
+    return { batch, released, nacked: memory.log.filter(([name]) => name === "nack").map(([, ...rest]) => rest) };
+  };
+  const refused = ["a", { delayMs: 250, reason: "auth_failed", status: 401, action: "defer", deliveryCount: 1 }];
+  const waiting = { delayMs: 250, reason: "batch_aborted_on_defer", action: "defer" };
+
+  const deferred = await run({}, unauthorized, { stopOnDefer: true });
+  assert.deepEqual([counts(deferred.batch), deferred.nacked, deferred.released], [[3, 0, 0, 1, 0, 3], [refused], [["b", waiting], ["c", waiting]]]);
+  const nackOnly = await run({ release: undefined }, unauthorized, { stopOnDefer: true });
+  assert.deepEqual([counts(nackOnly.batch), nackOnly.nacked], [[3, 0, 2, 1, 0, 3], [refused, ...["b", "c"].map(id => [id, { ...waiting, deliveryCount: 1 }])]]);
+
+  // A release that did not happen leaves the message leased, so its next delivery counts.
+  for (const failing of [reject, boom, () => undefined, () => ({ ok: false, reason: "queue_lease_lost" }), () => ({ ok: false, released: true })]) {
+    const { batch, nacked } = await run({ release: failing }, unauthorized, { stopOnDefer: true });
+    assert.deepEqual([counts(batch), batch.failedIds, nacked], [[3, 0, 2, 1, 0, 3], ["a", "b", "c"], [refused]], String(failing));
+  }
+  const partly = await run({ release: original => ({ ok: original.id === "b" }) }, unauthorized, { stopOnDefer: true });
+  assert.deepEqual(counts(partly.batch), [3, 0, 1, 1, 0, 3]);
+
+  // A stop or an expired lease releases at once, and leaves a driver without release alone.
+  const stopping = async overrides => {
+    const controller = new AbortController();
+    return run(overrides, async (...args) => { controller.abort(); return acked(...args); }, {}, { signal: controller.signal });
+  };
+  const expiring = overrides => {
+    let clock = START;
+    return run(overrides, (...args) => { clock += 60_000; return acked(...args); }, { now: () => clock });
+  };
+  for (const [scenario, reason] of [[stopping, "aborted"], [expiring, "lease_expired"]]) {
+    const { batch, released, nacked } = await scenario({});
+    const atOnce = { delayMs: 0, reason, action: "release" };
+    assert.deepEqual([counts(batch), released, nacked], [[3, 1, 0, 0, 0, 2], [["b", atOnce], ["c", atOnce]], []]);
+    const older = await scenario({ release: undefined });
+    assert.deepEqual([counts(older.batch), older.nacked], [[3, 1, 2, 0, 0, 2], []]);
+    assert.deepEqual(counts((await scenario({ release: () => ({ ok: false }) })).batch), [3, 1, 2, 0, 0, 2]);
+  }
+
+  // A delivery that was aborted in flight goes back the same way.
+  const aborted = diagnostic("aborted", null, { retryable: true });
+  const inFlight = await run({}, scripted({ b: aborted }).sink, { maxDeliveries: 1 });
+  assert.deepEqual([counts(inFlight.batch), inFlight.released, inFlight.nacked], [[3, 2, 1, 0, 0, 1], [["b", { delayMs: 0, reason: "aborted", action: "release" }]], []]);
+  const older = await run({ release: undefined }, scripted({ b: aborted }).sink, { maxDeliveries: 1 });
+  assert.deepEqual(older.nacked, [["b", { delayMs: 0, reason: "aborted", status: null, action: "retry", deliveryCount: 1 }]]);
+});
+
+test("a batch that is given up counts unstarted messages the same way", async () => {
+  // "a" hangs, "b" is refused, and so "c" and "d" are never started.
+  for (const [release, retried] of [[okHook, 0], [() => ({ ok: false }), 2], [original => ({ ok: original.id === "c" }), 1], [undefined, 2]]) {
+    const memory = memoryQueue([..."abcd"].map(id => message(id)), { release });
+    const { sink, keys } = scripted({ a: () => new Promise(() => {}), b: unauthorized });
+    const worker = createQueueWorker({ queue: memory.queue, sink, concurrency: 2, stopOnDefer: true });
+    const draining = worker.drainOnce();
+    await until(() => keys.length === 2, "both deliveries");
+    assert.deepEqual(await promptly(worker.stop({ timeoutMs: 20 })), { ok: false });
+    const batch = await promptly(draining);
+    assert.deepEqual([counts(batch), batch.failedIds], [[4, 0, retried, 1, 0, 4], ["a", "b", "c", "d"]], String(release));
+  }
+});
+
 test("a retry waiting for its time neither blocks new messages nor spins", async () => {
   const { sink, keys } = scripted({ slow: unavailable });
   const memory = memoryQueue([message("slow"), message("n0")]);
@@ -1175,8 +1315,23 @@ test("a collector that answers Retry-After: 0 or a past date is not retried in a
     await worker.stop();
     await done;
     assert.ok(requests <= 2, `${requests} requests`);
-    assert.deepEqual(memory.log.find(([name]) => name === "nack")[2], { delayMs: 100, reason: "server_error", action: "retry", deliveryCount: 1 });
+    assert.deepEqual(memory.log.find(([name]) => name === "nack")[2], { delayMs: 100, reason: "server_error", status: 503, action: "retry", deliveryCount: 1 });
   }
+});
+
+test("nack receives the HTTP status on retry and defer, or null without one", async () => {
+  const forbidden = (key) => ({ ok: false, outcome: "failed", reason: "auth_failed", status: 403, retryable: false, idempotencyKey: key });
+  const networkFail = (key) => ({ ok: false, outcome: "failed", reason: "network_error", status: null, retryable: true, idempotencyKey: key });
+  const memory = memoryQueue([message("a"), message("b"), message("c")]);
+  const { sink } = scripted({ a: unavailable, b: forbidden, c: networkFail });
+  const worker = createQueueWorker({ queue: memory.queue, sink, deferDelayMs: 250, defaultRetryDelayMs: 500 });
+  const batch = await worker.drainOnce({ maxMessages: 3, includePending: false, waitTimeMs: 0 });
+  assert.deepEqual([batch.retried, batch.deferred, batch.delivered], [2, 1, 0]);
+  assert.deepEqual(memory.log.filter(([name]) => name === "nack"), [
+    ["nack", "a", { delayMs: 500, reason: "server_error", status: 503, action: "retry", deliveryCount: 1 }],
+    ["nack", "b", { delayMs: 250, reason: "auth_failed", status: 403, action: "defer", deliveryCount: 1 }],
+    ["nack", "c", { delayMs: 500, reason: "network_error", status: null, action: "retry", deliveryCount: 1 }],
+  ]);
 });
 
 test("the worker wakes for a retry as soon as it is due", async () => {

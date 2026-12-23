@@ -232,6 +232,11 @@ function integerOption(options, name) {
  * random Idempotency-Key, which its retries reuse. It counts as delivered only on
  * a 200, 201 or 204 whose own Idempotency-Key header echoes that key. A durable
  * queue passes its stored key per call, so that a redelivery reuses it too.
+ *
+ * Aborting a call's `signal` ends that delivery at once, during a request or a
+ * wait, with the retryable reason "aborted". The collector may still have stored
+ * the event, so redeliver it under the same key. An answer that already arrived
+ * stands. A `signal` that is not an AbortSignal is ignored.
  * @param {object} options
  * @param {string | URL | (() => string | URL)} options.url HTTPS, with no credentials or fragment
  * @param {string | (() => string | null | undefined)} options.token bearer token
@@ -250,7 +255,7 @@ function integerOption(options, name) {
  * @param {(ms: number) => Promise<unknown>} [options.sleep]
  * @param {() => number} [options.random] backoff jitter, from 0 to 1
  * @param {() => string | null} [options.generateIdempotencyKey]
- * @returns {(event: object, options?: { waitUntil?: Function, idempotencyKey?: string }) => Promise<object>}
+ * @returns {(event: object, options?: { waitUntil?: Function, idempotencyKey?: string, signal?: AbortSignal }) => Promise<object>}
  */
 export function createHttpSink(options) {
   if (options === null || typeof options !== "object") throw new TypeError("marque: HTTP sink options must be an object");
@@ -285,7 +290,7 @@ export function createHttpSink(options) {
   // The default looks fetch up per call and keeps its receiver, which Workers require.
   const fetchFn = optionalFunction(options, "fetch") ?? ((input, init) => globalThis.fetch(input, init));
   const now = optionalFunction(options, "now") ?? (() => Date.now());
-  const sleep = optionalFunction(options, "sleep") ?? (ms => new Promise(resolve => { setTimeout(resolve, ms); }));
+  const sleep = optionalFunction(options, "sleep");
   const random = optionalFunction(options, "random") ?? (() => Math.random());
   const generateKey = optionalFunction(options, "generateIdempotencyKey") ?? randomIdempotencyKey;
 
@@ -302,37 +307,56 @@ export function createHttpSink(options) {
     return Math.floor((0.5 + 0.5 * jitter) * cap);
   };
 
-  /** One request. Ends within `limitMs` even if fetch ignores its abort signal. */
-  async function attemptDelivery(target, headers, body, ackKey, limitMs) {
+  /** One request. Ends within `limitMs`, or on `signal`, even if fetch ignores its abort signal. */
+  async function attemptDelivery(target, headers, body, ackKey, limitMs, signal) {
+    if (signal?.aborted) return transient("aborted"); // its event has already fired
     let timer;
-    let timedOut = false;
+    let onAbort;
+    let stoppedReason = null;
     try {
       const controller = new AbortController();
-      const timeout = new Promise(resolve => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          resolve();
+      const stop = new Promise(resolve => {
+        const end = reason => {
+          stoppedReason ??= reason;
+          resolve(null);
           controller.abort();
-        }, limitMs);
+        };
+        timer = setTimeout(end, limitMs, "timeout");
+        onAbort = () => end("aborted");
+        signal?.addEventListener("abort", onAbort, { once: true });
       });
-      const pending = Promise.resolve(
-        fetchFn(target, { method: "POST", headers, body, redirect: "manual", signal: controller.signal }),
-      );
-      // A response that arrives after the timeout still holds a connection.
-      pending.then(late => { if (timedOut) discardBody(late); }, noop);
-      const response = await Promise.race([pending, timeout]);
-      if (timedOut) return transient("timeout");
-      try {
-        return classifyResponse(response, ackKey, safeNow());
-      } finally {
-        discardBody(response);
-      }
+      const exchange = async () => {
+        const response = await fetchFn(target, { method: "POST", headers, body, redirect: "manual", signal: controller.signal });
+        try {
+          return stoppedReason ? null : classifyResponse(response, ackKey, safeNow());
+        } finally {
+          discardBody(response); // One that arrives after the stop still holds a connection.
+        }
+      };
+      return (await Promise.race([exchange(), stop])) ?? transient(stoppedReason);
     } catch (error) {
-      return classifyError(error);
+      return stoppedReason ? transient(stoppedReason) : classifyError(error);
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
+
+  /** Wait before a retry, or until `signal` aborts, even if the sleep hook hangs. */
+  const waitToRetry = (delayMs, signal) => new Promise(resolve => {
+    if (signal?.aborted) return resolve(); // its event has already fired
+    let timer;
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    signal?.addEventListener("abort", done, { once: true });
+    if (!sleep) timer = setTimeout(done, delayMs);
+    // A broken sleep hook only loses the wait: attempts stay bounded.
+    else (async () => sleep(delayMs))().then(done, done);
+    return undefined;
+  });
 
   async function deliver(event, callOptions) {
     const startedAt = safeNow();
@@ -375,10 +399,14 @@ export function createHttpSink(options) {
     });
     if (!isValidIdempotencyKey(key)) return finish(permanent("idempotency_key_unavailable", null));
     idempotencyKey = key;
+    const given = callHook(() => callOptions?.signal);
+    // Reading `aborted` throws on an object that only inherits from AbortSignal.
+    const signal = callHook(() => given instanceof AbortSignal && typeof given.aborted === "boolean") ? given : undefined;
 
     let result = transient("budget_exhausted");
     for (;;) {
       const remainingMs = maxTotalMs - elapsedMs();
+      if (signal?.aborted) return finish(transient("aborted"));
       if (remainingMs <= 0) return finish(result);
       attempts += 1;
       const headers = {
@@ -388,8 +416,10 @@ export function createHttpSink(options) {
         [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
       };
       const ackKey = requireAckHeader ? idempotencyKey : null;
-      result = await attemptDelivery(target.value, headers, body, ackKey, Math.min(timeoutMs, remainingMs));
-      if (!result.retryable || attempts > maxRetries) return finish(result);
+      result = await attemptDelivery(target.value, headers, body, ackKey, Math.min(timeoutMs, remainingMs), signal);
+      // A final answer stands even if the signal aborted since: a confirmed event must not be sent again.
+      if (!result.retryable || result.reason === "aborted" || attempts > maxRetries) return finish(result);
+      if (signal?.aborted) return finish(transient("aborted"));
 
       const budgetMs = maxTotalMs - elapsedMs();
       if (budgetMs <= 0) return finish(result); // the attempt used up the budget, not Retry-After
@@ -398,11 +428,7 @@ export function createHttpSink(options) {
         // Never retry sooner than the collector asked, or sleep past the budget.
         return finish(result.retryAfterMs === null ? result : { ...result, reason: "retry_after_exceeds_budget" });
       }
-      try {
-        await sleep(delayMs);
-      } catch {
-        // A broken sleep hook only loses the wait: attempts stay bounded.
-      }
+      await waitToRetry(delayMs, signal); // The next round checks the signal first.
     }
   }
 

@@ -638,6 +638,13 @@ const BATCH_COUNTS = Object.freeze(["delivered", "retried", "deferred", "deadLet
  *
  * A message is `{ id, body, deliveryCount? }`, where `body` is a serialized
  * envelope. An unreadable one is dead-lettered without a request.
+ *
+ * A message that deliverBatch() did not start, because of an abort, the lease or
+ * `stopOnDefer`, is always in `failedIds` and never acknowledged. It also counts as
+ * `retried`, because the queue will deliver it again and count that. Only when
+ * `onUnstarted` resolves to `{ released: true }` does it not: the message then went
+ * back to the queue as if it had not been taken. Without the hook, as with SQS, every
+ * unstarted message counts as retried.
  * @param {object} options
  * @param {Function} options.sink from createHttpSink()
  * @param {number | null} [options.maxDeliveries] dead-letter a temporary failure
@@ -715,6 +722,9 @@ export function createQueueDeliverer(options) {
       httpDiagnostic: copyDiagnostic(result),
     };
     if (outcome.action !== "retry") return createDecision(item, fields);
+    // This side gave up, for example to shut down. That says nothing about the item or the
+    // collector, so it neither uses up maxDeliveries nor has to wait.
+    if (outcome.reason === "aborted") return createDecision(item, { ...fields, delayMs: 0 });
     if (maxDeliveries !== null && item.deliveryCount >= maxDeliveries) {
       return createDecision(item, { ...fields, action: "dead_letter", exhausted: true, retryable: false, retryAfterMs: null });
     }
@@ -761,6 +771,10 @@ export function createQueueDeliverer(options) {
    * @param {(message: object, decision: object) => unknown} [batchOptions.onDefer]
    * @param {(message: object, decision: object, info: object) => unknown} [batchOptions.onDeadLetter]
    *   may resolve to `{ ok: true, acked: true }` when it also acknowledged the message
+   * @param {(message: object, decision: object) => unknown} [batchOptions.onUnstarted] a message
+   *   that was not attempted, because of an abort, the lease or `stopOnDefer`. It counts as
+   *   failed, and also as retried unless this resolves to `{ ok: true, released: true }`: the
+   *   message is back in the queue, and the delivery is not counted
    * @returns {Promise<object>} a frozen summary
    */
   async function deliverBatch(messages, batchOptions = {}) {
@@ -773,6 +787,7 @@ export function createQueueDeliverer(options) {
     const onRetry = batch.function("onRetry");
     const onDefer = batch.function("onDefer");
     const onDeadLetter = batch.function("onDeadLetter");
+    const onUnstarted = batch.function("onUnstarted");
     const leaseMs = batch.nullableInteger("leaseMs", null);
     const { leaseDeadlineMs = null } = batchOptions;
     if (leaseDeadlineMs !== null && !Number.isFinite(leaseDeadlineMs)) batch.fail("leaseDeadlineMs", "a number");
@@ -817,7 +832,10 @@ export function createQueueDeliverer(options) {
       const unstarted = stopReason();
       const decision = unstarted ? createUnstarted(message, unstarted) : await deliver(message, { parseBody });
       let finished = false;
-      if (decision.action === "ack") {
+      if (unstarted) {
+        const settled = onUnstarted ? await settleHook(onUnstarted, message, decision) : undefined;
+        if (read(settled, "released") !== true) counts.retried += 1;
+      } else if (decision.action === "ack") {
         finished = await settleAck(message, decision);
         if (finished) counts.delivered += 1;
       } else if (decision.action === "dead_letter") {
@@ -829,7 +847,7 @@ export function createQueueDeliverer(options) {
         if (onDefer) await settleHook(onDefer, message, decision);
       } else {
         counts.retried += 1;
-        if (onRetry && !unstarted) await settleHook(onRetry, message, decision);
+        if (onRetry) await settleHook(onRetry, message, decision);
       }
       if (finished) acknowledged.add(index);
       else counts.failed += 1;
@@ -892,10 +910,19 @@ const EMPTY_BATCH = Object.freeze({
  * drainOnce().
  *
  * The driver implements `receive` and `ack`, and optionally `init`,
- * `claimPending`, `nack` and `deadLetter`. `ack` and `deadLetter` must resolve to
+ * `claimPending`, `nack`, `release` and `deadLetter`. `ack` and `deadLetter` must resolve to
  * `{ ok: true }`: any other result leaves the message in the queue. So must `nack`,
  * which schedules a retry: otherwise the whole worker waits out the delay instead.
  * Without `deadLetter`, a dead letter stays in the queue for the queue's own policy.
+ *
+ * `release` hands back a message that got no answer from the collector: it was not
+ * started, or its delivery was aborted on this side. Unlike `nack`, it takes back the
+ * delivery that taking the message counted. Without it, an unstarted message stays
+ * leased, except after a deferral, when `nack` delays it.
+ *
+ * An unstarted message counts as `failed`, and as `retried` too unless `release`
+ * resolved to `{ ok: true }`. After a `nack`, a failed `release` or neither, the next
+ * delivery counts as another one, so `retried` says so.
  *
  * One message can delay the others only when the whole collector refuses events
  * (`deferDelayMs`), or when the driver cannot schedule its retry with `nack`.
@@ -938,7 +965,7 @@ export function createQueueWorker(options) {
   if (queue === null || typeof queue !== "object" || typeof queue.receive !== "function" || typeof queue.ack !== "function") {
     option.fail("queue", "an object with receive and ack functions");
   }
-  const has = Object.fromEntries(["init", "claimPending", "nack", "deadLetter"].map(name => [name, typeof queue[name] === "function"]));
+  const has = Object.fromEntries(["init", "claimPending", "nack", "release", "deadLetter"].map(name => [name, typeof queue[name] === "function"]));
   const batchSize = option.integer("batchSize");
   const concurrency = option.integer("concurrency");
   const waitTimeMs = option.integer("waitTimeMs");
@@ -1069,20 +1096,82 @@ export function createQueueWorker(options) {
     }
 
     let cooldownMs = 0;
+    /** Message ID to the count it belongs in, for a batch that is given up before deliverBatch() can report it. */
+    const outcomes = new Map();
+    /** Dead letters that are stored, but that the driver leaves to `ack` to remove. */
+    const unackedDeadLetters = new Set();
+
+    const acknowledge = async message => {
+      const result = await settleWith(() => queue.ack(message, { signal: hard }), hard);
+      const id = read(message, "id");
+      if (read(result, "ok") === true) outcomes.set(id, unackedDeadLetters.has(id) ? "deadLettered" : "delivered");
+      return result;
+    };
+    const setAside = async (message, _, info) => {
+      const result = await settleWith(() => queue.deadLetter(message, info, { signal: hard }), hard);
+      const id = read(message, "id");
+      if (read(result, "ok") === true) {
+        if (read(result, "acked") === true) outcomes.set(id, "deadLettered");
+        else unackedDeadLetters.add(id);
+      }
+      return result;
+    };
+    const release = (message, options) => settleWith(() => queue.release(message, { ...options, signal: hard }), hard);
+
     /** Hand the message back with its delay. If that fails, the worker itself has to wait. */
-    const reschedule = async (message, { id, delayMs, reason, action, deliveryCount }) => {
+    const reschedule = async (message, { id, delayMs, reason, status, action, deliveryCount }) => {
+      if (!hard.aborted) outcomes.set(id, action === "defer" ? "deferred" : "retried");
       const waitFor = action === "defer" ? deferDelayMs : delayMs;
-      const result = has.nack
-        ? await settleWith(() => queue.nack(message, { delayMs: waitFor, reason, action, deliveryCount, signal: hard }), hard)
-        : undefined;
+      let result;
+      if (has.release && action === "retry" && reason === "aborted") {
+        result = await release(message, { delayMs: 0, reason, action: "release" });
+      } else if (has.nack) {
+        result = await settleWith(() => queue.nack(message, { delayMs: waitFor, reason, status, action, deliveryCount, signal: hard }), hard);
+      }
       if (read(result, "ok") === true) trackRetry(id, safeNow() + waitFor);
       else if (read(result, "reason") !== "queue_lease_lost" && action === "retry") cooldownMs = Math.max(cooldownMs, waitFor);
+    };
+
+    /**
+     * Hand back a message that was never attempted. After a deferral it waits as long as the
+     * deferred one. `released` tells deliverBatch() that the queue took its delivery back.
+     */
+    const handBack = async (message, { id, reason }) => {
+      const afterDefer = reason === "batch_aborted_on_defer";
+      const delayMs = afterDefer ? deferDelayMs : 0;
+      let result;
+      if (has.release) {
+        result = await release(message, { delayMs, reason, action: afterDefer ? "defer" : "release" });
+      } else if (has.nack && afterDefer) {
+        const deliveryCount = read(message, "deliveryCount");
+        result = await settleWith(() => queue.nack(message, { delayMs, reason, action: "defer", deliveryCount, signal: hard }), hard);
+      }
+      const ok = read(result, "ok") === true;
+      const released = has.release && ok;
+      if (!released && !hard.aborted) outcomes.set(id, "retried");
+      if (afterDefer && ok) trackRetry(id, safeNow() + delayMs);
+      return { ok, released };
     };
 
     let batch = EMPTY_BATCH;
     const allFailed = () => ({
       ...EMPTY_BATCH, total: messages.size, failed: messages.size, failedIds: Object.freeze([...messages.keys()]),
     });
+    /** What was settled before the batch was given up. The rest counts as failed. */
+    const partialBatch = () => {
+      const ids = [...messages.keys()];
+      const idsIn = (...names) => ids.filter(id => names.includes(outcomes.get(id)));
+      const acknowledgedIds = idsIn("delivered", "deadLettered");
+      const failedIds = ids.filter(id => !acknowledgedIds.includes(id));
+      return {
+        ...EMPTY_BATCH,
+        total: ids.length,
+        ...Object.fromEntries(["delivered", "retried", "deferred", "deadLettered"].map(name => [name, idsIn(name).length])),
+        failed: failedIds.length,
+        acknowledgedIds: Object.freeze(acknowledgedIds),
+        failedIds: Object.freeze(failedIds),
+      };
+    };
     if (messages.size > 0) {
       const work = [...messages.values()];
       try {
@@ -1091,15 +1180,14 @@ export function createQueueWorker(options) {
           signal: soft,
           stopOnDefer,
           ...(leaseMs === null ? {} : { leaseDeadlineMs: leasedAt + leaseMs }),
-          onAck: message => settleWith(() => queue.ack(message, { signal: hard }), hard),
+          onAck: acknowledge,
           onRetry: reschedule,
           onDefer: reschedule,
-          ...(has.deadLetter
-            ? { onDeadLetter: (message, _, info) => settleWith(() => queue.deadLetter(message, info, { signal: hard }), hard) }
-            : {}),
+          onUnstarted: handBack,
+          ...(has.deadLetter ? { onDeadLetter: setAside } : {}),
         });
         batch = await orAborted(delivery, hard);
-        if (batch === ABORTED) batch = allFailed(); // a delivery hung: stop() gave up on it
+        if (batch === ABORTED) batch = partialBatch(); // a delivery hung: stop() gave up on it
       } catch {
         // Only a custom deliverer can throw. What it finished is unknown, so nothing is settled here.
         report("deliver", "delivery_error");

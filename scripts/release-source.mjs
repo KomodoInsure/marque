@@ -24,6 +24,9 @@
 // not from `git archive`: approved files that are not committed yet are
 // included, while anything off the allowlist (untracked notes, secrets, build
 // output, pilot results) never is. Symlinks inside the allowlist fail closed.
+//
+// scripts/release-package.mjs builds the npm tarball with the same archive writer,
+// path checks, atomic writes and command line, all exported from here.
 
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -45,7 +48,7 @@ export const HOST_ASSET_FILES = Object.freeze(["README.md", "aws.svg", "caddy.sv
 export const CURATED_DIRS = Object.freeze([
   { dir: "core", patterns: ["*.mjs", "README.md", "scripts/run-tests.mjs"] },
   { dir: "cache", patterns: ["*.mjs", "README.md"] },
-  { dir: "analytics", patterns: ["*.mjs", "README.md", "QUEUE.md"] },
+  { dir: "analytics", patterns: ["*.mjs", "README.md", "QUEUE.md", "POSTHOG.md"] },
   { dir: "cli", patterns: ["*.mjs", "README.md"] },
   {
     dir: "adapters/aws",
@@ -60,8 +63,12 @@ export const CURATED_DIRS = Object.freeze([
   { dir: "examples/analytics-collector", patterns: ["collector.mjs", "README.md"] },
   // Exact names only: tokens, Redis dumps or stray scripts beside the queue tools must never ship.
   { dir: "examples/analytics-queue", patterns: ["ingress.mjs", "worker.mjs", "redis-client.mjs", "README.md"] },
+  // Exact names only: database URLs, password files, dumps or an installed pg beside these must never ship.
+  { dir: "examples/analytics-postgres", patterns: ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"] },
+  // Exact names only: API keys, notes or stray scripts beside the dashboard command must never ship.
+  { dir: "examples/analytics-posthog", patterns: ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"] },
   { dir: "assets/hosts", patterns: HOST_ASSET_FILES },
-  { dir: "scripts", patterns: ["release-source.mjs"] },
+  { dir: "scripts", patterns: ["release-source.mjs", "release-package.mjs"] },
   { dir: "release", patterns: ["README.md"] },
   { dir: ".github/workflows", patterns: ["ci.yml"] },
 ]);
@@ -90,13 +97,22 @@ export const REQUIRED_FILES = Object.freeze([
   "analytics/queue.mjs",
   "analytics/redis.mjs",
   "analytics/aws.mjs",
+  "analytics/postgres.mjs",
+  "analytics/ingress.mjs",
+  "analytics/posthog.mjs",
+  "analytics/posthog-dashboard.mjs",
   "analytics/analytics.test.mjs",
   "analytics/http.test.mjs",
   "analytics/queue.test.mjs",
   "analytics/redis.test.mjs",
   "analytics/aws.test.mjs",
+  "analytics/postgres.test.mjs",
+  "analytics/ingress.test.mjs",
+  "analytics/posthog.test.mjs",
+  "analytics/posthog-dashboard.test.mjs",
   "analytics/README.md",
   "analytics/QUEUE.md",
+  "analytics/POSTHOG.md",
   "cli/check.mjs",
   "cli/report.mjs",
   "cli/analyze.mjs",
@@ -115,9 +131,13 @@ export const REQUIRED_FILES = Object.freeze([
   "adapters/vercel/cache.test.mjs",
   "adapters/vercel/contracts.mjs",
   "adapters/vercel/middleware.mjs",
+  "adapters/vercel/overlay.mjs",
+  "adapters/vercel/overlay.test.mjs",
   "adapters/vercel/prebuilt.mjs",
+  "adapters/vercel/prebuilt-bundle.mjs",
   "adapters/vercel/prebuilt-runtime.mjs",
   "adapters/vercel/prebuilt.test.mjs",
+  "adapters/vercel/rewrites.mjs",
   "adapters/vercel/verify-pilot.mjs",
   "adapters/vercel/verify-pilot.test.mjs",
   "integration/demo.mjs",
@@ -134,6 +154,7 @@ export const REQUIRED_FILES = Object.freeze([
   "integration/analytics-collector.test.mjs",
   "integration/analytics-queue.test.mjs",
   "integration/analytics-queue-redis.live.mjs",
+  "integration/analytics-overlay-postgres-posthog.test.mjs",
   "integration/aws-queue.test.mjs",
   "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
@@ -145,7 +166,19 @@ export const REQUIRED_FILES = Object.freeze([
   "examples/analytics-queue/worker.mjs",
   "examples/analytics-queue/redis-client.mjs",
   "examples/analytics-queue/README.md",
+  "examples/analytics-postgres/README.md",
+  "examples/analytics-postgres/forwarder.mjs",
+  "examples/analytics-postgres/ingress-handler.mjs",
+  "examples/analytics-postgres/maintenance.mjs",
+  "examples/analytics-postgres/postgres.live.mjs",
+  "examples/analytics-postgres/roles.sql",
+  "examples/analytics-postgres/schema.sql",
+  "examples/analytics-posthog/README.md",
+  "examples/analytics-posthog/dashboard-template.json",
+  "examples/analytics-posthog/provision-dashboard.mjs",
+  "examples/analytics-posthog/queries.sql",
   "scripts/release-source.mjs",
+  "scripts/release-package.mjs",
   "release/README.md",
   ".github/workflows/ci.yml",
 ]);
@@ -160,13 +193,15 @@ export const EXECUTABLE_FILES = Object.freeze(
     "examples/analytics-collector/collector.mjs",
     "examples/analytics-queue/ingress.mjs",
     "examples/analytics-queue/worker.mjs",
+    "examples/analytics-posthog/provision-dashboard.mjs",
     "integration/analytics-demo.mjs",
     "scripts/release-source.mjs",
+    "scripts/release-package.mjs",
   ]),
 );
 
 /** Directory names never descended into (build output, pilot results, stored events, dirty-tree scratch space). */
-const SKIP_DIRS = new Set([
+export const SKIP_DIRS = new Set([
   "node_modules",
   "dist",
   "coverage",
@@ -186,7 +221,7 @@ const SKIP_DIRS = new Set([
 ]);
 
 /** File basenames that are never released, even if a pattern matches. */
-const DENY_FILE = [
+export const DENY_FILE = Object.freeze([
   /^\.env/i,
   /\.tgz$/i,
   /\.tar(\.gz)?$/i,
@@ -199,10 +234,11 @@ const DENY_FILE = [
   /^\.DS_Store$/,
   /^parameters\.json$/i,
   /^\.npmrc$/i,
+  /^\.pgpass$/i,
   /^\.dev\.vars/i,
   /\.(pem|key|p12|pfx|crt)$/i,
   /^id_(rsa|ed25519|ecdsa)/i,
-];
+]);
 
 const OUTPUT_FORBIDDEN_DIRS = ["core", "cache", "cli", "analytics", "adapters", "integration", "examples", "assets", "scripts", ".git", ".github", "node_modules"];
 
@@ -213,7 +249,7 @@ export class ReleaseError extends Error {
   }
 }
 
-function globToRegExp(glob) {
+export function globToRegExp(glob) {
   let re = "";
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i];
@@ -228,20 +264,20 @@ function globToRegExp(glob) {
 
 const toPosix = (p) => p.split(path.sep).join("/");
 
-function assertSafeRelPath(rel) {
+export function assertSafeRelPath(rel) {
   if (rel === "" || rel.startsWith("/") || rel.includes("\\") || rel.split("/").some((s) => s === "" || s === "." || s === "..")) {
     throw new ReleaseError(`unsafe path in release manifest: ${JSON.stringify(rel)}`);
   }
   if (rel.includes("\0")) throw new ReleaseError(`NUL in path: ${JSON.stringify(rel)}`);
 }
 
-function isDenied(rel) {
+export function isDenied(rel) {
   const parts = rel.split("/");
   const base = parts[parts.length - 1];
   return parts.slice(0, -1).some((p) => SKIP_DIRS.has(p)) || DENY_FILE.some((re) => re.test(base));
 }
 
-function lstatOrNull(abs) {
+export function lstatOrNull(abs) {
   try {
     return lstatSync(abs);
   } catch (err) {
@@ -250,25 +286,44 @@ function lstatOrNull(abs) {
   }
 }
 
-function walkCurated(rootDir, { dir, patterns }, found) {
-  const matchers = patterns.map(globToRegExp);
-  const absDir = path.join(rootDir, ...dir.split("/"));
-  const top = lstatOrNull(absDir);
-  if (!top) return false;
-  if (top.isSymbolicLink()) throw new ReleaseError(`refusing symlinked directory: ${dir}`);
-  if (!top.isDirectory()) throw new ReleaseError(`${dir} is not a directory`);
+/** Absolute path of a root file that must exist and be a regular file, never a symlink. */
+export function requireRootFile(rootDir, name) {
+  const abs = path.join(rootDir, name);
+  const st = lstatOrNull(abs);
+  if (!st) throw new ReleaseError(`required root file missing: ${name}`);
+  if (st.isSymbolicLink()) throw new ReleaseError(`refusing symlink in release tree: ${name}`);
+  if (!st.isFile()) throw new ReleaseError(`${name} is not a regular file`);
+  return abs;
+}
 
-  const visit = (abs, relInDir) => {
+/**
+ * Walk `dir` (POSIX, relative to `rootDir`) and add every regular file `isReleased(rel)` accepts to
+ * `found`, as relative path -> absolute path. Skipped directories and denied files never match, and
+ * symlinks fail closed.
+ * @returns {boolean} false when `dir` does not exist
+ */
+export function walkReleaseTree(rootDir, dir, isReleased, found) {
+  let absDir = rootDir;
+  let walked = "";
+  for (const part of dir.split("/")) {
+    absDir = path.join(absDir, part);
+    walked = walked ? `${walked}/${part}` : part;
+    const st = lstatOrNull(absDir);
+    if (!st) return false;
+    if (st.isSymbolicLink()) throw new ReleaseError(`refusing symlinked directory: ${walked}`);
+    if (!st.isDirectory()) throw new ReleaseError(`${walked} is not a directory`);
+  }
+
+  const visit = (abs, relDir) => {
     for (const entry of readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-      const childRel = relInDir ? `${relInDir}/${entry.name}` : entry.name;
       const childAbs = path.join(abs, entry.name);
-      const rel = `${dir}/${childRel}`;
+      const rel = `${relDir}/${entry.name}`;
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
-        visit(childAbs, childRel);
+        visit(childAbs, rel);
         continue;
       }
-      const matches = matchers.some((re) => re.test(childRel));
+      const matches = isReleased(rel);
       if (entry.isSymbolicLink()) {
         // A symlink that would be released (or a symlinked directory that could hide
         // released files) is refused outright; any other symlink is just off-list junk.
@@ -284,16 +339,60 @@ function walkCurated(rootDir, { dir, patterns }, found) {
       found.set(rel, childAbs);
     }
   };
-  visit(absDir, "");
+  visit(absDir, dir);
   return true;
 }
 
-function readJson(abs, label) {
+function walkCurated(rootDir, { dir, patterns }, found) {
+  const matchers = patterns.map(globToRegExp);
+  return walkReleaseTree(rootDir, dir, (rel) => matchers.some((re) => re.test(rel.slice(dir.length + 1))), found);
+}
+
+export function readJson(abs, label) {
+  let value;
   try {
-    return JSON.parse(readFileSync(abs, "utf8"));
+    value = JSON.parse(readFileSync(abs, "utf8"));
   } catch (err) {
     throw new ReleaseError(`cannot parse ${label}: ${err.message}`);
   }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new ReleaseError(`${label} is not a JSON object`);
+  return value;
+}
+
+/**
+ * Read and check the metadata every release artifact depends on: package.json, package-lock.json and LICENSE.
+ * @returns {{ pkg: any, lock: any, version: string }}
+ */
+export function validateReleaseMetadata(rootDir) {
+  const pkg = readJson(requireRootFile(rootDir, "package.json"), "package.json");
+  const lock = readJson(requireRootFile(rootDir, "package-lock.json"), "package-lock.json");
+  if (pkg.license !== "AGPL-3.0-only") throw new ReleaseError(`package.json license must be "AGPL-3.0-only", got ${JSON.stringify(pkg.license)}`);
+  if (pkg.private !== true) throw new ReleaseError(`package.json must stay "private": true (no public npm publication)`);
+  const version = pkg.version;
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+    throw new ReleaseError(`package.json version is not a release version: ${JSON.stringify(version)}`);
+  }
+  if (lock.version !== version || lock.packages?.[""]?.version !== version) {
+    throw new ReleaseError(`package-lock.json version does not match package.json ${version}: run npm install --package-lock-only`);
+  }
+  const license = readFileSync(requireRootFile(rootDir, "LICENSE"), "utf8").trimStart();
+  if (!license.startsWith("GNU AFFERO GENERAL PUBLIC LICENSE") || !/Version 3, 19 November 2007/.test(license.slice(0, 200))) {
+    throw new ReleaseError("LICENSE must be the GNU Affero General Public License v3");
+  }
+  return { pkg, lock, version };
+}
+
+/** package.json `bin` targets, as written there. */
+export function binTargets(pkg) {
+  const { bin } = pkg;
+  return (typeof bin === "string" ? [bin] : bin && typeof bin === "object" ? Object.values(bin) : []).map(String);
+}
+
+/** Sorted `{ path, abs, mode }` manifest entries for a relative path -> absolute path map. */
+export function toManifestFiles(found, executables) {
+  return [...found.entries()]
+    .map(([rel, abs]) => ({ path: rel, abs, mode: executables.has(rel) ? 0o755 : 0o644 }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
 /**
@@ -306,30 +405,8 @@ export function collectReleaseFiles(rootDir = REPO_ROOT) {
   rootDir = path.resolve(rootDir);
   const found = new Map();
 
-  for (const name of ROOT_FILES) {
-    const abs = path.join(rootDir, name);
-    const st = lstatOrNull(abs);
-    if (!st) throw new ReleaseError(`required root file missing: ${name}`);
-    if (st.isSymbolicLink()) throw new ReleaseError(`refusing symlink in release tree: ${name}`);
-    if (!st.isFile()) throw new ReleaseError(`${name} is not a regular file`);
-    found.set(name, abs);
-  }
-
-  const pkg = readJson(path.join(rootDir, "package.json"), "package.json");
-  const lock = readJson(path.join(rootDir, "package-lock.json"), "package-lock.json");
-  if (pkg.license !== "AGPL-3.0-only") throw new ReleaseError(`package.json license must be "AGPL-3.0-only", got ${JSON.stringify(pkg.license)}`);
-  if (pkg.private !== true) throw new ReleaseError(`package.json must stay "private": true (no public npm publication)`);
-  const version = pkg.version;
-  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
-    throw new ReleaseError(`package.json version is not a release version: ${JSON.stringify(version)}`);
-  }
-  if (lock.version !== version || lock.packages?.[""]?.version !== version) {
-    throw new ReleaseError(`package-lock.json version does not match package.json ${version}: run npm install --package-lock-only`);
-  }
-  const license = readFileSync(path.join(rootDir, "LICENSE"), "utf8").trimStart();
-  if (!license.startsWith("GNU AFFERO GENERAL PUBLIC LICENSE") || !/Version 3, 19 November 2007/.test(license.slice(0, 200))) {
-    throw new ReleaseError("LICENSE must be the GNU Affero General Public License v3");
-  }
+  for (const name of ROOT_FILES) found.set(name, requireRootFile(rootDir, name));
+  const { pkg, version } = validateReleaseMetadata(rootDir);
 
   for (const spec of CURATED_DIRS) {
     if (!walkCurated(rootDir, spec, found)) throw new ReleaseError(`curated directory missing: ${spec.dir}/`);
@@ -339,16 +416,12 @@ export function collectReleaseFiles(rootDir = REPO_ROOT) {
     if (!found.has(rel)) throw new ReleaseError(`required release file missing: ${rel}`);
   }
 
-  const bins = typeof pkg.bin === "string" ? [pkg.bin] : pkg.bin && typeof pkg.bin === "object" ? Object.values(pkg.bin) : [];
-  for (const target of bins) {
-    const rel = String(target).replace(/^\.\//, "");
+  for (const target of binTargets(pkg)) {
+    const rel = target.replace(/^\.\//, "");
     if (!found.has(rel)) throw new ReleaseError(`package.json bin target not in release: ${target}`);
   }
 
-  const files = [...found.entries()]
-    .map(([rel, abs]) => ({ path: rel, abs, mode: EXECUTABLE_FILES.has(rel) ? 0o755 : 0o644 }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { version, prefix: `marque-source-${version}`, files };
+  return { version, prefix: `marque-source-${version}`, files: toManifestFiles(found, EXECUTABLE_FILES) };
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +550,7 @@ function assertAllowedOut(root, out) {
  * the lexical path and the real path are checked, so /tmp -> /private/tmp style
  * system links keep working while a link into the repository does not.
  */
-function resolveOutDir(rootDir, outDir) {
+export function resolveOutDir(rootDir, outDir) {
   const out = path.resolve(rootDir, outDir);
   const st = lstatOrNull(out);
   if (st?.isSymbolicLink()) throw new ReleaseError(`refusing symlinked output directory: ${out}`);
@@ -510,14 +583,14 @@ function resolveOutDir(rootDir, outDir) {
 }
 
 /** Refuse to replace anything at `file` that is not a plain regular file. */
-function assertWritableTarget(file) {
+export function assertWritableTarget(file) {
   const st = lstatOrNull(file);
   if (st?.isSymbolicLink()) throw new ReleaseError(`refusing to overwrite symlink: ${file}`);
   if (st && !st.isFile()) throw new ReleaseError(`refusing to overwrite non-file: ${file}`);
 }
 
 /** Write via an O_EXCL temp file + rename; only `file` and its own temp file are ever touched. */
-function writeAtomic(file, data) {
+export function writeAtomic(file, data) {
   assertWritableTarget(file);
   const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   let created = false;
@@ -532,17 +605,19 @@ function writeAtomic(file, data) {
 }
 
 /**
- * Collect, archive and (unless dryRun) write the source release.
+ * Collect, archive and (unless dryRun) write one release artifact and its .sha256.
  * Fails closed: every check (manifest, output directory, target files) runs
  * before the first mkdir or write, so a failed build leaves nothing behind.
- * @param {{ rootDir?: string, outDir?: string, dryRun?: boolean }} [options]
+ * @param {{ rootDir?: string, outDir?: string, dryRun?: boolean }} options
+ * @param {(rootDir: string) => { version: string, prefix: string, files: { path: string, abs: string, mode: number }[] }} collect
+ * @param {(manifest: { version: string, prefix: string }) => string} nameArchive
  */
-export function buildSourceRelease(options = {}) {
+export function buildReleaseArtifact(options, collect, nameArchive) {
   const rootDir = path.resolve(options.rootDir ?? REPO_ROOT);
   const { dryRun = false } = options;
   const outArg = options.outDir ?? path.join("release", "dist");
   const outDir = resolveOutDir(rootDir, outArg);
-  const manifest = collectReleaseFiles(rootDir);
+  const manifest = collect(rootDir);
   const entries = manifest.files.map((f) => {
     const st = lstatSync(f.abs);
     if (st.isSymbolicLink() || !st.isFile()) throw new ReleaseError(`${f.path} changed while building the release`);
@@ -550,7 +625,7 @@ export function buildSourceRelease(options = {}) {
   });
   const archive = buildTarGz(entries, manifest.prefix);
   const sha256 = createHash("sha256").update(archive).digest("hex");
-  const archiveName = `${manifest.prefix}.tar.gz`;
+  const archiveName = nameArchive(manifest);
   const archivePath = path.join(outDir, archiveName);
   const checksumPath = `${archivePath}.sha256`;
   if (!dryRun) {
@@ -574,11 +649,19 @@ export function buildSourceRelease(options = {}) {
   };
 }
 
-const USAGE = `usage: node scripts/release-source.mjs [--out <dir>] [--check|--dry-run] [--help]
+/**
+ * Collect, archive and (unless dryRun) write the source release.
+ * @param {{ rootDir?: string, outDir?: string, dryRun?: boolean }} [options]
+ */
+export function buildSourceRelease(options = {}) {
+  return buildReleaseArtifact(options, collectReleaseFiles, ({ prefix }) => `${prefix}.tar.gz`);
+}
+
+const usage = (command, contents) => `usage: node scripts/${command}.mjs [--out <dir>] [--check|--dry-run] [--help]
 
   --out <dir>          output directory (default release/dist; never core/, cache/, cli/, adapters/, integration/, assets/, release/ itself,
                        the repo root, a symlink, or a path that resolves into one of those through a symlink)
-  --check, --dry-run   list the curated files and the archive digest without writing anything
+  --check, --dry-run   list the ${contents} and the archive digest without writing anything
   --help               show this help`;
 
 function parseArgs(argv) {
@@ -601,25 +684,30 @@ function parseArgs(argv) {
   return args;
 }
 
-export function main(argv = process.argv.slice(2), io = { log: console.log, error: console.error }) {
+/**
+ * The command line both release scripts share. Returns the exit code: 0 success or help,
+ * 1 build or validation error, 2 bad arguments.
+ * @param {{ command: string, label: string, contents: string, build: typeof buildSourceRelease }} spec
+ */
+export function runReleaseCli({ command, label, contents, build }, argv, io) {
   let args;
   try {
     args = parseArgs(argv);
   } catch (err) {
-    io.error(`release-source: ${err.message}\n${USAGE}`);
+    io.error(`${command}: ${err.message}\n${usage(command, contents)}`);
     return 2;
   }
   if (args.help) {
-    io.log(USAGE);
+    io.log(usage(command, contents));
     return 0;
   }
   try {
     const outDir = args.outDir === undefined ? undefined : path.resolve(process.cwd(), args.outDir);
-    const r = buildSourceRelease({ outDir, dryRun: args.dryRun });
+    const r = build({ outDir, dryRun: args.dryRun });
     if (args.dryRun) for (const f of r.files) io.log(`${r.prefix}/${f}`);
     io.log(
       [
-        `marque source release ${r.version}${r.written ? "" : " (dry run, nothing written)"}`,
+        `${label} ${r.version}${r.written ? "" : " (dry run, nothing written)"}`,
         `  files:    ${r.files.length}`,
         `  archive:  ${r.written ? r.archivePath : r.archiveName}`,
         `  bytes:    ${r.bytes}`,
@@ -629,17 +717,22 @@ export function main(argv = process.argv.slice(2), io = { log: console.log, erro
     );
     return 0;
   } catch (err) {
-    io.error(`release-source: ${err.message}`);
+    io.error(`${command}: ${err.message}`);
     return 1;
   }
 }
 
-function invokedDirectly() {
+export function main(argv = process.argv.slice(2), io = { log: console.log, error: console.error }) {
+  return runReleaseCli({ command: "release-source", label: "marque source release", contents: "curated files", build: buildSourceRelease }, argv, io);
+}
+
+/** Whether the module at `moduleUrl` is the script Node was started with. */
+export function invokedDirectly(moduleUrl) {
   try {
-    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(moduleUrl));
   } catch {
     return false;
   }
 }
 
-if (invokedDirectly()) process.exitCode = main();
+if (invokedDirectly(import.meta.url)) process.exitCode = main();

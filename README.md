@@ -27,7 +27,7 @@ Choose one integration for each page. They all use the same optimizer.
 | Host | How it works |
 | --- | --- |
 | [<img src="assets/hosts/cloudflare.svg" alt="" width="24" height="24"> Cloudflare Workers](adapters/cloudflare/README.md) | A Worker handles the exact routes you list. |
-| [<img src="assets/hosts/vercel.svg" alt="" width="24" height="24"> Vercel](adapters/vercel/README.md)<br>[<img src="assets/hosts/nextjs.svg" alt="" width="24" height="24"> Next.js](adapters/vercel/README.md) | Rewrites send assistants to a route handler. Static sites use Vercel Routing Middleware to serve compact pages made at build time. |
+| [<img src="assets/hosts/vercel.svg" alt="" width="24" height="24"> Vercel](adapters/vercel/README.md)<br>[<img src="assets/hosts/nextjs.svg" alt="" width="24" height="24"> Next.js](adapters/vercel/README.md) | Rewrites send assistants to a route handler. Static sites use Vercel Routing Middleware to serve compact pages made at build time, from a prebuilt output or a [build-only overlay](adapters/vercel/README.md#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) on your existing Build Output API v3 folder. |
 | [<img src="assets/hosts/aws.svg" alt="" width="24" height="24"> AWS CloudFront + Lambda](adapters/aws/README.md) | CloudFront sends assistants to a regional Lambda. |
 | [<img src="assets/hosts/nginx.svg" alt="" width="24" height="24"> nginx](adapters/static/README.md)<br>[<img src="assets/hosts/caddy.svg" alt="" width="24" height="24"> Caddy](adapters/static/README.md)<br>[<img src="assets/hosts/nodejs.svg" alt="" width="24" height="24"> Node.js](adapters/static/README.md) | Your server picks from static pages prebuilt at deploy time. |
 | [Custom Web handler](core/README.md) | Your code calls `optimize()`. |
@@ -54,8 +54,10 @@ Reporting is off by default. Turn it on to count compact, original, and error re
 | Your HTTPS collector | You can accept losing some events in an outage | `marque/analytics/http` with the [example collector](examples/analytics-collector/README.md). Retries are limited, and nothing is queued locally. |
 | Your Redis or Valkey | Events must survive a collector outage | Run the [ingress and worker](examples/analytics-queue/README.md) from `examples/analytics-queue/`. A Node server can add events to the queue directly. Edge hosts, such as Vercel with `--analytics-http`, send them to `ingress.mjs`. By default `worker.mjs` retries a temporary collector failure for roughly a day, while `createQueueWorker` in your own code stops after 5 deliveries. The [queue guide](analytics/QUEUE.md) covers sizing and dead letters. |
 | AWS queue | You run on AWS and want the same durability | [`AnalyticsDurable=true`](adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) on the AWS adapter, or `marque/analytics/aws` in your own code. Uses SQS by default, or SNS fan-out to SQS with `AnalyticsDurableTransport=sns`. A separate Lambda delivers batches to your HTTPS collector. |
+| Your Postgres | You already run Postgres, or your site is serverless | [`marque/analytics/postgres`](analytics/QUEUE.md#postgres-outbox-and-authenticated-ingress) stores events until a cron job forwards them. `marque/analytics/ingress` is the authenticated endpoint that Edge hosts send to. |
+| PostHog | You already have a PostHog project | [`marque/analytics/posthog`](analytics/POSTHOG.md), straight from your server or behind a queue. |
 
-A queue protects an event once the queue has confirmed it. Until then, an event can still be lost. Give the queue its own Redis or Valkey server that never evicts, separate from any cache.
+A queue protects an event once the queue has confirmed it. Until then, an event can still be lost. Give a Redis or Valkey queue its own server that never evicts, separate from any cache.
 
 Try `npm run demo:analytics` offline, then see the [analytics guide](analytics/README.md).
 
@@ -69,6 +71,6 @@ Try `npm run demo:analytics` offline, then see the [analytics guide](analytics/R
 
 ## Learn more
 
-See the [CLI](cli/README.md), [core API](core/README.md), [routing by host](integration/ADAPTER_ROUTES.md), [cache and Redis store](cache/README.md), [caching on Vercel](adapters/vercel/CACHE.md), [analytics](analytics/README.md), [durable queue](analytics/QUEUE.md), [queue ingress and worker](examples/analytics-queue/README.md), and [release guide](release/README.md). [Contributing](CONTRIBUTING.md) explains why serving, caching, and analytics stay separate.
+See the [CLI](cli/README.md), [core API](core/README.md), [routing by host](integration/ADAPTER_ROUTES.md), [cache and Redis store](cache/README.md), [caching on Vercel](adapters/vercel/CACHE.md), [analytics](analytics/README.md), [durable queue](analytics/QUEUE.md), [PostHog reporting](analytics/POSTHOG.md), [queue ingress and worker](examples/analytics-queue/README.md), and [release guide](release/README.md). [Contributing](CONTRIBUTING.md) explains why serving, caching, and analytics stay separate.
 
 Licensed under [AGPL-3.0-only](LICENSE). See [icon credits](assets/hosts/README.md).

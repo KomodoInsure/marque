@@ -153,7 +153,10 @@ function analyticsOptions(analytics, createCollector) {
  * @param {string} [options.internalPath] the function's own path, which always answers 404
  * @param {((event: object) => unknown) | object | null | false} [options.analytics] off by default: a
  *   function that receives each response event, or createAnalyticsCollector() options
- * @param {Function} [options.createCollector] createAnalyticsCollector; required with `analytics`
+ * @param {(request: Request) => ((event: object) => unknown) | object | null | false} [options.analyticsForRequest]
+ *   instead of `analytics`: returns that option for one request, for a sink that needs something from
+ *   the request itself. Called once for each request to an enrolled path
+ * @param {Function} [options.createCollector] createAnalyticsCollector; required with `analytics` or `analyticsForRequest`
  * @param {(request: Request) => boolean} [options.isInternalSubrequest] the analytics module's own
  *   check. Without it, Marque's two loop-guard headers are checked here and core rejects the rest
  * @param {(promise: Promise<unknown>) => void} [options.waitUntil] defaults to the platform's context.waitUntil
@@ -161,7 +164,8 @@ function analyticsOptions(analytics, createCollector) {
  * @throws {TypeError} on invalid options
  */
 export function createPrebuiltMiddleware({
-  paths, pages, responseHeaders, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, analytics, createCollector, isInternalSubrequest, waitUntil,
+  paths, pages, responseHeaders, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, analytics, analyticsForRequest, createCollector,
+  isInternalSubrequest, waitUntil,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createPrebuiltMiddleware needs a non-empty array of exact paths");
   for (const path of paths) assertExactPath(path);
@@ -174,8 +178,17 @@ export function createPrebuiltMiddleware({
   const isInternalPath = (pathname) => pathname === internalPath || pathname.startsWith(`${internalPath}/`);
   if (enrolled.some(isInternalPath)) throw new TypeError(`marque: ${internalPath} is reserved for the middleware function`);
 
-  const collectorOptions = analyticsOptions(analytics, createCollector);
-  const collector = collectorOptions && createCollector({ ...collectorOptions, paths: enrolled, adapter: "vercel" });
+  const collectorFor = (value) => {
+    const options = analyticsOptions(value, createCollector);
+    return options && createCollector({ ...options, paths: enrolled, adapter: "vercel" });
+  };
+  const isPerRequest = analyticsForRequest !== undefined && analyticsForRequest !== null;
+  if (isPerRequest) {
+    if (typeof analyticsForRequest !== "function") throw new TypeError("marque: analyticsForRequest must be a function");
+    if (![undefined, null, false].includes(analytics)) throw new TypeError("marque: give analytics or analyticsForRequest, not both");
+    if (typeof createCollector !== "function") throw new TypeError("marque: analyticsForRequest needs a createCollector function");
+  }
+  const sharedCollector = isPerRequest ? null : collectorFor(analytics);
   const isInternal = typeof isInternalSubrequest === "function"
     ? isInternalSubrequest
     : ({ headers }) => headers.has("x-marque-bypass") || headers.has("x-marque-origin-fetch");
@@ -235,6 +248,7 @@ export function createPrebuiltMiddleware({
     let tracker = null; // stays null for anything not counted: analytics off, non-GET, non-reader
     try {
       if (isInternal(request)) return nextResponse();
+      const collector = isPerRequest ? collectorFor(analyticsForRequest(request)) : sharedCollector;
       tracker = collector?.startRequest(request, {
         path: pathname,
         waitUntil: waitUntil ?? (typeof context?.waitUntil === "function" ? (promise) => context.waitUntil(promise) : undefined),

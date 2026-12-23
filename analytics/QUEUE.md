@@ -16,6 +16,11 @@ Events can still be lost:
 | `marque/analytics/queue` | The envelope, producer, delivery helper and polling worker. Web APIs only |
 | `marque/analytics/redis` | A driver for Redis 6.2+ and Valkey. You pass in the client |
 | `marque/analytics/aws` | Drivers for SQS and SNS, and a Lambda handler for SQS batches |
+| `marque/analytics/postgres` | A Postgres outbox and a forwarder for cron jobs. You pass in the client |
+| `marque/analytics/ingress` | An authenticated HTTP endpoint that stores events. Web and Node handlers |
+
+The worker delivers through a sink: `createHttpSink` for your own collector, or the opt-in
+`createPostHogSink` from `marque/analytics/posthog` ([`POSTHOG.md`](./POSTHOG.md)).
 
 To run it without writing code, use the ingress and worker in
 [`examples/analytics-queue/`](../examples/analytics-queue/) in the source checkout.
@@ -193,6 +198,12 @@ go out after the collector recovers.
 that waited through a long configuration problem can therefore be dead-lettered on its
 first temporary failure. From there you can replay it.
 
+**Work that the worker itself cut short is not a failure.** A delivery that ended as `aborted`,
+such as during `stop()`, is never dead-lettered for it and needs no backoff. If the driver has
+[`release()`](#write-your-own-driver), as Postgres does, handing back an aborted delivery or an
+event that was never started also takes its claim off `deliveryCount`. The event that got the
+`defer` answer was attempted, so its claim still counts.
+
 ## Push consumers
 
 `createQueueDeliverer` delivers messages that something else received for you. A message
@@ -338,6 +349,122 @@ before replaying it. A key forgotten sooner lets a repeat count twice. The
 [reference collector](../examples/analytics-collector/README.md) remembers keys until you
 archive its files, so empty the queue and the dead letters first.
 
+## Postgres outbox and authenticated ingress
+
+For a site that already has Postgres 10 or later, or that runs only serverless functions. One
+table is both the event log and the queue:
+
+```
+site → createHttpSink → HTTPS → ingress → Postgres → forwarder (cron) → sink
+```
+
+A site on Node can skip the ingress and use the queue as the driver for
+[`createQueueSink`](#producer).
+
+[`examples/analytics-postgres/`](../examples/analytics-postgres/README.md) in the source checkout
+has the SQL, both functions and the operator commands ready to adapt.
+
+### Create the table
+
+```js
+import { createPostgresGrantsSql, createPostgresSchemaSql } from "marque/analytics/postgres";
+
+console.log(createPostgresSchemaSql()); // run once, as the owner
+console.log(createPostgresGrantsSql()); // then this, once both roles exist
+```
+
+- **The schema is private.** It is `marque_analytics` by default, and `public` is refused,
+  because hosted APIs can expose it.
+- **Use two roles**, by default `marque_analytics_ingress` and `marque_analytics_worker`. The
+  ingress role can add events but not read them back. The worker role can deliver them but not
+  add or delete any.
+
+### Receive events
+
+```js
+import pg from "pg"; // your own dependency
+import { createAnalyticsIngressHandler } from "marque/analytics/ingress";
+import { createPostgresQueue } from "marque/analytics/postgres";
+
+const client = new pg.Pool({ connectionString: process.env.MARQUE_POSTGRES_INGRESS_URL });
+client.on("error", () => console.warn("marque queue: Postgres connection failed")); // without this, Node exits
+
+export const POST = createAnalyticsIngressHandler({
+  store: createPostgresQueue({ client, environment: "production" }),
+  token: () => process.env.MARQUE_ANALYTICS_TOKEN, // the site's token
+  allowedEnvironments: ["production"],
+  allowedAdapters: ["vercel"],
+  allowedPages: ["/pricing"],
+});
+```
+
+This one takes a Web `Request`. `createNodeIngressHandler` takes the same options and returns a
+`(req, res)` handler for Node, Express and Vercel Node functions. Mount it before any body parser.
+
+- **It fails closed.** The token is checked first, and only the environments, adapters and exact
+  pages you list are stored.
+- **It answers only after the commit:** `201` for a new event and `200` for a repeat, both with the
+  `Idempotency-Key` that `createHttpSink` needs as its ACK. The same key with a different event is a
+  `409`. If Postgres does not confirm in time it is a `503`, which
+  `createHttpSink` retries.
+
+### Forward them from a cron job
+
+```js
+import { createHttpSink } from "marque/analytics/http";
+import { createPostgresForwarder, createPostgresQueue } from "marque/analytics/postgres";
+
+const queue = createPostgresQueue({ client, consumer: "cron", environment: "production" }); // a client with the worker role
+const sink = createHttpSink({
+  url: () => process.env.MARQUE_COLLECTOR_URL,
+  token: () => process.env.MARQUE_COLLECTOR_TOKEN,
+  maxRetries: 0,     // the table keeps the retry schedule
+  maxTotalMs: 5_000, // at most the forwarder's sinkMaxTotalMs, 5000 by default
+});
+const forwarder = createPostgresForwarder({ queue, sink, environment: "production" });
+
+const summary = await forwarder.runOnce();
+```
+
+`createPostgresForwarder` wraps `createQueueWorker` in runs that end by themselves, after 5
+batches of 25 events or 20 seconds by default. Overlapping runs are safe. It works the same with
+`createPostHogSink`, also with `maxRetries: 0`:
+[`POSTHOG.md`](./POSTHOG.md#with-a-postgres-outbox-and-a-scheduled-function) has a full example
+with a heartbeat, and [`examples/analytics-posthog/`](../examples/analytics-posthog/README.md)
+creates a dashboard that shows it.
+
+It gives up on a temporary failure after 20 deliveries, with waits from 1 minute up to 1 hour:
+roughly 14 hours. Change `maxDeliveries` and `maxRetryDelayMs` as in
+[Size the retry horizon](#size-the-retry-horizon).
+
+### The queue's functions
+
+| Function | What it does |
+|---|---|
+| `commit`, `enqueue` | Store one event, for the ingress and for `createQueueSink` |
+| `receive`, `claimPending` | Lease new events, and those due for a retry or whose lease ended. Need `consumer` |
+| `ack`, `nack`, `release`, `deadLetter` | Settle a leased event. A stale lease fails as `queue_lease_lost`. `release` makes an unstarted or locally aborted one pending again and takes its claim off `delivery_count` |
+| `inspect()` | Counts by state and the age of the oldest undelivered event, for alerts |
+| `replayDeadLetters()` | Queue dead letters again. Those refused for their content need `includePoison: true` |
+| `pruneDelivered({ before })` | Delete old delivered events. Run it as the table's owner or a [maintenance role](#prune-with-a-maintenance-role): neither role above can delete |
+
+- **Set `environment`.** The queue then refuses events of the other environment and never touches
+  their rows. The forwarder requires it.
+- **Delivered rows stay until you prune them.** Their keys keep rejecting repeats, so keep rows for
+  longer than any retry can take.
+- **Nothing limits the table by default.** `maxPending` refuses new events while that many wait. The
+  ingress role then also needs `SELECT (delivery_state, environment)`, which the grants leave out.
+- **A worker that runs all the time** can use this queue with `createQueueWorker`. `receive` never
+  waits for new events, so raise `emptyPollDelayMs`.
+
+#### Prune with a maintenance role
+
+A dedicated role for `pruneDelivered` is optional. It needs `USAGE` on the schema, and `SELECT`,
+`DELETE` and `UPDATE (updated_at)` on the table. The `UPDATE` is there because `pruneDelivered`
+locks the rows it picks with `FOR UPDATE SKIP LOCKED`, which Postgres allows only with `UPDATE` on
+at least one column. `createPostgresGrantsSql` does not create this role. The end of
+[`roles.sql`](../examples/analytics-postgres/roles.sql) has the statements.
+
 ## Edge hosts and Vercel `--analytics-http`
 
 An Edge function usually cannot open a Redis connection. Point its HTTP sink at
@@ -350,6 +477,9 @@ Edge function → HTTPS → ingress.mjs → Redis or Valkey → worker.mjs → H
 
 The site needs no code change, only a new `MARQUE_ANALYTICS_URL` and
 `MARQUE_ANALYTICS_TOKEN`.
+
+The [Postgres ingress](#postgres-outbox-and-authenticated-ingress) can take the place of `ingress.mjs`
+and Redis. The same rules apply:
 
 - **Use two tokens.** The site's token can only add events to the queue. Only the worker
   has the collector's.
@@ -368,6 +498,7 @@ A driver is an object with these functions. `message` is what `receive` returned
 | `receive({ maxMessages, waitTimeMs, signal })` | the worker | an array of `{ id, body, deliveryCount }` plus anything you need to settle it |
 | `ack(message, { signal })` | the worker | `{ ok: true }` once removed |
 | `nack(message, { delayMs, signal })` | optional | `{ ok: true }` once a retry is scheduled. Without it the whole worker waits |
+| `release(message, { delayMs, reason, action, signal })` | optional | `{ ok: true }` once an unstarted or locally aborted message is pending again, with its claim taken off `deliveryCount`. Without it, messages left unstarted after a `defer` go to `nack`, and other unstarted ones stay leased until the lease ends. Both count as deliveries |
 | `deadLetter(message, info, { signal })` | optional | `{ ok: true, acked: true }` once moved. Without it, dead letters stay in the queue |
 | `claimPending({ maxMessages, minIdleMs, signal })` | optional | messages whose lease ended or whose retry is due |
 | `init({ signal })` | optional | anything but `{ ok: false }` |

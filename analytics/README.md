@@ -271,6 +271,13 @@ Other setups:
   worker as a command. The hop from the site to the ingress is still best effort.
 - **AWS:** `marque/analytics/aws` sends to SQS or SNS and handles SQS batches in Lambda.
   See [AWS SQS and SNS](./QUEUE.md#aws-sqs-and-sns).
+- **Postgres:** `marque/analytics/postgres` keeps events in a private table until they are
+  delivered, and a cron job can forward them. `marque/analytics/ingress` is an authenticated HTTP
+  endpoint that stores what `createHttpSink` sends, for Edge hosts that cannot reach a
+  database. See
+  [Postgres outbox and authenticated ingress](./QUEUE.md#postgres-outbox-and-authenticated-ingress),
+  and [`examples/analytics-postgres/`](../examples/analytics-postgres/README.md) for ready-made
+  serverless functions.
 - **Any other queue** needs a [small driver](./QUEUE.md#write-your-own-driver).
 
 [`QUEUE.md`](./QUEUE.md) is the full reference: what is retried, deferred or
@@ -295,6 +302,14 @@ not that Marque will try again. A callback that throws or rejects changes nothin
 checkout is a minimal Node collector that follows this contract. Its bearer token
 can only add events. It writes them to a local `events.jsonl` for `marque report`
 and has no remote endpoint for reading them back.
+
+### Send events to PostHog
+
+If you already have a PostHog project, `createPostHogSink` from `marque/analytics/posthog`
+can replace `createHttpSink`, on the site or in a queue worker. It is opt-in and needs no
+PostHog SDK. [`POSTHOG.md`](./POSTHOG.md) covers setup, the properties it sends and privacy.
+[`examples/analytics-posthog/`](../examples/analytics-posthog/README.md) in the source checkout
+creates a dashboard for these events.
 
 ## Read the report
 

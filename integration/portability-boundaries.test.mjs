@@ -45,14 +45,19 @@ function isPacked(rel) {
   return pkg.files.findLast(matches)?.startsWith("!") === false;
 }
 
+/** Exports a site's build runs, never its server. The only ones that may live under adapters/, each at exactly this file. */
+const BUILD_ONLY_EXPORTS = Object.freeze({ "marque/vercel/overlay": "adapters/vercel/overlay.mjs" });
+
 test("every package export is a packed runtime module", () => {
   assert.ok(EXPORTS.length > 0);
   for (const [name, file] of EXPORTS) {
-    assert.match(file, /^(?!(?:cli|adapters|examples|integration)\/)[\w/-]+\.mjs$/, name); // one dot, so never *.test.mjs
+    if (Object.hasOwn(BUILD_ONLY_EXPORTS, name)) assert.equal(file, BUILD_ONLY_EXPORTS[name], name);
+    else assert.match(file, /^(?!(?:cli|adapters|examples|integration)\/)[\w/-]+\.mjs$/, name); // one dot, so never *.test.mjs
     assert.ok(lstatSync(path.join(ROOT, file)).isFile(), `${file} is a regular file`);
     assert.ok(isPacked(file), `package.json files packs ${file}`);
   }
   assert.ok(!isPacked("core/policy.test.mjs"), "tests are not packed");
+  assert.ok(!isPacked("adapters/vercel/handler.mjs"), "the other adapter modules are not packed");
 });
 
 // ---------------------------------------------------------------------------
@@ -136,13 +141,17 @@ function linkedBy(target) {
 const MAY_LINK = {
   "marque": /^core\/[\w-]+\.mjs$/,
   "marque/core": /^core\/[\w-]+\.mjs$/,
-  "marque/analytics": /^(core\/|analytics\/(?!(http|queue|redis|aws)\.mjs$))/,
-  "marque/analytics/http": /^(core\/|analytics\/(?!(queue|redis|aws)\.mjs$))/,
-  "marque/analytics/queue": /^(core\/|analytics\/(?!(redis|aws)\.mjs$))/,
-  "marque/analytics/redis": /^(core\/|analytics\/(?!aws\.mjs$))/,
-  "marque/analytics/aws": /^(node:|core\/|analytics\/(?!redis\.mjs$))/,
   "marque/cache": /^(core\/|cache\/(?!redis\.mjs$))/,
   "marque/cache/redis": /^(core|cache)\//,
+  "marque/analytics": /^(core\/|analytics\/(?!(http|queue|redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "marque/analytics/http": /^(core\/|analytics\/(?!(queue|redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "marque/analytics/queue": /^(core\/|analytics\/(?!(redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "marque/analytics/redis": /^(core\/|analytics\/(?!(aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "marque/analytics/aws": /^(node:|core\/|analytics\/(?!(redis|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "marque/analytics/postgres": /^(core\/|analytics\/(?:schema|queue|postgres)\.mjs$)/,
+  "marque/analytics/ingress": /^(core\/|analytics\/(?:schema|http|ingress)\.mjs$)/,
+  "marque/analytics/posthog": /^(core\/|analytics\/(?:schema|http|posthog)\.mjs$)/,
+  "marque/vercel/overlay": /^(?:node:|core\/[\w-]+\.mjs$|analytics\/schema\.mjs$|adapters\/vercel\/(?:overlay|prebuilt-bundle|prebuilt-runtime|rewrites|contracts)\.mjs$)/,
 };
 
 for (const [name, file] of EXPORTS) {
@@ -159,6 +168,8 @@ const ADAPTER_ENTRYPOINTS = [
   "adapters/vercel/index.mjs",
   "adapters/vercel/cache.mjs",
   "adapters/vercel/middleware.mjs",
+  "adapters/vercel/overlay.mjs",
+  "adapters/vercel/prebuilt-bundle.mjs",
   "adapters/vercel/prebuilt-runtime.mjs",
   "adapters/cloudflare/index.mjs",
   "adapters/aws/handler.mjs",

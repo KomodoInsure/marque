@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { inspect } from "node:util";
@@ -693,6 +694,111 @@ test("broken clock and sleep hooks never reject or loop", () => withoutUnhandled
     assert.deepEqual(pick(diagnostic), [false, "server_error", 503, 3, true]);
     assert.ok(Number.isSafeInteger(diagnostic.durationMs) && diagnostic.durationMs >= 0);
   }
+}));
+
+// --- Cancellation --------------------------------------------------------------
+
+const never = () => new Promise(() => {});
+const listeners = signal => getEventListeners(signal, "abort").length;
+
+test("an already aborted signal ends a delivery before any request", async () => {
+  const { sink, calls, results } = setup();
+  const { signal } = new AbortController();
+  assert.equal((await sink(event(), { signal })).ok, true, "a live signal changes nothing");
+  assert.equal(listeners(signal), 0);
+
+  const diagnostic = await sink(event(), { signal: AbortSignal.abort(new Error("s3cr3t")), idempotencyKey: "queue-item-1" });
+  assert.deepEqual(diagnostic, {
+    ok: false, outcome: "failed", reason: "aborted", status: null, attempts: 0, retries: 0, retryable: true,
+    durationMs: 0, idempotencyKey: "queue-item-1", retryAfterMs: null,
+  });
+  assert.equal(calls.length, 1, "only the first delivery sent anything");
+  assert.equal(results[1], diagnostic);
+});
+
+test("aborting during a request ends it at once, without a retry or a listener left", () => withoutUnhandledRejections(async () => {
+  for (const respond of [hang, never, init => hang(init).catch(boom)]) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { sink, calls, sleeps } = setup(respond, { maxRetries: 2 });
+    const delivery = sink(event(), { signal });
+    await tick();
+    assert.deepEqual([calls.length, calls[0].init.signal.aborted, listeners(signal)], [1, false, 1]);
+    const abortedAt = performance.now();
+    controller.abort(new Error("s3cr3t"));
+    const diagnostic = await delivery;
+    assert.ok(performance.now() - abortedAt < 1000);
+    assert.deepEqual(pick(diagnostic), [false, "aborted", null, 1, true]);
+    assert.equal(diagnostic.retryAfterMs, null);
+    assert.deepEqual([calls.length, calls[0].init.signal.aborted, sleeps, listeners(signal)], [1, true, [], 0]);
+  }
+}));
+
+test("a response that arrives after an abort is released", async () => {
+  const controller = new AbortController();
+  let respond;
+  let cancelled = 0;
+  const { sink } = setup(() => new Promise(resolve => { respond = resolve; }));
+  const delivery = sink(event(), { signal: controller.signal });
+  controller.abort();
+  assert.deepEqual(pick(await delivery), [false, "aborted", null, 1, true]);
+  assert.equal(cancelled, 0);
+  respond({ status: 200, body: { cancel() { cancelled += 1; } } });
+  await tick();
+  assert.equal(cancelled, 1);
+});
+
+test("aborting during the backoff ends the wait, whichever sleep is used", async t => {
+  const active = new Set();
+  const { setTimeout: set, clearTimeout: clear } = globalThis;
+  t.mock.method(globalThis, "setTimeout", (...args) => { const id = set(...args); active.add(id); return id; });
+  t.mock.method(globalThis, "clearTimeout", id => { active.delete(id); clear(id); });
+  for (const sleep of [undefined, never]) {
+    const controller = new AbortController();
+    const { sink, calls } = setup([fail(503), ack], { sleep, baseDelayMs: 5000, maxDelayMs: 5000 });
+    const delivery = sink(event(), { signal: controller.signal });
+    await new Promise(resolve => { set(resolve, 5); });
+    assert.deepEqual([active.size, listeners(controller.signal)], [sleep ? 0 : 1, 1], "waiting");
+    const abortedAt = performance.now();
+    controller.abort();
+    assert.deepEqual(pick(await delivery), [false, "aborted", null, 1, true]);
+    assert.ok(performance.now() - abortedAt < 1000);
+    assert.deepEqual([calls.length, active.size, listeners(controller.signal)], [1, 0, 0]);
+  }
+});
+
+test("a signal that aborts between an attempt and its wait stops the delivery there", async () => {
+  const controller = new AbortController();
+  const { sink, calls, sleeps } = setup(fail(503), { random: () => { controller.abort(); return 1; } });
+  assert.deepEqual(pick(await sink(event(), { signal: controller.signal })), [false, "aborted", null, 1, true]);
+  assert.deepEqual([calls.length, sleeps], [1, []]);
+});
+
+test("an abort after the final answer does not hide it, and retries leave no listener", async () => {
+  for (const [respond, expected] of [[ack, [true, "ack", 201, 1, false]], [fail(401), [false, "auth_failed", 401, 1, false]]]) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    signal.removeEventListener = (...args) => { // called once the attempt has its result
+      AbortSignal.prototype.removeEventListener.apply(signal, args);
+      controller.abort();
+    };
+    assert.deepEqual(pick(await setup(respond).sink(event(), { signal })), expected);
+    assert.equal(signal.aborted, true);
+  }
+  const { signal } = new AbortController();
+  assert.deepEqual(pick(await setup(fail(503)).sink(event(), { signal })), [false, "server_error", 503, 3, true]);
+  assert.equal(listeners(signal), 0);
+  assert.deepEqual(pick(await setup(hang, { timeoutMs: 10, maxRetries: 0 }).sink(event(), { signal })), [false, "timeout", null, 1, true]);
+  assert.equal(listeners(signal), 0);
+});
+
+test("a signal that is not an AbortSignal is ignored", () => withoutUnhandledRejections(async () => {
+  const fake = { aborted: true, addEventListener: boom, removeEventListener: boom };
+  for (const signal of [undefined, null, true, "aborted", 1, {}, fake, new AbortController(), Object.create(AbortSignal.prototype)]) {
+    assert.deepEqual(pick(await setup([fail(503), ack]).sink(event(), { signal })), [true, "ack", 201, 2, false]);
+  }
+  assert.equal((await setup().sink(event(), { signal: Promise.reject(new Error("x")) })).ok, true);
+  assert.equal((await setup().sink(event(), { get signal() { return boom(); } })).ok, true);
 }));
 
 // --- Diagnostics ---------------------------------------------------------------

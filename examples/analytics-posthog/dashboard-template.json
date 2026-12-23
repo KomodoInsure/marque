@@ -1,0 +1,227 @@
+{
+  "schema": "marque.posthog_dashboard.v1",
+  "siteId": "site.example",
+  "environment": "production",
+  "days": 14,
+  "projectId": null,
+  "dashboard": {
+    "name": "Marque AI Reader Delivery — site.example (production)",
+    "description": "GET requests from ChatGPT-User, Claude-User, Perplexity-User on the enrolled pages of site.example (production). The assistant is a hint from the User-Agent, which anyone can send. Requests a CDN answers from its cache never reach Marque and are not counted. PostHog telemetry cannot see events that never arrive: pair this dashboard with an external monitor on the Postgres outbox and its worker.",
+    "tags": [
+      "marque:managed",
+      "marque:dashboard:reader-delivery:v1",
+      "marque:site:site.example",
+      "marque:env:production"
+    ],
+    "filters": {
+      "date_from": "-14d",
+      "properties": [
+        {
+          "type": "event",
+          "key": "marque_site",
+          "value": [
+            "site.example"
+          ],
+          "operator": "exact"
+        },
+        {
+          "type": "event",
+          "key": "marque_environment",
+          "value": [
+            "production"
+          ],
+          "operator": "exact"
+        }
+      ]
+    }
+  },
+  "panels": [
+    {
+      "key": "reader_requests_over_time",
+      "name": "Marque [site.example/production] Reader Requests Over Time",
+      "description": "Daily GET requests on enrolled pages by assistant, with the total. The assistant comes from the User-Agent, which anyone can send. Requests a CDN answered from its cache are not seen.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:reader_requests_over_time"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  toStartOfDay(timestamp) AS day,\n  countIf(properties.marque_reader = 'ChatGPT-User') AS chatgpt_user,\n  countIf(properties.marque_reader = 'Claude-User') AS claude_user,\n  countIf(properties.marque_reader = 'Perplexity-User') AS perplexity_user,\n  count() AS total_requests\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND {filters}\nGROUP BY day\nORDER BY day ASC\nLIMIT 1000"
+        },
+        "display": "ActionsLineGraph",
+        "chartSettings": {
+          "xAxis": {
+            "column": "day"
+          },
+          "yAxis": [
+            {
+              "column": "chatgpt_user"
+            },
+            {
+              "column": "claude_user"
+            },
+            {
+              "column": "perplexity_user"
+            }
+          ]
+        }
+      },
+      "standaloneSql": "SELECT\n  toStartOfDay(timestamp) AS day,\n  countIf(properties.marque_reader = 'ChatGPT-User') AS chatgpt_user,\n  countIf(properties.marque_reader = 'Claude-User') AS claude_user,\n  countIf(properties.marque_reader = 'Perplexity-User') AS perplexity_user,\n  count() AS total_requests\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY day\nORDER BY day ASC\nLIMIT 1000"
+    },
+    {
+      "key": "top_pages",
+      "name": "Marque [site.example/production] Top Enrolled Pages",
+      "description": "Enrolled pages by assistant requests. Delivered is compact plus original. Compact rate is compact / delivered, so errors are left out. Bytes saved counts only responses where both sizes were measured.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:top_pages"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_page AS page,\n  count() AS requests,\n  countIf(properties.marque_result IN ('compact', 'original')) AS delivered,\n  countIf(properties.marque_result = 'compact') AS compact,\n  countIf(properties.marque_result = 'original') AS original,\n  countIf(properties.marque_result = 'error') AS errors,\n  round(100.0 * countIf(properties.marque_result = 'compact') / nullIf(countIf(properties.marque_result IN ('compact', 'original')), 0), 1) AS compact_rate_pct,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND {filters}\nGROUP BY page\nORDER BY requests DESC, page ASC\nLIMIT 50"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_page AS page,\n  count() AS requests,\n  countIf(properties.marque_result IN ('compact', 'original')) AS delivered,\n  countIf(properties.marque_result = 'compact') AS compact,\n  countIf(properties.marque_result = 'original') AS original,\n  countIf(properties.marque_result = 'error') AS errors,\n  round(100.0 * countIf(properties.marque_result = 'compact') / nullIf(countIf(properties.marque_result IN ('compact', 'original')), 0), 1) AS compact_rate_pct,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY page\nORDER BY requests DESC, page ASC\nLIMIT 50"
+    },
+    {
+      "key": "compact_rate_over_time",
+      "name": "Marque [site.example/production] Compact Share Over Time",
+      "description": "Daily share of delivered pages that were compact: compact / (compact + original). Errors are left out and have their own panel. A day with no delivered page has no value.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:compact_rate_over_time"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  toStartOfDay(timestamp) AS day,\n  round(100.0 * countIf(properties.marque_result = 'compact') / nullIf(countIf(properties.marque_result IN ('compact', 'original')), 0), 1) AS compact_rate_pct,\n  countIf(properties.marque_result = 'compact') AS compact,\n  countIf(properties.marque_result = 'original') AS original,\n  countIf(properties.marque_result IN ('compact', 'original')) AS delivered\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND {filters}\nGROUP BY day\nORDER BY day ASC\nLIMIT 1000"
+        },
+        "display": "ActionsLineGraph",
+        "chartSettings": {
+          "xAxis": {
+            "column": "day"
+          },
+          "yAxis": [
+            {
+              "column": "compact_rate_pct"
+            }
+          ]
+        }
+      },
+      "standaloneSql": "SELECT\n  toStartOfDay(timestamp) AS day,\n  round(100.0 * countIf(properties.marque_result = 'compact') / nullIf(countIf(properties.marque_result IN ('compact', 'original')), 0), 1) AS compact_rate_pct,\n  countIf(properties.marque_result = 'compact') AS compact,\n  countIf(properties.marque_result = 'original') AS original,\n  countIf(properties.marque_result IN ('compact', 'original')) AS delivered\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY day\nORDER BY day ASC\nLIMIT 1000"
+    },
+    {
+      "key": "original_reasons",
+      "name": "Marque [site.example/production] Original Responses & Reasons",
+      "description": "Why assistants got the original page instead of a compact one, by fixed reason code. An original response is a safe fallback, not an error.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:original_reasons"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_reason AS reason,\n  count() AS requests,\n  uniqExact(properties.marque_page) AS pages_affected,\n  uniqExact(properties.marque_reader) AS readers_affected,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_result = 'original'\n  AND {filters}\nGROUP BY reason\nORDER BY requests DESC, reason ASC\nLIMIT 50"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_reason AS reason,\n  count() AS requests,\n  uniqExact(properties.marque_page) AS pages_affected,\n  uniqExact(properties.marque_reader) AS readers_affected,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_result = 'original'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY reason\nORDER BY requests DESC, reason ASC\nLIMIT 50"
+    },
+    {
+      "key": "bytes_saved",
+      "name": "Marque [site.example/production] Decoded HTML Bytes Saved",
+      "description": "Daily decoded UTF-8 HTML bytes saved, not compressed bytes on the wire. Negative when the HTML grew. Responses without both sizes are counted in unmeasured_delivered and never guessed.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:bytes_saved"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  toStartOfDay(timestamp) AS day,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_before)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_before,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_after)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_after,\n  round(100.0 * sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') / nullIf(sumIf(toInt64OrZero(toString(properties.marque_html_bytes_before)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true'), 0), 1) AS percent_saved,\n  countIf(coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS measured_responses,\n  countIf(properties.marque_result IN ('compact', 'original') AND coalesce(toString(properties.marque_bytes_measured), 'false') != 'true') AS unmeasured_delivered\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND {filters}\nGROUP BY day\nORDER BY day ASC\nLIMIT 1000"
+        },
+        "display": "ActionsBar",
+        "chartSettings": {
+          "xAxis": {
+            "column": "day"
+          },
+          "yAxis": [
+            {
+              "column": "bytes_saved"
+            }
+          ]
+        }
+      },
+      "standaloneSql": "SELECT\n  toStartOfDay(timestamp) AS day,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_before)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_before,\n  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_after)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_after,\n  round(100.0 * sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') / nullIf(sumIf(toInt64OrZero(toString(properties.marque_html_bytes_before)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true'), 0), 1) AS percent_saved,\n  countIf(coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS measured_responses,\n  countIf(properties.marque_result IN ('compact', 'original') AND coalesce(toString(properties.marque_bytes_measured), 'false') != 'true') AS unmeasured_delivered\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY day\nORDER BY day ASC\nLIMIT 1000"
+    },
+    {
+      "key": "serving_errors",
+      "name": "Marque [site.example/production] Reader Serving Errors by Reason",
+      "description": "Errors the origin or the adapter returned to an assistant, by reason, page and adapter. These are failed page requests. Problems delivering analytics events are in the outbox worker panel.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:serving_errors"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_reason AS reason,\n  properties.marque_page AS page,\n  properties.marque_adapter AS adapter,\n  count() AS errors,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_result = 'error'\n  AND {filters}\nGROUP BY reason, page, adapter\nORDER BY errors DESC, reason ASC, page ASC\nLIMIT 50"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_reason AS reason,\n  properties.marque_page AS page,\n  properties.marque_adapter AS adapter,\n  count() AS errors,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_result = 'error'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY reason, page, adapter\nORDER BY errors DESC, reason ASC, page ASC\nLIMIT 50"
+    },
+    {
+      "key": "delivery_health",
+      "name": "Marque [site.example/production] Outbox Worker Health & Delivery Issues",
+      "description": "The heartbeats each outbox worker sent. An empty gauge is unknown, not 0. WARNING: PostHog cannot see events that never arrive, or a worker that cannot reach PostHog, so an empty or old row is not health. Pair this with an external monitor on the Postgres outbox's depth and oldest age, and on failed or missed cron and worker runs.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:delivery_health"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_worker_id AS worker_id,\n  max(timestamp) AS last_heartbeat,\n  dateDiff('minute', max(timestamp), now()) AS minutes_since_heartbeat,\n  argMax(properties.marque_worker_status, timestamp) AS latest_status,\n  argMax(tuple(toInt64OrNull(toString(properties.marque_outbox_pending))), timestamp).1 AS latest_outbox_pending,\n  argMax(tuple(toInt64OrNull(toString(properties.marque_outbox_dead_letter))), timestamp).1 AS latest_dead_letters,\n  argMax(tuple(toInt64OrNull(toString(properties.marque_outbox_oldest_age_seconds))), timestamp).1 AS latest_oldest_age_sec,\n  max(toInt64OrNull(toString(properties.marque_outbox_oldest_age_seconds))) AS max_oldest_age_sec,\n  sum(toInt64OrZero(toString(properties.marque_batch_delivered))) AS total_delivered,\n  sum(toInt64OrZero(toString(properties.marque_batch_retried))) AS total_retried,\n  sum(toInt64OrZero(toString(properties.marque_batch_deferred))) AS total_deferred,\n  sum(toInt64OrZero(toString(properties.marque_batch_dead_lettered))) AS total_dead_lettered,\n  argMaxIf(properties.marque_last_error_reason, timestamp, properties.marque_last_error_reason IS NOT NULL AND properties.marque_last_error_reason != '') AS last_error_reason\nFROM events\nWHERE event = 'marque_worker_heartbeat'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND {filters}\nGROUP BY worker_id\nORDER BY last_heartbeat DESC, worker_id ASC\nLIMIT 50"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_worker_id AS worker_id,\n  max(timestamp) AS last_heartbeat,\n  dateDiff('minute', max(timestamp), now()) AS minutes_since_heartbeat,\n  argMax(properties.marque_worker_status, timestamp) AS latest_status,\n  argMax(tuple(toInt64OrNull(toString(properties.marque_outbox_pending))), timestamp).1 AS latest_outbox_pending,\n  argMax(tuple(toInt64OrNull(toString(properties.marque_outbox_dead_letter))), timestamp).1 AS latest_dead_letters,\n  argMax(tuple(toInt64OrNull(toString(properties.marque_outbox_oldest_age_seconds))), timestamp).1 AS latest_oldest_age_sec,\n  max(toInt64OrNull(toString(properties.marque_outbox_oldest_age_seconds))) AS max_oldest_age_sec,\n  sum(toInt64OrZero(toString(properties.marque_batch_delivered))) AS total_delivered,\n  sum(toInt64OrZero(toString(properties.marque_batch_retried))) AS total_retried,\n  sum(toInt64OrZero(toString(properties.marque_batch_deferred))) AS total_deferred,\n  sum(toInt64OrZero(toString(properties.marque_batch_dead_lettered))) AS total_dead_lettered,\n  argMaxIf(properties.marque_last_error_reason, timestamp, properties.marque_last_error_reason IS NOT NULL AND properties.marque_last_error_reason != '') AS last_error_reason\nFROM events\nWHERE event = 'marque_worker_heartbeat'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY worker_id\nORDER BY last_heartbeat DESC, worker_id ASC\nLIMIT 50"
+    }
+  ]
+}

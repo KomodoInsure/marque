@@ -45,7 +45,7 @@ jobs:
       - name: Agent-discovery transform check
         run: node examples/agent-discovery/transform-check.mjs
 
-      - name: npm pack smoke test (core + cache + analytics + CLI tarball)
+      - name: npm pack smoke test (core + cache + analytics + CLI + Vercel overlay tarball)
         shell: bash
         run: |
           set -euo pipefail
@@ -61,11 +61,19 @@ jobs:
             import { HOST_ASSET_FILES } from "./scripts/release-source.mjs";
             for (const f of HOST_ASSET_FILES) console.log(`package/assets/hosts/${f}`);
           ' > "$pack/assets.txt"
-          for f in package/CONTRIBUTING.md $(cat "$pack/assets.txt"); do
+          # The only files allowed under package/adapters/.
+          node --input-type=module -e '
+            import { VERCEL_OVERLAY_PACKAGE_FILES } from "./scripts/release-package.mjs";
+            for (const f of VERCEL_OVERLAY_PACKAGE_FILES) console.log(`package/${f}`);
+          ' > "$pack/vercel-overlay.txt"
+          for f in package/CONTRIBUTING.md $(cat "$pack/assets.txt") $(cat "$pack/vercel-overlay.txt"); do
             grep -qxF "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           if grep '^package/assets/' "$pack/files.txt" | grep -vxFf "$pack/assets.txt"; then
             echo "tarball contains unexpected assets"; exit 1
+          fi
+          if grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"; then
+            echo "tarball contains unexpected adapter files"; exit 1
           fi
           for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/README.md package/cli/check.mjs package/cli/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
@@ -73,14 +81,17 @@ jobs:
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/http.mjs package/analytics/queue.mjs package/analytics/redis.mjs package/analytics/aws.mjs package/analytics/README.md package/analytics/QUEUE.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/report.mjs package/cli/transport.mjs; do
+          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/http.mjs package/analytics/queue.mjs package/analytics/redis.mjs package/analytics/aws.mjs package/analytics/postgres.mjs package/analytics/ingress.mjs package/analytics/posthog.mjs package/analytics/README.md package/analytics/QUEUE.md package/analytics/POSTHOG.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/report.mjs package/cli/transport.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          if grep -E '^package/(\.github|adapters|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
+          if grep -E '^package/(\.github|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
             echo "tarball contains files it must not ship"; exit 1
           fi
           if grep -E '^package/cache/(conformance|redis-live)\.mjs$' "$pack/files.txt"; then
             echo "tarball contains development-only cache modules"; exit 1
+          fi
+          if grep -E '^package/analytics/posthog-dashboard\.mjs$' "$pack/files.txt"; then
+            echo "tarball contains the source-only PostHog dashboard blueprint"; exit 1
           fi
           cmp LICENSE <(tar -xzOf "$tgz" package/LICENSE)
 
@@ -112,37 +123,61 @@ jobs:
             const out = m.optimizeHtml("<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p></main></body></html>");
             check(!out.includes("<script") && !out.includes("<style") && out.includes("$15 per seat"), "optimizeHtml did not strip page weight: " + out);
           '
-          smoke marque "cli cache analytics" "$core"
-          smoke marque/core "cli cache analytics" "$core"
-          smoke marque/cache "cli analytics cache/redis.mjs" '
+          smoke marque "cli cache analytics adapters" "$core"
+          smoke marque/core "cli cache analytics adapters" "$core"
+          smoke marque/cache "cli analytics adapters cache/redis.mjs" '
             const store = m.createLayeredCacheStore({ backend: m.createMemoryCacheStore() });
             check(m.isCacheStore(store) && typeof m.createCompactHtmlCache({ store }).resolve === "function", "no cache on a layered store");
           '
-          smoke marque/cache/redis "cli analytics" '
+          smoke marque/cache/redis "cli analytics adapters" '
             const store = m.createRedisCacheStore({ sendCommand: async () => 1 });
             check(m.isRedisCacheStore(store) && await store.invalidateUrl("https://site.example/pricing") === 1, "no purge through a fake client");
           '
-          smoke marque/analytics "cli cache analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs" '
+          smoke marque/analytics "cli cache adapters analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             check(typeof m.createAnalyticsCollector === "function" && m.parseEventLine(process.env.EVENT) !== null, "rejected a valid event");
-            for (const name of ["createHttpSink", "createQueueSink", "createRedisQueue", "createSqsQueue"]) check(!(name in m), "re-exports " + name);
+            for (const name of ["createHttpSink", "createQueueSink", "createRedisQueue", "createSqsQueue", "createPostgresQueue", "createPostgresForwarder", "createAnalyticsIngressHandler", "createPostHogSink"]) check(!(name in m), "re-exports " + name);
           '
-          smoke marque/analytics/http "cli cache analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs" '
+          smoke marque/analytics/http "cli cache adapters analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const result = await m.createHttpSink({ url: () => undefined, token: () => undefined })(event);
             check(result.reason === "missing_url", "unexpected result " + result.reason);
           '
-          smoke marque/analytics/queue "cli cache analytics/redis.mjs analytics/aws.mjs" '
+          smoke marque/analytics/queue "cli cache adapters analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const queue = { enqueue: async ({ body }) => ({ ok: m.parseQueueEnvelope(body).ok, messageId: "1" }) };
             const result = await m.createQueueSink({ queue })(event);
             check(result.ok, "unexpected result " + result.reason);
           '
-          smoke marque/analytics/redis "cli cache analytics/http.mjs analytics/aws.mjs" '
+          smoke marque/analytics/redis "cli cache adapters analytics/http.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const result = await m.createRedisQueue({ sendCommand: async () => [1, "1-0"] }).enqueue({ body: "{}" });
             check(result.ok && result.messageId === "1-0", "unexpected result " + result.reason);
           '
-          smoke marque/analytics/aws "cli cache analytics/http.mjs analytics/redis.mjs" '
+          smoke marque/analytics/aws "cli cache adapters analytics/http.mjs analytics/redis.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const queueUrl = "https://sqs.us-east-1.amazonaws.com/123456789012/marque";
             const result = await m.createSqsQueue({ queueUrl, sendMessage: async () => ({ MessageId: "1" }) }).enqueue({ body: "{}" });
             check(result.ok && result.messageId === "1", "unexpected result " + result.reason);
+          '
+          smoke marque/analytics/postgres "cli cache adapters analytics/http.mjs analytics/redis.mjs analytics/aws.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+            check(m.createPostgresSchemaSql().includes("CREATE TABLE IF NOT EXISTS"), "no schema SQL");
+            const result = await m.createPostgresQueue({ query: async () => ({ rows: [{ id: "1" }] }) }).commit("smoke-key-1", null, event);
+            check(result.status === "created" && result.id === "1", "unexpected result " + (result.reason ?? result.status));
+            check(typeof m.createPostgresForwarder === "function", "does not export createPostgresForwarder");
+          '
+          smoke marque/analytics/ingress "cli cache adapters analytics/index.mjs analytics/sinks.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/posthog.mjs" '
+            const token = "offline-test-token";
+            const store = { commit: async () => ({ status: "created" }) };
+            const handle = m.createAnalyticsIngressHandler({ store, token, allowedEnvironments: ["production"], allowedAdapters: ["custom"], allowedPages: ["/pricing"] });
+            const send = (auth) => handle(new Request("https://site.example/events", { method: "POST", body: process.env.EVENT, headers: { "content-type": "application/json", "idempotency-key": "smoke-key-1", ...auth } }));
+            const refused = await send({}), stored = await send({ authorization: "Bearer " + token });
+            check(refused.status === 401, "answered " + refused.status + " without a token");
+            check(stored.status === 201 && stored.headers.get("idempotency-key") === "smoke-key-1", "did not store the event: " + stored.status);
+          '
+          smoke marque/analytics/posthog "cli cache adapters analytics/index.mjs analytics/sinks.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs" '
+            const fetch = async () => Response.json({ status: "Ok" });
+            const sink = m.createPostHogSink({ host: "https://posthog.example", token: "phc_offline_test_token", siteId: "site.example", fetch });
+            const result = await sink(event, { idempotencyKey: "smoke-key-1" });
+            check(result.ok && result.eventUuid === await m.derivePostHogEventUuid("smoke-key-1"), "unexpected result " + result.reason);
+          '
+          smoke marque/vercel/overlay "cli cache analytics/index.mjs analytics/sinks.mjs analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+            for (const name of ["overlayBuildOutput", "buildNativeStaticOutput", "findOutputStaticSource"]) check(typeof m[name] === "function", "does not export " + name);
           '
 
           test "$(head -n 1 node_modules/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
@@ -163,6 +198,48 @@ jobs:
           <body><main><h1>Pricing</h1><p>The team plan costs $15 per seat per month, billed annually. Guests sign in with a one-time code.</p><a href="/contact">Contact sales</a></main></body>
           </html>
           HTML
+          ./node_modules/.bin/marque check --file fixture.html --public --expect-text '$15 per seat per month'
+
+      - name: Reproducible npm package release (vendored, pinned, offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="marque-$(node -p 'require("./package.json").version').tgz"
+          npm run release:package -- --out "$RUNNER_TEMP/pkg-a"
+          npm run release:package -- --out "$RUNNER_TEMP/pkg-b"
+          (cd "$RUNNER_TEMP/pkg-a" && sha256sum -c "$pkg.sha256")
+          (cd "$RUNNER_TEMP/pkg-b" && sha256sum -c "$pkg.sha256")
+          cmp -s "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/pkg-b/$pkg" || { echo "npm package release is not reproducible"; exit 1; }
+          # The same files as npm pack above. Only this archive has directory entries.
+          tar -tzf "$RUNNER_TEMP/pkg-a/$pkg" | grep -v '/$' | sort > "$RUNNER_TEMP/pkg-files.txt"
+          diff "$RUNNER_TEMP/pack/files.txt" "$RUNNER_TEMP/pkg-files.txt"
+          cmp LICENSE <(tar -xzOf "$RUNNER_TEMP/pkg-a/$pkg" package/LICENSE)
+
+          # A separate project vendors the tarball, pins it by path, and reinstalls it from its lockfile.
+          site="$RUNNER_TEMP/vendored-consumer"
+          mkdir -p "$site/vendor"
+          cd "$site"
+          cp "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/pkg-a/$pkg.sha256" vendor/
+          (cd vendor && sha256sum -c "$pkg.sha256")
+          printf '{"name":"vendored-consumer","version":"0.0.0","private":true,"type":"module","dependencies":{"marque":"file:./vendor/%s"}}\n' "$pkg" > package.json
+          npm install --offline --ignore-scripts --no-audit --no-fund
+          cp package-lock.json lock-before.json
+          rm -rf node_modules
+          npm ci --offline --ignore-scripts --no-audit --no-fund
+          cmp package-lock.json lock-before.json
+          cmp node_modules/marque/LICENSE "$GITHUB_WORKSPACE/LICENSE"
+          node --input-type=module -e '
+            globalThis.fetch = () => { throw new Error("network call"); };
+            const { exports } = (await import("marque/package.json", { with: { type: "json" } })).default;
+            for (const subpath of Object.keys(exports)) {
+              if (subpath === "./package.json") continue;
+              const entry = "marque" + subpath.slice(1);
+              if (Object.keys(await import(entry)).length === 0) throw new Error(entry + " exports nothing");
+              console.log("import ok: " + entry);
+            }
+          '
+          ./node_modules/.bin/marque report --help | grep -q 'marque report'
+          cp "$RUNNER_TEMP/consumer/fixture.html" .
           ./node_modules/.bin/marque check --file fixture.html --public --expect-text '$15 per seat per month'
 
       - name: Reproducible source release
@@ -196,6 +273,15 @@ jobs:
           grep -q MARQUE_INGRESS_TOKEN "$RUNNER_TEMP/ingress.txt"
           grep -q MARQUE_ANALYTICS_URL "$RUNNER_TEMP/worker.txt"
           if grep . "$RUNNER_TEMP/ingress.err" "$RUNNER_TEMP/worker.err"; then echo "queue tool --help wrote to stderr"; exit 1; fi
-          # The extracted tree must rebuild the archive it came from, byte for byte.
+          # So does the PostHog dashboard command, without hog. The Postgres one prints its SQL without a server or the pg package.
+          ./examples/analytics-posthog/provision-dashboard.mjs --help > "$RUNNER_TEMP/provision.txt" 2> "$RUNNER_TEMP/provision.err"
+          MARQUE_ANALYTICS_ENV=production node examples/analytics-postgres/maintenance.mjs schema-sql > "$RUNNER_TEMP/maintenance.sql" 2> "$RUNNER_TEMP/maintenance.err"
+          for text in --site --plan --apply; do grep -q -e "$text" "$RUNNER_TEMP/provision.txt"; done
+          grep -qF 'CREATE TABLE IF NOT EXISTS "marque_analytics"."events"' "$RUNNER_TEMP/maintenance.sql"
+          if grep . "$RUNNER_TEMP/provision.err" "$RUNNER_TEMP/maintenance.err"; then echo "analytics example command wrote to stderr"; exit 1; fi
+          # The extracted tree must rebuild the archive it came from and the npm package, byte for byte.
           npm run release:source -- --out "$RUNNER_TEMP/rebuilt"
           cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name" || { echo "extracted tree does not rebuild the same archive"; exit 1; }
+          pkg="marque-$version.tgz"
+          npm run release:package -- --out "$RUNNER_TEMP/rebuilt-pkg"
+          cmp -s "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/rebuilt-pkg/$pkg" || { echo "extracted tree does not rebuild the same npm package"; exit 1; }

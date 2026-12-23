@@ -1,0 +1,508 @@
+// What a Vercel build needs to put Marque's Edge function and routes in a Build Output API v3 folder:
+// the function bundle, the enrolled page's build-time optimization, and the routes. prebuilt.mjs builds
+// a whole output folder with it, and overlay.mjs adds Marque to one that `vercel build` wrote.
+//
+// Node 22+, no dependencies, no network. It writes no files. It does not import middleware.mjs, so an
+// npm install of the overlay needs only overlay.mjs, this file, prebuilt-runtime.mjs, rewrites.mjs and
+// contracts.mjs beside core/ and analytics/.
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+
+import { optimize } from "../../core/index.mjs";
+import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, compilePage } from "./prebuilt-runtime.mjs";
+import { HANDLER_ONLY_HEADERS, MISSING_HEADERS, READER_UA_VALUE, assertExactPath } from "./rewrites.mjs";
+
+/** Vercel's Edge function limit on the Hobby plan, after gzip. Paid plans allow more. */
+export const EDGE_BUNDLE_LIMIT_BYTES = 1_048_576;
+
+/**
+ * Most `missing` headers on the `middlewarePath` route. Observed on Vercel: a deployed route with 16
+ * `missing` entries failed validation with `invalid_routes` ("should NOT have more than 16 items"),
+ * and one with 14 was accepted. 14 leaves two entries of headroom under Vercel's 16-item cap. The loop
+ * guard and the primary credential, protection and preview headers stay in routing. When Vercel passes
+ * a request with `next-router-segment-prefetch`, `next-action` or one of HANDLER_ONLY_HEADERS through
+ * to the middleware, core.shouldOptimize() rejects it at runtime.
+ */
+export const MIDDLEWARE_MAX_MISSING = 14;
+
+/** Headers that keep a request off the middleware. MISSING_HEADERS is in priority order. */
+export const MIDDLEWARE_MISSING_HEADERS = Object.freeze(MISSING_HEADERS.slice(0, MIDDLEWARE_MAX_MISSING));
+
+/**
+ * Unsafe headers that do not fit in the route. Vercel may reject a request with one, or handle the
+ * header itself, before any middleware runs. If it passes the request through to the function,
+ * core.shouldOptimize() rejects it and it continues to the static file, never compact HTML.
+ */
+export const MIDDLEWARE_RUNTIME_ONLY_HEADERS = Object.freeze([
+  ...MISSING_HEADERS.slice(MIDDLEWARE_MAX_MISSING),
+  ...HANDLER_ONLY_HEADERS,
+]);
+
+/** Most routes one Vercel deployment may have. */
+export const VERCEL_MAX_ROUTES = 2048;
+
+/** The Marque checkout, extracted release, or installed package this file is part of. */
+export const PACKAGE_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
+const RUNTIME_ENTRY = "adapters/vercel/prebuilt-runtime.mjs";
+const ANALYTICS_ENTRY = "analytics/index.mjs";
+const HTTP_ANALYTICS_ENTRY = "analytics/http.mjs";
+const PAGES_FILE = "pages.js";
+const INDEX_FILE = "index.js";
+
+// Synthetic request used only to ask core whether a page can be rewritten.
+const PROBE = { origin: "https://marque.invalid", headers: { "user-agent": "Claude-User/1.0 (marque-vercel-build)" } };
+
+// ---------------------------------------------------------------- files
+
+/** @returns {import("node:fs").Stats | null} null when nothing is there */
+export function lstatOrNull(file) {
+  try {
+    return lstatSync(file);
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+/** Whether `child` is `parent` or inside it. Both must be absolute. */
+export function within(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/** Throws unless `dir` is a directory itself, not a symlink to one, or is absent and not `required`. */
+export function assertPlainDirectory(dir, label, { required = false } = {}) {
+  const stat = lstatOrNull(dir);
+  if (stat?.isSymbolicLink()) throw new Error(`marque: refusing symlinked ${label}: ${dir}`);
+  if (stat ? !stat.isDirectory() : required) throw new Error(`marque: ${label} is not a directory: ${dir}`);
+}
+
+/** The real path `target` has, or would have once created. */
+export function realTarget(target) {
+  let existing = target;
+  while (!lstatOrNull(existing)) existing = path.dirname(existing);
+  return path.join(realpathSync.native(existing), path.relative(existing, target));
+}
+
+/** Files that must never be published, matched on each file or folder name. */
+export const PRIVATE_NAMES = Object.freeze([
+  /^\.env/i, /^\.dev\.vars/i, /^\.npmrc$/i, /^\.netrc$/i, /^\.git$/i, /^\.vercel$/i, /^parameters\.json$/i,
+  /\.(?:pem|key|p12|pfx)$/i, /^id_(?:rsa|ed25519|ecdsa)/i,
+]);
+/** The static adapter's compact pages. Published as plain files they would be readable by everyone. */
+export const STATIC_ADAPTER_DIR = "_marque";
+
+/**
+ * Every file under `root` as a sorted POSIX relative path. Throws on anything that must not be published.
+ * @param {string} root
+ * @param {{ reserved?: string[] }} [options] names no top-level file or folder may have, in any case or
+ *   with .html added
+ * @returns {string[]}
+ */
+export function listPublicFiles(root, { reserved = [] } = {}) {
+  const files = [];
+  const visit = (dir, prefix) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix + entry.name;
+      if (entry.isSymbolicLink()) throw new Error(`marque: refusing symlink in the static directory: ${rel}`);
+      if (PRIVATE_NAMES.some((name) => name.test(entry.name))) throw new Error(`marque: refusing to publish a private file: ${rel}`);
+      if (entry.isDirectory()) visit(path.join(dir, entry.name), `${rel}/`);
+      else if (entry.isFile()) files.push(rel);
+      else throw new Error(`marque: refusing a special file in the static directory: ${rel}`);
+    }
+  };
+  visit(root, "");
+  const topLevel = new Set(files.map((file) => file.split("/")[0].toLowerCase().replace(/\.html$/, "")));
+  const taken = reserved.find((name) => topLevel.has(name.toLowerCase()));
+  if (taken !== undefined) throw new Error(`marque: the static directory must not contain ${taken}`);
+  return files.sort();
+}
+
+/** Whether every component of `rel` is a directory entry under `root` with exactly that name. */
+export function hasExactNames(root, rel) {
+  let dir = root;
+  return rel.split(path.sep).every((name) => {
+    const found = readdirSync(dir).includes(name);
+    dir = path.join(dir, name);
+    return found;
+  });
+}
+
+// ---------------------------------------------------------------- routes
+
+export const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** @throws {TypeError} unless `name` is one plain path segment */
+export function assertMiddlewarePath(name) {
+  if (typeof name !== "string" || !/^[A-Za-z0-9_-]+$/.test(name)) {
+    throw new TypeError(`marque: middlewarePath must be one plain path segment, such as ${DEFAULT_MIDDLEWARE_PATH}: ${JSON.stringify(name)}`);
+  }
+}
+
+/**
+ * @param {unknown} paths
+ * @returns {string[]} a copy
+ * @throws {TypeError} unless `paths` holds unique exact paths
+ */
+export function checkPaths(paths) {
+  if (!Array.isArray(paths)) throw new TypeError("marque: paths must be an array of exact paths");
+  for (const p of paths) assertExactPath(p);
+  if (new Set(paths).size !== paths.length) throw new TypeError("marque: enrolled paths must be unique");
+  return [...paths];
+}
+
+/** The route that answers the function's own URL with 404. It goes before every other route. */
+export const createInternal404Route = (middlewarePath) => ({ src: `^/${escapeRegExp(middlewarePath)}(?:/.*)?$`, status: 404 });
+
+/** The route that sends one enrolled path's reader requests to the function. It goes just before the filesystem. */
+export const createMiddlewareRoute = (enrolledPath, middlewarePath) => ({
+  src: `^${escapeRegExp(enrolledPath)}$`,
+  caseSensitive: true,
+  methods: ["GET"],
+  has: [{ type: "header", key: "user-agent", value: READER_UA_VALUE }],
+  missing: MIDDLEWARE_MISSING_HEADERS.map((key) => ({ type: "header", key })),
+  middlewarePath,
+  middlewareRawSrc: [enrolledPath],
+  continue: true,
+});
+
+// ---------------------------------------------------------------- pages
+
+/** A prebuilt page as the public response core expects. Only core sees this cache-control. */
+const staticPageResponse = (html) => new Response(html, {
+  status: 200,
+  headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" },
+});
+
+/**
+ * Optimize one enrolled page. The function serves these exact bytes for the life of the build, so
+ * they are checked here: core's own sizes, a lossless trip through the string written to pages.js,
+ * and the check the function runs when it loads.
+ * @param {Uint8Array} bytes the page's file
+ * @param {string} enrolledPath
+ * @param {string} sourceLabel the file's name, for the summary and errors
+ */
+export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel) {
+  let html;
+  try {
+    html = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error(`marque: ${sourceLabel} is not valid UTF-8`);
+  }
+  let decision;
+  const page = staticPageResponse(html);
+  const result = await optimize(new Request(PROBE.origin + enrolledPath, { headers: PROBE.headers }), page, [enrolledPath], {
+    onDecision: (snapshot) => { decision = snapshot; },
+  });
+  if (result === page || decision?.outcome !== "optimized") {
+    throw new Error(`marque: ${enrolledPath} cannot be optimized (${decision?.reason ?? "unknown"}). Leave it out of the enrolled paths`);
+  }
+  const { bytesBefore, bytesAfter } = decision;
+  const compactBytes = new Uint8Array(await result.arrayBuffer());
+  const compiled = { html: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(compactBytes), bytesBefore, bytesAfter };
+  const ready = compilePage(() => compiled);
+  if (bytesBefore !== bytes.length || ready.state !== "ready" || !Buffer.from(compactBytes).equals(ready.bytes)) {
+    throw new Error(`marque: the compact page for ${enrolledPath} did not pass verification`);
+  }
+  return { page: compiled, summary: { path: enrolledPath, source: sourceLabel, rawBytes: bytesBefore, compactBytes: bytesAfter } };
+}
+
+// ---------------------------------------------------------------- Edge function bundle
+
+// Static import/export statements at the start of a line (comments are ignored): prefix, specifier, quote.
+const IMPORT_RE = /^(\s*(?:import\s*|(?:import|export)\b[^;'"()=]*?\bfrom\s*)["'])([^"']+)(["'])/gm;
+const NOT_WEB_API = ['"node:', "'node:", "process.", "Buffer", "require(", "import("];
+
+const importsOf = (source) => [...source.matchAll(IMPORT_RE)].map((match) => match[2]);
+const jsName = (name) => name.replace(/\.mjs$/, ".js");
+
+/** Never needed to serve a prebuilt page: the HTML optimizer, and the adapters that call it per request. */
+const BUILD_ONLY_FILES = [
+  "core/html.js", "core/optimize.js", "core/index.js",
+  "adapters/vercel/rewrites.js", "adapters/vercel/handler.js", "adapters/vercel/middleware.js",
+];
+
+/**
+ * The entry modules and every module they reach, keyed by POSIX path relative to the package. Vercel's Edge functions
+ * support .js, .json and .wasm files only, so each .mjs name becomes .js, in file names and in
+ * relative imports. Nothing else changes; the function's package.json makes .js files ES modules.
+ */
+function runtimeFiles(entries) {
+  const files = new Map();
+  const queue = [...entries];
+  for (const rel of queue) {
+    if (files.has(jsName(rel))) continue;
+    const file = path.join(PACKAGE_ROOT, ...rel.split("/"));
+    if (!within(PACKAGE_ROOT, file) || !within(realpathSync(PACKAGE_ROOT), realpathSync(file))) {
+      throw new Error(`marque: ${rel} is outside the Marque package`);
+    }
+    const source = readFileSync(file, "utf8");
+    files.set(jsName(rel), source.replace(IMPORT_RE, (_, start, spec, quote) => start + (spec.startsWith(".") ? jsName(spec) : spec) + quote));
+    queue.push(...importsOf(source).filter((spec) => spec.startsWith(".")).map((spec) => path.posix.join(path.posix.dirname(rel), spec)));
+  }
+  return files;
+}
+
+/**
+ * The generated index.js of an HTTP analytics build may read these two settings, spelled exactly so,
+ * when an event is sent. Any other use of `process` is refused.
+ */
+const ANALYTICS_ENV_READ = /(?<![\w$.])process\.env\.MARQUE_ANALYTICS_(?:URL|TOKEN)(?![\w$])(?!\s*=(?!=))/g;
+/** The one setting the generated index.js of a profiled build may read, spelled exactly so. */
+const PROFILE_ENV_READ = /(?<![\w$.])process\.env\.VERCEL_REGION(?![\w$])(?!\s*=(?!=))/g;
+/** The two settings the generated index.js of a preview self-access build may also read, spelled exactly so. */
+const PREVIEW_ENV_READ = /(?<![\w$.])process\.env\.VERCEL_(?:ENV|URL)(?![\w$])(?!\s*=(?!=))/g;
+/** Traces of preview self-access, which no other build may hold. A function path is not one. */
+const PREVIEW_REFERENCE = /(?<!"\/[\w-]*)(?:\bVERCEL_(?:ENV|URL)\b|x-vercel-(?:trusted-oidc-idp|oidc)-token)/i;
+/** `process` in code. A function path such as "/process" is a string the generated file may hold. */
+const PROCESS_REFERENCE = /(?<!"\/[\w-]*)\bprocess\b/;
+
+/**
+ * Throws unless every file is .js or .json, every module resolves inside the bundle and uses Web APIs
+ * only, and no module is there that the function does not need. Exported for tests.
+ * @param {Map<string, string>} files
+ * @param {{ analytics?: boolean, analyticsHttp?: boolean, profile?: boolean, previewOidcSelfAccess?: boolean }} [options]
+ */
+export function assertPortableBundle(files, { analytics = false, analyticsHttp = false, profile = false, previewOidcSelfAccess = false } = {}) {
+  if (previewOidcSelfAccess === true && analyticsHttp !== true) throw new TypeError("marque: previewOidcSelfAccess needs analyticsHttp");
+  const isUnwanted = (name) => BUILD_ONLY_FILES.includes(name) ||
+    (!analytics && !analyticsHttp && name.startsWith("analytics/")) ||
+    (!analyticsHttp && name === jsName(HTTP_ANALYTICS_ENTRY));
+  for (const [name, source] of files) {
+    if (isUnwanted(name)) throw new Error(`marque: ${name} must not be in the function bundle`);
+    if (name.endsWith(".json")) continue;
+    if (!name.endsWith(".js") || name.endsWith(".test.js")) throw new Error(`marque: ${name} does not belong in an Edge function bundle`);
+    for (const spec of importsOf(source)) {
+      if (!/^\.\.?\/.*\.js$/.test(spec) || !files.has(path.posix.join(path.posix.dirname(name), spec))) {
+        throw new Error(`marque: ${name} imports ${spec}, which is not in the function bundle`);
+      }
+    }
+    // Page text is data and may well say "process." or "Buffer"; the generated file has no other code.
+    if (name === PAGES_FILE) continue;
+    let code = source;
+    if (name === INDEX_FILE && analyticsHttp) code = code.replace(ANALYTICS_ENV_READ, "undefined");
+    if (name === INDEX_FILE && profile === true) code = code.replace(PROFILE_ENV_READ, "undefined");
+    if (name === INDEX_FILE && previewOidcSelfAccess === true) code = code.replace(PREVIEW_ENV_READ, "undefined");
+    const found = NOT_WEB_API.find((token) => code.includes(token)) ?? PROCESS_REFERENCE.exec(code)?.[0];
+    if (found) throw new Error(`marque: ${name} uses ${found}, which the Edge runtime does not support`);
+    const preview = name === INDEX_FILE && previewOidcSelfAccess !== true ? PREVIEW_REFERENCE.exec(code)?.[0] : undefined;
+    if (preview) throw new Error(`marque: ${name} uses ${preview}, which only a previewOidcSelfAccess build may`);
+  }
+}
+
+const json = (value) => JSON.stringify(value, null, 2);
+
+// The HTTP sink of a generated index.js. The collector's URL and token are read from the deployment's
+// environment for each event: this build never reads them, and holds only their names. A missing or
+// unusable setting fails that delivery, never the page. The log line carries nothing but a fixed
+// reason and an HTTP status.
+const HTTP_SINK_TOKEN_AND_LOG = `  token: () => { try { return process.env.MARQUE_ANALYTICS_TOKEN; } catch { return undefined; } },
+  onError: ({ reason, status }) => {
+    try {
+      console.error(JSON.stringify({
+        marque: "analytics_http_error",
+        reason: typeof reason === "string" && /^[a-z0-9_]{1,40}$/.test(reason) ? reason : "unknown",
+        status: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+      }));
+    } catch {}
+  },
+`;
+
+const HTTP_SINK_SOURCE = `const httpSink = createHttpSink({
+  url: () => { try { return process.env.MARQUE_ANALYTICS_URL; } catch { return undefined; } },
+${HTTP_SINK_TOKEN_AND_LOG}});
+`;
+
+// The HTTP sink of a preview self-access build, for a collector that is part of the same Vercel preview
+// deployment, behind Deployment Protection. Vercel gives each preview request an OIDC token. The sink
+// sends it back to this deployment's own https origin, and to no other. That origin comes from the
+// platform's VERCEL_URL, never from the request. MARQUE_ANALYTICS_URL may also be a root-relative path
+// here, because nobody knows a preview's host name when its settings are written.
+const PREVIEW_HTTP_SINK_SOURCE = `${String.raw`const OIDC_TOKEN_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+const VERCEL_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const ROOT_PATH_RE = /^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]*$/;
+const DOT_SEGMENT_RE = /(^|\/)\.\.?(\/|$)/;
+
+/** This preview deployment's own host name in lowercase, or null. Never an IP address or a local name. */
+function previewHost() {
+  try {
+    if (process.env.VERCEL_ENV !== "preview") return null;
+    const host = process.env.VERCEL_URL;
+    if (typeof host !== "string" || host.length > 253 || !VERCEL_HOST_RE.test(host)) return null;
+    const lower = host.toLowerCase();
+    return lower.endsWith(".localhost") ? null : lower;
+  } catch {
+    return null;
+  }
+}
+
+/** The OIDC token Vercel added to a preview request, or null. */
+function readPreviewOidcToken(request) {
+  try {
+    if (process.env.VERCEL_ENV !== "preview") return null;
+    const token = request?.headers?.get?.("x-vercel-oidc-token");
+    return typeof token === "string" && token.length <= 16384 && OIDC_TOKEN_RE.test(token) ? token : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSamePreviewDeployment(target) {
+  const host = previewHost();
+  if (host === null) return false;
+  try {
+    const url = new URL(target);
+    return url.protocol === "https:" && url.port === "" && url.username === "" && url.password === "" && url.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
+/** The collector's URL. A root-relative one is on this preview; an unusable one fails as invalid_url. */
+function collectorUrl() {
+  let raw;
+  try {
+    raw = process.env.MARQUE_ANALYTICS_URL;
+  } catch {
+    return undefined;
+  }
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !raw.startsWith("/")) return raw;
+  const host = previewHost();
+  if (host === null || raw.length > 2048 || !ROOT_PATH_RE.test(raw) || DOT_SEGMENT_RE.test(raw)) return "invalid:";
+  return "https://" + host + raw;
+}
+
+/** One request's own fetch: it adds that request's token, on every retry, and only to this deployment. */
+const makeAnalyticsFetch = (oidcToken) => (target, init) => {
+  const headers = new Headers(init?.headers);
+  headers.delete("x-vercel-trusted-oidc-idp-token");
+  if (oidcToken && isSamePreviewDeployment(target)) headers.set("x-vercel-trusted-oidc-idp-token", oidcToken);
+  return globalThis.fetch(target, { ...init, headers, redirect: "manual" });
+};
+`}
+const baseHttpSinkOptions = {
+  url: collectorUrl,
+${HTTP_SINK_TOKEN_AND_LOG}};
+`;
+
+const HANDLER_SOURCE = `export default async function middleware(request, context) {
+  return handle(request, context);
+}
+`;
+
+// The handler of a profiled build. It adds two headers to compact pages only: the time the function
+// took, appended so a site's own Server-Timing value stays, and the region it ran in, read from the
+// deployment's environment for each request and never by this build. A missing clock or setting leaves
+// its header out, and any failure sends the page as it was.
+const PROFILED_HANDLER_SOURCE = `const now = () => { try { return performance.now(); } catch { return undefined; } };
+const functionRegion = () => { try { return process.env.VERCEL_REGION; } catch { return undefined; } };
+
+export default async function middleware(request, context) {
+  const started = now();
+  const response = await handle(request, context);
+  const ended = now();
+  if (response.status !== 200 || response.headers.has(${JSON.stringify(MIDDLEWARE_NEXT_HEADER)})) return response;
+  try {
+    const headers = new Headers(response.headers);
+    if (Number.isFinite(started) && Number.isFinite(ended)) {
+      const dur = Math.min(600000, Math.max(0, ended - started)).toFixed(3);
+      headers.append("Server-Timing", \`marque;dur=\${dur}\`);
+    }
+    const region = functionRegion();
+    if (typeof region === "string" && /^[a-z]{3}\\d{1,2}$/.test(region)) headers.set("X-Marque-Region", region);
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  } catch {
+    return response;
+  }
+}
+`;
+
+/**
+ * The generated analytics option. Deployment tooling reads the setting from this exact line. A preview
+ * self-access build makes a sink for each request, which alone holds that request's token.
+ */
+function analyticsOption({ analytics, analyticsHttp, analyticsEnv, previewOidcSelfAccess }) {
+  const jsonLog = analytics ? "jsonLog: true, " : "";
+  const environment = JSON.stringify(analyticsEnv);
+  if (previewOidcSelfAccess) {
+    return `analyticsForRequest: (request) => ({ ${jsonLog}sink: createHttpSink({ ...baseHttpSinkOptions, fetch: makeAnalyticsFetch(readPreviewOidcToken(request)) }), environment: ${environment} })`;
+  }
+  if (analyticsHttp) return `analytics: { ${jsonLog}sink: httpSink, environment: ${environment} }`;
+  return `analytics: ${analytics ? JSON.stringify({ jsonLog: true, environment: analyticsEnv }) : "false"}`;
+}
+
+function indexSource({ analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, middlewarePath, generator }) {
+  const counted = analytics || analyticsHttp;
+  return `// Generated by ${generator}. Marque is free software: GNU AGPL, version 3 only.
+import { createPrebuiltMiddleware } from "./${jsName(RUNTIME_ENTRY)}";${counted ? `
+import { createAnalyticsCollector, isInternalSubrequest } from "./${jsName(ANALYTICS_ENTRY)}";` : ""}${analyticsHttp ? `
+import { createHttpSink } from "./${jsName(HTTP_ANALYTICS_ENTRY)}";` : ""}
+import { PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
+
+${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SINK_SOURCE}
+` : ""}const handle = createPrebuiltMiddleware({
+  paths: Object.keys(PAGES),
+  pages: PAGES,
+  responseHeaders: (path) => RESPONSE_HEADERS[path],
+  internalPath: ${JSON.stringify(`/${middlewarePath}`)},
+  ${analyticsOption({ analytics, analyticsHttp, analyticsEnv, previewOidcSelfAccess })},${counted ? `
+  createCollector: createAnalyticsCollector,
+  isInternalSubrequest,` : ""}
+});
+
+${profile ? PROFILED_HANDLER_SOURCE : HANDLER_SOURCE}`;
+}
+
+/**
+ * Every file of the Edge function, in memory, checked for portability and size.
+ * @param {object} options
+ * @param {Record<string, { html: string, bytesBefore: number, bytesAfter: number }>} options.pages by enrolled path
+ * @param {Record<string, Record<string, string>>} options.responseHeaders by enrolled path
+ * @param {boolean} [options.analytics] log JSON lines
+ * @param {boolean} [options.analyticsHttp] POST events to a collector
+ * @param {string} [options.analyticsEnv] "production" or "test"
+ * @param {boolean} [options.profile]
+ * @param {boolean} [options.previewOidcSelfAccess] let the HTTP sink reach a collector in the same protected
+ *   preview deployment. Needs `analyticsHttp` and the "test" environment
+ * @param {string} options.middlewarePath
+ * @param {string} [options.generator] named in the generated files
+ * @returns {{ files: Map<string, string>, bytes: number, gzipBytes: number }}
+ */
+export function createFunctionBundle({
+  pages, responseHeaders, analytics = false, analyticsHttp = false, analyticsEnv, profile = false, previewOidcSelfAccess = false,
+  middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
+}) {
+  if (typeof previewOidcSelfAccess !== "boolean") throw new TypeError("marque: previewOidcSelfAccess must be true or false");
+  if (previewOidcSelfAccess && !(analyticsHttp === true && analyticsEnv === "test")) {
+    throw new TypeError('marque: previewOidcSelfAccess needs analyticsHttp and analyticsEnv "test"');
+  }
+  const entries = [
+    RUNTIME_ENTRY,
+    ...(analytics || analyticsHttp ? [ANALYTICS_ENTRY] : []),
+    ...(analyticsHttp ? [HTTP_ANALYTICS_ENTRY] : []),
+  ];
+  const files = new Map([
+    [".vc-config.json", `${json({ runtime: "edge", entrypoint: INDEX_FILE })}\n`],
+    ["package.json", `${json({ name: "@marque/adapter-vercel-middleware", private: true, license: "AGPL-3.0-only", type: "module" })}\n`],
+    ...runtimeFiles(entries),
+    [PAGES_FILE, `// Generated by ${generator}: each enrolled page's compact HTML, its original and
+// compact size in bytes, and its header rules.
+export const PAGES = Object.freeze({
+${Object.entries(pages).map(([enrolledPath, page]) => `  ${JSON.stringify(enrolledPath)}: Object.freeze(${JSON.stringify(page)}),`).join("\n")}
+});
+export const RESPONSE_HEADERS = Object.freeze(${json(responseHeaders)});
+`],
+    [INDEX_FILE, indexSource({ analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, middlewarePath, generator })],
+  ]);
+  assertPortableBundle(files, { analytics, analyticsHttp, profile, previewOidcSelfAccess });
+  const bytes = Buffer.from([...files.values()].join(""));
+  const gzipBytes = gzipSync(bytes).length;
+  if (gzipBytes > EDGE_BUNDLE_LIMIT_BYTES) {
+    throw new Error(`marque: the middleware function is ${gzipBytes} bytes after gzip, over Vercel's ${EDGE_BUNDLE_LIMIT_BYTES}. Enroll fewer pages`);
+  }
+  return { files, bytes: bytes.length, gzipBytes };
+}
