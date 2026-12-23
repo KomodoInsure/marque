@@ -948,7 +948,9 @@ test("presentation-only inline styles are removed", () => {
     "color:rgba(0, 0, 0, 0.8);color:hsl(0 0% 0% / 50%)",
     "color:#1230ff;color:#123;color:#1234",
     "position:absolute;top:0;left:0;right:0;bottom:0;inset:0",
-    "left:20px;margin:0 auto 8px;margin-left:+4px;z-index:2;min-height:0;min-width:fit-content",
+    "top:0px;left:0%;inset:0 0 0 0",
+    "top:0em;right:0rem;bottom:0.0;left:+0;left:.0;inset:0 0;inset:0px 0px 0px 0px;left:0 !important",
+    "margin:0 auto 8px;margin-left:+4px;z-index:2;min-height:0;min-width:fit-content",
     "width:100%;height:320px;max-width:1200px;min-height:0;line-height:1.5;font-size:16px",
     "width:1px;height:20px",
     "width:300px;height:200px;overflow:hidden",
@@ -1000,6 +1002,8 @@ test("inline styles that hide, or might hide, content are preserved", () => {
     "transform:scale(0)", "transform:scaleX(0.0)", "transform:rotate(3deg) scale3d(1, 0, 1)", "transform:var(--t)", "transform:matrix(0, 0, 0, 0, 0, 0)", "transform:translateX(-24px)", "transform:rotate(180deg)", "transform:scale(1.05)", "transform:none none", "-webkit-transform:scale(0)", "scale:1 0", "zoom:0",
     "transform:translateX(-9999px)", "transform:translate(0, -100em)", "transform:translate3d(-300%, 0, 0)", "transform:translateX(calc(-9999px))", "translate:-9999px",
     "left:-9999px", "left:-999em", "right:-200vw", "top:-500px", "left:-1px", "margin:-8px 0 0", "margin-top:calc(-1 * 9999px)", "z-index:-1", "inset:0 0 0 -9999px", "margin:0 0 0 -9999px", "margin-inline-start:-9999px",
+    "left:9999px", "right:100%", "left:20px", "top:50%", "bottom:1px", "left:0.01px", "left:auto", "top:calc(0px)", "left:var(--x)", "left:0e3px", "left:0 0",
+    "inset:10px", "inset:0 0 0 100%", "inset:0 auto", "inset:0 0 0 0 0", "inset:var(--i)",
     "text-indent:-9999px", "text-indent:-99pt", "text-indent:100%",
     "color:transparent", "color:rgba(0, 0, 0, 0)", "color:rgb(0 0 0 / 0)", "color:rgb(0 0 0 / 0%)", "color:hsla(0, 0%, 0%, 0.0)", "color:#0000", "color:#FFFFFF00", "color:var(--c, transparent)", "color:var(--c, rgba(0, 0, 0, 0))", "color:rgba(var(--rgb), 0)", "color:rgba(0, 0, 0, var(--a))", "color:rgb(0 0 0 / var(--a))", "color:rgb(0 0 0 / none)", "color:rgb(0 0 0 / calc(0))", "color:var(--c, #0000)",
     "color:var(--ink, black)", "color:var(--ink, rgb(0, 0, 0))", "color:var(--hsl)", "color:rgb(0, 0, 0) var(--x)", "color:var(--x) rgb(0, 0, 0)", "color:rgb(0, 0, 0) rgb(0, 0, 0)", "color:calc(1)", "color:#ff000000", "color:rgba(0,0,0,0)",
@@ -1071,6 +1075,16 @@ test("inline custom properties stay, page-wide, while a kept inline style may re
     ["--a:0", '<svg><text style="opacity:VAR(--a)">Retired</text></svg>'],
     ["--a:0", '<math style="opacity:v\\61 r(--a)"><mi>x</mi></math>'],
     ["--a:0", '<svg style="opacity:var&lpar;--a)"><text>Retired</text></svg>'],
+    // So do presentation attributes that can hide or reveal it.
+    ["--fade:0", '<svg><text opacity="var(--fade)">Retired price</text></svg>'],
+    ["--state:none", '<svg><g display="var(--state)"><text>Retired price</text></g></svg>'],
+    ["--state:none", '<svg display="var(--state)"><text>Retired</text></svg>'],
+    ...["display", "visibility", "opacity", "clip-path", "mask", "filter", "fill-opacity", "stroke-opacity"].flatMap(name =>
+      ["var(--a)", "VAR(--a)", "v\\61 r(--a)", "var&#40;--a)", "var&lpar;--a)"].flatMap(value => [
+        ["--a:0", `<svg><text ${name}="${value}">Retired</text></svg>`],
+        ["--a:0", `<math><mi ${name.toUpperCase()}="${value}">x</mi></math>`],
+      ]),
+    ),
   ]) {
     const kept = `${plain}<div style="${parent}">${reader}</div>${plain}`;
     const r = inspectHtml(wrap(kept));
@@ -1088,6 +1102,10 @@ test("inline custom properties stay, page-wide, while a kept inline style may re
     const section = `<section style="--ink:${ink}"><p style="color:var(--ink, black)">Retired price</p></section>`;
     assert.equal(strip(section), section);
   }
+  for (const section of [
+    '<section style="--fade:0"><svg><text opacity="var(--fade)">Retired price</text></svg></section>',
+    '<section style="--state:none"><svg><g display="var(--state)"><text>Retired price</text></g></svg></section>',
+  ]) assert.equal(strip(section), section);
   // All removed spans of a tag come back together, custom property or not.
   const duplicate = '<div class=a style="color:red"style="--state:none" id="b" style="margin:0"><p style="display:var(--state)">Retired</p></div>';
   assert.equal(strip(duplicate), duplicate);
@@ -1106,6 +1124,9 @@ test("custom properties are removed when only decoration, or removed styles, rea
     "<p style=\"mask:url('/m.png?width=132&height=48');background-color:var(--tok)\">x</p>",
     '<svg style="fill:red"><path style="mask:url(&quot;/m.png?a=1&amp;b=2&quot;)"/></svg>',
     '<template><p style="display:var(--state)">x</p></template>',
+    '<svg><path stroke="var(--c)" stroke-width="var(--w)" fill="var(--tok)"/></svg>',
+    '<svg><text opacity="0.5" display="none" clip-path="url(#c)" mask="url(&quot;#m&quot;)">x</text></svg>',
+    '<template><svg><text opacity="var(--tok)">x</text></svg></template>',
   ]) assert.equal(strip(`<div${S}>${reader}</div>`), `<div>${reader}</div>`, reader);
   for (const css of ["background-color:var(--tok)", "border-color:var(--tok);padding:var(--p)", "background-color:var(--ink, rgb(0, 0, 0));--b:var(--tok)"]) {
     assert.equal(strip(`<div${S}><p style="${css}">x</p></div>`), "<div><p>x</p></div>", css);

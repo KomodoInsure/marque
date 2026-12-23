@@ -143,7 +143,8 @@ allow(
 allow("color", "color");
 allow("opacity", "opacity");
 allow("overflow", "overflow overflow-x overflow-y");
-allow("offset", "left right top bottom inset margin margin-top margin-right margin-bottom margin-left margin-inline margin-block z-index");
+allow("zero-offset", "top right bottom left inset");
+allow("offset", "margin margin-top margin-right margin-bottom margin-left margin-inline margin-block z-index");
 allow("min-size", "min-width min-height min-inline-size min-block-size");
 allow("box-size", "width height max-width max-height inline-size block-size max-inline-size max-block-size");
 allow("text-size", "font-size line-height");
@@ -173,6 +174,8 @@ const NON_NEGATIVE = /^\+?(\d+(?:\.\d+)?|\.\d+)([a-z]+|%)?$/; // one plain numbe
 const OPAQUE_ENTITY = /&(?!amp;)(?:#|quot|[a-z][a-z0-9]*;)/i;
 // Styles in foreign content are always kept: could this one read a custom property?
 const FOREIGN_VAR = /var\(|\\|\/\*|&(?!(?:amp|quot|apos|#3[49]);)(?:#|quot|[a-z][a-z0-9]*;)/i;
+// Where it could hide or reveal content: `style`, and these presentation attributes.
+const FOREIGN_VAR_ATTRS = ["style", "display", "visibility", "opacity", "clip-path", "mask", "filter", "fill-opacity", "stroke-opacity"];
 
 // classifyStyle results, as bits.
 const DROPPABLE = 1;
@@ -302,7 +305,12 @@ function isDecorative(kind, prop, value, selfHidden) {
       // Author display overrides the `hidden` attribute and a closed <dialog>.
       return SAFE_KEYWORDS[prop].has(value) && !(selfHidden && prop === "display");
     case "offset":
-      return !value.includes("-"); // no negative offset, margin or layer
+      return !value.includes("-"); // no negative margin or layer
+    case "zero-offset": {
+      // Any other offset might move content out of view.
+      const parts = value.split(/\s+/);
+      return parts.length <= (prop === "inset" ? 4 : 1) && parts.every(part => Number(NON_NEGATIVE.exec(part)?.[1]) === 0);
+    }
     case "overflow": {
       const parts = value.split(/\s+/);
       return parts.length <= 2 && parts.every(part => SAFE_OVERFLOW.has(part));
@@ -867,9 +875,11 @@ function tokenize(s, minText, stats, emit) {
     if (isHtml) {
       if (tag.styles) dropStyles(tag.styles, selfHidden);
     } else if (!inert && !keepCustomProps) {
-      // <svg>, <math> and everything inside them keep their styles.
-      const style = tag.attrs.get("style");
-      if (style && FOREIGN_VAR.test(style)) keepCustomProps = true;
+      // <svg>, <math> and everything inside them keep their styles and attributes.
+      keepCustomProps = FOREIGN_VAR_ATTRS.some(attr => {
+        const value = tag.attrs.get(attr);
+        return value !== undefined && FOREIGN_VAR.test(value);
+      });
     }
 
     if (name === "plaintext" && !foreign) {
