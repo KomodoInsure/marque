@@ -11,7 +11,13 @@
   "exports": {
     ".": "./core/index.mjs",
     "./core": "./core/index.mjs",
+    "./cache": "./cache/index.mjs",
+    "./cache/redis": "./cache/redis.mjs",
     "./analytics": "./analytics/index.mjs",
+    "./analytics/http": "./analytics/http.mjs",
+    "./analytics/queue": "./analytics/queue.mjs",
+    "./analytics/redis": "./analytics/redis.mjs",
+    "./analytics/aws": "./analytics/aws.mjs",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -21,9 +27,15 @@
     "core/*.mjs",
     "!core/*.test.mjs",
     "core/README.md",
+    "cache/*.mjs",
+    "!cache/*.test.mjs",
+    "!cache/conformance.mjs",
+    "!cache/redis-live.mjs",
+    "cache/README.md",
     "analytics/*.mjs",
     "!analytics/*.test.mjs",
     "analytics/README.md",
+    "analytics/QUEUE.md",
     "cli/*.mjs",
     "!cli/*.test.mjs",
     "cli/README.md",
@@ -42,6 +54,8 @@
     "demo:analytics": "node integration/analytics-demo.mjs",
     "release:source": "node scripts/release-source.mjs",
     "test": "node core/scripts/run-tests.mjs",
+    "test:analytics:redis": "node --test integration/analytics-queue-redis.live.mjs",
+    "test:cache:redis": "node --test cache/redis-live.mjs",
     "verify:edge": "node adapters/cloudflare/verify.mjs"
   }
 }

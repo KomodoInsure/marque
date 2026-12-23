@@ -5,6 +5,9 @@
 // user-agent clause, so they never reach Marque code. The rule is only a
 // prefilter: core's shouldOptimize/optimize make the final decision.
 import { UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
+import { CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath } from "./contracts.mjs";
+
+export { CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath };
 
 /** Header the handler sets on its own self-fetch; a request carrying it never matches. */
 export const BYPASS_HEADER = "x-marque-bypass";
@@ -70,9 +73,6 @@ export const FRAMEWORK_HEADERS = Object.freeze(
   UNSAFE_REQUEST_HEADERS.filter((h) => /^(?:rsc$|next-|x-nextjs-|x-middleware-)/.test(h)),
 );
 
-/** Rewrite destination segment for the enrolled homepage "/" (a catch-all route needs one segment). */
-export const ROOT_SEGMENT = "/__root";
-
 /** Reader product tokens, matched case-insensitively (same list as core's isReader). */
 export const READER_TOKENS = Object.freeze(["ChatGPT-User", "Claude-User", "Perplexity-User"]);
 
@@ -91,19 +91,6 @@ function caseless(token) {
 // get a 500 too (seen live on Next 16.5.3). Case-insensitivity is therefore
 // spelled with character classes, which every regex engine accepts.
 export const READER_UA_VALUE = `.*(?:^|[\\s(;])(${READER_TOKENS.map(caseless).join("|")})(?:[/\\s;)]|$).*`;
-
-export function assertExactPath(path) {
-  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) {
-    throw new TypeError(`marque: enrolled path must start with a single "/": ${JSON.stringify(path)}`);
-  }
-  // Exact paths only: no path-to-regexp params, wildcards, groups, queries or traversal.
-  if (/[:*?+()[\]{}#\\%\s]/.test(path) || /(^|\/)\.\.?(\/|$)/.test(path) || path.includes("//")) {
-    throw new TypeError(`marque: enrolled path must be an exact literal path: ${JSON.stringify(path)}`);
-  }
-  if (path === ROOT_SEGMENT) {
-    throw new TypeError(`marque: ${ROOT_SEGMENT} is reserved for the homepage rewrite; enroll "/" instead`);
-  }
-}
 
 function assertPrefix(prefix) {
   if (typeof prefix !== "string" || !/^\/[A-Za-z0-9._~\-/]*[A-Za-z0-9._~-]$/.test(prefix) || prefix.includes("//")) {

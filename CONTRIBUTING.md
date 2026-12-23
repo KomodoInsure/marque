@@ -4,15 +4,17 @@
 
 Operators own the whole serving path. Marque has to serve public pages on infrastructure they control, with no Marque account, control plane, database, required CDN or WAF, or telemetry.
 
-Hosting and analytics are separate choices. An operator can change either one and leave the other exactly as it is.
+Serving, compact-page cache storage and analytics are three independent choices. An operator can swap or turn off any one of them without changing the other two.
 
 ## Where code belongs
 
-`core/` decides which requests and responses are eligible and rewrites the HTML. It runs offline on standard Web APIs such as `Request`, `Response` and `ReadableStream`, with no dependencies, `node:*` imports, network calls or telemetry.
+`core/` decides which requests and responses are eligible and rewrites the HTML. It runs offline on standard Web APIs such as `Request`, `Response` and `ReadableStream`, with no dependencies, `node:*` imports, cache storage, network calls or telemetry.
 
-`adapters/` connects each kind of host to core. An adapter owns routing, shared-cache isolation and the translation to and from the provider's request format. Eligibility and rewriting logic for every adapter stays in the `core/` modules, which include `core/index.mjs` and the internal helpers alongside it.
+`cache/` is the place for portable compact-page caching: the HTTP caching policy, an in-memory store, and an optional local cache that stays coherent with a shared store, all on Web APIs. Each shared backend, such as the Redis and Valkey store in `marque/cache/redis`, gets its own opt-in entry point. None of it depends on a host adapter, an analytics module or an npm package; a shared store accepts a client the operator passes in. The Vercel adapter's `cache` option uses these modules. [`cache/README.md`](cache/README.md) documents the store contract and the Redis and Valkey setup, and [`adapters/vercel/CACHE.md`](adapters/vercel/CACHE.md) documents the caching rules. The site's own static and origin caching stays unchanged, and compact responses always carry `Cache-Control: private, no-store` and `User-Agent` in `Vary`.
 
-`analytics/` records which version of a page each reader was served. It stays off until an operator configures a destination, and they can replace that destination at any time. If it throws, rejects or never answers, the page is served exactly as before.
+`adapters/` connects each kind of host to core. An adapter owns routing, shared-cache isolation and the translation to and from the provider's request and response formats. Eligibility and rewriting logic for every adapter stays in the `core/` modules, which include `core/index.mjs` and the internal helpers alongside it. An adapter may wire in a cache and analytics, but its default serving path runs without Redis, Valkey, SQS, SNS or any third-party package. An adapter that builds its pages ahead of time may serve those verified bytes directly.
+
+`analytics/` records which version of a page each reader was served. It stays off until an operator configures a destination, and they can replace that destination at any time. If it throws, rejects or times out, the reader still gets the same response. HTTP delivery and durable backends, such as Redis or Valkey for self-hosting or AWS SQS with optional SNS fan-out, each get their own opt-in entry point, so a transport nobody uses is never loaded.
 
 ## Adding an adapter
 
@@ -38,19 +40,38 @@ Every destination starts from the `marque.response.v1` event in `analytics/schem
 - Host-native bindings map its fields into their own columns. For Cloudflare Workers Analytics Engine, `toAnalyticsEngineDataPoint` produces ordered index, blob and double columns, and the dataset supplies the timestamp.
 - nginx and Caddy write their own log lines, which `adapters/static/access-log.mjs` normalizes to `marque.response.v1`.
 
-Keep the destination opt-in, and contain its failures, including promises that reject or never settle. Return quickly and leave remote work pending, because the response never waits for it.
+Keep the destination opt-in, and isolate its failures. Thrown errors, rejected promises and timeouts never break or alter the served response. How remote delivery finishes depends on the host.
+
+- **With `waitUntil`** (Cloudflare Workers, Vercel), dispatch delivery through it so the response does not wait.
+- **Without `waitUntil`**, a runtime such as AWS Lambda can freeze as soon as the handler returns. Opt-in durable queue delivery awaits the enqueue or publish receipt there, under a short bounded timeout. If the timeout expires or the call fails, it falls open and returns the same response.
 
 Send only the fields in the schema. URLs, query strings, raw `User-Agent` values, cookies, IP addresses, page content and error messages stay out. Reports calculate compact share as `compact / (compact + original)` and count errors separately, so keep the three results distinct.
 
+## Adding a cache store or durable analytics backend
+
+- **No mandatory vendor dependencies.** Marque declares zero runtime npm dependencies, and every default serving path runs without third-party packages. Portable cache and analytics modules accept an injected client or use standard Web APIs and protocols.
+- **AWS SDK clients load lazily, on the AWS path only.** When no client is injected, `adapters/aws/` and `analytics/aws.mjs` may call `import()` for `@aws-sdk/client-sqs`, `@aws-sdk/client-sns` and `@aws-sdk/client-secrets-manager`, so Lambda can use its preinstalled SDK v3. Never import them statically, and never load them while analytics is off.
+- **`node-redis` stays outside Marque.** It is optional and belongs only in `examples/` or the operator's own code, never as a Marque dependency.
+- **A separate entry point.** Operators import the backend by name. `core/` and the default cache and analytics entry points never import it.
+- **A cache failure falls back to the origin.** If the store is slow, down or returns something invalid, fetch the original page and optimize it as if there were no cache. A store never weakens the `Cache-Control`, `Vary`, nonce or coherence rules.
+- **An analytics failure never reaches the reader.** Thrown errors, rejected promises and timeouts are isolated and never break or alter the response. Dispatch through `waitUntil` where the host has it. On a runtime that freezes after returning, such as AWS Lambda, await the enqueue or publish receipt under a short bounded timeout, then fall open.
+- **Queue items carry no private data.** Secrets, URLs, cookies and raw `User-Agent` values stay out of queue items, and the `Idempotency-Key` is kept through every retry so that duplicates can be dropped.
+
+`integration/portability-boundaries.test.mjs` checks the import rules. Cover the failure rules in the backend's own tests, with a fake client.
+
 ## What the tests prove
 
-`npm test` runs offline on Node 22 or newer. It covers eligibility, rewriting, adapter routing, modeled cache isolation, and identical responses when a destination is swapped or fails.
+`npm test` runs offline, with no live Redis, Valkey, AWS or CDN service. It covers eligibility, rewriting, adapter routing, modeled cache isolation, import boundaries, and identical responses when a destination is swapped or fails. Runtime modules target Node `>=22.0.0`, but run the full suite on a current Node 22 or 24 patch release.
 
-Live CDN caching, WAF and RUM injection, cloud IAM permissions and hosted SQL queries need a check on a real deployment. In hosting guides, say which behavior you verified live and which you only simulated offline.
+Live Redis or Valkey clusters, AWS IAM, SQS and SNS permissions, CDN caching, WAF and RUM injection, and hosted SQL queries need a check on a real deployment. In hosting guides, say which behavior you verified live and which you only simulated offline.
 
 | Command | What it checks |
 | --- | --- |
 | `npm test` | The full offline suite |
-| `node --test core/portability.test.mjs analytics/analytics.test.mjs integration/analytics-adapters.test.mjs` | Portability and analytics independence |
+| `node --test core/portability.test.mjs analytics/analytics.test.mjs integration/analytics-adapters.test.mjs integration/portability-boundaries.test.mjs` | Portability, import boundaries and analytics independence |
+| `npm run test:cache:redis` | The Redis and Valkey cache store on a real local server |
+| `npm run test:analytics:redis` | The durable analytics queue, ingress and worker on a real local server |
 | `npm run verify:edge` | Cloudflare caching, bypasses and rollback, simulated offline |
 | `node adapters/cloudflare/verify.mjs --base-url https://staging.example --phase before` | A Cloudflare staging site before you turn Marque on |
+
+The two Redis and Valkey suites are opt-in and stay outside `npm test`. Set `MARQUE_REDIS_BIN` to a `redis-server` or `valkey-server` binary and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package. Both have passed on Redis 6, 7 and 8 and Valkey 7 and 9. Run them when you change `cache/redis.mjs`, `analytics/redis.mjs` or the queue tools.

@@ -107,6 +107,195 @@ Each counted request produces at most one event:
 {"schema":"marque.response.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345}
 ```
 
+## Reliable HTTP delivery
+
+`createHttpSink` POSTs each event to a collector you run: best-effort delivery
+with bounded retries and no durable local queue. Use it when you do not want your
+counts to depend on a host's runtime logs. It is opt-in, works with any vendor or
+none, and never fails a served response or makes it wait for the collector.
+
+Import it from its own package path, `marque/analytics/http`. In a source checkout
+that is `./analytics/http.mjs` from the repository root. `marque/analytics` never
+imports it, so adapters stay lean when HTTP delivery is off.
+
+```js
+import { createAnalyticsCollector } from "marque/analytics";
+import { createHttpSink } from "marque/analytics/http";
+
+const sink = createHttpSink({
+  url: () => process.env.MARQUE_ANALYTICS_URL,
+  token: () => process.env.MARQUE_ANALYTICS_TOKEN,
+  onError: ({ reason, status, attempts }) => console.warn("marque analytics", reason, status, attempts),
+});
+
+const collector = createAnalyticsCollector({ paths: ["/pricing"], onEvent: sink });
+// Per request: collector.startRequest(request, { waitUntil })
+```
+
+**Pass `waitUntil`**, as in [Your own handler](#your-own-handler). Without it, many
+platforms stop the work once the response is sent.
+
+- **Vercel Edge and Cloudflare Workers** provide `waitUntil`, but limit how long the
+  work may run. The Vercel preset's HTTP delivery is bounded best effort by design,
+  with no durable local queue.
+- **AWS Lambda** has no `waitUntil` and can freeze as soon as the handler returns
+  its response. An HTTP call that nothing awaits can stop mid-flight, or be lost
+  when the environment shuts down.
+- **Any host:** `onEvent` takes your own callback, so you can write to a queue at
+  the emitter instead. See [Using a durable queue](#using-a-durable-queue).
+
+Functions for `url` and `token` are read for each delivery, so you can rotate the
+secret. If one is missing or invalid, that delivery fails without a request.
+Fixed strings are checked at once, and `createHttpSink` throws if they are
+invalid. The error never quotes them.
+
+### What the collector receives
+
+- **Body:** one `marque.response.v1` event as plain JSON, with no wrapper. Invalid
+  events are never sent.
+- **`Authorization: Bearer <token>`:** your runtime secret.
+- **`Idempotency-Key`:** random for each event and the same on every retry. Two
+  identical events get different keys.
+
+The URL must be `https:` with no credentials or fragment. Redirects are refused.
+For local tests, `allowLoopbackHttp: true` also allows `http:` to `127.0.0.1`,
+`localhost` and `[::1]`.
+
+### What counts as delivered
+
+By default an event is delivered only when the response has **both**:
+
+1. status `200`, `201` or `204`, and
+2. an `Idempotency-Key` response header equal to the one sent.
+
+The collector must store the event durably before it answers, and send the header
+for new events and replays alike. A login page, a catch-all `200` or the wrong
+endpoint therefore fails as `unconfirmed_ack`. `202` always fails as
+`unconfirmed_status`, because accepted is not stored. `requireAckHeader: false`
+accepts the status alone; use it only for a collector that cannot send the header.
+
+### Retries and limits
+
+Network errors, timeouts, `408`, `429`, `500`, `502`, `503` and `504` are retried.
+Everything else is final. A `Retry-After` longer than the time left ends the
+delivery instead of being ignored.
+
+| Option | Default | Limits |
+|---|---:|---|
+| `timeoutMs` | 3000 | one attempt |
+| `maxRetries` | 2 | attempts after the first |
+| `maxTotalMs` | 10000 | all attempts and waits together |
+| `baseDelayMs`, `maxDelayMs` | 200, 2000 | first and longest backoff |
+
+- **Duplicates are possible.** If an ACK is lost, the event is sent again. The
+  collector must drop repeats by `Idempotency-Key`.
+- **Loss is possible.** Nothing is queued on disk. An event is lost if the
+  collector stays down past the budget, or if the platform ends `waitUntil` work
+  early. Keep `maxTotalMs` below your platform's limit.
+
+### Using a durable queue
+
+To survive collector outages, put a queue you run between the site and the collector.
+`marque/analytics/queue` holds the producer and the worker, and `marque/analytics/redis`
+connects them to Redis 6.2+ or Valkey. You bring the client, here `redis` 5 or later.
+
+On the site, enqueue each event instead of POSTing it:
+
+```js
+import { createClient } from "redis";
+import { createAnalyticsCollector } from "marque/analytics";
+import { createQueueSink } from "marque/analytics/queue";
+import { createRedisQueue } from "marque/analytics/redis";
+
+const client = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disableOfflineQueue: true });
+client.on("error", () => console.warn("marque queue: Redis connection failed")); // without this, Node exits
+await client.connect();
+
+const collector = createAnalyticsCollector({
+  paths: ["/pricing"],
+  onEvent: createQueueSink({
+    queue: createRedisQueue({ client }),
+    onError: ({ reason }) => console.warn("marque queue", reason),
+  }),
+});
+// Per request: collector.startRequest(request, { waitUntil })
+```
+
+In a separate process, deliver them:
+
+```js
+import { createClient } from "redis";
+import { createHttpSink } from "marque/analytics/http";
+import { createQueueWorker } from "marque/analytics/queue";
+import { createRedisQueue } from "marque/analytics/redis";
+
+const client = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disableOfflineQueue: true });
+client.on("error", () => console.warn("marque queue: Redis connection failed"));
+await client.connect();
+
+const worker = createQueueWorker({
+  queue: createRedisQueue({ client, consumer: `worker-${process.pid}` }), // unique to each worker
+  sink: createHttpSink({
+    url: () => process.env.MARQUE_ANALYTICS_URL,
+    token: () => process.env.MARQUE_ANALYTICS_TOKEN,
+  }),
+  onError: ({ operation, action, reason }) => console.warn("marque worker", operation ?? action, reason),
+});
+process.once("SIGTERM", () => worker.stop({ timeoutMs: 15_000 }));
+await worker.start(); // until SIGTERM
+await client.close();
+```
+
+- **Durability starts when the queue confirms the event.** If the queue is down, the event
+  is lost and `onError` runs. The page is served as usual. The enqueue must finish too, so
+  pass `waitUntil`.
+- **Delivery is at least once.** The `Idempotency-Key` is created when the event is queued
+  and stays the same on every redelivery, so the collector can drop repeats. It must
+  remember keys for as long as the queue can redeliver.
+- **Do not share the queue with a cache.** It needs a store that never evicts
+  (`maxmemory-policy noeviction`) and that persists (`appendonly yes`). The default
+  `appendfsync everysec` leaves a crash window of about one second; `always` syncs every
+  write.
+- **Plan for long outages.** `createQueueWorker` moves an event to the dead-letter stream
+  after five failed deliveries, within about a minute. Raise `maxDeliveries` and
+  `maxRetryDelayMs`, or set `maxDeliveries: null`. The ready-made worker command defaults to
+  106 deliveries, roughly a day of exponential backoff under normal conditions, not a time
+  guarantee. See [Size the retry horizon](./QUEUE.md#size-the-retry-horizon).
+
+Other setups:
+
+- **Edge hosts** such as Vercel with `--analytics-http` and Cloudflare Workers usually
+  cannot reach Redis. Keep `createHttpSink` there and point it at the ready-made
+  HTTP-to-queue ingress in
+  [`examples/analytics-queue/`](../examples/analytics-queue/). The same folder has the
+  worker as a command. The hop from the site to the ingress is still best effort.
+- **AWS:** `marque/analytics/aws` sends to SQS or SNS and handles SQS batches in Lambda.
+  See [AWS SQS and SNS](./QUEUE.md#aws-sqs-and-sns).
+- **Any other queue** needs a [small driver](./QUEUE.md#write-your-own-driver).
+
+[`QUEUE.md`](./QUEUE.md) is the full reference: what is retried, deferred or
+dead-lettered, leases, sizing and operation.
+
+### Diagnostics
+
+`onResult` runs once per delivery, then `onSuccess` or `onError`. Each gets the
+same frozen object:
+
+```json
+{"ok":false,"outcome":"failed","reason":"server_error","status":503,"attempts":3,"retries":2,"retryable":true,"durationMs":912,"idempotencyKey":"5b0c4c52-6a0e-4c0e-9c61-0d8f7f1f2a11","retryAfterMs":null}
+```
+
+It holds only fixed codes, numbers and the random key: never the URL, token,
+headers, bodies or error text. `retryable` means the last failure was temporary,
+not that Marque will try again. A callback that throws or rejects changes nothing.
+
+### Run your own collector
+
+[`examples/analytics-collector/`](../examples/analytics-collector/) in the source
+checkout is a minimal Node collector that follows this contract. Its bearer token
+can only add events. It writes them to a local `events.jsonl` for `marque report`
+and has no remote endpoint for reading them back.
+
 ## Read the report
 
 ```sh

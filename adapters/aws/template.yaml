@@ -13,7 +13,7 @@ Description: >-
 # from ONE list of public paths: the PublicPaths parameter (Default and its only
 # AllowedValue), the marked enrolled-behavior entry under CacheBehaviors (repeated once
 # per path with an exact PathPattern), and FunctionCode (the generated cloudfront-js-2.0).
-# Deploy dist/template.yaml (CodeUri ./lambda = dist/lambda/).
+# Deploy dist/template.yaml (CodeUri ./lambda = dist/lambda/, ./consumer = dist/consumer/).
 #
 # Enrolled behaviors use Managed-CachingDisabled + Managed-AllViewerExceptHostHeader + all
 # methods. Everything the function does not route to the Lambda reaches the site with its
@@ -119,11 +119,105 @@ Parameters:
     Description: >-
       Optional JSON object from enrolled path to the page ID used in analytics events. Empty =
       events carry the enrolled path. Invalid JSON and invalid aliases are ignored.
+  AnalyticsDurable:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'false'
+      - 'true'
+    Description: >-
+      true = also store each analytics event in an SQS queue that a consumer Lambda delivers to
+      AnalyticsCollectorUrl. Creates the queues, the consumer and their permissions. Off by default.
+  AnalyticsDurableTransport:
+    Type: String
+    Default: 'sqs'
+    AllowedValues:
+      - 'sqs'
+      - 'sns'
+    Description: >-
+      Only with AnalyticsDurable. sqs = the reader sends straight to the queue. sns = it publishes
+      to a topic that fans out to the queue and to any subscription you add.
+  AnalyticsEnqueueTimeoutMs:
+    Type: Number
+    Default: 1000
+    MinValue: 50
+    MaxValue: 3000
+    Description: >-
+      Longest a finished page waits for its analytics event to be queued (ms). The page is then
+      served unchanged and the event may be lost.
+  AnalyticsCollectorUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://[^\s#@/?]+([/?][^\s#]*)?$'
+    ConstraintDescription: empty, or an https:// URL without credentials or a fragment
+    Description: >-
+      Required with AnalyticsDurable. HTTPS collector that receives each event. Never put
+      credentials in it.
+  AnalyticsCollectorTokenSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^\s*?]+$'
+    ConstraintDescription: empty, or the full ARN of one Secrets Manager secret
+    Description: >-
+      Required with AnalyticsDurable. ARN of the secret whose plain SecretString is the
+      collector's bearer token (not JSON, no trailing newline).
+  AnalyticsQueueVisibilityTimeoutSeconds:
+    Type: Number
+    Default: 180
+    MinValue: 180
+    MaxValue: 43200
+    Description: Wait before a failed event is retried. At least 6 x the consumer's 30 s timeout.
+  AnalyticsQueueMaxReceiveCount:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 100
+    Description: Delivery attempts before SQS moves an event to the dead-letter queue.
+  AnalyticsQueueRetentionSeconds:
+    Type: Number
+    Default: 345600
+    MinValue: 60
+    MaxValue: 1209600
+    Description: How long an undelivered event stays in the queue (default 4 days).
+  AnalyticsDlqRetentionSeconds:
+    Type: Number
+    Default: 1209600
+    MinValue: 60
+    MaxValue: 1209600
+    Description: >-
+      Dead-letter queue retention (default 14 days). SQS counts from the first enqueue, so keep
+      it above AnalyticsQueueRetentionSeconds.
+  AnalyticsConsumerBatchSize:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 10
+    Description: Most events the consumer receives at once.
+
+Rules:
+  DurableAnalyticsNeedsCollector:
+    RuleCondition: !Equals [!Ref AnalyticsDurable, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AnalyticsCollectorUrl, '']]
+        AssertDescription: AnalyticsDurable=true needs AnalyticsCollectorUrl
+      - Assert: !Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]
+        AssertDescription: AnalyticsDurable=true needs AnalyticsCollectorTokenSecretArn
 
 Conditions:
   CreateNewDistribution: !Equals [!Ref ExistingDistributionId, '']
   HasOriginPathPrefix: !Not [!Equals [!Ref OriginPathPrefix, '']]
   ForwardViewerHost: !Equals [!Ref SiteHostHeader, viewer]
+  # The rule above already refuses 'true' without a secret ARN. Repeating it here lets cfn-lint, which
+  # does not read Rules, see that the consumer's secret policy never has an empty Resource.
+  EnableDurableAnalytics: !And
+    - !Equals [!Ref AnalyticsDurable, 'true']
+    - !Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]
+  EnableDurableAnalyticsSns: !And
+    - !Condition EnableDurableAnalytics
+    - !Equals [!Ref AnalyticsDurableTransport, 'sns']
+  EnableDurableAnalyticsDirectSqs: !And
+    - !Condition EnableDurableAnalytics
+    - !Equals [!Ref AnalyticsDurableTransport, 'sqs']
 
 Resources:
   # ---------------------------------------------------------------------------------------
@@ -141,7 +235,8 @@ Resources:
       Architectures:
         - arm64
       MemorySize: 256
-      Timeout: 10
+      # Durable analytics adds a bounded enqueue wait after the page is finished.
+      Timeout: !If [EnableDurableAnalytics, 15, 10]
       FunctionUrlConfig:
         AuthType: AWS_IAM
         InvokeMode: BUFFERED
@@ -158,6 +253,10 @@ Resources:
           MARQUE_ANALYTICS_JSON: !Ref AnalyticsJson
           MARQUE_ANALYTICS_ENV: !Ref AnalyticsEnv
           MARQUE_ANALYTICS_PAGE_ALIASES: !Ref AnalyticsPageAliases
+          MARQUE_ANALYTICS_DURABLE_MODE: !If [EnableDurableAnalytics, !Ref AnalyticsDurableTransport, 'off']
+          MARQUE_ANALYTICS_SQS_QUEUE_URL: !If [EnableDurableAnalyticsDirectSqs, !Ref AnalyticsQueue, '']
+          MARQUE_ANALYTICS_SNS_TOPIC_ARN: !If [EnableDurableAnalyticsSns, !Ref AnalyticsTopic, '']
+          MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS: !If [EnableDurableAnalytics, !Ref AnalyticsEnqueueTimeoutMs, '']
 
   ReaderFunctionLogGroup:
     Type: AWS::Logs::LogGroup
@@ -276,6 +375,213 @@ Resources:
                 FunctionARN: !GetAtt ViewerRequestFunction.FunctionMetadata.FunctionARN
           # @end-marque-enrolled-behavior
 
+  # ---------------------------------------------------------------------------------------
+  # Durable analytics. Nothing below exists unless AnalyticsDurable is true.
+  #   sqs: ReaderFunction -> AnalyticsQueue -> AnalyticsConsumerFunction -> your collector
+  #   sns: ReaderFunction -> AnalyticsTopic -> AnalyticsQueue -> (the same)
+  # SQS moves an event that keeps failing to AnalyticsDeadLetterQueue. Turning AnalyticsDurable
+  # off, or replacing a queue, keeps the old queues and the events in them: delete them yourself.
+  # ---------------------------------------------------------------------------------------
+  AnalyticsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: EnableDurableAnalytics
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      MessageRetentionPeriod: !Ref AnalyticsDlqRetentionSeconds
+      SqsManagedSseEnabled: true
+
+  AnalyticsQueue:
+    Type: AWS::SQS::Queue
+    Condition: EnableDurableAnalytics
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      VisibilityTimeout: !Ref AnalyticsQueueVisibilityTimeoutSeconds
+      MessageRetentionPeriod: !Ref AnalyticsQueueRetentionSeconds
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AnalyticsDeadLetterQueue.Arn
+        maxReceiveCount: !Ref AnalyticsQueueMaxReceiveCount
+
+  AnalyticsTopic:
+    Type: AWS::SNS::Topic
+    Condition: EnableDurableAnalyticsSns
+
+  # Events SNS itself could not hand to AnalyticsQueue.
+  AnalyticsSubscriptionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: EnableDurableAnalyticsSns
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      MessageRetentionPeriod: !Ref AnalyticsDlqRetentionSeconds
+      SqsManagedSseEnabled: true
+
+  AnalyticsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: EnableDurableAnalyticsSns
+    Properties:
+      Queues:
+        - !Ref AnalyticsQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAnalyticsTopic
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AnalyticsQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': !Ref AnalyticsTopic
+              StringEquals:
+                'aws:SourceAccount': !Ref 'AWS::AccountId'
+
+  AnalyticsSubscriptionDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: EnableDurableAnalyticsSns
+    Properties:
+      Queues:
+        - !Ref AnalyticsSubscriptionDeadLetterQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAnalyticsTopic
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AnalyticsSubscriptionDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': !Ref AnalyticsTopic
+              StringEquals:
+                'aws:SourceAccount': !Ref 'AWS::AccountId'
+
+  # Raw delivery: the queue holds the same body in both modes, so the consumer never unwraps.
+  AnalyticsTopicSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: EnableDurableAnalyticsSns
+    DependsOn:
+      - AnalyticsQueuePolicy
+      - AnalyticsSubscriptionDeadLetterQueuePolicy
+    Properties:
+      TopicArn: !Ref AnalyticsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt AnalyticsQueue.Arn
+      RawMessageDelivery: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AnalyticsSubscriptionDeadLetterQueue.Arn
+
+  # The reader can only add events, and only to the one queue or topic it uses.
+  ReaderAnalyticsSqsPolicy:
+    Type: AWS::IAM::Policy
+    Condition: EnableDurableAnalyticsDirectSqs
+    Properties:
+      PolicyName: marque-reader-analytics-sqs
+      Roles:
+        - !Ref ReaderFunctionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: sqs:SendMessage
+            Resource: !GetAtt AnalyticsQueue.Arn
+
+  # Last, because SNS drops an event published before the queue is subscribed. Until then the
+  # reader is refused, which it reports.
+  ReaderAnalyticsSnsPolicy:
+    Type: AWS::IAM::Policy
+    Condition: EnableDurableAnalyticsSns
+    DependsOn: AnalyticsTopicSubscription
+    Properties:
+      PolicyName: marque-reader-analytics-sns
+      Roles:
+        - !Ref ReaderFunctionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: sns:Publish
+            Resource: !Ref AnalyticsTopic
+
+  AnalyticsConsumerFunction:
+    Type: AWS::Serverless::Function
+    Condition: EnableDurableAnalytics
+    Properties:
+      Description: Marque analytics consumer (SQS to your HTTPS collector)
+      CodeUri: ./consumer
+      Handler: consumer.handler
+      Runtime: !Ref NodeRuntime
+      Architectures:
+        - arm64
+      MemorySize: 256
+      Timeout: 30
+      LoggingConfig:
+        LogFormat: Text
+      Environment:
+        Variables:
+          MARQUE_ANALYTICS_COLLECTOR_URL: !Ref AnalyticsCollectorUrl
+          MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: !Ref AnalyticsCollectorTokenSecretArn
+
+  # Not a SAM `Events:` trigger: that attaches AWSLambdaSQSQueueExecutionRole, which can read and
+  # delete from every queue in the account.
+  AnalyticsConsumerQueuePolicy:
+    Type: AWS::IAM::Policy
+    Condition: EnableDurableAnalytics
+    Properties:
+      PolicyName: marque-analytics-consumer-queue
+      Roles:
+        - !Ref AnalyticsConsumerFunctionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+            Resource: !GetAtt AnalyticsQueue.Arn
+
+  # Polling starts only once the consumer can read its token, settle messages and write its log.
+  AnalyticsConsumerEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: EnableDurableAnalytics
+    DependsOn:
+      - AnalyticsConsumerQueuePolicy
+      - AnalyticsConsumerSecretPolicy
+      - AnalyticsConsumerLogGroup
+    Properties:
+      FunctionName: !Ref AnalyticsConsumerFunction
+      EventSourceArn: !GetAtt AnalyticsQueue.Arn
+      BatchSize: !Ref AnalyticsConsumerBatchSize
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  # The DurableAnalyticsNeedsCollector rule guarantees the ARN is set.
+  AnalyticsConsumerSecretPolicy:
+    Type: AWS::IAM::Policy
+    Condition: EnableDurableAnalytics
+    Properties:
+      PolicyName: marque-analytics-consumer-secret
+      Roles:
+        - !Ref AnalyticsConsumerFunctionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref AnalyticsCollectorTokenSecretArn
+
+  AnalyticsConsumerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: EnableDurableAnalytics
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AnalyticsConsumerFunction}'
+      RetentionInDays: !Ref LogRetentionDays
+
 Outputs:
   DistributionDomainName:
     Condition: CreateNewDistribution
@@ -297,3 +603,35 @@ Outputs:
   CloudFrontFunctionArn:
     Description: viewer-request function to associate with the exact-path behaviors
     Value: !GetAtt ViewerRequestFunction.FunctionMetadata.FunctionARN
+  AnalyticsQueueUrl:
+    Condition: EnableDurableAnalytics
+    Description: Analytics events waiting for the consumer
+    Value: !Ref AnalyticsQueue
+  AnalyticsQueueArn:
+    Condition: EnableDurableAnalytics
+    Description: ARN of the analytics queue
+    Value: !GetAtt AnalyticsQueue.Arn
+  AnalyticsDeadLetterQueueUrl:
+    Condition: EnableDurableAnalytics
+    Description: Events that could not be delivered. Alarm on this queue and redrive it after a fix.
+    Value: !Ref AnalyticsDeadLetterQueue
+  AnalyticsDeadLetterQueueArn:
+    Condition: EnableDurableAnalytics
+    Description: ARN of the analytics dead-letter queue
+    Value: !GetAtt AnalyticsDeadLetterQueue.Arn
+  AnalyticsConsumerFunctionArn:
+    Condition: EnableDurableAnalytics
+    Description: Lambda that delivers queued events to the collector
+    Value: !GetAtt AnalyticsConsumerFunction.Arn
+  AnalyticsTopicArn:
+    Condition: EnableDurableAnalyticsSns
+    Description: Topic to subscribe further analytics consumers to
+    Value: !Ref AnalyticsTopic
+  AnalyticsSubscriptionDeadLetterQueueUrl:
+    Condition: EnableDurableAnalyticsSns
+    Description: Events SNS could not hand to the analytics queue
+    Value: !Ref AnalyticsSubscriptionDeadLetterQueue
+  AnalyticsSubscriptionDeadLetterQueueArn:
+    Condition: EnableDurableAnalyticsSns
+    Description: ARN of the SNS subscription dead-letter queue
+    Value: !GetAtt AnalyticsSubscriptionDeadLetterQueue.Arn

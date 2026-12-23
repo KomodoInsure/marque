@@ -1412,7 +1412,7 @@ describe("vercel: opt-in response analytics", () => {
     await visit(new URL("./handler.mjs", import.meta.url));
     const root = new URL("../../", import.meta.url).href;
     assert.deepEqual([...seen.keys()].map((href) => href.slice(root.length).split("/").slice(0, -1).join("/")).filter((d, i, all) => all.indexOf(d) === i).sort(),
-      ["adapters/vercel", "analytics", "core"], "exactly the three folders the README says to copy");
+      ["adapters/vercel", "analytics", "cache", "core"], "exactly the four folders the README says to copy");
     for (const [href, source] of seen) {
       for (const nodeOnly of ['"node:', "process.", "Buffer", "require(", "import("]) assert.ok(!source.includes(nodeOnly), `${href}: ${nodeOnly}`);
     }
@@ -1420,7 +1420,7 @@ describe("vercel: opt-in response analytics", () => {
 
   test("README documents the copied folders, the opt-in and its limits", async () => {
     const readme = await readFile(new URL("./README.md", import.meta.url), "utf8");
-    for (const text of ["lib/marque/{core,analytics,adapters/vercel}", "jsonLog: true", "waitUntil: (promise) => after(() => promise)",
+    for (const text of ["lib/marque/{core,analytics,cache,adapters/vercel}", "jsonLog: true", "waitUntil: (promise) => after(() => promise)",
       "Coverage is partial", "`filesystem`", "loadPage` avoids the self-fetch"]) assert.ok(readme.includes(text), text);
   });
 });

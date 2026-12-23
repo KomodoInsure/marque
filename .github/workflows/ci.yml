@@ -36,13 +36,16 @@ jobs:
       - name: Edge verification
         run: npm run verify:edge
 
+      - name: Vercel pilot rehearsal (in-process, no network)
+        run: node adapters/vercel/verify-pilot.mjs
+
       - name: Agent-discovery example tests
         run: node --test examples/agent-discovery/discovery.test.mjs
 
       - name: Agent-discovery transform check
         run: node examples/agent-discovery/transform-check.mjs
 
-      - name: npm pack smoke test (core + analytics + CLI tarball)
+      - name: npm pack smoke test (core + cache + analytics + CLI tarball)
         shell: bash
         run: |
           set -euo pipefail
@@ -67,11 +70,17 @@ jobs:
           for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/README.md package/cli/check.mjs package/cli/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/README.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/report.mjs package/cli/transport.mjs; do
+          for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
+            grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
+          done
+          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/http.mjs package/analytics/queue.mjs package/analytics/redis.mjs package/analytics/aws.mjs package/analytics/README.md package/analytics/QUEUE.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/report.mjs package/cli/transport.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           if grep -E '^package/(\.github|adapters|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
             echo "tarball contains files it must not ship"; exit 1
+          fi
+          if grep -E '^package/cache/(conformance|redis-live)\.mjs$' "$pack/files.txt"; then
+            echo "tarball contains development-only cache modules"; exit 1
           fi
           cmp LICENSE <(tar -xzOf "$tgz" package/LICENSE)
 
@@ -79,30 +88,62 @@ jobs:
           printf '{"name":"consumer","version":"0.0.0","private":true,"type":"module"}\n' > package.json
           npm install --offline --ignore-scripts --no-audit --no-fund "$tgz"
 
-          # The core must load without cli/ or analytics/, and analytics without cli/: hide them while importing.
-          mv node_modules/marque/cli node_modules/marque/cli.hidden
-          mv node_modules/marque/analytics node_modules/marque/analytics.hidden
-          node --input-type=module -e '
-            const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "isReader", "optimize", "optimizeHtml", "shouldOptimize"];
-            for (const spec of ["marque", "marque/core"]) {
-              const m = await import(spec);
-              const keys = Object.keys(m).sort();
-              if (JSON.stringify(keys) !== JSON.stringify(expected)) throw new Error(spec + " exports " + keys.join(","));
-            }
-            const { optimizeHtml } = await import("marque");
-            const html = "<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p></main></body></html>";
-            const out = optimizeHtml(html);
-            if (out.includes("<script") || out.includes("<style") || !out.includes("$15 per seat")) throw new Error("optimizeHtml did not strip page weight: " + out);
-            console.log("import ok:", expected.length, "exports from marque and marque/core");
-          '
-          mv node_modules/marque/analytics.hidden node_modules/marque/analytics
           event='{"schema":"marque.response.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":1000,"htmlBytesAfter":400}'
-          EVENT="$event" node --input-type=module -e '
-            const { createAnalyticsCollector, parseEventLine } = await import("marque/analytics");
-            if (typeof createAnalyticsCollector !== "function" || parseEventLine(process.env.EVENT) === null) throw new Error("marque/analytics rejected a valid event");
-            console.log("import ok: marque/analytics");
+          export EVENT="$event"
+
+          # smoke <entry point> "<paths to hide>" '<checks on m>': import one entry point, as m, with
+          # the modules it must not need renamed away and fetch disabled.
+          smoke() {
+            local entry="$1" hidden="$2" script="$3" f
+            for f in $hidden; do mv "node_modules/marque/$f" "node_modules/marque/$f.hidden"; done
+            node --input-type=module -e "
+              globalThis.fetch = () => { throw new Error('network call'); };
+              const check = (ok, what) => { if (!ok) throw new Error('$entry: ' + what); };
+              const event = JSON.parse(process.env.EVENT);
+              const m = await import('$entry');
+              $script
+              console.log('import ok: $entry');
+            "
+            for f in $hidden; do mv "node_modules/marque/$f.hidden" "node_modules/marque/$f"; done
+          }
+          core='
+            const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "isReader", "optimize", "optimizeHtml", "shouldOptimize"];
+            check(JSON.stringify(Object.keys(m).sort()) === JSON.stringify(expected), "exports " + Object.keys(m));
+            const out = m.optimizeHtml("<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p></main></body></html>");
+            check(!out.includes("<script") && !out.includes("<style") && out.includes("$15 per seat"), "optimizeHtml did not strip page weight: " + out);
           '
-          mv node_modules/marque/cli.hidden node_modules/marque/cli
+          smoke marque "cli cache analytics" "$core"
+          smoke marque/core "cli cache analytics" "$core"
+          smoke marque/cache "cli analytics cache/redis.mjs" '
+            const store = m.createLayeredCacheStore({ backend: m.createMemoryCacheStore() });
+            check(m.isCacheStore(store) && typeof m.createCompactHtmlCache({ store }).resolve === "function", "no cache on a layered store");
+          '
+          smoke marque/cache/redis "cli analytics" '
+            const store = m.createRedisCacheStore({ sendCommand: async () => 1 });
+            check(m.isRedisCacheStore(store) && await store.invalidateUrl("https://site.example/pricing") === 1, "no purge through a fake client");
+          '
+          smoke marque/analytics "cli cache analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs" '
+            check(typeof m.createAnalyticsCollector === "function" && m.parseEventLine(process.env.EVENT) !== null, "rejected a valid event");
+            for (const name of ["createHttpSink", "createQueueSink", "createRedisQueue", "createSqsQueue"]) check(!(name in m), "re-exports " + name);
+          '
+          smoke marque/analytics/http "cli cache analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs" '
+            const result = await m.createHttpSink({ url: () => undefined, token: () => undefined })(event);
+            check(result.reason === "missing_url", "unexpected result " + result.reason);
+          '
+          smoke marque/analytics/queue "cli cache analytics/redis.mjs analytics/aws.mjs" '
+            const queue = { enqueue: async ({ body }) => ({ ok: m.parseQueueEnvelope(body).ok, messageId: "1" }) };
+            const result = await m.createQueueSink({ queue })(event);
+            check(result.ok, "unexpected result " + result.reason);
+          '
+          smoke marque/analytics/redis "cli cache analytics/http.mjs analytics/aws.mjs" '
+            const result = await m.createRedisQueue({ sendCommand: async () => [1, "1-0"] }).enqueue({ body: "{}" });
+            check(result.ok && result.messageId === "1-0", "unexpected result " + result.reason);
+          '
+          smoke marque/analytics/aws "cli cache analytics/http.mjs analytics/redis.mjs" '
+            const queueUrl = "https://sqs.us-east-1.amazonaws.com/123456789012/marque";
+            const result = await m.createSqsQueue({ queueUrl, sendMessage: async () => ({ MessageId: "1" }) }).enqueue({ body: "{}" });
+            check(result.ok && result.messageId === "1", "unexpected result " + result.reason);
+          '
 
           test "$(head -n 1 node_modules/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
           test "$(head -n 1 node_modules/marque/cli/report.mjs)" = '#!/usr/bin/env node' || { echo "cli/report.mjs lost its shebang"; exit 1; }
@@ -146,8 +187,15 @@ jobs:
           npm run demo
           npm run demo:analytics
           npm run verify:edge
+          node adapters/vercel/verify-pilot.mjs
           node --test examples/agent-discovery/discovery.test.mjs
           node examples/agent-discovery/transform-check.mjs
+          # The queue tools are executable and print clean help without the optional redis package.
+          ./examples/analytics-queue/ingress.mjs --help > "$RUNNER_TEMP/ingress.txt" 2> "$RUNNER_TEMP/ingress.err"
+          ./examples/analytics-queue/worker.mjs --help > "$RUNNER_TEMP/worker.txt" 2> "$RUNNER_TEMP/worker.err"
+          grep -q MARQUE_INGRESS_TOKEN "$RUNNER_TEMP/ingress.txt"
+          grep -q MARQUE_ANALYTICS_URL "$RUNNER_TEMP/worker.txt"
+          if grep . "$RUNNER_TEMP/ingress.err" "$RUNNER_TEMP/worker.err"; then echo "queue tool --help wrote to stderr"; exit 1; fi
           # The extracted tree must rebuild the archive it came from, byte for byte.
           npm run release:source -- --out "$RUNNER_TEMP/rebuilt"
           cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name" || { echo "extracted tree does not rebuild the same archive"; exit 1; }

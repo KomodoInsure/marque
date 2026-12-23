@@ -6,11 +6,13 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { EVENT_KEYS, parseEventLine, validateEvent } from "../../analytics/index.mjs";
+import { parseQueueEnvelope } from "../../analytics/queue.mjs";
 import * as repoHandler from "./handler.mjs";
 import * as fx from "./lambda-url-v2.fixtures.mjs";
 
@@ -694,7 +696,8 @@ describe("v2 schema and runtime shape", () => {
 describe("env-backed handler(event) entrypoint", () => {
   const KEYS = ["MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
     "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
-    "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES"];
+    "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
+    "MARQUE_ANALYTICS_DURABLE_MODE"];
 
   async function withEnv(env, fn) {
     const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
@@ -1941,5 +1944,459 @@ describe("response analytics: privacy and isolation", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in durable analytics: the event is queued before the page is returned
+// ---------------------------------------------------------------------------
+
+describe("durable analytics", () => {
+  const QUEUE_URL = "https://sqs.us-east-1.amazonaws.com/123456789012/marque-CANARY";
+  const TOPIC_ARN = "arn:aws:sns:us-east-1:123456789012:marque-CANARY";
+  const SENT = { MessageId: "CANARY-message-id" };
+  const ENV = { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing,/guides/migration" };
+  const SQS_ENV = { ...ENV, MARQUE_ANALYTICS_DURABLE_MODE: "sqs", MARQUE_ANALYTICS_SQS_QUEUE_URL: QUEUE_URL };
+  const SNS_ENV = { ...ENV, MARQUE_ANALYTICS_DURABLE_MODE: "sns", MARQUE_ANALYTICS_SNS_TOPIC_ARN: TOPIC_ARN };
+
+  const envelopeOf = (body) => {
+    const parsed = parseQueueEnvelope(body);
+    assert.equal(parsed.ok, true, parsed.reason);
+    return parsed.envelope;
+  };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const never = () => new Promise(() => {});
+  const awsError = (name, status) => Object.assign(new Error(`CANARY ${QUEUE_URL} ${TOPIC_ARN}`), { name, $metadata: { httpStatusCode: status } });
+  /** A Lambda context with `ms` left. */
+  const remaining = (ms) => ({ awsRequestId: "CANARY-request", getRemainingTimeInMillis: () => ms });
+
+  /** Sends that settle only on settleLate(), which tests call once the page has been returned. */
+  const late = [];
+  const later = (settle) => () => new Promise((resolve, reject) => { late.push(() => settle(resolve, reject)); });
+  const settleLate = () => { for (const settle of late.splice(0)) settle(); };
+  const rejectsLate = later((_, reject) => reject(awsError("InternalError", 500)));
+  const confirmsLate = later((resolve) => resolve(SENT));
+
+  /** Fails the test if anything rejects unhandled while `fn` runs or right after. */
+  async function withoutUnhandled(fn) {
+    const unhandled = [];
+    const onUnhandled = (e) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await fn();
+      await wait(10);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+  }
+
+  /** Every console line written while `fn` runs, as [level, ...args]. */
+  async function captureConsole(fn) {
+    const levels = ["log", "info", "warn", "error", "debug"];
+    const saved = Object.fromEntries(levels.map((l) => [l, console[l]]));
+    const lines = [];
+    for (const l of levels) console[l] = (...a) => { lines.push([l, ...a]); };
+    try { await fn(); } finally { Object.assign(console, saved); }
+    return lines;
+  }
+
+  // [name, event, whether it is counted, and so queued]
+  const EVENTS = [
+    ["reader GET", () => createOacSignedEvent(), true],
+    ["reader GET with a cookie", () => createOacSignedEvent({ headers: { cookie: "session=CANARY" } }), true],
+    ["browser GET", () => createOacSignedEvent({ userAgent: NON_READER_USER_AGENTS[0] }), false],
+    ["reader HEAD", () => createOacSignedEvent({ method: "HEAD" }), false],
+  ];
+  const ORIGINS = [["page", "public-html"], ["503", () => new Response("down", { status: 503 })], ["fetch failure", () => { throw new Error("CANARY"); }]];
+
+  /** Assert that `durableAnalytics` changes no byte of any kind of response. Returns the diagnostics. */
+  async function assertPagesUnchanged(durableAnalytics, { context, label = "" } = {}) {
+    const results = [];
+    for (const [originName, origin] of ORIGINS) {
+      for (const [eventName, makeEvent] of EVENTS) {
+        const baseline = (await run(makeEvent(), { origin })).res;
+        const { handler } = setup({ origin, durableAnalytics: { onResult: (r) => { results.push(r); }, ...durableAnalytics } });
+        const res = await handler(makeEvent(), context);
+        assert.equal(JSON.stringify(res), JSON.stringify(baseline), `${label} ${originName} ${eventName}`);
+      }
+    }
+    assert.equal(results.length, ORIGINS.length * EVENTS.filter(([, , counted]) => counted).length, `${label}: one diagnostic for each event`);
+    return results;
+  }
+
+  test("off by default: nothing is queued, logged or waited for", async () => {
+    const context = { getRemainingTimeInMillis: () => assert.fail("nothing to budget for") };
+    const sendMessage = () => assert.fail("nothing to send");
+    const lines = await captureConsole(async () => {
+      for (const options of [
+        {}, { durableAnalytics: undefined }, { durableAnalytics: null }, { durableAnalytics: false }, { durableAnalytics: true }, { durableAnalytics: "sqs" },
+        configFromEnv(ENV),
+        // Only an exact mode turns it on, and MARQUE_ANALYTICS_ENABLED=false or `false` in code turns it off.
+        ...["", "SQS", "true", " sqs", "off"].map((mode) => configFromEnv({ ...SQS_ENV, MARQUE_ANALYTICS_DURABLE_MODE: mode })),
+        configFromEnv({ ...SQS_ENV, MARQUE_ANALYTICS_ENABLED: "false" }),
+        { ...configFromEnv(SQS_ENV), durableAnalytics: false },
+        { analyticsEnv: { durable: null }, sendMessage },
+      ]) {
+        const { handler } = setup(options);
+        assertOptimized(await handler(createOacSignedEvent(), context));
+      }
+    });
+    assert.deepEqual(lines, []);
+  });
+
+  test("SQS by default: the page is returned only after SQS confirms its one event", async () => {
+    const sent = [];
+    const results = [];
+    let confirm;
+    const { handler } = setup({
+      durableAnalytics: {
+        queueUrl: QUEUE_URL, enqueueTimeoutMs: 5000, onResult: (r) => { results.push(r); },
+        sendMessage: (params) => { sent.push(params); return new Promise((r) => { confirm = () => r(SENT); }); },
+      },
+    });
+    let returned = false;
+    const pending = handler(createOacSignedEvent(), remaining(9000)).then((res) => { returned = true; return res; });
+    while (sent.length === 0) await wait(1);
+    await wait(20);
+    assert.equal(returned, false, "Lambda would freeze the send if the page were returned first");
+    confirm();
+    assertOptimized(await pending);
+
+    const { MessageBody, ...params } = sent[0];
+    assert.equal(sent.length, 1);
+    assert.deepEqual(params, { QueueUrl: QUEUE_URL, MessageAttributes: { "marque.schema": { DataType: "String", StringValue: "marque.queue.v1" } } });
+    const { idempotencyKey, event } = envelopeOf(MessageBody);
+    assert.ok(validateEvent(event));
+    assert.deepEqual([event.adapter, event.page, event.result], ["aws", "/pricing", "compact"]);
+    const { durationMs, ...result } = results[0];
+    assert.ok(durationMs >= 0);
+    assert.deepEqual(result, {
+      ok: true, outcome: "enqueued", reason: "enqueued", attempts: 1, retries: 0, retryable: false,
+      idempotencyKey, messageId: SENT.MessageId, driver: "sqs",
+    });
+  });
+
+  test("SNS is opt-in, and any queue.mjs driver can replace both", async () => {
+    const published = [];
+    await run(createOacSignedEvent(), {
+      durableAnalytics: { transport: "sns", topicArn: TOPIC_ARN, publish: async (p) => { published.push(p); return SENT; }, sendMessage: () => assert.fail("not SQS") },
+    });
+    assert.equal(published[0].TopicArn, TOPIC_ARN);
+    assert.ok(envelopeOf(published[0].Message));
+
+    const items = [];
+    const results = [];
+    await run(createOacSignedEvent(), {
+      durableAnalytics: { queue: { name: "custom", enqueue: async (item) => { items.push(item); return { ok: true }; } }, onSuccess: (r) => { results.push(r); }, onError: assert.fail },
+    });
+    assert.equal(envelopeOf(items[0].body).idempotencyKey, items[0].idempotencyKey);
+    assert.deepEqual([results[0].ok, results[0].driver, results[0].messageId], [true, "custom", null]);
+  });
+
+  test("a queued event leaves every response byte for byte as it was", async () => {
+    for (const durableAnalytics of [
+      { queueUrl: QUEUE_URL, sendMessage: async () => SENT },
+      { transport: "sns", topicArn: TOPIC_ARN, publish: async () => SENT },
+      { queue: { name: "custom", enqueue: async () => ({ ok: true }) } },
+    ]) {
+      for (const { ok, reason } of await assertPagesUnchanged(durableAnalytics, { context: remaining(9000) })) assert.deepEqual([ok, reason], [true, "enqueued"]);
+    }
+  });
+
+  test("requests that are not counted are not queued", async () => {
+    const queue = { name: "custom", enqueue: () => assert.fail("not counted") };
+    for (const event of [{}, createOacSignedEvent({ rawPath: "/other" }), createOacSignedEvent({ method: "POST" }), createDirectViewerEvent()]) {
+      const { handler } = setup({ durableAnalytics: { queue, onResult: () => assert.fail("not counted") } });
+      await handler(event, remaining(9000));
+    }
+  });
+
+  test("JSON mode is the same alone and next to the queue, with the same event in both", async () => {
+    const lines = [];
+    const bodies = [];
+    const json = { ...configFromEnv({ ...ENV, MARQUE_ANALYTICS_JSON: "true" }), writeLine: (l) => { lines.push(l); } };
+    assertOptimized((await run(createOacSignedEvent(), json)).res);
+    assert.ok(parseEventLine(lines[0]));
+    const durableAnalytics = { queueUrl: QUEUE_URL, sendMessage: async (p) => { bodies.push(p.MessageBody); return SENT; } };
+    assertOptimized((await run(createOacSignedEvent(), { ...json, durableAnalytics })).res);
+    assert.equal(lines.length, 2);
+    const [alone, both] = lines.map(parseEventLine);
+    assert.deepEqual({ ...both, ts: alone.ts }, alone);
+    assert.deepEqual(envelopeOf(bodies[0]).event, both);
+    // A failing queue does not cost the line.
+    assertOptimized((await run(createOacSignedEvent(), { ...json, durableAnalytics: { queueUrl: QUEUE_URL, sendMessage: async () => { throw awsError("QueueDoesNotExist", 400); } } })).res);
+    assert.equal(lines.length, 3);
+  });
+
+  test("no queue failure changes a page, or leaves a rejection unhandled", { timeout: 30_000 }, async () => {
+    const via = (sendMessage, options = {}) => ({ queueUrl: QUEUE_URL, sendMessage, ...options });
+    const failures = [
+      ["outage", via(async () => { throw awsError("ServiceUnavailable", 503); }), "queue_unavailable", true, 1],
+      ["synchronous throw", via(() => { throw new Error("CANARY"); }), "queue_error", true, 1],
+      ["throttled", via(async () => { throw awsError("ThrottlingException", 400); }), "queue_overloaded", true, 1],
+      ["not allowed", via(async () => { throw awsError("AccessDenied", 403); }), "queue_auth_failed", false, 1],
+      ["no such queue", via(async () => { throw awsError("QueueDoesNotExist", 400); }), "queue_misconfigured", false, 1],
+      ["no MessageId", via(async () => ({})), "queue_unconfirmed_ack", false, 1],
+      ["no response", via(async () => undefined), "queue_unconfirmed_ack", false, 1],
+      // Whether a send had started by then depends on the machine: the next test checks `attempts`.
+      ["hangs", via(never, { enqueueTimeoutMs: 20 }), "queue_timeout", true, null],
+      ["rejects after the page", via(rejectsLate, { enqueueTimeoutMs: 20 }), "queue_timeout", true, null],
+      ["confirms after the page", via(confirmsLate, { enqueueTimeoutMs: 20 }), "queue_timeout", true, null],
+      ["custom queue rejects", { queue: { name: "custom", enqueue: async () => { throw new Error("CANARY"); } } }, "queue_error", true, 1],
+      // Settings the queue refuses. createHandler() still returns a handler that serves.
+      ["no queue URL", {}, "queue_misconfigured", false, 0],
+      ["http queue URL", { queueUrl: "http://sqs.us-east-1.amazonaws.com/123456789012/CANARY" }, "queue_misconfigured", false, 0],
+      ["no topic ARN", { transport: "sns", queueUrl: QUEUE_URL }, "queue_misconfigured", false, 0],
+      ["unknown transport", { transport: "CANARY", queueUrl: QUEUE_URL }, "queue_misconfigured", false, 0],
+      ["bad region", via(async () => SENT, { region: "CANARY region" }), "queue_misconfigured", false, 0],
+      ["not a queue", { queue: { name: "CANARY" } }, "queue_misconfigured", false, 0],
+    ];
+    await withoutUnhandled(async () => {
+      for (const [label, options, reason, retryable, attempts] of failures) {
+        const lines = await captureConsole(async () => {
+          for (const result of await assertPagesUnchanged(options, { context: remaining(9000), label })) {
+            assert.deepEqual([result.ok, result.reason, result.retryable, result.attempts], [false, reason, retryable, attempts ?? result.attempts], label);
+            assert.doesNotMatch(JSON.stringify(result), /CANARY|https?:|arn:|123456789012/, label);
+          }
+        });
+        assert.deepEqual(lines, [], `${label}: a programmatic queue logs nothing by itself`);
+        settleLate();
+      }
+    });
+  });
+
+  test("hooks that throw, reject or hang change nothing", async () => {
+    await withoutUnhandled(async () => {
+      for (const hook of [() => { throw new Error("CANARY"); }, async () => { throw new Error("CANARY"); }, never]) {
+        for (const sendMessage of [async () => SENT, async () => { throw new Error("CANARY"); }]) {
+          let calls = 0;
+          const counted = (r) => { calls++; return hook(r); };
+          assertOptimized((await run(createOacSignedEvent(), { durableAnalytics: { queueUrl: QUEUE_URL, sendMessage, onResult: counted, onSuccess: counted, onError: counted } })).res);
+          assert.equal(calls, 2, "onResult, and one of onSuccess and onError");
+        }
+      }
+    });
+  });
+
+  test("the wait never uses the Lambda time that the page needs", { timeout: 30_000 }, async () => {
+    const timed = async (durableAnalytics, context) => {
+      const results = [];
+      let sends = 0;
+      const { handler } = setup({
+        durableAnalytics: { queueUrl: QUEUE_URL, sendMessage: () => { sends++; return never(); }, onResult: (r) => { results.push(r); }, ...durableAnalytics },
+      });
+      const startedAt = performance.now();
+      assertOptimized(await handler(createOacSignedEvent(), context));
+      assert.equal(results.length, 1);
+      assert.equal(results[0].reason, "queue_timeout");
+      assert.equal(results[0].attempts, sends, "a send that started is an attempt, whichever timer ends it");
+      return { elapsedMs: performance.now() - startedAt, sends };
+    };
+    await run(createOacSignedEvent(), { durableAnalytics: { queueUrl: QUEUE_URL, sendMessage: async () => SENT } }); // load the queue modules
+
+    // At or under minRemainingMs (250 by default) nothing is even started.
+    for (const [options, ms] of [[{}, 250], [{}, 100], [{}, 0], [{}, -5], [{ minRemainingMs: 5000 }, 5000]]) {
+      const { elapsedMs, sends } = await timed({ enqueueTimeoutMs: 5000, ...options }, remaining(ms));
+      assert.equal(sends, 0, `${ms} ms left`);
+      assert.ok(elapsedMs < 2500, `${elapsedMs} ms`);
+    }
+    // Slightly more: the wait shrinks to what is left above the reserve, not the 5 s it was given.
+    const tight = await timed({ enqueueTimeoutMs: 5000 }, remaining(300));
+    assert.ok(tight.elapsedMs < 2500, `${tight.elapsedMs} ms`);
+    // Plenty of time, or a context that cannot tell: enqueueTimeoutMs is the limit.
+    for (const context of [remaining(9000), undefined, null, {}, remaining(NaN), { getRemainingTimeInMillis() { throw new Error("CANARY"); } }]) {
+      const { elapsedMs } = await timed({ enqueueTimeoutMs: 40 }, context);
+      assert.ok(elapsedMs >= 35 && elapsedMs < 2500, `${elapsedMs} ms`);
+    }
+  });
+
+  test("after a cold start, a send that hangs is aborted before the page is returned, and reported with its key", { timeout: 30_000 }, async () => {
+    const signals = [];
+    const results = [];
+    class SendMessageCommand {}
+    class SQSClient { send(_, { abortSignal }) { signals.push(abortSignal); return never(); } }
+    const { handler } = setup({
+      durableAnalytics: {
+        queueUrl: QUEUE_URL, enqueueTimeoutMs: 300, onResult: (r) => { results.push(r); },
+        loadSdk: async () => { await wait(5); return { SQSClient, SendMessageCommand }; },
+      },
+    });
+    for (let i = 0; i < 2; i++) assertOptimized(await handler(createOacSignedEvent(), remaining(9000)));
+    assert.deepEqual(signals.map((s) => s.aborted), [true, true]);
+    for (const { reason, attempts, idempotencyKey } of results) {
+      assert.deepEqual([reason, attempts], ["queue_timeout", 1]);
+      assert.equal(typeof idempotencyKey, "string");
+    }
+    assert.equal(new Set(results.map((r) => r.idempotencyKey)).size, 2);
+  });
+
+  test("Lambda time that a slow cold start used up is not spent on the send", async () => {
+    const results = [];
+    const left = [9000, 200]; // before and after loading the queue modules
+    const { handler } = setup({
+      durableAnalytics: { queueUrl: QUEUE_URL, sendMessage: () => assert.fail("the page needs that time"), onResult: (r) => { results.push(r); } },
+    });
+    assertOptimized(await handler(createOacSignedEvent(), { getRemainingTimeInMillis: () => left.shift() }));
+    assert.deepEqual([results.length, results[0].reason, results[0].attempts, left], [1, "queue_timeout", 0, []]);
+  });
+
+  // --- The deployed handler, configured only by environment variables ---------------------
+
+  const SDK_SLOT = "marqueFakeAwsSdk";
+  let sdkRegistered = false;
+
+  /**
+   * Resolve the SQS and SNS clients to a module whose classes come from globalThis[SDK_SLOT] at each `new`.
+   * Once per process: a register() hook cannot be removed (registerHooks() is missing from Node 22.0.0).
+   */
+  function registerSdk() {
+    if (sdkRegistered) return;
+    sdkRegistered = true;
+    const source = `const make = (name) => function (...args) {
+      const sdk = globalThis.${SDK_SLOT};
+      if (!sdk) throw Object.assign(new Error("No fake AWS SDK in this test"), { code: "ERR_MODULE_NOT_FOUND" });
+      return new sdk[name](...args);
+    };
+    export const [SQSClient, SNSClient, SendMessageCommand, PublishCommand] = ["SQSClient", "SNSClient", "SendMessageCommand", "PublishCommand"].map(make);`;
+    const url = `data:text/javascript,${encodeURIComponent(source)}`;
+    const hook = `export const resolve = async (specifier, context, next) => (/^@aws-sdk\\/client-(sqs|sns)$/.test(specifier)
+      ? { url: ${JSON.stringify(url)}, format: "module", shortCircuit: true } : next(specifier, context));`;
+    register(`data:text/javascript,${encodeURIComponent(hook)}`);
+  }
+
+  /**
+   * Stand in for the AWS SDK of the Lambda runtime, whichever build is under test, so that its
+   * import() never leaves this process. `state.reply(params, options)` answers every send.
+   */
+  function provideSdk(t) {
+    const state = { reply: async () => SENT, sent: [], clients: [] };
+    class Command { constructor(input) { this.input = input; } }
+    class Client {
+      constructor(config) { state.clients.push(config); }
+      send(command, options) { state.sent.push(command.input); return state.reply(command.input, options); }
+    }
+    registerSdk();
+    globalThis[SDK_SLOT] = { SQSClient: Client, SNSClient: Client, SendMessageCommand: Command, PublishCommand: Command };
+    t.after(() => { delete globalThis[SDK_SLOT]; });
+    return state;
+  }
+
+  /** Run `fn` with exactly `env` among the MARQUE_ variables. Resolves to the console lines. */
+  async function withDeployedEnv(env, fn) {
+    const names = () => Object.keys(process.env).filter((k) => k.startsWith("MARQUE_") && k !== "MARQUE_LAMBDA_URL_V2_SUBJECT");
+    const saved = Object.fromEntries(names().map((k) => [k, process.env[k]]));
+    const savedFetch = globalThis.fetch;
+    for (const k of names()) delete process.env[k];
+    Object.assign(process.env, env);
+    globalThis.fetch = createRecordingFetch("public-html");
+    try { return await captureConsole(fn); } finally {
+      for (const k of names()) delete process.env[k];
+      Object.assign(process.env, saved);
+      globalThis.fetch = savedFetch;
+    }
+  }
+
+  // Credentials a viewer could send. None of them may reach a queue message or a log line.
+  const viewerEvent = () => createOacSignedEvent({ headers: { cookie: "session=CANARY", "x-forwarded-for": "203.0.113.9", referer: "https://CANARY.example/" } });
+
+  test("handler.handler with a durable mode queues through the runtime's SDK and logs nothing", async (t) => {
+    const sdk = provideSdk(t);
+    for (const [env, target] of [[SQS_ENV, { QueueUrl: QUEUE_URL }], [SNS_ENV, { TopicArn: TOPIC_ARN }]]) {
+      sdk.sent.length = sdk.clients.length = 0;
+      const lines = await withDeployedEnv({ ...env, MARQUE_ANALYTICS_AWS_REGION: "eu-west-1", MARQUE_ANALYTICS_PAGE_ALIASES: '{"/pricing":"plans"}' }, async () => {
+        assertOptimized(await envHandler(createOacSignedEvent(), remaining(9000)));
+        assert.equal((await envHandler(viewerEvent(), remaining(9000))).statusCode, 200);
+      });
+      assert.deepEqual(lines, []);
+      assert.deepEqual(sdk.clients, [{ region: "eu-west-1" }], "one client for every request");
+      assert.equal(sdk.sent.length, 2);
+      for (const { MessageBody, Message, MessageAttributes, ...rest } of sdk.sent) {
+        assert.deepEqual(rest, target);
+        const { idempotencyKey, event } = envelopeOf(MessageBody ?? Message);
+        assert.equal(event.page, "plans");
+        // Without the random key, whose digits could look like an account number.
+        assert.doesNotMatch((MessageBody ?? Message).replaceAll(idempotencyKey, ""), /CANARY|203\.0\.113|aster|https?:|AROA|\d{12}|Mozilla|cookie/i);
+      }
+    }
+  });
+
+  test("handler.handler reports each lost event as one line of fixed codes, and serves the same page", { timeout: 30_000 }, async (t) => {
+    const sdk = provideSdk(t);
+    let page;
+    await withDeployedEnv(ENV, async () => { page = JSON.stringify(await envHandler(createOacSignedEvent())); });
+    const deny = async () => { throw awsError("AccessDenied", 403); };
+    const outage = async () => { throw awsError("ServiceUnavailable", 503); };
+    const fast = { MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS: "50" };
+
+    await withoutUnhandled(async () => {
+      for (const [mode, on] of [["sqs", SQS_ENV], ["sns", SNS_ENV]]) {
+        const target = mode === "sqs" ? "MARQUE_ANALYTICS_SQS_QUEUE_URL" : "MARQUE_ANALYTICS_SNS_TOPIC_ARN";
+        for (const [label, env, reply, context, reason, retryable, attempts] of [
+          ["denied", on, deny, remaining(9000), "queue_auth_failed", false, 1],
+          ["outage", on, outage, remaining(9000), "queue_unavailable", true, 1],
+          ["no MessageId", on, async () => ({}), remaining(9000), "queue_unconfirmed_ack", false, 1],
+          ["slow queue", { ...on, ...fast }, never, remaining(9000), "queue_timeout", true, null],
+          ["late rejection", { ...on, ...fast }, rejectsLate, undefined, "queue_timeout", true, null],
+          ["no time left", on, () => assert.fail("no time to send"), remaining(200), "queue_timeout", true, 0],
+          ["no target", { ...on, [target]: "" }, assert.fail, remaining(9000), "queue_misconfigured", false, 0],
+          ["bad target", { ...on, [target]: "http://CANARY.example/123456789012/q" }, assert.fail, remaining(9000), "queue_misconfigured", false, 0],
+          ["bad endpoint", { ...on, MARQUE_ANALYTICS_AWS_ENDPOINT: "http://CANARY.example" }, assert.fail, remaining(9000), "queue_misconfigured", false, 0],
+          ["bad region", { ...on, MARQUE_ANALYTICS_AWS_REGION: "CANARY region" }, assert.fail, remaining(9000), "queue_misconfigured", false, 0],
+        ]) {
+          sdk.reply = reply;
+          const lines = await withDeployedEnv(env, async () => {
+            assert.equal(JSON.stringify(await envHandler(createOacSignedEvent(), context)), page, label);
+          });
+          assert.equal(lines.length, 1, `${mode} ${label}`);
+          const [level, text, ...rest] = lines[0];
+          assert.deepEqual([level, rest], ["error", []]);
+          const logged = JSON.parse(text);
+          assert.deepEqual(logged, {
+            source: "marque-aws-reader", level: "error", code: "analytics_enqueue_failed",
+            driver: mode, reason, retryable, timedOut: reason === "queue_timeout", attempts: attempts ?? logged.attempts,
+          }, `${mode} ${label}`);
+          assert.doesNotMatch(text, /CANARY|https?:|arn:|\d{12}|pricing|aster|idempotency|message/i, label);
+          settleLate();
+        }
+      }
+    });
+
+    // The page of a viewer with credentials is not optimized, but its lost event is reported the same way.
+    sdk.reply = outage;
+    const [[, text]] = await withDeployedEnv(SQS_ENV, async () => { await envHandler(viewerEvent(), remaining(9000)); });
+    assert.deepEqual(Object.keys(JSON.parse(text)), ["source", "level", "code", "driver", "reason", "retryable", "timedOut", "attempts"]);
+    assert.doesNotMatch(text, /CANARY|cookie|203\.0/);
+  });
+
+  test("the default mode stays silent however broken the other durable variables are", async (t) => {
+    const sdk = provideSdk(t);
+    sdk.reply = assert.fail;
+    const broken = { MARQUE_ANALYTICS_SQS_QUEUE_URL: "CANARY", MARQUE_ANALYTICS_SNS_TOPIC_ARN: "CANARY", MARQUE_ANALYTICS_AWS_ENDPOINT: "CANARY", MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS: "CANARY" };
+    for (const env of [ENV, { ...ENV, ...broken }, { ...SQS_ENV, ...broken, MARQUE_ANALYTICS_ENABLED: "false" }]) {
+      assert.deepEqual(await withDeployedEnv(env, async () => assertOptimized(await envHandler(createOacSignedEvent(), remaining(1)))), []);
+    }
+    assert.deepEqual([sdk.sent, sdk.clients], [[], []]);
+  });
+
+  test("onError or onResult replaces the environment's log line; onSuccess alone does not", async () => {
+    const lost = (durableAnalytics) => captureConsole(() => run(createOacSignedEvent(), {
+      ...configFromEnv(SQS_ENV), durableAnalytics: { sendMessage: async () => { throw awsError("AccessDenied", 403); }, ...durableAnalytics },
+    }));
+    for (const hook of ["onError", "onResult"]) {
+      const seen = [];
+      assert.deepEqual(await lost({ [hook]: (r) => { seen.push(r.reason); } }), [], hook);
+      assert.deepEqual(seen, ["queue_auth_failed"], hook);
+    }
+    for (const options of [{}, { onSuccess: () => assert.fail("it failed") }]) assert.equal((await lost(options)).length, 1);
+  });
+
+  test("the environment's enqueue timeout is 50 to 5000 ms, else the default", () => {
+    const timeoutOf = (value) => configFromEnv({ ...SQS_ENV, MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS: value }).analyticsEnv.durable.enqueueTimeoutMs;
+    assert.deepEqual([repoHandler.DEFAULT_ENQUEUE_TIMEOUT_MS, repoHandler.MAX_ENQUEUE_TIMEOUT_MS, repoHandler.DEFAULT_ENQUEUE_MIN_REMAINING_MS], [1000, 5000, 250]);
+    for (const [value, expected] of [["50", 50], ["5000", 5000], ["49", 1000], ["5001", 1000], ["", 1000], ["1e3", 1000], ["-50", 1000], ["soon", 1000]]) {
+      assert.equal(timeoutOf(value), expected, value);
+    }
+    assert.equal(configFromEnv(ENV).analyticsEnv.durable, null);
   });
 });

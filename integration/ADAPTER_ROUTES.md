@@ -1,11 +1,11 @@
 # Adapter routes and cache safety
 
-Marque ships four adapters serving compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on infrastructure you already run (static web servers, Vercel, Cloudflare, or CloudFront, plus an optional standalone CloudFront test stack) without a WAF. Every adapter wraps [`core/index.mjs`](../core/index.mjs) with zero database or external npm dependencies. Only `aws` deploys a new compute resource (one on-demand regional Lambda behind CloudFront).
+Marque ships four adapters serving compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on infrastructure you already run (static web servers, Vercel, Cloudflare, or CloudFront, plus an optional standalone CloudFront test stack) without a WAF. Every adapter wraps [`core/index.mjs`](../core/index.mjs) with zero database or external npm dependencies. Only `aws` deploys new compute resources (one on-demand regional Lambda behind CloudFront, plus a consumer Lambda if you turn on durable analytics).
 
 | Adapter | Best fit | Runtime HTML work | Core calls | Guide |
 | --- | --- | --- | --- | --- |
 | `static` | Prebuilt files behind nginx, Caddy, or a Node server you control | None | `optimizeHtml` (build), `shouldOptimize` (reference router) | [`adapters/static/README.md`](../adapters/static/README.md) |
-| `vercel` | Sites deployed to Vercel (Next.js or standalone functions) | One Route Handler (or one function per path) on enrolled paths | `shouldOptimize`, `optimize` | [`adapters/vercel/README.md`](../adapters/vercel/README.md) |
+| `vercel` | Sites deployed to Vercel (Next.js or standalone functions) | One Route Handler (or one function per path) on enrolled paths. None for prebuilt static sites, where one Edge middleware serves compact bytes compiled at build time | `shouldOptimize`, `optimize` (at build time for prebuilt static sites) | [`adapters/vercel/README.md`](../adapters/vercel/README.md) |
 | `cloudflare` | Hostnames already proxied by Cloudflare (Free plan works) | One Worker on enrolled paths | `shouldOptimize`, `optimize` | [`adapters/cloudflare/README.md`](../adapters/cloudflare/README.md) |
 | `aws` | Sites behind Amazon CloudFront (or a standalone CloudFront test stack) | One `cloudfront-js-2.0` viewer-request function plus one on-demand Lambda on enrolled paths | `isReader` and `UNSAFE_REQUEST_HEADERS` (generated function), `shouldOptimize` and `optimize` (Lambda) | [`adapters/aws/README.md`](../adapters/aws/README.md) |
 
@@ -25,7 +25,7 @@ Redirects (`/old-pricing`), private routes (`/account`), trailing-slash or case 
 Platform routing rules mirror the exact path list.
 
 - `static` uses a `volatile` `$marque_variant` map keyed on exact `$uri` in [`adapters/static/nginx.conf`](../adapters/static/nginx.conf) and an exact-path `expression` inside `@marque` in [`adapters/static/Caddyfile`](../adapters/static/Caddyfile).
-- `vercel` generates one exact `beforeFiles` rewrite per path via `adapters/vercel/rewrites.mjs` (mirrored in `adapters/vercel/vercel.json`).
+- `vercel` generates one exact `beforeFiles` rewrite per path via `adapters/vercel/rewrites.mjs` (mirrored in `adapters/vercel/vercel.json`), or one exact middleware route per path via `adapters/vercel/prebuilt.mjs` for static sites.
 - `cloudflare` binds one exact route per path in `adapters/cloudflare/wrangler.toml`.
 - `aws` renders one exact-path CloudFront `CacheBehaviors` entry per path running the generated `cloudfront-js-2.0` viewer-request function.
 
@@ -95,22 +95,38 @@ Full guide in [`adapters/vercel/README.md`](../adapters/vercel/README.md).
 adapters/vercel/
   index.mjs         re-exports plus createHandleRequest test hook
   rewrites.mjs      marqueRewrites, marqueHeaders, matchRewrite, compileHasValue
-  handler.mjs       createHandler({ paths, prefix, upstream?, loadPage? })
+  handler.mjs       createHandler({ paths, prefix, upstream?, loadPage?, analytics?, waitUntil?, cache? })
+  cache.mjs         re-exports the portable cache (cache/index.mjs) that createHandler({ cache }) uses
+  contracts.mjs     path check and header names shared by every entry point
   vercel.json       identical rules for non-Next deployments
-  vercel.test.mjs   offline test suite
-  README.md
+  prebuilt.mjs      CLI that optimizes enrolled pages and builds .vercel/output (Build Output API v3)
+  prebuilt-runtime.mjs   createPrebuiltMiddleware, the Edge runtime that serves those compact pages
+  middleware.mjs    createMiddleware({ paths, loadPage, analytics?, responseHeaders? }) for custom Edge middleware
+  verify-pilot.mjs  preview verifier for one enrolled path and one control path, with an offline rehearsal
+  vercel.test.mjs, cache.test.mjs, prebuilt.test.mjs, verify-pilot.test.mjs   offline test suites
+  CACHE.md, README.md
 ```
 
-Next.js App Router installs add `beforeFiles: marqueRewrites(paths)` in `next.config.mjs` and one `app/api/marque/[...path]/route.js` exporting `dynamic = "force-dynamic"` and all seven HTTP methods (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) so non-`GET` reader requests pass through cleanly without `405`. Homepage `/` maps to `/api/marque/__root`. Non-Next projects copy `vercel.json` `rewrites` and place one function file per path (`api/marque/pricing.mjs`, `api/marque/guides/migration.mjs`, `api/marque/__root.mjs`) because standalone Vercel Functions omit catch-all `[...path]` routing. No Middleware is used, keeping browsers completely off Marque code.
+Self-hosted Vercel and Next.js installs copy `core/`, `cache/`, `analytics/`, and `adapters/vercel/` together and keep their relative layout. `handler.mjs` imports from all four, and `adapters/vercel/cache.mjs` re-exports from `../../cache/index.mjs`, so the build fails if a folder is missing.
+
+Next.js App Router installs add `beforeFiles: marqueRewrites(paths)` in `next.config.mjs` and one `app/api/marque/[...path]/route.js` exporting `dynamic = "force-dynamic"` and all seven HTTP methods (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) so non-`GET` reader requests pass through cleanly without `405`. Homepage `/` maps to `/api/marque/__root`. Non-Next projects copy `vercel.json` `rewrites` and place one function file per path (`api/marque/pricing.mjs`, `api/marque/guides/migration.mjs`, `api/marque/__root.mjs`) because standalone Vercel Functions omit catch-all `[...path]` routing. These setups use no Middleware, keeping browsers completely off Marque code.
 
 Each rewrite matches `READER_UA_VALUE` using character classes (Next compiles `has` values as `new RegExp("^" + value + "$")` with zero flags, so inline `(?i)` throws a `SyntaxError` and returns `500` to every visitor) and carries exactly 16 `missing` headers (`maxItems: 16` in `@vercel/routing-utils`). `x-marque-bypass` plus the 15 highest-priority unsafe headers stay in routing, while the remaining 8 (`HANDLER_ONLY_HEADERS`) are enforced in `handler.mjs` and `core.shouldOptimize` without forwarding credentials. The handler self-fetches the same origin with `x-marque-bypass: 1` and `cache: "no-store"` (stripping credentials and Vercel/Next internal routing headers) or loads static HTML via `loadPage` for eligible requests only, then runs `core.optimize`.
+
+Prebuilt static sites use `prebuilt.mjs`. It writes a Build Output API v3 folder in which each enrolled path has one exact, case-sensitive `middlewarePath` route ahead of `{ "handle": "filesystem" }`, with the same reader match and 14 `missing` headers. On Vercel, a deployed `middlewarePath` route with 16 `missing` entries failed validation with `invalid_routes` (`"should NOT have more than 16 items"`), and one with 14 was accepted, which leaves 2 entries of headroom under the 16-item cap. The loop guard and the primary credential, protection, and preview headers stay in routing. If Vercel passes a request carrying `next-router-segment-prefetch`, `next-action`, or one of `HANDLER_ONLY_HEADERS` through to the middleware, `core.shouldOptimize()` rejects it at runtime. Vercel may also reject the request or handle the header itself before any middleware runs. Requests with either of those two Next.js headers must match the unmodified baseline deployment (the original page or the platform's own rejection) and never return compact HTML. Browsers never match the route, and anything ineligible continues to the static file. This path is for static files only. `vercel.json` is not read, custom redirects, rewrites, and functions are not carried over, and the build refuses a custom `404.html`.
+
+`prebuilt.mjs` runs `core.optimize()` at build time, verifies the exact compact UTF-8 bytes and sizes, and bundles the compact pages privately in the Edge function as `pages.js`. `prebuilt-runtime.mjs` (`createPrebuiltMiddleware`) checks each request's eligibility and serves those bytes. It makes no self-fetch and parses no HTML, and the bundle leaves out core's HTML optimizer. Rebuild and redeploy to refresh the compact pages. `createMiddleware({ loadPage })` in `middleware.mjs` is a separate on-demand API for custom Edge middleware that loads and optimizes original HTML per request.
 
 ### Vercel cache safety and boundaries
 
 - Vercel evaluates `beforeFiles` rewrites ahead of the edge cache and keys cached entries by post-rewrite destination, separating `/pricing` from `/api/marque/pricing` even without `Vary: User-Agent`.
-- The handler returns `Cache-Control: private, no-store` and removes `Vercel-CDN-Cache-Control`, `CDN-Cache-Control`, and Next/Vercel cache-status headers (`x-nextjs-cache`, `x-vercel-cache`), so the variant is never cached. The bypass self-fetch hits the normal `/pricing` entry so browsers and readers share one origin copy.
+- The handler returns `Cache-Control: private, no-store` and removes `Vercel-CDN-Cache-Control`, `CDN-Cache-Control`, and Next/Vercel cache-status headers (`x-nextjs-cache`, `x-vercel-cache`), so shared caches never store the variant. The bypass self-fetch hits the normal `/pricing` entry so browsers and readers share one origin copy.
+- `createHandler({ paths, cache: true })` is an optional private cache in each function instance's memory, off by default. It reuses compact pages while the upstream `Cache-Control` lifetime allows and revalidates an expired page with `If-None-Match` when it has an `ETag`. Public response headers stay `private, no-store` with `User-Agent` in `Vary`. Pages from `loadPage` are never cached there. Set `cache: false` or remove `cache` and redeploy to roll back. See [`adapters/vercel/CACHE.md`](../adapters/vercel/CACHE.md) and the [Vercel recipe](../adapters/vercel/README.md#optional-compact-page-cache-cache-true).
+- `marque/cache` ([`cache/index.mjs`](../cache/index.mjs)) is the portable cache, for `createHandler` and custom handlers alike. It keeps pages in memory, or in a `CacheStore` you supply to share them across instances, with an optional local `frontCache` that confirms each copy with the shared store before using it (the store must implement `validate()`). `createHandler` uses this same cache: `cache` also takes its options, such as `{ store, frontCache: true }`, or an instance made by `createCompactHtmlCache()`. When a store fails, requests go to the origin. No other adapter wires it in. It is off by default everywhere, and compact responses always carry `Cache-Control: private, no-store` and `User-Agent` in `Vary`.
+- `marque/cache/redis` ([`cache/redis.mjs`](../cache/redis.mjs)) is the store Marque ships for Redis 6.2+ and Valkey. Pass your own connected client to `createRedisCacheStore({ client })`. `marque/cache` never loads this module. Run it on a different server from any durable analytics queue, because a cache should evict and a queue must not. See [`cache/README.md`](../cache/README.md) for setup, purging, and memory limits.
 - Never add a `headers()` rule setting `Cache-Control: public` on an enrolled path because `headers()` runs after rewrites across all methods and can turn `force-dynamic`, `Cookie`, or `POST` responses into `public`. Guard any pre-existing `headers()` rules on enrolled paths with `marqueHeaders` (17 routes per path toward Vercel's 2,048-route limit), and use `loadPage` for static prerendered `page.js` routes.
-- On non-Next deploys, `{ "handle": "filesystem" }` runs before `vercel.json` `rewrites`, so static files win over rewrites. On Next 16.5.3, Next strips incoming `X-Nextjs-Data` before routing, so a public reader `GET` carrying it optimizes normally.
+- On non-Next deploys, `{ "handle": "filesystem" }` runs before `vercel.json` `rewrites`, so static files win over rewrites. Use `prebuilt.mjs` for those pages. On Next 16.5.3, Next strips incoming `X-Nextjs-Data` before routing, so a public reader `GET` carrying it optimizes normally.
+- The static-site middleware returns the compact page with `Cache-Control: private, no-store` and `Vary: User-Agent`, and the build refuses header rules that would set a cache header on an enrolled path. The original file stays untouched in `.vercel/output/static/` with its normal CDN caching. This is tested against an offline model of Vercel's router. Route validation, CDN caching, Deployment Protection, platform header rejections, the `/_marque_middleware` `404`, and Runtime Logs need a real preview deployment, where [`verify-pilot.mjs`](../adapters/vercel/verify-pilot.mjs) checks page hashes against the local build, cache isolation, and bypasses, and lists the analytics events to expect.
 
 ## 3. Cloudflare Workers adapter (`adapters/cloudflare/`)
 
@@ -140,6 +156,15 @@ Full guide in [`adapters/aws/README.md`](../adapters/aws/README.md) and Lambda p
 
 Each enrolled path gets one exact-path CloudFront `CacheBehaviors` entry configured with all 7 methods, `Managed-CachingDisabled`, `Managed-AllViewerExceptHostHeader`, and the generated `cloudfront-js-2.0` viewer-request function. Eligible reader `GET`s route via OAC SigV4 to an on-demand arm64 Lambda behind an `AWS_IAM` Function URL, which re-checks eligibility, fetches the fixed HTTPS site origin, runs `core.optimize`, and returns `Cache-Control: private, no-store`. Every other request reaches your site origin with cookies, credentials, query strings, methods, and framework headers intact.
 
+### Optional durable analytics
+
+`AnalyticsDurable=true` (off by default) adds a queue and a second Lambda to the stack. It requires `AnalyticsCollectorUrl` and `AnalyticsCollectorTokenSecretArn`.
+
+- **Transport.** The reader Lambda sends each event straight to an SQS queue (`AnalyticsDurableTransport=sqs`, the default) or publishes it to an SNS topic that fans out to that queue and any subscription you add (`AnalyticsDurableTransport=sns`).
+- **Consumer.** A separate SQS-triggered Lambda ([`adapters/aws/consumer.mjs`](../adapters/aws/consumer.mjs), packaged as `dist/marque-analytics-consumer.zip`) delivers batches to `AnalyticsCollectorUrl` with a bearer token from Secrets Manager. Events it cannot deliver return to the queue, then move to a dead-letter queue.
+- **Effect on serving.** The reader Lambda waits up to `AnalyticsEnqueueTimeoutMs` (default `1000` ms) for SQS or SNS to confirm the event. If that fails or times out, it serves the page unchanged and the event may be lost.
+- **Not verified live.** Offline tests run the SQS code with stand-in clients. Check IAM, SQS, SNS, and Secrets Manager permissions on a real AWS deployment.
+
 ### AWS host limits
 
 - Add Marque to an existing distribution (`ExistingDistributionId`, recommended) or deploy a standalone `*.cloudfront.net` test stack.
@@ -158,12 +183,25 @@ Only `GET`s from the three reader tokens on enrolled paths are counted. The page
 | `static`, nginx | nginx access log | [`nginx-analytics.conf`](../adapters/static/nginx-analytics.conf), read through `access-log.mjs` | Same as Node, plus locations with their own `access_log` unless the line is repeated |
 | `static`, Caddy | Caddy access log | [`Caddyfile.analytics`](../adapters/static/Caddyfile.analytics), read through `access-log.mjs` | Same as Node |
 | `vercel` | Route Handler | `analytics` option on `createHandler` | Requests that the rewrite's `missing` headers keep off the handler, and static files served first on non-Next deployments |
+| `vercel`, static site | Edge middleware | `--analytics-json`, `--analytics-http`, or both on `prebuilt.mjs` | Requests that the route's `missing` headers keep off the middleware |
 | `cloudflare` | Worker | `MARQUE_ANALYTICS` Analytics Engine binding, `MARQUE_ANALYTICS_JSON = "true"`, or the `analytics` option on `createWorker` | Requests with query parameters (Cloudflare exact routes without `*` do not invoke the Worker on them) |
-| `aws` | Lambda | `AnalyticsJson=true` stack parameter | Every bypass (query string, credentials, framework headers) that the CloudFront function sends straight to your site |
+| `aws` | Lambda | `AnalyticsJson=true` stack parameter for JSON lines in CloudWatch, `AnalyticsDurable=true` for a queue (SQS by default, SNS fan-out with `AnalyticsDurableTransport=sns`) drained by `adapters/aws/consumer.mjs`, or both | Every bypass (query string, credentials, framework headers) that the CloudFront function sends straight to your site |
+
+**HTTP delivery.** `createHttpSink` in [`analytics/http.mjs`](../analytics/http.mjs) POSTs events to a collector you run, with a bearer token and an `Idempotency-Key` that the collector echoes. On Vercel, pass it to `createHandler` or `createMiddleware`, or build with `--analytics-http`, which reads `MARQUE_ANALYTICS_URL` and `MARQUE_ANALYTICS_TOKEN` at runtime. Delivery runs in `waitUntil` and is bounded best effort, so events can be lost. Vercel's live Runtime Logs are incomplete too, so use a durable copy for counts. See the [Vercel setup and rollback](../adapters/vercel/README.md#http-delivery-to-your-own-collector), the [analytics guide](../analytics/README.md#reliable-http-delivery), and the [example collector](../examples/analytics-collector/README.md).
+
+**Durable delivery.** A queue between the site and the collector keeps confirmed events through a collector outage, within the queue's retention and size limits. Before the queue confirms an event, it can still be lost. Queues are off by default and independent of serving and cache storage. Only the `aws` adapter wires one in. [`analytics/QUEUE.md`](../analytics/QUEUE.md) covers retries, sizing, and dead letters.
+
+- `marque/analytics/queue` ([`analytics/queue.mjs`](../analytics/queue.mjs)) wraps each `marque.response.v1` event in a `marque.queue.v1` envelope that keeps one `Idempotency-Key` across retries, so the collector can drop repeats.
+- `marque/analytics/redis` ([`analytics/redis.mjs`](../analytics/redis.mjs)) stores envelopes in Redis or Valkey Streams through a client you supply. Keep this store separate from any cache store, because caches evict data.
+- [`examples/analytics-queue/`](../examples/analytics-queue/README.md) runs that Redis or Valkey queue without custom code. `ingress.mjs` accepts events over HTTP from Edge hosts, such as Vercel with `--analytics-http`, and stores them in the stream. `worker.mjs` drains the stream to your collector.
+- **Retry window.** `worker.mjs` makes 106 deliveries by default, which spreads retries of a temporary collector failure over roughly a day. `createQueueWorker` in `analytics/queue.mjs` defaults to 5 deliveries, which covers only a short blip. Neither is a time guarantee. After the last delivery, the event moves to the dead-letter stream. See [how to size it](../analytics/QUEUE.md#size-the-retry-horizon).
+- `marque/analytics/aws` ([`analytics/aws.mjs`](../analytics/aws.mjs)) sends to SQS (default) or SNS (optional fan-out) and provides the SQS batch handler that `adapters/aws/consumer.mjs` uses. On the `aws` adapter, [`AnalyticsDurable=true`](../adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) sets up the whole path.
+
+**Live Redis and Valkey checks.** `npm test` stays offline and uses stand-in clients. Two opt-in suites start a real local server: `npm run test:cache:redis` for the cache store and `npm run test:analytics:redis` for the queue. Set `MARQUE_REDIS_BIN` to a `redis-server` or `valkey-server` binary, and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package. Both suites have passed on Redis 6, 7, and 8 and Valkey 7 and 9.
 
 **Do not compare compact share between adapters.** `cloudflare` and `static` count bypassed requests as `original`, `vercel` sees only some of them, and `aws` sees almost none, so the same traffic gives a higher share on `aws`.
 
-- **Bytes.** `vercel`, `cloudflare`, and `aws` report decoded HTML bytes when they read the page. `static` always reports `null`, because its variants are built ahead of time.
+- **Bytes.** `vercel`, `cloudflare`, and `aws` report decoded HTML bytes when they read the page. Prebuilt Vercel sites report the sizes measured at build time. `static` always reports `null`, because its variants are built ahead of time.
 - **Normalizer.** nginx and Caddy lines are not strict events: nginx writes local time offsets, and Caddy adds `status`. `access-log.mjs` converts them and drops every line with an unknown field. The other adapters write strict events directly.
 - **Page IDs.** A path with characters that are not safe in a page ID, such as `%` or non-ASCII letters, is still optimized but not counted.
 - **Staging.** Set the environment to `test` wherever smoke tests run. `marque report` counts only `production` by default.

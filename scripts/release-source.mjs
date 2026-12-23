@@ -44,7 +44,8 @@ export const HOST_ASSET_FILES = Object.freeze(["README.md", "aws.svg", "caddy.sv
 /** Curated directories and the files each may contribute (globs relative to the directory). */
 export const CURATED_DIRS = Object.freeze([
   { dir: "core", patterns: ["*.mjs", "README.md", "scripts/run-tests.mjs"] },
-  { dir: "analytics", patterns: ["*.mjs", "README.md"] },
+  { dir: "cache", patterns: ["*.mjs", "README.md"] },
+  { dir: "analytics", patterns: ["*.mjs", "README.md", "QUEUE.md"] },
   { dir: "cli", patterns: ["*.mjs", "README.md"] },
   {
     dir: "adapters/aws",
@@ -52,9 +53,13 @@ export const CURATED_DIRS = Object.freeze([
   },
   { dir: "adapters/cloudflare", patterns: ["*.mjs", "README.md", "wrangler.toml"] },
   { dir: "adapters/static", patterns: ["*.mjs", "README.md", "nginx.conf", "Caddyfile", "nginx-analytics.conf", "Caddyfile.analytics"] },
-  { dir: "adapters/vercel", patterns: ["*.mjs", "README.md", "vercel.json"] },
+  { dir: "adapters/vercel", patterns: ["*.mjs", "README.md", "CACHE.md", "vercel.json"] },
   { dir: "integration", patterns: ["**/*.mjs", "README.md", "ADAPTER_ROUTES.md"] },
   { dir: "examples/agent-discovery", patterns: ["*.mjs", "README.md", "browser/*.mjs", "browser/README.md"] },
+  // Exact names only: the collector's data directory or a stray script beside it must never ship.
+  { dir: "examples/analytics-collector", patterns: ["collector.mjs", "README.md"] },
+  // Exact names only: tokens, Redis dumps or stray scripts beside the queue tools must never ship.
+  { dir: "examples/analytics-queue", patterns: ["ingress.mjs", "worker.mjs", "redis-client.mjs", "README.md"] },
   { dir: "assets/hosts", patterns: HOST_ASSET_FILES },
   { dir: "scripts", patterns: ["release-source.mjs"] },
   { dir: "release", patterns: ["README.md"] },
@@ -68,11 +73,30 @@ export const REQUIRED_FILES = Object.freeze([
   "core/index.mjs",
   "core/README.md",
   "core/scripts/run-tests.mjs",
+  "cache/index.mjs",
+  "cache/policy.mjs",
+  "cache/memory.mjs",
+  "cache/front.mjs",
+  "cache/redis.mjs",
+  "cache/conformance.mjs",
+  "cache/cache.test.mjs",
+  "cache/redis.test.mjs",
+  "cache/redis-live.mjs",
+  "cache/README.md",
   "analytics/index.mjs",
   "analytics/schema.mjs",
   "analytics/sinks.mjs",
+  "analytics/http.mjs",
+  "analytics/queue.mjs",
+  "analytics/redis.mjs",
+  "analytics/aws.mjs",
   "analytics/analytics.test.mjs",
+  "analytics/http.test.mjs",
+  "analytics/queue.test.mjs",
+  "analytics/redis.test.mjs",
+  "analytics/aws.test.mjs",
   "analytics/README.md",
+  "analytics/QUEUE.md",
   "cli/check.mjs",
   "cli/report.mjs",
   "cli/analyze.mjs",
@@ -80,10 +104,22 @@ export const REQUIRED_FILES = Object.freeze([
   "cli/headers.mjs",
   "cli/transport.mjs",
   "cli/README.md",
+  "adapters/aws/consumer.mjs",
+  "adapters/aws/consumer.test.mjs",
   "adapters/cloudflare/verify.mjs",
   "adapters/static/access-log.mjs",
   "adapters/static/nginx-analytics.conf",
   "adapters/static/Caddyfile.analytics",
+  "adapters/vercel/CACHE.md",
+  "adapters/vercel/cache.mjs",
+  "adapters/vercel/cache.test.mjs",
+  "adapters/vercel/contracts.mjs",
+  "adapters/vercel/middleware.mjs",
+  "adapters/vercel/prebuilt.mjs",
+  "adapters/vercel/prebuilt-runtime.mjs",
+  "adapters/vercel/prebuilt.test.mjs",
+  "adapters/vercel/verify-pilot.mjs",
+  "adapters/vercel/verify-pilot.test.mjs",
   "integration/demo.mjs",
   "integration/analytics-demo.mjs",
   "integration/check.test.mjs",
@@ -94,9 +130,21 @@ export const REQUIRED_FILES = Object.freeze([
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
   "integration/analytics-adapters.test.mjs",
+  "integration/analytics-http-adapters.test.mjs",
+  "integration/analytics-collector.test.mjs",
+  "integration/analytics-queue.test.mjs",
+  "integration/analytics-queue-redis.live.mjs",
+  "integration/aws-queue.test.mjs",
+  "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
   "examples/agent-discovery/discovery.test.mjs",
   "examples/agent-discovery/transform-check.mjs",
+  "examples/analytics-collector/collector.mjs",
+  "examples/analytics-collector/README.md",
+  "examples/analytics-queue/ingress.mjs",
+  "examples/analytics-queue/worker.mjs",
+  "examples/analytics-queue/redis-client.mjs",
+  "examples/analytics-queue/README.md",
   "scripts/release-source.mjs",
   "release/README.md",
   ".github/workflows/ci.yml",
@@ -109,18 +157,24 @@ export const EXECUTABLE_FILES = Object.freeze(
     "adapters/cloudflare/verify.mjs",
     "adapters/static/access-log.mjs",
     "adapters/static/build.mjs",
+    "examples/analytics-collector/collector.mjs",
+    "examples/analytics-queue/ingress.mjs",
+    "examples/analytics-queue/worker.mjs",
     "integration/analytics-demo.mjs",
     "scripts/release-source.mjs",
   ]),
 );
 
-/** Directory names never descended into (build output, pilot results, dirty-tree scratch space). */
+/** Directory names never descended into (build output, pilot results, stored events, dirty-tree scratch space). */
 const SKIP_DIRS = new Set([
   "node_modules",
   "dist",
   "coverage",
   ".git",
   "results",
+  "data",
+  "state",
+  "appendonlydir",
   ".wrangler",
   ".vercel",
   ".next",
@@ -138,6 +192,10 @@ const DENY_FILE = [
   /\.tar(\.gz)?$/i,
   /\.zip$/i,
   /\.log$/i,
+  // Stored events and databases, with SQLite's -wal, -shm and -journal files.
+  /\.(?:jsonl|ndjson|wal|shm|(?:sqlite3?|db)(?:-(?:wal|shm|journal))?)$/i,
+  // Redis/Valkey persistence files (their multi-part AOF lives in appendonlydir/).
+  /\.(?:rdb|aof)$/i,
   /^\.DS_Store$/,
   /^parameters\.json$/i,
   /^\.npmrc$/i,
@@ -146,7 +204,7 @@ const DENY_FILE = [
   /^id_(rsa|ed25519|ecdsa)/i,
 ];
 
-const OUTPUT_FORBIDDEN_DIRS = ["core", "cli", "analytics", "adapters", "integration", "examples", "assets", "scripts", ".git", ".github", "node_modules"];
+const OUTPUT_FORBIDDEN_DIRS = ["core", "cache", "cli", "analytics", "adapters", "integration", "examples", "assets", "scripts", ".git", ".github", "node_modules"];
 
 export class ReleaseError extends Error {
   constructor(message) {
@@ -518,7 +576,7 @@ export function buildSourceRelease(options = {}) {
 
 const USAGE = `usage: node scripts/release-source.mjs [--out <dir>] [--check|--dry-run] [--help]
 
-  --out <dir>          output directory (default release/dist; never core/, cli/, adapters/, integration/, assets/, release/ itself,
+  --out <dir>          output directory (default release/dist; never core/, cache/, cli/, adapters/, integration/, assets/, release/ itself,
                        the repo root, a symlink, or a path that resolves into one of those through a symlink)
   --check, --dry-run   list the curated files and the archive digest without writing anything
   --help               show this help`;

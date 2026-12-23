@@ -9,3 +9,6 @@ coverage/
 .vercel/
 .next/
 release/dist/
+*.rdb
+*.aof
+appendonlydir/

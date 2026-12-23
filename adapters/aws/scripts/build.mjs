@@ -9,6 +9,10 @@
 //   lambda/                        handler.mjs, package.json, LICENSE, core/*.mjs, analytics/*.mjs
 //                                  (SAM CodeUri ./lambda)
 //   marque-lambda.zip              the same files at the zip root (Handler: handler.handler)
+//   consumer/                      consumer.mjs, package.json, LICENSE, analytics/*.mjs and the
+//                                  core/*.mjs they import (SAM CodeUri ./consumer; deployed only
+//                                  with AnalyticsDurable=true)
+//   marque-analytics-consumer.zip  the same files at the zip root (Handler: consumer.handler)
 //   template.yaml                  self-contained template rendered from ONE public-path list:
 //                                  PublicPaths parameter, one exact-path CacheBehavior per
 //                                  path, and the generated function code in FunctionCode
@@ -43,11 +47,12 @@ export const PUBLIC_PATH_PLACEHOLDER = "__MARQUE_PUBLIC_PATH__";
 export const BEHAVIOR_BEGIN_MARKER = "# @marque-enrolled-behavior";
 export const BEHAVIOR_END_MARKER = "# @end-marque-enrolled-behavior";
 export const ZIP_NAME = "marque-lambda.zip";
+export const CONSUMER_ZIP_NAME = "marque-analytics-consumer.zip";
 export const ZIP_BIN = "/usr/bin/zip";
 /** Fixed mtime for staged files so the zip is byte-for-byte reproducible. */
 export const STAGED_MTIME = new Date("2026-01-01T00:00:00Z");
 
-/** package.json written into the Lambda bundle (zip root). */
+/** package.json written into the reader Lambda bundle (zip root). */
 export const LAMBDA_PACKAGE_JSON = Object.freeze({
   name: "@marque/adapter-aws-lambda",
   private: true,
@@ -58,16 +63,49 @@ export const LAMBDA_PACKAGE_JSON = Object.freeze({
     "#marque/core": "./core/index.mjs",
     "#marque/core/policy": "./core/policy.mjs",
     "#marque/analytics": "./analytics/index.mjs",
+    "#marque/analytics/queue": "./analytics/queue.mjs",
+    "#marque/analytics/aws": "./analytics/aws.mjs",
+  },
+});
+
+/** package.json written into the analytics consumer Lambda bundle (zip root). */
+export const CONSUMER_PACKAGE_JSON = Object.freeze({
+  name: "@marque/adapter-aws-analytics-consumer",
+  private: true,
+  license: "AGPL-3.0-only",
+  type: "module",
+  engines: { node: ">=22.0.0" },
+  imports: {
+    "#marque/analytics": "./analytics/index.mjs",
+    "#marque/analytics/http": "./analytics/http.mjs",
+    "#marque/analytics/queue": "./analytics/queue.mjs",
+    "#marque/analytics/aws": "./analytics/aws.mjs",
   },
 });
 
 /**
- * handler.mjs falls back to ../../core/ and ../../analytics/ only when a "#marque/*" import
- * fails to resolve (repo checkout). In the bundle the imports map always resolves, so these are unreachable there;
- * the build proves the map targets exist and the e2e test proves nothing outside the
- * extracted directory is loaded.
+ * handler.mjs and consumer.mjs fall back to ../../core/ and ../../analytics/ only when a
+ * "#marque/*" import fails to resolve (repo checkout). In a bundle the imports map always
+ * resolves, so these are unreachable there; the build proves the map targets exist and the e2e
+ * test proves nothing outside the extracted directory is loaded.
  */
-export const HANDLER_CHECKOUT_FALLBACKS = Object.freeze(["../../core/index.mjs", "../../core/policy.mjs", "../../analytics/index.mjs"]);
+export const HANDLER_CHECKOUT_FALLBACKS = Object.freeze([
+  "../../core/index.mjs", "../../core/policy.mjs", "../../analytics/index.mjs", "../../analytics/queue.mjs", "../../analytics/aws.mjs",
+]);
+export const CONSUMER_CHECKOUT_FALLBACKS = Object.freeze([
+  "../../analytics/http.mjs", "../../analytics/queue.mjs", "../../analytics/aws.mjs",
+]);
+
+/**
+ * AWS SDK v3 clients that the Lambda Node.js runtime itself provides. They are never bundled,
+ * and only a dynamic import() may name them: nothing loads until the feature is used.
+ */
+export const READER_RUNTIME_PACKAGES = Object.freeze(["@aws-sdk/client-sqs", "@aws-sdk/client-sns"]);
+export const CONSUMER_RUNTIME_PACKAGES = Object.freeze([...READER_RUNTIME_PACKAGES, "@aws-sdk/client-secrets-manager"]);
+
+/** Analytics modules each bundle starts from. The reader never ships the HTTP sink. */
+const READER_ANALYTICS_ENTRIES = Object.freeze(["index.mjs", "queue.mjs", "aws.mjs"]);
+const CONSUMER_ANALYTICS_ENTRIES = Object.freeze([...READER_ANALYTICS_ENTRIES, "http.mjs"]);
 
 const IMPORT_RE = [
   /\bimport\s+[^"'`;()]*?\bfrom\s*["']([^"']+)["']/g, // import x from "y"
@@ -75,6 +113,7 @@ const IMPORT_RE = [
   /\bimport\s*["']([^"']+)["']/g, // import "y"
 ];
 const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+const ANY_DYNAMIC_IMPORT_RE = /\bimport\s*\(/g;
 
 function stripComments(source) {
   // Good enough for this repo's own modules: drop // line comments and /* */ blocks that
@@ -96,10 +135,11 @@ export function importSpecifiers(source) {
 /**
  * Runtime core files reachable from core/index.mjs, core/policy.mjs and `extraEntries`
  * (relative names, such as the core files analytics/ imports).
+ * @param {{ entries?: string[] }} [options] start from these files instead of index and policy
  */
-export function coreRuntimeClosure(coreDir = CORE_DIR, extraEntries = []) {
+export function coreRuntimeClosure(coreDir = CORE_DIR, extraEntries = [], { entries = ["index.mjs", "policy.mjs"] } = {}) {
   const seen = new Set();
-  const queue = ["index.mjs", "policy.mjs", ...extraEntries];
+  const queue = [...entries, ...extraEntries];
   while (queue.length) {
     const name = queue.shift();
     if (seen.has(name)) continue;
@@ -120,12 +160,15 @@ export function coreRuntimeClosure(coreDir = CORE_DIR, extraEntries = []) {
 /**
  * Runtime analytics files reachable from analytics/index.mjs, plus the core files they import.
  * Only ./ siblings and ../core/<file>.mjs are allowed: no node:*, packages, tests or subfolders.
+ * @param {string} [analyticsDir]
+ * @param {{ entries?: string[], runtimePackages?: string[] }} [options] other files to start from,
+ *   and the packages that a dynamic import() (never a static one) may name
  * @returns {{ files: string[], coreFiles: string[] }} relative names in analytics/ and core/
  */
-export function analyticsRuntimeClosure(analyticsDir = ANALYTICS_DIR) {
+export function analyticsRuntimeClosure(analyticsDir = ANALYTICS_DIR, { entries = ["index.mjs"], runtimePackages = [] } = {}) {
   const seen = new Set();
   const coreFiles = new Set();
-  const queue = ["index.mjs"];
+  const queue = [...entries];
   while (queue.length) {
     const name = queue.shift();
     if (seen.has(name)) continue;
@@ -133,7 +176,8 @@ export function analyticsRuntimeClosure(analyticsDir = ANALYTICS_DIR) {
     if (!existsSync(file)) throw new Error(`analytics file missing: ${file}`);
     seen.add(name);
     const specs = importSpecifiers(readFileSync(file, "utf8"));
-    for (const spec of [...specs.static, ...specs.dynamic]) {
+    const dynamic = specs.dynamic.filter((spec) => !runtimePackages.includes(spec));
+    for (const spec of [...specs.static, ...dynamic]) {
       const m = /^(\.\/|\.\.\/core\/)([\w-]+\.mjs)$/.exec(spec); // one dot, so never *.test.mjs
       if (!m) throw new Error(`analytics/${name} imports ${spec}: only ./ siblings and ../core/<file>.mjs runtime modules are allowed`);
       if (m[1] === "./") queue.push(m[2]);
@@ -158,19 +202,38 @@ function listFiles(dir, base = dir) {
   return out.sort();
 }
 
+/** The "#marque/*" import that a checkout fallback such as ../../analytics/queue.mjs stands in for. */
+function fallbackAlias(spec) {
+  return `#marque/${spec.replace(/^\.\.\/\.\.\//, "").replace(/(?:\/index)?\.mjs$/, "")}`;
+}
+
 /**
- * Prove that every module in the staged bundle resolves inside it. Throws on any escape.
- * @returns {{ files: string[], checkedImports: number, unreachableFallbacks: string[] }}
+ * Prove that every module in the staged bundle resolves inside it. Throws on any escape. The
+ * only imports that may leave it are `runtimePackages`, provided by the Lambda runtime, and only
+ * through a literal dynamic import(). The defaults describe the reader bundle.
+ * @param {string} lambdaDir
+ * @param {{ entry?: string, checkoutFallbacks?: readonly string[], runtimePackages?: readonly string[] }} [options]
+ * @returns {{ files: string[], checkedImports: number, unreachableFallbacks: string[], runtimeImports: string[] }}
  */
-export function verifySelfContained(lambdaDir) {
+export function verifySelfContained(lambdaDir, {
+  entry = "handler.mjs",
+  checkoutFallbacks = HANDLER_CHECKOUT_FALLBACKS,
+  runtimePackages = READER_RUNTIME_PACKAGES,
+} = {}) {
   const pkg = JSON.parse(readFileSync(join(lambdaDir, "package.json"), "utf8"));
   const files = listFiles(lambdaDir);
   let checked = 0;
   const unreachableFallbacks = [];
+  const runtimeImports = [];
   for (const file of files.filter((f) => f.endsWith(".mjs") || f.endsWith(".js"))) {
     if (/\.test\.m?js$/.test(file)) throw new Error(`test file staged: ${file}`);
     const abs = join(lambdaDir, file);
-    const specs = importSpecifiers(readFileSync(abs, "utf8"));
+    const source = readFileSync(abs, "utf8");
+    const code = stripComments(source);
+    if ([...code.matchAll(ANY_DYNAMIC_IMPORT_RE)].length !== [...code.matchAll(DYNAMIC_IMPORT_RE)].length) {
+      throw new Error(`${file}: a dynamic import() without a literal specifier cannot be checked`);
+    }
+    const specs = importSpecifiers(source);
     const all = [...specs.static.map((s) => [s, "static"]), ...specs.dynamic.map((s) => [s, "dynamic"])];
     for (const [spec, kind] of all) {
       checked++;
@@ -188,24 +251,25 @@ export function verifySelfContained(lambdaDir) {
           if (!existsSync(resolved)) throw new Error(`${file}: ${spec} resolves inside the bundle but the file is missing`);
           continue;
         }
-        if (file === "handler.mjs" && kind === "dynamic" && HANDLER_CHECKOUT_FALLBACKS.includes(spec)) {
+        if (file === entry && kind === "dynamic" && checkoutFallbacks.includes(spec)) {
+          // Runs only if the matching "#marque/*" import fails to resolve; require that it cannot.
+          const target = pkg.imports?.[fallbackAlias(spec)];
+          if (!target || !existsSync(resolve(lambdaDir, target))) {
+            throw new Error(`${file} checkout fallback is reachable: ${fallbackAlias(spec)} is not resolvable in the bundle`);
+          }
           unreachableFallbacks.push(`${file}: import("${spec}")`);
           continue;
         }
         throw new Error(`${file}: ${kind} import ${spec} escapes the bundle`);
       }
-      throw new Error(`${file}: bare import ${spec} is not allowed (zero dependencies)`);
-    }
-  }
-  if (unreachableFallbacks.length) {
-    // The fallbacks run only if a "#marque/*" import fails to resolve; require that none can.
-    for (const spec of ["#marque/core", "#marque/core/policy", "#marque/analytics"]) {
-      if (!pkg.imports?.[spec] || !existsSync(resolve(lambdaDir, pkg.imports[spec]))) {
-        throw new Error(`handler.mjs checkout fallback is reachable: ${spec} is not resolvable in the bundle`);
+      if (kind === "dynamic" && runtimePackages.includes(spec)) {
+        runtimeImports.push(`${file}: import("${spec}")`);
+        continue;
       }
+      throw new Error(`${file}: bare ${kind} import ${spec} is not allowed (zero dependencies)`);
     }
   }
-  return { files, checkedImports: checked, unreachableFallbacks };
+  return { files, checkedImports: checked, unreachableFallbacks, runtimeImports };
 }
 
 /** Indent `code` as the body of a YAML literal block that sits at `indent`. */
@@ -362,6 +426,27 @@ function setMtimes(dir) {
 }
 
 /**
+ * Stage one Lambda bundle and zip it (files at the zip root; -X drops uid/gid extras so the zip
+ * is reproducible). Every module is an unmodified copy of its source.
+ */
+function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, coreFiles, analyticsFiles, checkoutFallbacks, runtimePackages }) {
+  for (const sub of ["core", "analytics"]) mkdirSync(join(dir, sub), { recursive: true });
+  writeFileSync(join(dir, entry), readFileSync(join(ADAPTER_DIR, entry)));
+  for (const name of coreFiles) writeFileSync(join(dir, "core", name), readFileSync(join(CORE_DIR, name)));
+  for (const name of analyticsFiles) writeFileSync(join(dir, "analytics", name), readFileSync(join(ANALYTICS_DIR, name)));
+  writeFileSync(join(dir, "package.json"), JSON.stringify(packageJson, null, 2) + "\n");
+  writeFileSync(join(dir, "LICENSE"), readFileSync(licensePath));
+  const checked = verifySelfContained(dir, { entry, checkoutFallbacks, runtimePackages });
+  if (!checked.files.includes("LICENSE")) throw new Error("LICENSE missing from the staged bundle root");
+  setMtimes(dir);
+
+  const zip = spawnSync(zipBin, ["-rqX", zipPath, ...checked.files], { cwd: dir, encoding: "utf8", env: { ...process.env, TZ: "UTC" } });
+  if (zip.status !== 0) throw new Error(`zip failed (${zip.status}): ${zip.stderr || zip.error}`);
+  const zipBuf = readFileSync(zipPath);
+  return { ...checked, zip: { path: zipPath, bytes: zipBuf.length, sha256: sha256(zipBuf) } };
+}
+
+/**
  * Build everything. Synchronous work, async signature for callers.
  * @param {object} [options]
  * @param {string[]} [options.publicPaths] default DEFAULT_PUBLIC_PATHS
@@ -403,33 +488,35 @@ export async function buildAwsPackage({
   if (cfBytes > MAX_CLOUDFRONT_FUNCTION_BYTES) throw new Error(`CloudFront Function is ${cfBytes} bytes (> ${MAX_CLOUDFRONT_FUNCTION_BYTES})`);
   compileCloudFrontViewerRequest(code); // syntax + cloudfront-js-2.0 subset check
   const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code });
-  const analytics = analyticsRuntimeClosure();
+  const readerAnalytics = analyticsRuntimeClosure(ANALYTICS_DIR, { entries: READER_ANALYTICS_ENTRIES, runtimePackages: READER_RUNTIME_PACKAGES });
+  const readerCore = coreRuntimeClosure(CORE_DIR, readerAnalytics.coreFiles);
+  // The consumer handles events only, never HTML: just the core files its analytics modules import.
+  const consumerAnalytics = analyticsRuntimeClosure(ANALYTICS_DIR, { entries: CONSUMER_ANALYTICS_ENTRIES, runtimePackages: CONSUMER_RUNTIME_PACKAGES });
+  const consumerCore = coreRuntimeClosure(CORE_DIR, consumerAnalytics.coreFiles, { entries: [] });
 
   // 1. Clean.
   rmSync(outDir, { recursive: true, force: true });
   const lambdaDir = join(outDir, "lambda");
-  for (const dir of ["core", "analytics"]) mkdirSync(join(lambdaDir, dir), { recursive: true });
+  const consumerDir = join(outDir, "consumer");
+  mkdirSync(outDir, { recursive: true });
 
   // 2. CloudFront Function code.
   const cfPath = join(outDir, "cloudfront-viewer-request.js");
   writeFileSync(cfPath, code);
 
-  // 3. Stage the Lambda bundle.
-  writeFileSync(join(lambdaDir, "handler.mjs"), readFileSync(join(ADAPTER_DIR, "handler.mjs")));
-  const coreFiles = coreRuntimeClosure(CORE_DIR, analytics.coreFiles);
-  for (const name of coreFiles) writeFileSync(join(lambdaDir, "core", name), readFileSync(join(CORE_DIR, name)));
-  for (const name of analytics.files) writeFileSync(join(lambdaDir, "analytics", name), readFileSync(join(ANALYTICS_DIR, name)));
-  writeFileSync(join(lambdaDir, "package.json"), JSON.stringify(LAMBDA_PACKAGE_JSON, null, 2) + "\n");
-  writeFileSync(join(lambdaDir, "LICENSE"), readFileSync(licensePath));
-  const selfContained = verifySelfContained(lambdaDir);
-  if (!selfContained.files.includes("LICENSE")) throw new Error("LICENSE missing from the staged bundle root");
-  setMtimes(lambdaDir);
+  // 3. The reader Lambda.
+  const reader = buildBundle({
+    dir: lambdaDir, zipPath: join(outDir, ZIP_NAME), zipBin, licensePath,
+    packageJson: LAMBDA_PACKAGE_JSON, entry: "handler.mjs", coreFiles: readerCore, analyticsFiles: readerAnalytics.files,
+    checkoutFallbacks: HANDLER_CHECKOUT_FALLBACKS, runtimePackages: READER_RUNTIME_PACKAGES,
+  });
 
-  // 4. Zip (files at the zip root; -X drops uid/gid extras so the zip is reproducible).
-  const zipPath = join(outDir, ZIP_NAME);
-  const zip = spawnSync(zipBin, ["-rqX", zipPath, ...selfContained.files], { cwd: lambdaDir, encoding: "utf8", env: { ...process.env, TZ: "UTC" } });
-  if (zip.status !== 0) throw new Error(`zip failed (${zip.status}): ${zip.stderr || zip.error}`);
-  const zipBuf = readFileSync(zipPath);
+  // 4. The analytics consumer Lambda. Always built; the template deploys it only on request.
+  const consumer = buildBundle({
+    dir: consumerDir, zipPath: join(outDir, CONSUMER_ZIP_NAME), zipBin, licensePath,
+    packageJson: CONSUMER_PACKAGE_JSON, entry: "consumer.mjs", coreFiles: consumerCore, analyticsFiles: consumerAnalytics.files,
+    checkoutFallbacks: CONSUMER_CHECKOUT_FALLBACKS, runtimePackages: CONSUMER_RUNTIME_PACKAGES,
+  });
 
   // 5. dist/template.yaml (rendered in step 0).
   const templatePath = join(outDir, "template.yaml");
@@ -441,11 +528,20 @@ export async function buildAwsPackage({
     lambdaOriginId,
     cloudFrontFunction: { path: cfPath, bytes: cfBytes, limit: MAX_CLOUDFRONT_FUNCTION_BYTES, sha256: sha256(code) },
     lambdaDir,
-    stagedFiles: selfContained.files,
+    stagedFiles: reader.files,
     license: { spdx: LAMBDA_PACKAGE_JSON.license, path: join(lambdaDir, "LICENSE"), bytes: statSync(licensePath).size, sha256: sha256(readFileSync(licensePath)) },
-    checkedImports: selfContained.checkedImports,
-    unreachableFallbacks: selfContained.unreachableFallbacks,
-    zip: { path: zipPath, bytes: zipBuf.length, sha256: sha256(zipBuf) },
+    checkedImports: reader.checkedImports,
+    unreachableFallbacks: reader.unreachableFallbacks,
+    runtimeImports: reader.runtimeImports,
+    zip: reader.zip,
+    consumer: {
+      dir: consumerDir,
+      stagedFiles: consumer.files,
+      checkedImports: consumer.checkedImports,
+      unreachableFallbacks: consumer.unreachableFallbacks,
+      runtimeImports: consumer.runtimeImports,
+      zip: consumer.zip,
+    },
     template: { path: templatePath, bytes: statSync(templatePath).size },
   };
 
@@ -455,13 +551,15 @@ export async function buildAwsPackage({
       "Marque AWS package built (no AWS credentials used)",
       `  public paths           ${JSON.stringify(paths)}`,
       `  CloudFront Function    ${rel(cfPath)}  ${cfBytes} / ${MAX_CLOUDFRONT_FUNCTION_BYTES} bytes (${(100 * cfBytes / MAX_CLOUDFRONT_FUNCTION_BYTES).toFixed(1)}%)`,
-      `  Lambda zip             ${rel(zipPath)}  ${zipBuf.length} bytes  sha256 ${summary.zip.sha256.slice(0, 16)}`,
-      `  SAM CodeUri            ${rel(lambdaDir)}/`,
+      `  Lambda zip             ${rel(reader.zip.path)}  ${reader.zip.bytes} bytes  sha256 ${reader.zip.sha256.slice(0, 16)}`,
+      `  consumer zip           ${rel(consumer.zip.path)}  ${consumer.zip.bytes} bytes  sha256 ${consumer.zip.sha256.slice(0, 16)}`,
+      `  SAM CodeUri            ${rel(lambdaDir)}/, ${rel(consumerDir)}/ (only with AnalyticsDurable=true)`,
       `  template               ${rel(templatePath)}  (PublicPaths, ${paths.length} exact-path behaviors and FunctionCode rendered; self-contained)`,
-      `  staged files           ${selfContained.files.join(", ")}`,
-      `  license                ${LAMBDA_PACKAGE_JSON.license}; LICENSE at zip root (${summary.license.bytes} bytes, copied from repo root)`,
-      `  imports checked        ${selfContained.checkedImports}, all inside the bundle` +
-        (selfContained.unreachableFallbacks.length ? ` (unreachable checkout fallbacks: ${selfContained.unreachableFallbacks.length})` : ""),
+      `  staged files           ${reader.files.join(", ")}`,
+      `  consumer files         ${consumer.files.join(", ")}`,
+      `  license                ${LAMBDA_PACKAGE_JSON.license}; LICENSE at each zip root (${summary.license.bytes} bytes, copied from repo root)`,
+      `  imports checked        ${reader.checkedImports} + ${consumer.checkedImports}, all inside their bundle except optional AWS SDK clients from the Lambda runtime` +
+        ` (unreachable checkout fallbacks: ${reader.unreachableFallbacks.length + consumer.unreachableFallbacks.length})`,
     ].join("\n"));
   }
   return summary;

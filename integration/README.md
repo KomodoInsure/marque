@@ -1,6 +1,6 @@
 # Integration demo and acceptance suite
 
-This folder contains the offline Kestrel sample site, the quickstart demo, and the shared cross-adapter acceptance suite. Every test runs against the real [`core/index.mjs`](../core/index.mjs) with Node 22+ and zero network calls.
+This folder contains the offline Kestrel sample site, the quickstart demo, and the shared cross-adapter acceptance suite. The default tests run against the real [`core/index.mjs`](../core/index.mjs) with Node 22+ and make no external network calls.
 
 ## Quickstart demo
 
@@ -34,7 +34,16 @@ Requires Node 22 or newer, offline, with zero installs.
 
 ```sh
 node --test integration/*.test.mjs   # integration folder only
-npm test                             # core/, adapters/, and integration/
+npm test                             # core/, cache/, analytics/, adapters/, and integration/
+```
+
+Two opt-in suites need a real server binary, so `npm test` leaves them out. Each starts its own Redis or Valkey on a free local port and removes it afterward.
+
+```sh
+export MARQUE_REDIS_BIN=redis-server                               # or valkey-server, as a name or path
+export MARQUE_NODE_REDIS_MODULE=/path/to/node_modules/redis        # an installed node-redis package
+npm run test:cache:redis                                           # cache/redis-live.mjs
+npm run test:analytics:redis                                       # integration/analytics-queue-redis.live.mjs
 ```
 
 `npm run verify:edge` runs the offline Cloudflare edge, cache, and rollback verifier (see [`adapters/cloudflare/README.md`](../adapters/cloudflare/README.md)). For `marque check`, see the CLI guide in [`cli/README.md`](../cli/README.md); for packaging, see [`release/README.md`](../release/README.md).
@@ -66,6 +75,10 @@ npm test                             # core/, adapters/, and integration/
 - `check.test.mjs` runs the offline end-to-end suite for `marque check` (see [`cli/README.md`](../cli/README.md)).
 - `buyer-journey.test.mjs` runs an offline end-to-end buyer-action test pairing `marque check`, the Cloudflare adapter, and a surviving native `GET` form on loopback `127.0.0.1`.
 - `edge-verify.test.mjs` runs the offline and loopback-HTTP suite for `adapters/cloudflare/verify.mjs` (`npm run verify:edge`).
+- `analytics-queue.test.mjs` runs every adapter through a durable queue to the [example collector](../examples/analytics-collector/README.md) and `marque report`, using the [queue ingress and worker](../examples/analytics-queue/README.md) and an in-memory Redis model.
+- `analytics-queue-redis.live.mjs` runs the same queue on a real Redis or Valkey server, through outages, crashes, and dead letters. It is opt-in with `npm run test:analytics:redis`.
+- `aws-queue.test.mjs` runs durable AWS analytics end to end through both packaged Lambdas, with in-memory SQS, SNS, and Secrets Manager, the real [example collector](../examples/analytics-collector/README.md), and `marque report`. Live AWS permissions need [their own check](../adapters/aws/README.md#unverified-live-aws-checks).
+- `portability-boundaries.test.mjs` imports every package export and adapter entrypoint in a fresh process to check that each loads offline, without third-party packages, and links only the layers it may use. It also scans runtime source for third-party imports, allowing only lazy AWS SDK clients on the AWS analytics path.
 - `release.test.mjs` covers packaging, `npm pack`, the reproducible source archive, and CI contract tests (see [`release/README.md`](../release/README.md)).
 
 ## Shared fixtures

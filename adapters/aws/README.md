@@ -7,9 +7,9 @@ This adapter serves Marque's compact HTML to user-initiated AI retrieval readers
 - Fallback to the original page on any ambiguity
 - Rewritten responses marked `Cache-Control: private, no-store` so shared caches never store them
 
-Marque is licensed `AGPL-3.0-only`. `dist/marque-lambda.zip` bundles the repo root `LICENSE` at the zip root next to unmodified JavaScript source (`handler.mjs`, `package.json`, `core/*.mjs`, `analytics/*.mjs`). The build fails if `LICENSE` is missing.
+Marque is licensed `AGPL-3.0-only`. `dist/marque-lambda.zip` and `dist/marque-analytics-consumer.zip` each bundle the repo root `LICENSE` at the zip root next to unmodified JavaScript source and a `package.json`. The build fails if `LICENSE` is missing.
 
-Nothing runs continuously. The stack deploys one `cloudfront-js-2.0` viewer-request function and one on-demand arm64 Lambda (`nodejs22.x` or `nodejs24.x`) behind an `AWS_IAM` Function URL restricted to CloudFront Origin Access Control (OAC). There is no ECS, EC2, API Gateway, VPC/NAT, WAF, provisioned concurrency, or custom cache policy.
+By default nothing runs continuously. The stack deploys one `cloudfront-js-2.0` viewer-request function and one on-demand arm64 Lambda (`nodejs22.x` or `nodejs24.x`) behind an `AWS_IAM` Function URL restricted to CloudFront Origin Access Control (OAC). There is no ECS, EC2, API Gateway, VPC/NAT, WAF, provisioned concurrency, or custom cache policy. [Durable analytics](#durable-analytics-with-sqs-and-optional-sns) is opt-in and adds an SQS queue, which Lambda polls all the time, and a second on-demand Lambda.
 
 ## Enrolled behavior and the `Host` constraint
 
@@ -31,6 +31,7 @@ CloudFront binds origin request policies to the behavior (never per origin), and
 | [`scripts/build.mjs`](scripts/build.mjs) | Local build and packager using Node 22+ and `/usr/bin/zip` only |
 | [`cloudfront-viewer-request.mjs`](cloudfront-viewer-request.mjs) | Generates viewer-request code with reader regex and unsafe headers read from core |
 | [`handler.mjs`](handler.mjs) | Lambda Function URL payload 2.0 handler (see [`lambda-url-v2.contract.md`](lambda-url-v2.contract.md)) |
+| [`consumer.mjs`](consumer.mjs) | Optional second Lambda that delivers queued analytics events from SQS to your collector |
 | `*.fixtures.mjs`, `*.test.mjs` | Contract suites and package end-to-end suite ([`e2e-package.test.mjs`](e2e-package.test.mjs)) |
 
 ## Build, package, and test locally
@@ -54,11 +55,15 @@ Keep `--stack-name` at 42 characters or fewer so `${AWS::StackName}-marque-viewe
 | Artifact in `dist/` | Description |
 | --- | --- |
 | `cloudfront-viewer-request.js` | Generated function code (fails the build above 10,240 bytes or outside `cloudfront-js-2.0`) |
-| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/core` and `#marque/analytics` imports map), and the runtime `core/*.mjs` and `analytics/*.mjs` modules |
+| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/*` imports map), and the runtime `core/*.mjs` and `analytics/*.mjs` modules |
 | `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of path config |
+| `consumer/` | SAM `CodeUri` of the optional analytics consumer: `consumer.mjs`, `LICENSE`, `package.json`, and only the `analytics/*.mjs` and `core/*.mjs` modules it uses. Always built, deployed only with `AnalyticsDurable=true` |
+| `marque-analytics-consumer.zip` | Same files at the zip root (`Handler: consumer.handler`), reproducible in the same way |
 | `template.yaml` | Self-contained, deployable SAM/CloudFormation template |
 
-The end-to-end suite builds into fresh temporary directories outside the checkout, unzips `marque-lambda.zip`, proves via a module resolve hook that every import stays inside the extracted directory, reruns the Lambda contract suite against the extracted handler, and drives viewer requests through the generated CloudFront Function, a CloudFront simulator configured from the rendered template's behaviors, OAC/`AWS_IAM`, the extracted Lambda, and the Kestrel origin (`integration/site/origin.mjs`).
+The end-to-end suite builds into fresh temporary directories outside the checkout, unzips both Lambda zips, proves via a module resolve hook that every import stays inside the extracted directories, reruns the Lambda contract suite against the extracted handler, and drives viewer requests through the generated CloudFront Function, a CloudFront simulator configured from the rendered template's behaviors, OAC/`AWS_IAM`, the extracted Lambda, and the Kestrel origin (`integration/site/origin.mjs`). [`integration/aws-queue.test.mjs`](../../integration/aws-queue.test.mjs) runs both extracted Lambdas with in-memory SQS, SNS, and Secrets Manager stand-ins between them and the real reference collector.
+
+Neither zip contains the AWS SDK. Durable analytics loads the SDK v3 clients that Lambda's Node.js runtimes include, and only once it has an event to send.
 
 ## Deploy option A for an existing CloudFront distribution
 
@@ -130,7 +135,7 @@ Analytics answers one question: when an assistant fetched an enrolled page for a
 sam deploy ... --parameter-overrides 'SiteOriginDomain=origin.example.com' 'AnalyticsJson=true'
 ```
 
-The Lambda then writes one `marque.response.v1` JSON line per counted request to its log group. Responses do not change and never wait for the log write. Delivery is best effort: a line can arrive late or be lost if Lambda freezes or stops the environment first, so treat counts as estimates.
+The Lambda then writes one `marque.response.v1` JSON line per counted request to its log group. Responses do not change and never wait for the log write. Delivery is best effort: a line can arrive late or be lost if Lambda freezes or stops the environment first, so treat counts as estimates. To keep events through collector outages and send them to your own endpoint, see [Durable analytics](#durable-analytics-with-sqs-and-optional-sns).
 
 ```json
 {"schema":"marque.response.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"aws","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345}
@@ -191,16 +196,174 @@ The template pins `LoggingConfig: LogFormat: Text`, and the handler writes lines
 
 ### In code
 
-A custom handler can pass `analytics` to `createHandler()`: a function that receives each event, or an options object (`onEvent`, `sinks`, `jsonLog`, `pageAliases`, `environment`). `writeLine` replaces the stdout writer. Responses never wait for a sink, and Lambda can freeze as soon as the response is sent, so delivery is best effort. Prefer the JSON lines to a sink that makes its own network call, which has more time to be cut off.
+A custom handler can pass `analytics` to `createHandler()`: a function that receives each event, or an options object (`onEvent`, `sinks`, `jsonLog`, `pageAliases`, `environment`). `writeLine` replaces the stdout writer. Responses never wait for a sink, and Lambda can freeze as soon as the response is sent, so delivery is best effort. Prefer the JSON lines, or `durableAnalytics`, to a sink that makes its own network call, which has more time to be cut off.
+
+`durableAnalytics` queues each event before the response is returned. It takes a queue URL, a topic ARN, your own send callback, or any [queue driver](../../analytics/QUEUE.md#write-your-own-driver). See the [contract](lambda-url-v2.contract.md#durable-analytics).
+
+## Durable analytics with SQS and optional SNS
+
+This is off by default. Turned on, the reader Lambda stores each event in an SQS queue, and a second Lambda ([`consumer.mjs`](consumer.mjs)) delivers it to your own HTTPS collector. Once SQS has confirmed an event, it survives collector outages, bad deploys, and expired tokens until its retention ends.
+
+```
+AnalyticsDurableTransport=sqs (default)
+  reader Lambda ─► AnalyticsQueue ─► consumer Lambda ─► your collector
+                        └─ after 5 failed receives ─► AnalyticsDeadLetterQueue
+
+AnalyticsDurableTransport=sns (opt-in, for more than one consumer)
+  reader Lambda ─► AnalyticsTopic ─► AnalyticsQueue ─► (the same)
+                        │   └─ SNS could not deliver ─► AnalyticsSubscriptionDeadLetterQueue
+                        └─► any subscription you add
+```
+
+Start with SQS. Choose SNS only if something else also needs the events. The queue subscribes with `RawMessageDelivery: true`, so it holds the same `marque.queue.v1` body either way. Subscribe your own queues with raw delivery too.
+
+JSON lines keep working next to this, but both record the same requests. **Use one of them as the source for your counts**, or you count everything twice.
+
+### Set it up
+
+You need a collector that stores an event before it answers `200`, `201`, or `204`, echoes the `Idempotency-Key` header, and drops repeats by that key. [`examples/analytics-collector/`](../../examples/analytics-collector/) is a small one. [What counts as delivered](../../analytics/README.md#what-counts-as-delivered) has the rules.
+
+1. Store the collector's bearer token in Secrets Manager. The secret must be the plain token: not JSON, and with no newline at the end. `printf %s` and `tr -d '\n'` keep one out.
+
+   ```sh
+   (umask 077; openssl rand -hex 32 | tr -d '\n' > collector-token)   # or: printf %s "$TOKEN" > collector-token
+   SECRET_ARN=$(aws secretsmanager create-secret --name marque/collector-token \
+     --secret-string file://collector-token --query ARN --output text)
+   # Give the same token to your collector, then delete the file.
+   ```
+
+2. Deploy with the secret's ARN. The token itself never appears in a parameter, the template, or an environment variable.
+
+   ```sh
+   sam deploy --template-file dist/template.yaml --stack-name marque \
+     --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --resolve-s3 \
+     --parameter-overrides 'SiteOriginDomain=origin.example.com' 'ExistingDistributionId=E1234567890ABC' \
+       'AnalyticsDurable=true' \
+       'AnalyticsCollectorUrl=https://collector.example.com/v1/events' \
+       "AnalyticsCollectorTokenSecretArn=$SECRET_ARN"
+   ```
+
+   Add `'AnalyticsDurableTransport=sns'` for the fan-out. The template's `Rules` refuse `AnalyticsDurable=true` unless both the collector URL and the secret ARN are set.
+
+3. Create a CloudWatch alarm on `ApproximateNumberOfMessagesVisible` above 0 for `AnalyticsDeadLetterQueue`, and for `AnalyticsSubscriptionDeadLetterQueue` with SNS. The stack does not create one.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `AnalyticsDurable` | `false` | `true` creates the queues, the consumer, and their permissions |
+| `AnalyticsDurableTransport` | `sqs` | `sqs` or `sns` |
+| `AnalyticsCollectorUrl` | | Required. `https://`, without credentials |
+| `AnalyticsCollectorTokenSecretArn` | | Required. Full ARN of the secret |
+| `AnalyticsEnqueueTimeoutMs` | 1000 | Longest a page waits for the queue, 50 to 3000 |
+| `AnalyticsQueueVisibilityTimeoutSeconds` | 180 | Wait before a failed event is retried. At least 180, because AWS recommends six times the consumer's 30-second timeout |
+| `AnalyticsQueueMaxReceiveCount` | 5 | Receives before an event goes to the dead-letter queue |
+| `AnalyticsQueueRetentionSeconds`, `AnalyticsDlqRetentionSeconds` | 4 days, 14 days | SQS counts both from when the event was first queued |
+| `AnalyticsConsumerBatchSize` | 10 | Most events per consumer invocation, 1 to 10 |
+
+With the defaults, an event that keeps failing reaches the dead-letter queue after about 15 minutes. Raise the visibility timeout or the receive count if your collector can be down for longer and you do not want to redrive.
+
+In this stack, the visibility timeout alone sets when SQS delivers a failed event again: the collector's `Retry-After` does not change it. If you build your own consumer with `createConsumerHandler()`, `changeVisibility` can set a delay for each event. See [the contract](lambda-url-v2.contract.md#consumer).
+
+### What the page waits for
+
+Lambda freezes once a response is returned, so the reader waits for SQS or SNS to confirm the event first. The page is already finished by then, and nothing the queue does can change it.
+
+- The wait ends after `AnalyticsEnqueueTimeoutMs`, or 250 ms before the Lambda timeout if that comes first (`minRemainingMs`). With less time than that left, the page is returned at once.
+- The first event in a new Lambda environment also loads the AWS SDK and opens a connection, within the same limit. That event can be lost if the limit is too low. We have not measured this on AWS: watch for `queue_timeout` in the log before you lower the limit.
+- **An event that could not be queued is lost.** Durability starts when SQS or SNS confirms.
+
+Each lost event writes one JSON line to the reader's stderr, and so to its log group:
+
+```json
+{"source":"marque-aws-reader","level":"error","code":"analytics_enqueue_failed","driver":"sqs","reason":"queue_timeout","retryable":true,"timedOut":true,"attempts":1}
+```
+
+The consumer writes one line for each batch with a failure, and nothing for a clean one:
+
+```json
+{"source":"marque-analytics-consumer","level":"error","code":"delivery_failed","total":10,"delivered":8,"failed":2,"retried":2,"deferred":0,"deadLettered":0,"reasons":{"server_error":2}}
+```
+
+Both lines hold fixed codes and counts only: no page, URL, ARN, token, key, message ID, or error text.
+
+| Consumer `code` or `reasons` entry | What to do |
+| --- | --- |
+| `auth_failed` | The collector refused the token. Update the secret. The consumer reads it again by itself, with no deployment |
+| `secret_unavailable` | Secrets Manager could not be read. Check the ARN and the KMS key |
+| `missing_token`, `invalid_token` | The secret is empty, or is not the plain token. Look for a trailing newline or JSON |
+| `unconfirmed_ack` | The endpoint answered `2xx` without echoing the `Idempotency-Key`. Check the URL |
+| `config_invalid` | A variable is missing (`missing` names it) or invalid |
+
+In every one of these cases the events stay in the queue. Delivery is at least once: a repeat carries the same `Idempotency-Key`, so your collector must remember keys for as long as an event can be redelivered, dead-letter retention included.
+
+### Permissions
+
+Each function has one statement for each thing it uses, scoped to one resource. There are no wildcards.
+
+| Role | Allowed | On |
+| --- | --- | --- |
+| Reader, `sqs` | `sqs:SendMessage` | `AnalyticsQueue` |
+| Reader, `sns` | `sns:Publish` | `AnalyticsTopic` |
+| Consumer | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes` | `AnalyticsQueue` |
+| Consumer | `secretsmanager:GetSecretValue` | Your one secret |
+| SNS | `sqs:SendMessage`, only from this topic and account | `AnalyticsQueue` and `AnalyticsSubscriptionDeadLetterQueue` |
+
+The template declares the event source mapping itself. A SAM `Events:` trigger would attach a managed policy that can read and delete from every queue in the account.
+
+If your secret uses a customer managed KMS key, also allow the consumer's role `kms:Decrypt` on that key. The stack does not grant it.
+
+### Recover dead letters
+
+Fix the cause first: the consumer's log line names it. Look at a few events without removing them, then move everything back:
+
+```sh
+output() { aws cloudformation describe-stacks --stack-name marque --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+aws sqs receive-message --queue-url "$(output AnalyticsDeadLetterQueueUrl)" --max-number-of-messages 10 --visibility-timeout 0
+aws sqs start-message-move-task --source-arn "$(output AnalyticsDeadLetterQueueArn)"
+```
+
+A message that is not a valid `marque.queue.v1` envelope can never be delivered. Delete it instead, or it comes straight back.
+
+`start-message-move-task` works only for the dead-letter queue of another SQS queue, so it refuses `AnalyticsSubscriptionDeadLetterQueue`. Copy those events, after checking that `AnalyticsQueuePolicy` still lets the topic send:
+
+```sh
+move() {   # move <from-queue-url> <to-queue-url>; needs jq
+  while M=$(aws sqs receive-message --queue-url "$1" --wait-time-seconds 5 --query 'Messages[0]' --output json) && [ -n "$M" ] && [ "$M" != null ]; do
+    aws sqs send-message --queue-url "$2" --message-body "$(jq -r .Body <<<"$M")" >/dev/null || return 1
+    aws sqs delete-message --queue-url "$1" --receipt-handle "$(jq -r .ReceiptHandle <<<"$M")" || return 1
+  done
+}
+move "$(output AnalyticsSubscriptionDeadLetterQueueUrl)" "$(output AnalyticsQueueUrl)"
+```
+
+If a copy stops halfway, run it again. An event that was copied twice keeps its key, so the collector stores it once.
+
+### Drain before you turn it off or delete the stack
+
+`AnalyticsDurable=false`, `sam delete`, and any change that replaces a queue keep the old queues and the events in them (`DeletionPolicy: RetainExceptOnCreate`, `UpdateReplacePolicy: Retain`). The consumer is deleted, though, so **nothing delivers those events any more**, and SQS drops them when their retention ends. Drain first.
+
+1. Note the outputs `AnalyticsQueueUrl`, `AnalyticsDeadLetterQueueUrl`, and, with SNS, `AnalyticsSubscriptionDeadLetterQueueUrl`. They disappear with the resources.
+2. Stop new events. Set the environment variable `MARQUE_ANALYTICS_ENABLED=false` on the reader function in the Lambda console, and keep its other variables. This also stops the JSON lines. Pages are served as before.
+3. Recover the dead letters as above, or decide to lose them.
+4. Wait until all three counts are 0 for every queue. They are approximate, so check again after a few minutes.
+
+   ```sh
+   aws sqs get-queue-attributes --queue-url '<queue-url>' --attribute-names \
+     ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed
+   ```
+
+5. Deploy with `AnalyticsDurable=false`, or delete the stack. A deploy also resets the variable from step 2.
+6. Delete each empty queue: `aws sqs delete-queue --queue-url '<queue-url>'`. This cannot be undone.
+
+If you skipped the drain, the events are still in the retained queues until their retention ends. Turning durable analytics on again creates new, empty queues, so use `move` to copy the old events into the new `AnalyticsQueue`.
 
 ## Rollback
 
-Every step reverses cleanly with no cache invalidation because nothing Marque served was shared-cached.
+Every step reverses cleanly with no cache invalidation because nothing Marque served was shared-cached. With durable analytics on, [drain its queues](#drain-before-you-turn-it-off-or-delete-the-stack) before you delete the stack.
 
 - For the fastest rollback on option A, detach the `viewer-request` function association from the Marque behaviors so all traffic goes to your site origin.
 - For a full rollback on option A, delete the Marque exact-path behaviors (reverting those paths to `DefaultCacheBehavior`), remove origin `marque-reader-lambda`, and run `sam delete --stack-name marque`.
 - For option B, run `sam delete --stack-name marque-test` or `aws cloudformation delete-stack --stack-name marque-test`.
-- For a bad Lambda release, redeploy the previous zip or template because the function holds no state.
+- For a bad Lambda release, redeploy the previous zip or template because the functions hold no state.
 
 ## Architecture and request rules
 
@@ -226,7 +389,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 
 ## Unverified live AWS checks
 
-Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these seven points on your first live deploy.
+Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, the rest only with `AnalyticsDurable=true`.
 
 1. Confirm the exact `requestContext.authorizer.iam` fields Lambda populates for OAC-signed calls (the handler requires any one non-empty field among `accountId`, `userArn`, `callerId`, `callerIdentity`, `userId`, or `accessKey`).
 2. Confirm whether Lambda strips `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` alongside `authorization` (the handler never relays them upstream either way).
@@ -235,3 +398,8 @@ Everything above is verified offline against models built from AWS documentation
 5. If enrolling `/` on a distribution using `DefaultRootObject`, run alternating `GET /` requests to confirm readers hit the Lambda and browsers hit the site origin.
 6. Confirm your origin's bot rules allow `User-Agent: Marque-Origin-Fetch/1`.
 7. If you turn on analytics, confirm that each event appears in CloudWatch Logs as its own bare JSON line with no prefix, and that the `filter-log-events` and Logs Insights queries above return it.
+8. Confirm that `AnalyticsDurable=true` deploys and deletes cleanly in both transports, that the `Rules` refuse it without a collector URL or secret ARN, and that the three queues are retained afterwards.
+9. Send one reader request and confirm the event reaches your collector. Then check the first request after a cold start: compare the page's latency with the reader's log, and raise `AnalyticsEnqueueTimeoutMs` if you see `queue_timeout`.
+10. Confirm that the consumer reads the secret through the runtime's own SDK, and that it picks up a rotated token without a deployment.
+11. Stop the collector and confirm that events return to the queue one by one (`ReportBatchItemFailures`), reach `AnalyticsDeadLetterQueue` after the last receive, and arrive once after `start-message-move-task`.
+12. With SNS, confirm that a message in `AnalyticsQueue` is the bare `marque.queue.v1` body, and remove `AnalyticsQueuePolicy` on a test stack to confirm that `AnalyticsSubscriptionDeadLetterQueue` gets the same bare body.

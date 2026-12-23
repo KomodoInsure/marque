@@ -29,6 +29,16 @@ async function loadModules() {
 
 const [coreModule, policyModule, analyticsModule] = await loadModules();
 
+/** The queue modules, resolved the same way. Called only once durable analytics has an event to send. */
+async function loadQueueModules() {
+  try {
+    return await Promise.all([import("#marque/analytics/queue"), import("#marque/analytics/aws")]);
+  } catch (packaged) {
+    if (!RESOLUTION_ERRORS.has(packaged?.code)) throw packaged;
+    return Promise.all([import("../../analytics/queue.mjs"), import("../../analytics/aws.mjs")]);
+  }
+}
+
 export const { isReader, shouldOptimize, optimize, DEFAULT_MAX_BYTES } = coreModule;
 export const UNSAFE_REQUEST_HEADERS = coreModule.UNSAFE_REQUEST_HEADERS ?? policyModule.UNSAFE_REQUEST_HEADERS;
 export const CDN_CACHE_HEADERS = coreModule.CDN_CACHE_HEADERS ?? policyModule.CDN_CACHE_HEADERS;
@@ -209,6 +219,17 @@ function parseIntegerEnv(name, value) {
  *   MARQUE_ANALYTICS_ENABLED       exactly "false" turns those lines off again
  *   MARQUE_ANALYTICS_ENV           "production" (default) | "test"
  *   MARQUE_ANALYTICS_PAGE_ALIASES  JSON object, enrolled path -> page ID
+ * Optional durable analytics, also off by default and also never affecting serving. Once a page
+ * is finished, its event is queued within a bounded wait (consumer.mjs delivers it). An event that
+ * could not be queued writes one JSON line of fixed codes to stderr:
+ *   MARQUE_ANALYTICS_DURABLE_MODE         "sqs" | "sns"; anything else is off, as is
+ *                                         MARQUE_ANALYTICS_ENABLED=false
+ *   MARQUE_ANALYTICS_SQS_QUEUE_URL        queue URL for "sqs"
+ *   MARQUE_ANALYTICS_SNS_TOPIC_ARN        topic ARN for "sns"
+ *   MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS   integer ms, 50..5000 (default 1000)
+ *   MARQUE_ANALYTICS_AWS_REGION           optional, default: the Lambda's region
+ *   MARQUE_ANALYTICS_AWS_ENDPOINT         optional AWS endpoint URL override
+ *   MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP  exactly "true" also allows http: to loopback (local tests)
  */
 export function configFromEnv(env = process.env) {
   const rawPaths = (env.MARQUE_PUBLIC_PATHS ?? "").trim();
@@ -236,8 +257,26 @@ export function configFromEnv(env = process.env) {
     jsonLog: env.MARQUE_ANALYTICS_ENABLED !== "false" && env.MARQUE_ANALYTICS_JSON === "true",
     environment: env.MARQUE_ANALYTICS_ENV || undefined,
     pageAliases: envAliasEntries(env.MARQUE_ANALYTICS_PAGE_ALIASES),
+    durable: durableFromEnv(env),
   };
   return config;
+}
+
+/** `durableAnalytics` options from the environment, or null when it is off. */
+function durableFromEnv(env) {
+  const transport = env.MARQUE_ANALYTICS_DURABLE_MODE;
+  if (env.MARQUE_ANALYTICS_ENABLED === "false" || (transport !== "sqs" && transport !== "sns")) return null;
+  const timeout = env.MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS ?? "";
+  return {
+    transport,
+    queueUrl: env.MARQUE_ANALYTICS_SQS_QUEUE_URL || undefined,
+    topicArn: env.MARQUE_ANALYTICS_SNS_TOPIC_ARN || undefined,
+    enqueueTimeoutMs: integerWithin(/^\d+$/.test(timeout) ? Number(timeout) : null, 50, MAX_ENQUEUE_TIMEOUT_MS, DEFAULT_ENQUEUE_TIMEOUT_MS),
+    region: env.MARQUE_ANALYTICS_AWS_REGION || undefined,
+    endpoint: env.MARQUE_ANALYTICS_AWS_ENDPOINT || undefined,
+    allowLoopbackHttp: env.MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP === "true",
+    onError: logEnqueueFailure,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -273,14 +312,16 @@ function writeStdoutLine(line) {
  * receives each event, or createAnalyticsCollector() options; `analyticsEnv` comes from
  * configFromEnv() and its labels win. JSON lines always go through writeLine, never console.log.
  */
-function createCollector({ analytics, analyticsEnv, writeLine }, cfg) {
+function createCollector({ analytics, analyticsEnv, writeLine }, cfg, durable) {
   const base = typeof analytics === "function" ? { onEvent: analytics }
     : analytics !== null && typeof analytics === "object" ? analytics : null;
-  if (base === null && !analyticsEnv?.jsonLog) return null;
+  if (base === null && !analyticsEnv?.jsonLog && !durable) return null;
   const write = typeof writeLine === "function" ? writeLine : writeStdoutLine;
   const jsonLog = base?.jsonLog === true ? write : base?.jsonLog;
   // Skip a writer the programmatic options already use: one event, one line.
   const envSinks = analyticsEnv?.jsonLog && jsonLog !== write ? [analyticsModule.createJsonLineSink(write)] : [];
+  // handle() queues the event that recordOutcome() returns. The collector only has to be enabled.
+  if (durable) envSinks.push(() => {});
   const collector = analyticsModule.createAnalyticsCollector({
     ...base,
     jsonLog,
@@ -300,11 +341,135 @@ const FAILURE_EVENT_REASONS = Object.freeze({
   "response-too-large": "too_large",
 });
 
-/** Record the request's single event from what serveFromOrigin() says it served. */
+/** Record the request's single event from what serveFromOrigin() says it served, and return it (or null). */
 function recordOutcome(tracker, { failure, bypassed, response, rewritten, reason }, coreRequest, cfg) {
-  if (failure) tracker.recordError(null, { reason: FAILURE_EVENT_REASONS[failure] });
-  else if (bypassed) tracker.recordBypassResponse(response, coreRequest, cfg.paths, { fallbackReason: "request_bypass" });
-  else tracker.recordResponse(response, { rewritten, reason });
+  if (failure) return tracker.recordError(null, { reason: FAILURE_EVENT_REASONS[failure] });
+  if (bypassed) return tracker.recordBypassResponse(response, coreRequest, cfg.paths, { fallbackReason: "request_bypass" });
+  return tracker.recordResponse(response, { rewritten, reason });
+}
+
+// ---------------------------------------------------------------------------
+// Optional durable analytics (../../analytics/queue.mjs and aws.mjs)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_ENQUEUE_TIMEOUT_MS = 1000;
+export const MAX_ENQUEUE_TIMEOUT_MS = 5000;
+/** Lambda time kept back from the enqueue wait, for returning the finished page. */
+export const DEFAULT_ENQUEUE_MIN_REMAINING_MS = 250;
+
+function integerWithin(value, min, max, fallback) {
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+/** Same shape as the queue sink's own diagnostics, for an event that never reached the sink. */
+function notEnqueued(reason, retryable, driver, durationMs) {
+  return Object.freeze({
+    ok: false, outcome: "failed", reason, attempts: 0, retries: 0, retryable,
+    durationMs: Math.round(durationMs), idempotencyKey: null, messageId: null, driver,
+  });
+}
+
+const SAFE_CODE = /^[a-z][a-z0-9_.-]{0,63}$/;
+const safeCode = (value) => (typeof value === "string" && SAFE_CODE.test(value) ? value : null);
+
+/**
+ * Default onError of durable analytics that the environment turned on: without it, a wrong queue
+ * or a missing permission would lose every event unnoticed. Fixed codes and counts only, never
+ * the page, the keys and IDs in the diagnostic, a URL, an ARN or error text.
+ */
+function logEnqueueFailure({ driver, reason, retryable, attempts }) {
+  console.error(JSON.stringify({
+    source: "marque-aws-reader", level: "error", code: "analytics_enqueue_failed",
+    driver: safeCode(driver), reason: safeCode(reason) ?? "queue_error", retryable: retryable === true,
+    timedOut: reason === "queue_timeout", // also when too little Lambda time was left to try
+    attempts: Number.isSafeInteger(attempts) ? attempts : 0,
+  }));
+}
+
+/**
+ * The durable analytics options in effect, or null when it is off. Programmatic options win over
+ * the environment's one by one, `false` turns both off, and any programmatic result or error hook
+ * replaces the default error log.
+ */
+function durableOptions(programmatic, fromEnv) {
+  if (programmatic === false) return null;
+  if (programmatic === null || typeof programmatic !== "object") return fromEnv ?? null;
+  const onError = programmatic.onError ?? (programmatic.onResult ? undefined : fromEnv?.onError);
+  return { ...fromEnv, ...programmatic, onError };
+}
+
+/** Marque's own queue modules could not be loaded, as opposed to a queue setting they refused. */
+class QueueModulesError extends Error {}
+
+/**
+ * `async (event, context) => void`: queue one event within a bounded wait. It never rejects and
+ * never throws for a bad setting: that is a queue_misconfigured diagnostic, because analytics
+ * must not take serving down. Null when durable analytics is off.
+ */
+function createDurableEnqueue(options) {
+  if (options === null) return null;
+  const timeoutMs = integerWithin(options.enqueueTimeoutMs, 1, MAX_ENQUEUE_TIMEOUT_MS, DEFAULT_ENQUEUE_TIMEOUT_MS);
+  const minRemainingMs = integerWithin(options.minRemainingMs, 0, MAX_TIMEOUT_MS, DEFAULT_ENQUEUE_MIN_REMAINING_MS);
+  const maxRetries = integerWithin(options.maxRetries, 0, 5, 0);
+  const driver = options.queue ? safeCode(options.queue?.name) : options.transport === "sns" ? "sns" : "sqs";
+
+  let loading = null;
+  /** The queue, and so its AWS client, is built once and reused. A failed load is tried again. */
+  const load = () => {
+    loading ??= loadQueueModules()
+      .catch(() => { throw new QueueModulesError(); })
+      .then(([{ createQueueSink }, { createAwsQueue }]) => ({ createQueueSink, queue: options.queue ?? createAwsQueue(options) }))
+      .catch((error) => { loading = null; throw error; });
+    return loading;
+  };
+
+  const budgetFor = (context) => {
+    try {
+      const remaining = context?.getRemainingTimeInMillis?.();
+      return Number.isFinite(remaining) ? Math.min(timeoutMs, Math.floor(remaining - minRemainingMs)) : timeoutMs;
+    } catch {
+      return timeoutMs;
+    }
+  };
+
+  const report = (diagnostic) => {
+    for (const hook of [options.onResult, diagnostic.ok ? options.onSuccess : options.onError]) {
+      if (typeof hook !== "function") continue;
+      try { Promise.resolve(hook(diagnostic)).catch(() => {}); } catch { /* a hook cannot affect the page */ }
+    }
+  };
+
+  return async function enqueueDurably(event, context) {
+    const startedAt = performance.now();
+    const elapsedMs = () => performance.now() - startedAt;
+    const timedOut = () => notEnqueued("queue_timeout", true, driver, elapsedMs());
+    const budgetMs = budgetFor(context);
+    if (budgetMs <= 0) return report(timedOut());
+
+    // This timer covers only the load. After it the sink's timeout is the one deadline, so that it
+    // aborts the send and its own diagnostic, with the key and the attempts, is what is reported.
+    // Both are ref'd: Lambda ends an invocation whose event loop is empty, and with it the page.
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, null); });
+    const loaded = load();
+    loaded.catch(() => {}); // it can still fail after the timeout has won
+    let diagnostic;
+    try {
+      const modules = await Promise.race([loaded, timeout]);
+      clearTimeout(timer);
+      const remainingMs = Math.min(Math.floor(budgetMs - elapsedMs()), budgetFor(context));
+      if (modules === null || remainingMs <= 0) return report(timedOut());
+      const { createQueueSink, queue } = modules;
+      diagnostic = await createQueueSink({ queue, timeoutMs: remainingMs, maxTotalMs: remainingMs, maxRetries })(event);
+    } catch (error) {
+      // Never the error itself: it can hold a URL or a path.
+      const isUnavailable = error instanceof QueueModulesError;
+      diagnostic = notEnqueued(isUnavailable ? "queue_unavailable" : "queue_misconfigured", isUnavailable, driver, elapsedMs());
+    } finally {
+      clearTimeout(timer);
+    }
+    report(diagnostic);
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +784,7 @@ function upstreamFailure(error, signal, method) {
 // Handler
 // ---------------------------------------------------------------------------
 
-async function handle(event, cfg, core, fetchImpl, collector) {
+async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably) {
   if (!isLambdaUrlV2Event(event)) return failSafe("invalid-event");
   const method = event.requestContext.http.method.toUpperCase();
   const headers = normalizeEventHeaders(event.headers);
@@ -663,7 +828,10 @@ async function handle(event, cfg, core, fetchImpl, collector) {
   const { envelope, outcome } = await serveFromOrigin({
     originUrl, originHeaders: buildOriginHeaders(headers), method, coreRequest, eligible, privatePartition, tracker,
   }, cfg, core, fetchImpl);
-  if (tracker) recordOutcome(tracker, outcome, coreRequest, cfg);
+  const recorded = tracker ? recordOutcome(tracker, outcome, coreRequest, cfg) : null;
+  // Lambda freezes once the response is returned, so a durable event is queued first. This is the
+  // only analytics the page ever waits for, briefly, and nothing it does can change the envelope.
+  if (enqueueDurably && recorded) await enqueueDurably(recorded, context);
   return envelope;
 }
 
@@ -745,9 +913,19 @@ async function serveFromOrigin(
  * deps: { originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?,
  *         functionUrlDomain?, core? (default: real core), fetch? (default: globalThis.fetch),
  *         analytics? (default: off; a function receiving each event, or
- *         createAnalyticsCollector() options), writeLine? (JSON line writer, default: stdout) }
- * The result of configFromEnv() can be spread in; its analyticsEnv adds to `analytics`.
- * @returns {(event: object) => Promise<object>}
+ *         createAnalyticsCollector() options), writeLine? (JSON line writer, default: stdout),
+ *         durableAnalytics? (default: off) }
+ * The result of configFromEnv() can be spread in; its analyticsEnv adds to `analytics` and to
+ * `durableAnalytics`, whose own options win (false turns durable analytics off).
+ *
+ * durableAnalytics: { queue? (a queue.mjs driver) or createAwsQueue() options (transport?,
+ *   queueUrl?, topicArn?, sendMessage?, publish?, client?, loadSdk?, region?, endpoint?,
+ *   allowLoopbackHttp?), enqueueTimeoutMs? (1..5000, default 1000), minRemainingMs? (default 250),
+ *   maxRetries? (default 0), onResult?, onSuccess?, onError? }
+ * A setting that is out of range takes its default; a bad queue setting fails each event with a
+ * queue_misconfigured diagnostic. Every event gets exactly one diagnostic. Without a hook nothing
+ * is logged, except that the environment's own durable mode logs failures.
+ * @returns {(event: object, context?: object) => Promise<object>}
  */
 export function createHandler(deps = {}) {
   const cfg = validateLambdaUrlConfig(deps);
@@ -756,9 +934,10 @@ export function createHandler(deps = {}) {
     if (typeof core[fn] !== "function") throw new TypeError(`core.${fn} must be a function`);
   }
   const fetchImpl = deps.fetch ?? ((url, init) => globalThis.fetch(url, init));
-  const collector = createCollector(deps, cfg);
-  return async function marqueLambdaUrlHandler(event) {
-    return handle(event, cfg, core, fetchImpl, collector);
+  const enqueueDurably = createDurableEnqueue(durableOptions(deps.durableAnalytics, deps.analyticsEnv?.durable));
+  const collector = createCollector(deps, cfg, enqueueDurably !== null);
+  return async function marqueLambdaUrlHandler(event, context = undefined) {
+    return handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably);
   };
 }
 
@@ -766,6 +945,9 @@ const ENV_KEYS = [
   "MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
   "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
   "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
+  "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_ANALYTICS_SQS_QUEUE_URL", "MARQUE_ANALYTICS_SNS_TOPIC_ARN",
+  "MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS", "MARQUE_ANALYTICS_AWS_REGION", "MARQUE_ANALYTICS_AWS_ENDPOINT",
+  "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP",
 ];
 let cached = { key: null, handler: null, error: null };
 
@@ -774,7 +956,7 @@ let cached = { key: null, handler: null, error: null };
  * use (and again only if those variables change), so importing this module never throws.
  * Invalid configuration yields a clean 500 `config-invalid` and one log line.
  */
-export async function handler(event) {
+export async function handler(event, context = undefined) {
   const key = JSON.stringify(ENV_KEYS.map((k) => process.env[k] ?? null));
   if (cached.key !== key) {
     cached = { key, handler: null, error: null };
@@ -788,5 +970,5 @@ export async function handler(event) {
   if (!cached.handler) {
     return failSafe("config-invalid", event?.requestContext?.http?.method?.toUpperCase?.());
   }
-  return cached.handler(event);
+  return cached.handler(event, context);
 }

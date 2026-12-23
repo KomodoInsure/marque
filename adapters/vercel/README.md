@@ -1,16 +1,25 @@
 # Marque on Vercel and Next.js
 
-Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Middleware, no Firewall rules, no plan upgrade, and no external dependencies. All HTML rewriting runs in [`core/index.mjs`](../../core/index.mjs).
+Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static sites use a small one, described in [Static sites](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static sites.
 
 ```
 adapters/vercel/
   rewrites.mjs     marqueRewrites(paths) exact beforeFiles rules (16-header missing clause),
                    marqueHeaders(paths, headers) guard for existing headers() rules,
                    matchRewrite / compileHasValue offline model of Next's matcher
-  handler.mjs      createHandler({ paths, upstream?, loadPage?, analytics?, waitUntil? }) -> { GET, HEAD, ... }
+  handler.mjs      createHandler({ paths, upstream?, loadPage?, analytics?, waitUntil?, cache? }) -> { GET, HEAD, ... }
+  cache.mjs        re-exports ../../cache/index.mjs, the optional compact page cache, for existing imports
+  CACHE.md         guide to the compact page cache
+  contracts.mjs    path check and header names shared by every entry point
   index.mjs        re-exports plus createHandleRequest test hook
   vercel.json      identical rules for non-Next deployments
-  vercel.test.mjs  offline test suite (node --test adapters/vercel/vercel.test.mjs)
+  prebuilt.mjs     CLI that optimizes enrolled pages and builds .vercel/output for a static site,
+                   plus an offline model of its routing
+  prebuilt-runtime.mjs   createPrebuiltMiddleware, the Edge runtime that serves those compact pages
+  middleware.mjs   createMiddleware({ paths, loadPage, analytics?, responseHeaders? }) for custom Edge
+                   middleware that loads and optimizes original HTML per request
+  verify-pilot.mjs preview verifier for one enrolled path and one control path, with an offline rehearsal
+  vercel.test.mjs, cache.test.mjs, prebuilt.test.mjs, verify-pilot.test.mjs   offline test suites
 ```
 
 Before enrolling a Next.js or React route, run the raw-response check in [`core/README.md`](../../core/README.md#checking-a-page-before-enrolling) to confirm prices and caveats exist in pre-hydration HTML and are free of streamed Suspense fallbacks or CSS-hidden conflicts.
@@ -21,14 +30,14 @@ Before enrolling a Next.js or React route, run the raw-response check in [`core/
 
    Vercel's route schema (`@vercel/routing-utils`) sets `maxItems: 16` on `has`/`missing` in both `vercel.json` `rewrites` and Next's compiled Build Output API routes, so a 17th entry fails deployment. Core's `UNSAFE_REQUEST_HEADERS` contains 23 headers. The 15 highest-priority unsafe headers sit in the rewrite `missing` clause alongside `x-marque-bypass` so credentials, sessions, previews, and RSC navigation never invoke Marque. The remaining 8 (`range`, `if-range`, `x-prerender-revalidate-if-generated`, `cf-access-jwt-assertion`, `cf-access-client-id`, `cf-access-client-secret`, `x-nextjs-data`, `x-middleware-subrequest`, exported as `HANDLER_ONLY_HEADERS`) are enforced by the handler and `core.shouldOptimize`, returning the app's page unchanged without forwarding credentials.
 2. Matching requests route to `/api/marque/<path>` (the homepage `/` routes to `/api/marque/__root` so it reaches a catch-all route, and `/__root` itself cannot be enrolled). Any path outside `paths` returns `404` (`/api/marque/account`, `/api/marque/..%2faccount`).
-3. The handler fetches the original URL on its own deployment with `x-marque-bypass: 1` and `cache: "no-store"`, stripping credentials, preview tokens, and Vercel/Next internal routing headers (`x-matched-path`, `x-invoke-*`, `x-vercel-id`, `x-nextjs-rewrite`, `x-middleware-invoke`). The rewrite's `missing` clause sends that subrequest to the real page to prevent loops. Alternatively, passing `loadPage(path, request)` reads prebuilt HTML directly without a self-fetch. `loadPage` runs only when `core.shouldOptimize` accepts the original request and no `cf-access-*` header is present, while `HEAD`, `POST`, query strings, `Cookie`, `RSC`, `Range`, and `no-transform` always self-fetch the real app.
+3. The handler fetches the original URL on its own deployment with `x-marque-bypass: 1` and `cache: "no-store"`, stripping credentials, preview tokens, and Vercel/Next internal routing headers (`x-matched-path`, `x-invoke-*`, `x-vercel-id`, `x-nextjs-rewrite`, `x-middleware-invoke`). The rewrite's `missing` clause sends that subrequest to the real page to prevent loops. Alternatively, passing `loadPage(path, request)` reads prebuilt HTML directly without a self-fetch. `loadPage` runs only when `core.shouldOptimize` accepts the original request and no `cf-access-*` header is present, while `HEAD`, `POST`, query strings, `Cookie`, `RSC`, `Range`, and `no-transform` always self-fetch the real app. With the optional [`cache: true`](#optional-compact-page-cache-cache-true), a fresh cached compact page also needs no self-fetch.
 4. The handler returns `optimize(originalRequest, page, paths)`. Rewritten responses carry `Cache-Control: private, no-store` and `Vary` including `User-Agent`, with `Vercel-CDN-Cache-Control`, `CDN-Cache-Control`, `ETag`, Next/Vercel cache-status headers, and other stale headers removed. Ineligible responses return unchanged.
 
 Safety checks enforced in tests cover recursion blocking (`x-marque-bypass` returns `404` with `x-marque: loop-blocked` if routing loops), zero credential forwarding on self-fetches, and harmless spoofing because `User-Agent` is an unverified format hint on public pages only (see [`core/README.md`](../../core/README.md#user-agents)).
 
 ## Setup for Next.js App Router
 
-Copy `core/`, `analytics/`, and `adapters/vercel/` into your repository, keeping their relative layout (for example `lib/marque/{core,analytics,adapters/vercel}`). `handler.mjs` imports all three, so when you upgrade an older copy, add `analytics/` too or the build fails, even with analytics off. Next 16 builds with Turbopack, which rejects imports outside the project root, so referencing a Marque checkout elsewhere on disk fails during `next build`.
+Copy `core/`, `analytics/`, `cache/`, and `adapters/vercel/` into your repository, keeping their relative layout (for example `lib/marque/{core,analytics,cache,adapters/vercel}`). `handler.mjs` imports all four, so when you upgrade an older copy, add `analytics/` and `cache/` too or the build fails, even with both features off. Next 16 builds with Turbopack, which rejects imports outside the project root, so referencing a Marque checkout elsewhere on disk fails during `next build`.
 
 ```js
 // next.config.mjs
@@ -132,9 +141,191 @@ An enrolled homepage `/` maps to `api/marque/__root.mjs`. Wrap any existing `ver
 node --input-type=module -e 'import {marqueRewrites} from "./adapters/vercel/rewrites.mjs"; console.log(JSON.stringify({rewrites: marqueRewrites(["/pricing","/guides/migration"])}, null, 2))'
 ```
 
-On non-Next deployments, Vercel's route table evaluates `{ "handle": "filesystem" }` before `vercel.json` `rewrites`, so a static file such as `pricing.html` or `index.html` is served before the rewrite runs. Enroll rendered routes, or use the Next.js setup where `beforeFiles` runs before the filesystem.
+On non-Next deployments, Vercel's route table evaluates `{ "handle": "filesystem" }` before `vercel.json` `rewrites`, so a static file such as `pricing.html` or `index.html` is served before the rewrite runs. Enroll rendered routes, use the Next.js setup where `beforeFiles` runs before the filesystem, or build a static site as described in the next section.
 
 Each rewrite rule uses all 16 allowed `missing` entries (`maxItems: 16`), so avoid appending extra items. Each enrolled path consumes 1 route out of Vercel's 2,048 routes per deployment (plus 17 per path when guarding existing headers with `marqueHeaders`).
+
+## Optional compact page cache (`cache: true`)
+
+Off by default. With `cache: true`, each function instance keeps compact pages in its own memory and reuses them for later eligible reader requests, with no dependencies. Instances can also [share pages through a store](#sharing-pages-between-instances). It works in the Next.js and non-Next setups above. The code lives in the top-level `cache/` folder (`marque/cache`). [`CACHE.md`](./CACHE.md) covers its cache rules, options, and invalidation.
+
+```js
+export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
+  paths: ["/pricing", "/guides/migration"],
+  cache: true,
+});
+```
+
+- **Stored pages.** The self-fetched page must be a `200` that core can optimize, with `Cache-Control: public` and either an explicit lifetime (`s-maxage`, `max-age`, or `Expires`) or an `ETag`. `Set-Cookie` prevents storage. So does a `Vary` that names anything beyond `Accept`, `Accept-Language`, `Accept-Encoding`, and the Next.js framework headers. A nonce in `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, or `Link` prevents storing that variant completely. The cache never drops `Content-Security-Policy` to store a page, and the compact response is served directly with those headers intact.
+- **Freshness.** A stored page is reused for the upstream lifetime that remains, up to 5 minutes. After that, a page with an `ETag` is revalidated with `If-None-Match`, and a `304` renews it. Cacheable fetches request `Accept-Encoding: identity` when the reader permits it, because a compressed `200` and an uncompressed `304` can carry different `ETag`s, and [`CACHE.md`](./CACHE.md#uncompressed-fetches) explains the `requestIdentityEncoding` option (default `true`) that controls this. A page without an `ETag` is fetched again. Upstream errors reach the reader as they are.
+- **Public headers.** Compact responses keep `Cache-Control: private, no-store`, `User-Agent` in `Vary`, and no CDN cache or cache-status headers, so shared caches never store them. A reused page repeats a fixed list of safe headers, including `Content-Security-Policy`, `Strict-Transport-Security`, and `X-Robots-Tag`. It omits custom headers outside that list.
+- **Scope.** Memory belongs to one instance and is lost when Vercel recycles it or you redeploy. The cache never stores pages returned by `loadPage` in `createHandler` or pages served by a custom `createMiddleware({ loadPage })`. If `loadPage` returns `null`, the handler self-fetches the page and may cache it. Sites built with [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) have their compact bytes compiled at build time and do not use this option.
+
+`cache` also accepts an options object, or a cache made with `createCompactHtmlCache()`, which `handler.mjs` exports. Create that cache once at module scope to call its `stats()`, `invalidate(url)`, `invalidatePath(pathname)`, or `clear()`. In memory, each call returns at once and affects only the instance that runs it.
+
+The Next.js App Router adds framework headers to `Vary`, and `absentOnlyVaryHeaders` lets the cache store those pages.
+
+- **`cache: true` or a plain options object.** `absentOnlyVaryHeaders` defaults to `FRAMEWORK_HEADERS`. If you set it yourself in an options object on the App Router, include `FRAMEWORK_HEADERS`.
+- **A `createCompactHtmlCache()` instance.** It has no default for `absentOnlyVaryHeaders`. On the App Router, pass `absentOnlyVaryHeaders: FRAMEWORK_HEADERS`, imported from `rewrites.mjs`, when you create it.
+
+### Sharing pages between instances
+
+```js
+cache: { store, frontCache: true, version: process.env.VERCEL_DEPLOYMENT_ID },
+```
+
+`store` comes from the opt-in Redis/Valkey module `marque/cache/redis`, or is your own. `frontCache: true` keeps local copies that the shared store confirms before every use, and `version` gives each deployment its own pages. Prefer this form over a cache you make yourself. `createHandler` then sets `absentOnlyVaryHeaders` for you, and it works even when `marque/cache` is installed separately from a copied `adapters/vercel/`.
+
+- **Purges** return promises and reach every instance with the same `namespace` and `version`.
+- **Limits.** Marque caps variants per URL, entry size, and lifetime. How much the store holds in total is up to its own `maxmemory` and eviction policy.
+- **Separate servers.** Give this disposable, evicting cache a different Redis/Valkey server from any [durable analytics queue](../../analytics/QUEUE.md), which needs `noeviction`.
+- **Outages.** Readers get the page from the origin. An instance does not reuse content it knows was withdrawn once the store is back, but it cannot tell other instances during a partition. Keep `maxTtlMs` short, purge again after recovery, or deploy with a new `version`.
+
+See [`CACHE.md`](./CACHE.md#share-pages-between-instances) for details and [`cache/README.md`](../../cache/README.md) for the store contract and Redis/Valkey setup.
+
+### Enabling, checking, and rolling back
+
+1. Confirm that the enrolled page sends `Cache-Control: public` with a lifetime or an `ETag`. Add `cache: true` and deploy to a preview without Deployment Protection, which would block the self-fetch.
+2. Run the alternating requests in [Verify on a deployment](#verify-on-a-deployment) several times. Browsers must always get the full page. Readers must always get the compact page with `private, no-store`, and `x-vercel-cache` must never be `HIT` for them. A visit answered from the cache adds no self-fetch to Vercel's request logs.
+3. Repeat a reader request with `Cookie: a=b` and confirm that it returns the full page.
+4. Change the page and confirm that readers get the new version once the upstream lifetime has passed. With a shared store, also `await` a purge and confirm that the next reader request gets the new version.
+5. To roll back, set `cache: false` or remove `cache`, then redeploy. Readers still get compact pages, optimized on each request.
+
+## Static sites via Build Output API v3 (`prebuilt.mjs` + `prebuilt-runtime.mjs`)
+
+Use this for a site that is only files, such as an Astro or Eleventy build. A `vercel.json` rewrite cannot help there, because Vercel serves the static file at the `filesystem` step before it looks at rewrites. A Build Output API v3 route with `middlewarePath` runs before `{ "handle": "filesystem" }`, so it can answer a reader first.
+
+Run this from a Marque checkout, with your built site as `--static-dir` and one of its pages in `--paths`.
+
+```sh
+node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
+  --paths /pricing/ --trailing-slash --clean-urls
+```
+
+This writes `../site-vercel/.vercel/output`, which `vercel deploy --prebuilt --cwd ../site-vercel` uploads (set the project as described in [Output folder](#output-folder)). The static files are copied byte for byte to `.vercel/output/static/` and keep Vercel's normal CDN caching.
+
+The build also runs `core.optimize()` on each enrolled page, verifies the exact UTF-8 bytes and sizes of the result, and bundles the compact pages privately in one Edge function (`pages.js`). A page that core cannot optimize stops the build. On each request the function only checks eligibility and returns the prepared bytes. It never fetches your site or parses HTML, and the bundle leaves out core's HTML optimizer.
+
+**Refreshing pages.** Compact pages change only when you build. Rebuild and redeploy every time the site changes.
+
+`--trailing-slash` and `--clean-urls` add `308` redirects like the `vercel.json` settings of the same names. Use the ones your site uses today. The trailing-slash redirect also applies to files without an extension, including those under `/.well-known/`. With both options, every page must be a `<name>/index.html` file. The build refuses flat files such as `about.html`, because Vercel's Build Output overrides cannot serve them at a trailing-slash URL.
+
+**Static files only.** The deployment is your files plus the generated `config.json`. Your `vercel.json` is not read, and custom redirects and rewrites and serverless functions are not carried over. A custom `404.html` is not supported either, so the build refuses a site that has one, with or without `--off`. If your site needs any of them, do not deploy it this way.
+
+### Keeping your site's headers (`--headers-json`)
+
+Headers from `vercel.json`, such as security headers, are not carried over either. List them in a JSON file and add `--headers-json headers.json` to the command.
+
+```json
+[{ "src": "^/(.*)$", "headers": { "X-Content-Type-Options": "nosniff" } }]
+```
+
+`src` is a regular expression that must match the whole path. The headers go on every matching response, including the compact page. The build stops if a rule that matches an enrolled path sets a cache or cache-status header, `Vary`, `Set-Cookie`, a content digest, a signature, or another header Marque controls, such as `Content-Type` or `Location`. Limit such a rule to other paths.
+
+### What runs where
+
+- **Exact paths only.** The route is case-sensitive and matches `GET` on the final URL of the page, such as `/pricing/`. Requests for `/pricing` and `/pricing/index.html` redirect there first. Browsers and crawlers never match it, so they get the static file with its usual caching and no function run.
+- **The route has 14 `missing` headers.** On Vercel, a deployed `middlewarePath` route with 16 `missing` entries failed validation with `invalid_routes` (`"should NOT have more than 16 items"`), and one with 14 was accepted. That leaves 2 entries of headroom under the 16-item cap. The loop guard and the primary credential, protection, and preview headers stay in routing. `next-router-segment-prefetch`, `next-action`, and `HANDLER_ONLY_HEADERS` are left to the function. If Vercel passes a request carrying one of them through to it, `core.shouldOptimize()` rejects the request and the reader gets the original page. Vercel may also reject the request or handle the header itself before any middleware runs.
+- **The function is an Edge function.** `middlewarePath` requires `runtime: "edge"`. The function holds `prebuilt-runtime.mjs`, core's request policy, the compact pages, and the analytics modules when analytics is on. All of it uses Web APIs. Vercel's Edge functions accept `.js`, `.json`, and `.wasm` files, so the build renames the `.mjs` modules to `.js`. The bundle must stay under 1 MB after gzip, the limit on the Hobby plan.
+- **Any doubt means the original page.** A request that reaches the function with a query string, credentials, `Range`, or `no-transform` continues to the static file. So does one with a `cf-access-*` header, and so does any request that meets a damaged page entry or an error. Compact responses always carry `Cache-Control: private, no-store` and `Vary: User-Agent`.
+- **The function has no public URL.** `/_marque_middleware` and everything under it answers `404`.
+
+**Loading pages on demand.** `createMiddleware({ paths, loadPage })` in `middleware.mjs` is a separate API for your own Edge middleware. It calls `loadPage` for the original HTML and runs `core.optimize()` on each eligible request. `prebuilt.mjs` does not use it.
+
+### Function region (optional experiment)
+
+The region that runs the Edge function can differ from the region where a request enters Vercel. On a live protected preview with two pages, requests entered at `sfo1` while the middleware ran with `VERCEL_REGION` set to `iad1`. Setting `regions` to `["sfo1"]` or `"all"` in the function's `.vc-config.json` left execution in `iad1` both times.
+
+The CLI override moved execution to `sfo1` and materially cut the latency measured there. This was observed with Vercel CLI 69.8.0, and Vercel documents the flag under [`--regions`](https://vercel.com/docs/cli/deploy#regions).
+
+```sh
+vercel deploy --prebuilt --environment preview --regions sfo1 --cwd ../site-vercel
+```
+
+Treat this as an opt-in experiment. Choose a region based on where your real readers' requests originate, test it on a preview, and measure from those locations. Avoid hardcoding a global region, because no single region is universally faster.
+
+`x-vercel-id` shows where the request entered Vercel, not necessarily where the middleware ran. On previews with West-coast ingress, both `--regions sfo1` and `--regions iad1,sfo1` ran the middleware in `sfo1`.
+
+To see where yours runs, build a preview with `--profile`. It adds `Server-Timing: marque;dur=<ms>` and `X-Marque-Region` to compact pages only, and is off by default. Leave it out of normal and production builds.
+
+```sh
+node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
+  --paths /pricing/ --trailing-slash --clean-urls --profile
+vercel deploy --prebuilt --environment preview --regions sfo1 --cwd ../site-vercel
+
+# no credentials: a request that carries them gets the original page
+curl -sS -D - -o /dev/null -A 'Claude-User/1.0' -w 'TTFB %{time_starttransfer}s\n' \
+  'https://<deployment>.vercel.app/pricing/' \
+  | grep -iE '^(HTTP/|TTFB|server-timing:|x-marque-region:|x-vercel-cache:|x-vercel-id:|cache-control:)'
+```
+
+Compare TTFB (in seconds) with `marque;dur` (in milliseconds): the difference is network, routing, and startup time outside Marque's handler. Compare `X-Marque-Region` with the ingress region at the start of `x-vercel-id`: if they differ, the request crossed regions. Repeat the request a few times, then rebuild without `--profile` and redeploy.
+
+`--regions` applies to all the deployment's functions, so check shared workloads and region-bound data before you change it. To roll back, redeploy without `--regions` to return to default placement.
+
+### Output folder
+
+Give `--out-dir` a dedicated folder of its own, outside your repository. The build replaces only output it wrote itself, which it recognizes by `.vercel/.marque-prebuilt.json`, and refuses a folder that holds anything else. The new output replaces the old one only when it is complete, so a failed build changes nothing.
+
+Name the Vercel project with the `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` environment variables when you deploy. Do not run `vercel link` inside `--out-dir`. It creates a `.gitignore` there, and the next build refuses the folder because it holds a file Marque did not write. If that has already happened, build into a new folder.
+
+### Analytics
+
+Off by default. Neither switch changes a response.
+
+- `--analytics-json` writes one `marque.response.v1` JSON line per counted visit with `console.log`. Vercel's live log stream may not show every line. Use a live tail for spot checks only, and see [Counting events](#counting-events) before trusting a total.
+- `--analytics-http` POSTs each event to an HTTPS collector you run. It works with or without `--analytics-json`. [HTTP delivery](#http-delivery-to-your-own-collector) explains what counts as delivered.
+
+Add `--analytics-env test` for previews (the default is `production`). Coverage is partial here too, because requests with one of the 14 `missing` headers never reach the function. Compact events carry the reason `prebuilt` and the sizes measured at build time.
+
+To roll out `--analytics-http`, follow these steps.
+
+1. Set up a collector, such as the [example collector](../../examples/analytics-collector/README.md).
+2. Set `MARQUE_ANALYTICS_URL` and `MARQUE_ANALYTICS_TOKEN` in the Vercel project's Preview environment. The function reads them at runtime for each event. The build never reads their values and writes only their names. Redeploy after changing either one.
+3. Build with this command, deploy a preview, send a known mix of requests, and compare the stored events with what you sent.
+
+   ```sh
+   node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
+     --paths /pricing/ --trailing-slash --clean-urls --analytics-http --analytics-env test
+   ```
+
+4. Set both variables in the Production environment, rebuild with `--analytics-http` and without `--analytics-env test`, and deploy.
+
+A failed delivery logs one `analytics_http_error` line with a fixed reason and an HTTP status. To roll back, rebuild without `--analytics-http` or `--analytics-json` and redeploy. Readers keep getting compact pages.
+
+You can also export retained logs or set up a log drain on the Vercel side. For custom Edge middleware, pass any Web API sink as `analytics` to `createMiddleware`, as shown in [HTTP delivery](#http-delivery-to-your-own-collector).
+
+### Turning it off (`--off`)
+
+Run the same command with `--off` in place of `--paths`, then deploy. The result has the same files, headers, and redirects, with no function and no Marque routes.
+
+- **Preview pilot.** `vercel deploy --prebuilt` creates a fresh preview deployment with its own URL. It does not change a preview you already have, which keeps serving Marque. Compare against the fresh `--off` preview, and remove the preview deployments when you are done.
+- **Production rollback.** Deploy the `--off` build to production, or promote its preview.
+
+### Checked offline, and still to check on a preview
+
+The offline tests build real output folders and serve them through a model of Vercel's router. They verify the bypass policy, routing order, redirects, headers, analytics wiring, and output-folder safety. The model covers only part of Vercel's behavior, so check these on a real preview deployment before production.
+
+- Vercel accepts the routes and the function bundle, and readers get the smaller page.
+- `/_marque_middleware` returns `404`.
+- Compact responses keep `private, no-store` and your own headers, and `x-vercel-cache` never shows `HIT` for them.
+- Reader requests carrying either deferred header (`next-router-segment-prefetch`, `next-action`) match the unmodified baseline deployment and never return compact HTML. The baseline can be the original static page or the platform's own rejection, so do not expect `200` every time. For example, a synthetic `GET` with `Next-Action` got the same platform `403` with and without Marque. An `--off` preview is a good baseline.
+- Browsers get the full page before and after a reader visit.
+- Analytics lines appear in Runtime Logs, if you turned them on. This is a spot check, because a live stream can miss lines that were emitted. Check totals as described in [Counting events](#counting-events).
+
+[`verify-pilot.mjs`](./verify-pilot.mjs) automates part of this. It takes one enrolled path and one control path that is not enrolled, and checks every page against the SHA-256 of your local static build, original or compact. It also checks cache isolation and bypasses, and lists the analytics events to look for in Runtime Logs.
+
+```sh
+# offline rehearsal, no network
+node adapters/vercel/verify-pilot.mjs --static-dir dist --path /pricing/ --control-path /about/
+# live preview with Marque on
+node adapters/vercel/verify-pilot.mjs --static-dir dist --path /pricing/ --control-path /about/ \
+  --base-url https://<deployment>.vercel.app --phase on --require-cache-hit
+```
+
+The rehearsal models only the rewrite and handler setup, so a pass says nothing about this static route or a deployment. The live run does not read Runtime Logs or test the deferred headers or `/_marque_middleware`, so check those yourself.
+
+**Protected previews.** Bundling the compact pages means the function has no internal fetch for Deployment Protection to block. You still need authorized access to reach the preview. Do not send `x-vercel-protection-bypass`, `Cookie`, or `Authorization` with reader requests. Marque treats them as unsafe and serves the original page. `verify-pilot.mjs --help` shows how to add your own access in memory.
 
 ## Opt-in response analytics
 
@@ -144,31 +335,79 @@ Analytics records whether each reader visit that reached the handler got the com
 export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
   paths: ["/pricing", "/guides/migration"],
   analytics: {
-    jsonLog: true, // one JSON line per event through console.log, into Vercel's runtime logs
+    jsonLog: true, // one JSON line per event through console.log
     environment: process.env.VERCEL_ENV, // previews are recorded as "test"
   },
 });
 ```
 
-`jsonLog: true` is synchronous and needs nothing else. To summarize the events, export the log messages, one JSON event per line, and run `node cli/check.mjs report events.jsonl` from a Marque checkout.
+`jsonLog: true` writes each line synchronously and needs no `waitUntil`. It does not guarantee that the line reaches Vercel's live log stream or an export (see [Counting events](#counting-events)).
 
-If your own sink is async, return its promise and pass `waitUntil` so Vercel does not suspend the function before the send finishes. The response never waits for it.
+If your own sink is async, return its promise and pass `waitUntil` so Vercel does not suspend the function before the send finishes. The response never waits for it. `createHandler` has no default `waitUntil`. [HTTP delivery](#http-delivery-to-your-own-collector) shows a ready-made async sink.
+
+Each counted request produces one event whose `result` is `compact`, `original`, or `error`, with a `reason`. An event holds your configured path (or its `pageAliases` entry), the reader family, a timestamp, and byte counts. It never holds URLs, query strings, raw user agents, headers, IP addresses, HTML, or error messages. A sink that throws or rejects never affects serving. Marque does not report or retry a custom sink's failure, so check the destination itself. `createHttpSink` has its own retries and an `onError` callback.
+
+- **Coverage is partial.** The 15 unsafe headers in the rewrite's `missing` clause (`Cookie`, `Authorization`, `RSC`, and so on) keep those requests off the handler, so they produce no event. Request-bypass counts are therefore lower than on adapters that see every request. On non-Next deployments, a static file served by the `filesystem` step never reaches the handler either (the [static site setup](#analytics) counts those visits).
+- **Not counted:** browsers, crawlers, methods other than `GET`, the handler's own `404`s, and requests carrying `x-marque-bypass` or `x-middleware-subrequest`.
+- **Vercel's own request logs can show one visit twice.** The self-fetch forwards the reader's `User-Agent`, so it looks like a second reader request. Marque events count the visit once, and `loadPage` avoids the self-fetch.
+
+### HTTP delivery to your own collector
+
+`createHttpSink` in [`analytics/http.mjs`](../../analytics/http.mjs) POSTs each event to an HTTPS collector you run. Import it from that file in the copied-folder setup below. The npm tarball exposes the same file as the separate `marque/analytics/http` export, and `marque/analytics` never imports it. Pass `url` and `token` as functions so both secrets are read at runtime and stay out of your source and builds.
 
 ```js
+// app/api/marque/[...path]/route.js
 import { after } from "next/server";
+import { createHandler } from "../../../../lib/marque/adapters/vercel/handler.mjs";
+import { createHttpSink } from "../../../../lib/marque/analytics/http.mjs";
+
+const sink = createHttpSink({
+  url: () => process.env.MARQUE_ANALYTICS_URL,
+  token: () => process.env.MARQUE_ANALYTICS_TOKEN,
+  onError: ({ reason, status }) => console.warn("marque analytics", reason, status),
+});
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
   paths: ["/pricing", "/guides/migration"],
-  analytics: (event) => fetch("https://collector.example/events", { method: "POST", body: JSON.stringify(event) }),
+  analytics: { onEvent: sink, environment: process.env.VERCEL_ENV },
   waitUntil: (promise) => after(() => promise),
 });
 ```
 
-Each counted request produces one event whose `result` is `compact`, `original`, or `error`, with a `reason`. An event holds your configured path (or its `pageAliases` entry), the reader family, a timestamp, and byte counts. It never holds URLs, query strings, raw user agents, headers, IP addresses, HTML, or error messages. A sink that throws or rejects never affects serving.
+Custom Edge middleware takes the same `sink`. Pass the platform's `context` through, and delivery uses `context.waitUntil`.
 
-- **Coverage is partial.** The 15 unsafe headers in the rewrite's `missing` clause (`Cookie`, `Authorization`, `RSC`, and so on) keep those requests off the handler, so they produce no event. Request-bypass counts are therefore lower than on adapters that see every request. On non-Next deployments, a static file served by the `filesystem` step never reaches the handler either.
-- **Not counted:** browsers, crawlers, methods other than `GET`, the handler's own `404`s, and requests carrying `x-marque-bypass` or `x-middleware-subrequest`.
-- **Vercel's own request logs can show one visit twice.** The self-fetch forwards the reader's `User-Agent`, so it looks like a second reader request. Marque events count the visit once, and `loadPage` avoids the self-fetch.
+```js
+const handle = createMiddleware({ paths: ["/pricing/"], loadPage, analytics: { onEvent: sink, environment: "test" } });
+export default (request, context) => handle(request, context);
+```
+
+Static sites built with `prebuilt.mjs` get the same sink from [`--analytics-http`](#analytics).
+
+- **Request.** Each POST carries one event as JSON, `Authorization: Bearer <token>`, and a random `Idempotency-Key` that stays the same on every retry.
+- **Acknowledgement.** An event counts as delivered when the collector answers `200`, `201`, or `204` and echoes the `Idempotency-Key` header. The collector must store the event first and drop repeats of the same key.
+- **Limits.** Delivery is best effort, with bounded timeouts, retries, and total time. An event can be lost if the collector stays down or Vercel ends the work early.
+
+The [analytics guide](../../analytics/README.md#reliable-http-delivery) lists the defaults and failure reasons. The [example collector](../../examples/analytics-collector/README.md) is a separate service that you host. To roll back, remove the `analytics` option and redeploy.
+
+### Counting events
+
+Emitting an event and seeing it in a live log stream are different things. A live Runtime Logs stream can miss events that were emitted, and two streams watching the same traffic can disagree.
+
+- **Use a live tail to inspect events.** It shows that events are being written and what they look like. It is incomplete, so take counts from elsewhere.
+- **Count from a durable copy.** Send events to a destination where you have checked that they are stored, or use a retained log export, such as a log drain or exported retained logs.
+- **Reconcile before trusting totals.** Send a known mix of requests and compare the stored events with what you sent, by page, reader, and result. Leave out requests that are [not counted](#opt-in-response-analytics).
+- **Do not sum overlapping log streams.** That counts some events twice and can still miss others.
+
+To summarize a durable copy, save the raw event messages to a file, one JSON event per line without any log wrapper, and run this from a Marque checkout.
+
+```sh
+node cli/check.mjs report events.jsonl
+```
+
+The report covers only the events in that file and cannot tell whether any are missing. By default it summarizes `production` events and excludes `test` events, which include previews set up as above. Add `--environment test` or `--environment all` to include them.
 
 ## Verify on a deployment
 
@@ -196,17 +435,23 @@ Browsers should keep your normal `cache-control`, show `x-vercel-cache: HIT` aft
 - Next 14 caches `GET` Route Handlers and `fetch()` by default, so keep both `export const dynamic = "force-dynamic"` and `cache: "no-store"` in the handler.
 - Vercel Deployment Protection rejects unauthenticated self-fetches on protected previews. Test on production or use `loadPage`, keeping protection-bypass tokens excluded from the rewrite.
 - Path matching is exact and case-sensitive. Raw files in `public/` may serve before `beforeFiles` rewrites, so enroll rendered routes.
-- Each reader request costs one function invocation plus one internal fetch (zero internal fetches with `loadPage`), while browsers incur zero extra invocations.
+- Each reader request costs one function invocation plus one internal fetch (zero internal fetches with `loadPage` or a fresh page from `cache: true`), while browsers incur zero extra invocations.
 - Avoid downstream CDN rules that force a TTL on enrolled paths.
 
 ## Rollback
 
-Remove `marqueRewrites(...)` from `beforeFiles` (or the Marque entries from `vercel.json` `rewrites`) and redeploy. Readers return to the original page immediately. The `/api/marque` route can stay or be deleted later because direct requests return only the public page or `404`.
+Remove `marqueRewrites(...)` from `beforeFiles` (or the Marque entries from `vercel.json` `rewrites`) and redeploy. Readers return to the original page immediately. The `/api/marque` route can stay or be deleted later because direct requests return only the public page or `404`. Static sites rebuild with [`--off`](#turning-it-off---off). To turn off only the cache, see [its rollback step](#enabling-checking-and-rolling-back).
 
 ## Tests
 
 ```sh
-node --test adapters/vercel/vercel.test.mjs
+node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapters/vercel/prebuilt.test.mjs adapters/vercel/verify-pilot.test.mjs
 ```
 
-Runs the shared Kestrel acceptance suite (`integration/acceptance/harness.mjs`) through the offline rewrite matcher and handler against real `core/index.mjs`, plus unit tests covering the 16-header `missing` cap, handler-only bypass headers, `loadPage` gating and homepage `/` mapping, flag-free Next regex compilation, `marqueHeaders` complement rules, internal routing header stripping, loop blocking, open-proxy `404`s, `vercel.json` parity, stale header removal, and opt-in analytics (outcomes, uncounted traffic, sink isolation, and redaction).
+`vercel.test.mjs` runs the shared Kestrel acceptance suite (`integration/acceptance/harness.mjs`) through the offline rewrite matcher and handler against real `core/index.mjs`, plus unit tests covering the 16-header `missing` cap, handler-only bypass headers, `loadPage` gating and homepage `/` mapping, flag-free Next regex compilation, `marqueHeaders` complement rules, internal routing header stripping, loop blocking, open-proxy `404`s, `vercel.json` parity, stale header removal, and opt-in analytics (outcomes, uncounted traffic, sink isolation, and redaction).
+
+`cache.test.mjs` covers the compact page cache's freshness, revalidation, variants, isolation, bounds, and concurrency through the real handler, core, and analytics. It also covers instances that share a store, deployments kept apart by `version`, stores that fail, and a second installed copy of `marque/cache`.
+
+`prebuilt.test.mjs` covers both `createMiddleware` and `createPrebuiltMiddleware`. It runs the same acceptance suite, then builds a synthetic static site with `--analytics-json`, `--analytics-http`, both, analytics off, and Marque off, and checks what each visitor gets, that compact pages are prepared once and served unchanged, the files in the function, every refused build, and that a failed build leaves the previous output intact.
+
+`verify-pilot.test.mjs` runs the preview verifier against its offline rehearsal and local loopback servers, and checks that each fault it looks for fails its own check.

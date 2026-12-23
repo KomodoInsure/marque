@@ -29,15 +29,28 @@ npm pack                                   # writes marque-0.1.0.tgz
 npm install /path/to/marque/marque-0.1.0.tgz
 ```
 
-The `marque-0.1.0.tgz` tarball ships three things.
+The `marque-0.1.0.tgz` tarball ships four things.
 
 - The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`), excluding tests and `core/scripts/`.
-- Optional analytics: `analytics/*.mjs`, excluding tests, exposed at the `"marque/analytics"` subpath.
+- The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
+- Optional analytics: `analytics/*.mjs`, excluding tests, exposed at the `"marque/analytics"` subpath. Each delivery method has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"` and `"marque/analytics/aws"`.
 - The `marque` CLI: `cli/*.mjs`, excluding tests, wired as `bin.marque` at `./cli/check.mjs`.
 
-It also includes `core/README.md`, `analytics/README.md`, `cli/README.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`. Hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
+Tests, store conformance suites and live-service test harnesses stay out of the tarball. It also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `cli/README.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`. Hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
 
-`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same eight portable Web-API exports and never imports `analytics/`, `cli/`, or `node:*`. Analytics has its own `"marque/analytics"` specifier, and the CLI is reachable only through the `marque` bin. The package has zero runtime dependencies and no native add-ons.
+`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same eight portable Web-API exports and never imports `cache/`, `analytics/`, `cli/`, or `node:*`. The other subpaths load independently:
+
+| Import | File | Provides |
+| --- | --- | --- |
+| `"marque/cache"` | `cache/index.mjs` | `createCompactHtmlCache`, `createMemoryCacheStore`, `createLayeredCacheStore`. It never loads the Redis store below |
+| `"marque/cache/redis"` | `cache/redis.mjs` | `createRedisCacheStore`, a shared store for Redis 6.2+ and Valkey. You supply the client |
+| `"marque/analytics"` | `analytics/index.mjs` | The event collector and schema. It never loads any of the delivery modules below |
+| `"marque/analytics/http"` | `analytics/http.mjs` | `createHttpSink` |
+| `"marque/analytics/queue"` | `analytics/queue.mjs` | `createQueueSink`, `createQueueWorker`, for any queue driver |
+| `"marque/analytics/redis"` | `analytics/redis.mjs` | `createRedisQueue`, a Redis or Valkey Streams driver. You supply the client |
+| `"marque/analytics/aws"` | `analytics/aws.mjs` | `createSqsQueue`, `createSnsQueue` and a Lambda batch handler. With your own send callback, the AWS SDK is never loaded |
+
+The CLI is reachable only through the `marque` bin. The package has zero runtime dependencies and no native add-ons.
 
 ## User-agents
 
@@ -261,13 +274,15 @@ Text inside a `hidden` element (any value except `until-found`) or a `<dialog>` 
 
 ## Develop and test
 
-Requires Node 22 or newer, offline, with zero packages to install.
+Runtime modules stay compatible with Node `>=22.0.0`. To run the full test suite, use a current Node 22 or 24 patch release. It runs offline, with zero packages to install.
 
 ```sh
 npm test
 npm test -- --test-reporter=spec
 ```
 
-`npm test` runs `core/scripts/run-tests.mjs`, which recursively discovers every `*.test.mjs` file under `core/`, `adapters/`, and `integration/` (skipping `node_modules` and missing directories) and passes them to `node --test`. Finding zero test files exits with status `1`. The separate research prototypes under `examples/` run on other toolchains (Bun for `examples/agent-edge`, Python/`uv` with `jsonschema` for `examples/portable-history`) and are skipped by `npm test`.
+`npm test` runs `core/scripts/run-tests.mjs`, which recursively discovers every `*.test.mjs` file under `core/`, `cache/`, `analytics/`, `adapters/`, and `integration/` (skipping `node_modules` and missing directories) and passes them to `node --test`. Finding zero test files exits with status `1`. The separate research prototypes under `examples/` run on other toolchains (Bun for `examples/agent-edge`, Python/`uv` with `jsonschema` for `examples/portable-history`) and are skipped by `npm test`.
+
+Two opt-in suites run against a real Redis or Valkey server and stay outside `npm test`: `npm run test:cache:redis` and `npm run test:analytics:redis`. Each starts its own local server. Set `MARQUE_REDIS_BIN` to choose the server binary (default `redis-server`) and `MARQUE_NODE_REDIS_MODULE` to point at an installed node-redis package. The cache suite has a small built-in client and can run without node-redis.
 
 `core/scripts/` is a development helper and may import `node:*`. `core/portability.test.mjs` enforces that every runtime module reachable from `core/index.mjs` imports only sibling `./` modules with zero `node:*`, `require`, or Node-only globals.

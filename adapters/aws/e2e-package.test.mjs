@@ -6,14 +6,16 @@
 // 1. builds the package (scripts/build.mjs; no AWS credentials, no SAM CLI),
 // 2. checks the generated CloudFront code (size, template parity, compiles),
 // 3. checks the rendered template (text level; zero dependencies) and a custom-path build,
-// 4. extracts marque-lambda.zip into a fresh temp dir OUTSIDE the checkout and proves every
-//    module it loads resolves inside that dir,
+// 4. extracts both Lambda zips into fresh temp dirs OUTSIDE the checkout and proves every
+//    module they load resolves inside those dirs,
 // 5. drives viewer -> generated cloudfront-js-2.0 -> CloudFront simulator configured from
 //    the template's own behavior policies -> OAC (AWS_IAM) -> EXTRACTED Lambda -> Kestrel.
 //
+// integration/aws-queue.test.mjs runs both extracted Lambdas with a queue between them.
+//
 // Local mocked requests only: no network, no AWS.
 
-import { after, before, describe, test } from "node:test";
+import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
@@ -24,16 +26,22 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   BEHAVIOR_BEGIN_MARKER,
+  CONSUMER_CHECKOUT_FALLBACKS,
+  CONSUMER_PACKAGE_JSON,
+  CONSUMER_RUNTIME_PACKAGES,
+  CONSUMER_ZIP_NAME,
   FUNCTION_CODE_PLACEHOLDER,
   LAMBDA_PACKAGE_JSON,
   PUBLIC_PATHS_PLACEHOLDER,
   PUBLIC_PATH_PLACEHOLDER,
+  READER_RUNTIME_PACKAGES,
   analyticsRuntimeClosure,
   buildAwsPackage,
   coreRuntimeClosure,
   extractFunctionCode,
   templatePathPatterns,
   templatePublicPathsParameter,
+  verifySelfContained,
 } from "./scripts/build.mjs";
 import {
   MAX_CLOUDFRONT_FUNCTION_BYTES,
@@ -77,9 +85,14 @@ const READER_UA = READER_USER_AGENTS["Claude-User"];
 const BROWSER_UA = NON_READER_USER_AGENTS.Chrome;
 const SPDX = "AGPL-3.0-only";
 const EXPECTED_BUNDLE = [
-  "LICENSE", "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
+  "LICENSE", "analytics/aws.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
   "core/html.mjs", "core/index.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
   "handler.mjs", "package.json",
+];
+/** The consumer never sees HTML, so it has no page optimizer. */
+const EXPECTED_CONSUMER_BUNDLE = [
+  "LICENSE", "analytics/aws.mjs", "analytics/http.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs",
+  "analytics/sinks.mjs", "consumer.mjs", "core/policy.mjs", "core/reader.mjs", "package.json",
 ];
 /** Independent literal regression list (not read from core). */
 const FRAMEWORK_HEADERS = Object.freeze([
@@ -108,27 +121,45 @@ let OUT; // buildRoot/dist
 let build;
 let extractDir;
 let extracted; // module namespace of the EXTRACTED handler.mjs
+let consumerExtractDir;
 let templateText;
 let REPO_LICENSE_BYTES;
 const p = (...parts) => path.join(OUT, ...parts);
 
-before(async () => {
+const tempDirs = [];
+function removeTempDirs() {
+  for (const d of tempDirs) {
+    if (/marque-aws-(e2e-build|extract)-/.test(d)) rmSync(d, { recursive: true, force: true });
+  }
+}
+
+async function setUp() {
   REPO_LICENSE_BYTES = readFileSync(path.join(REPO_ROOT, "LICENSE"));
   buildRoot = mkdtempSync(path.join(TMP, "marque-aws-e2e-build-"));
+  tempDirs.push(buildRoot);
   OUT = path.join(buildRoot, "dist");
   build = await buildAwsPackage({ quiet: true, outDir: OUT });
   templateText = readFileSync(p("template.yaml"), "utf8");
-  extractDir = realpathSync(mkdtempSync(path.join(TMP, "marque-aws-extract-")));
-  const unzip = spawnSync("/usr/bin/unzip", ["-q", p("marque-lambda.zip"), "-d", extractDir], { encoding: "utf8" });
-  assert.equal(unzip.status, 0, `unzip failed: ${unzip.stderr}`);
+  const extract = (zip) => {
+    const dir = realpathSync(mkdtempSync(path.join(TMP, "marque-aws-extract-")));
+    tempDirs.push(dir);
+    const unzip = spawnSync("/usr/bin/unzip", ["-q", p(zip), "-d", dir], { encoding: "utf8" });
+    assert.equal(unzip.status, 0, `unzip failed: ${unzip.stderr}`);
+    return dir;
+  };
+  extractDir = extract("marque-lambda.zip");
+  consumerExtractDir = extract(CONSUMER_ZIP_NAME);
   extracted = await import(pathToFileURL(path.join(extractDir, "handler.mjs")).href);
-});
+}
 
-after(() => {
-  for (const d of [buildRoot, extractDir]) {
-    if (d && /marque-aws-(e2e-build|extract)-/.test(d)) rmSync(d, { recursive: true, force: true });
-  }
-});
+// Awaited here, not in a before() hook: Node 22.0.0 starts the suites before an async root hook settles.
+try {
+  await setUp();
+} catch (error) {
+  removeTempDirs();
+  throw error;
+}
+after(removeTempDirs);
 
 // ---------------------------------------------------------------------------
 // Template helpers (indentation-based; enough for the template we ship)
@@ -152,6 +183,9 @@ function block(text, keyRe) {
   return out.join("\n");
 }
 
+const resourceIds = () => [...block(templateText, /^Resources:\s*$/).matchAll(/^  (\w+):\s*$/gm)].map((m) => m[1]);
+/** A resource's own scalar attribute, such as Type or Condition: never one nested in its properties. */
+const resourceKey = (id, key) => new RegExp(`^    ${key}: (\\S+)$`, "m").exec(resource(id))?.[1];
 const resource = (id, text = templateText) => block(text, new RegExp(`^  ${id}:\\s*$`));
 const parameter = (id, text = templateText) => block(block(text, /^Parameters:\s*$/) + "\n", new RegExp(`^  ${id}:\\s*$`));
 
@@ -160,7 +194,7 @@ function listValues(text, keyRe) {
 }
 
 const scalar = (text, key) => {
-  const m = text.match(new RegExp(`^\\s*${key}:\\s*([^#\\n]+?)\\s*(#.*)?$`, "m"));
+  const m = text.match(new RegExp(`^\\s*${key}:\\s*('(?:[^'\\n]|'')*'|[^#\\n]+?)\\s*(#.*)?$`, "m"));
   return m ? m[1] : undefined;
 };
 
@@ -266,7 +300,8 @@ describe("1. isolated local build and artifacts", () => {
   });
 
   test("buildAwsPackage writes every artifact", () => {
-    for (const f of ["cloudfront-viewer-request.js", "marque-lambda.zip", "lambda/handler.mjs", "lambda/LICENSE", "template.yaml"]) {
+    for (const f of ["cloudfront-viewer-request.js", "marque-lambda.zip", "lambda/handler.mjs", "lambda/LICENSE", "template.yaml",
+      "marque-analytics-consumer.zip", "consumer/consumer.mjs", "consumer/LICENSE"]) {
       assert.ok(existsSync(p(f)) && statSync(p(f)).size > 0, `missing ${f}`);
     }
     assert.deepEqual(build.stagedFiles, EXPECTED_BUNDLE);
@@ -276,8 +311,61 @@ describe("1. isolated local build and artifacts", () => {
     // because the bundle's imports map resolves (proven at runtime in section 4).
     assert.deepEqual(build.unreachableFallbacks, [
       'handler.mjs: import("../../core/index.mjs")', 'handler.mjs: import("../../core/policy.mjs")',
-      'handler.mjs: import("../../analytics/index.mjs")',
+      'handler.mjs: import("../../analytics/index.mjs")', 'handler.mjs: import("../../analytics/queue.mjs")',
+      'handler.mjs: import("../../analytics/aws.mjs")',
     ]);
+    // Left to the Lambda runtime, and only through a dynamic import().
+    assert.deepEqual(build.runtimeImports, [
+      'analytics/aws.mjs: import("@aws-sdk/client-sqs")', 'analytics/aws.mjs: import("@aws-sdk/client-sns")',
+    ]);
+  });
+
+  test("the consumer bundle holds exactly its own modules, unmodified, with the LICENSE at its zip root", () => {
+    assert.equal(CONSUMER_ZIP_NAME, "marque-analytics-consumer.zip");
+    assert.deepEqual(build.consumer.stagedFiles, EXPECTED_CONSUMER_BUNDLE);
+    assert.deepEqual(listFilesRecursive(p("consumer")), EXPECTED_CONSUMER_BUNDLE);
+    for (const absent of ["handler.mjs", "core/html.mjs", "core/optimize.mjs", "analytics/redis.mjs"]) assert.ok(!EXPECTED_CONSUMER_BUNDLE.includes(absent));
+    for (const absent of ["consumer.mjs", "analytics/http.mjs", "analytics/redis.mjs"]) assert.ok(!EXPECTED_BUNDLE.includes(absent), `${absent} in the reader`);
+    assert.deepEqual(readFileSync(p("consumer", "consumer.mjs")), readFileSync(path.join(ADAPTER_DIR, "consumer.mjs")));
+    for (const f of EXPECTED_CONSUMER_BUNDLE.filter((x) => /^(core|analytics)\//.test(x))) {
+      assert.deepEqual(readFileSync(p("consumer", f)), readFileSync(path.join(REPO_ROOT, f)), f);
+    }
+    assert.deepEqual(JSON.parse(readFileSync(p("consumer", "package.json"), "utf8")), CONSUMER_PACKAGE_JSON);
+    assert.equal(CONSUMER_PACKAGE_JSON.license, SPDX);
+    assert.equal(build.consumer.zip.bytes, statSync(p(CONSUMER_ZIP_NAME)).size);
+    const list = spawnSync("/usr/bin/unzip", ["-Z1", p(CONSUMER_ZIP_NAME)], { encoding: "utf8" });
+    assert.deepEqual(list.stdout.split("\n").filter((e) => e && !e.endsWith("/")).sort(), EXPECTED_CONSUMER_BUNDLE);
+    const license = spawnSync("/usr/bin/unzip", ["-p", p(CONSUMER_ZIP_NAME), "LICENSE"], { encoding: "buffer", maxBuffer: 1 << 24 });
+    assert.equal(Buffer.compare(license.stdout, REPO_LICENSE_BYTES), 0, "zipped LICENSE equals repo root LICENSE");
+    assert.deepEqual(build.consumer.unreachableFallbacks, CONSUMER_CHECKOUT_FALLBACKS.map((spec) => `consumer.mjs: import("${spec}")`));
+    assert.deepEqual(build.consumer.runtimeImports.map((i) => /import\("(.+)"\)/.exec(i)[1]).sort(), [...CONSUMER_RUNTIME_PACKAGES].sort());
+  });
+
+  test("verifySelfContained refuses whatever a bundle could not resolve inside itself", () => {
+    const dir = mkdtempSync(path.join(TMP, "marque-aws-verify-"));
+    try {
+      const verify = (source, options) => {
+        writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+        writeFileSync(path.join(dir, "handler.mjs"), source);
+        return verifySelfContained(dir, options);
+      };
+      assert.deepEqual(verify('await import("@aws-sdk/client-sqs");').runtimeImports, ['handler.mjs: import("@aws-sdk/client-sqs")']);
+      for (const [source, message] of [
+        ['import { SQSClient } from "@aws-sdk/client-sqs";', /bare static import @aws-sdk\/client-sqs/],
+        ['export * from "@aws-sdk/client-sns";', /bare static import @aws-sdk\/client-sns/],
+        ['await import("@aws-sdk/client-s3");', /bare dynamic import @aws-sdk\/client-s3/],
+        // Only the consumer may read a secret.
+        ['await import("@aws-sdk/client-secrets-manager");', /bare dynamic import/],
+        ["const x = '@aws-sdk/client-sqs'; await import(x);", /without a literal specifier/],
+        ["await import(`@aws-sdk/client-sqs`);", /without a literal specifier/],
+        ['await import("../../analytics/redis.mjs");', /escapes the bundle/],
+        ['import "../../analytics/queue.mjs";', /static import .* escapes the bundle/],
+        ['await import("../../analytics/queue.mjs");', /fallback is reachable/],
+      ]) assert.throws(() => verify(source), message, source);
+      assert.doesNotThrow(() => verify('await import("@aws-sdk/client-secrets-manager");', { runtimePackages: CONSUMER_RUNTIME_PACKAGES }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("staged files are byte-identical copies of handler.mjs and the core and analytics runtime modules", () => {
@@ -288,9 +376,11 @@ describe("1. isolated local build and artifacts", () => {
   });
 
   test("analyticsRuntimeClosure follows ./ siblings and ../core/ files, and refuses everything else", () => {
-    const { files, coreFiles } = analyticsRuntimeClosure();
+    const { files, coreFiles } = analyticsRuntimeClosure(undefined, { entries: ["index.mjs", "queue.mjs", "aws.mjs"], runtimePackages: READER_RUNTIME_PACKAGES });
     assert.deepEqual(files.map((f) => `analytics/${f}`), EXPECTED_BUNDLE.filter((f) => f.startsWith("analytics/")));
     assert.deepEqual(coreFiles, ["policy.mjs", "reader.mjs"]);
+    assert.deepEqual(analyticsRuntimeClosure().files, ["index.mjs", "schema.mjs", "sinks.mjs"], "nothing durable is reachable from index.mjs");
+    assert.throws(() => analyticsRuntimeClosure(undefined, { entries: ["aws.mjs"] }), /imports @aws-sdk\//, "the SDK is allowed only where it is named");
     assert.deepEqual(coreRuntimeClosure(undefined, coreFiles).map((f) => `core/${f}`), EXPECTED_BUNDLE.filter((f) => f.startsWith("core/")));
     assert.throws(() => coreRuntimeClosure(undefined, ["nope.mjs"]), /core file missing/);
 
@@ -310,11 +400,13 @@ describe("1. isolated local build and artifacts", () => {
     }
   });
 
-  test("the zip is reproducible (fixed mtimes, -X)", async () => {
+  test("both zips are reproducible (fixed mtimes, -X)", async () => {
     const dir = mkdtempSync(path.join(TMP, "marque-aws-rebuild-"));
     try {
       const again = await buildAwsPackage({ quiet: true, outDir: path.join(dir, "dist") });
       assert.equal(again.zip.sha256, build.zip.sha256);
+      assert.equal(again.consumer.zip.sha256, build.consumer.zip.sha256);
+      assert.match(build.consumer.zip.sha256, /^[0-9a-f]{64}$/);
       assert.equal(again.cloudFrontFunction.sha256, build.cloudFrontFunction.sha256);
       assert.equal(readFileSync(again.template.path, "utf8"), templateText);
     } finally {
@@ -418,18 +510,35 @@ describe("2. CloudFront Function code: byte limit and template parity", () => {
 // ---------------------------------------------------------------------------
 
 describe("3. rendered template.yaml structure", () => {
-  test("SAM header and resource inventory: no custom cache/origin-request policies, zero always-on services", () => {
+  test("SAM header and resource inventory: the default deployment is unchanged, everything durable is conditional, zero always-on services", () => {
     assert.match(templateText, /^AWSTemplateFormatVersion: '2010-09-09'$/m);
     assert.match(templateText, /^Transform: AWS::Serverless-2016-10-31$/m);
-    const types = [...templateText.matchAll(/^    Type: (AWS::\S+)$/gm)].map((m) => m[1]).sort();
-    assert.deepEqual(types, [
-      "AWS::CloudFront::Distribution", "AWS::CloudFront::Function", "AWS::CloudFront::OriginAccessControl",
-      "AWS::Lambda::Permission", "AWS::Lambda::Permission", "AWS::Logs::LogGroup", "AWS::Serverless::Function",
-    ]);
+    const byCondition = {};
+    for (const id of resourceIds()) (byCondition[resourceKey(id, "Condition") ?? "always"] ??= {})[id] = resourceKey(id, "Type");
+    assert.deepEqual(byCondition, {
+      always: {
+        ViewerRequestFunction: "AWS::CloudFront::Function", LambdaOriginAccessControl: "AWS::CloudFront::OriginAccessControl",
+        ReaderFunction: "AWS::Serverless::Function", ReaderFunctionLogGroup: "AWS::Logs::LogGroup",
+        ReaderFunctionUrlInvokePermission: "AWS::Lambda::Permission", ReaderFunctionInvokePermission: "AWS::Lambda::Permission",
+      },
+      CreateNewDistribution: { Distribution: "AWS::CloudFront::Distribution" },
+      EnableDurableAnalytics: {
+        AnalyticsDeadLetterQueue: "AWS::SQS::Queue", AnalyticsQueue: "AWS::SQS::Queue",
+        AnalyticsConsumerFunction: "AWS::Serverless::Function", AnalyticsConsumerLogGroup: "AWS::Logs::LogGroup",
+        AnalyticsConsumerQueuePolicy: "AWS::IAM::Policy", AnalyticsConsumerSecretPolicy: "AWS::IAM::Policy",
+        AnalyticsConsumerEventSourceMapping: "AWS::Lambda::EventSourceMapping",
+      },
+      EnableDurableAnalyticsDirectSqs: { ReaderAnalyticsSqsPolicy: "AWS::IAM::Policy" },
+      EnableDurableAnalyticsSns: {
+        AnalyticsTopic: "AWS::SNS::Topic", AnalyticsTopicSubscription: "AWS::SNS::Subscription",
+        AnalyticsSubscriptionDeadLetterQueue: "AWS::SQS::Queue", AnalyticsQueuePolicy: "AWS::SQS::QueuePolicy",
+        AnalyticsSubscriptionDeadLetterQueuePolicy: "AWS::SQS::QueuePolicy", ReaderAnalyticsSnsPolicy: "AWS::IAM::Policy",
+      },
+    });
     const code = stripComments(templateText);
     for (const banned of [/AWS::CloudFront::CachePolicy/, /AWS::CloudFront::OriginRequestPolicy/, /MarqueCachePolicy|MarqueOriginRequestPolicy/,
       /AWS::ECS::/, /AWS::EC2::/, /AWS::WAF/, /WebACLId/, /AWS::ApiGateway/, /AWS::Serverless::(Http)?Api/,
-      /ProvisionedConcurrency/, /VpcConfig/, /NatGateway/, /ReservedConcurrentExecutions/, /AWS::Lambda::EventSourceMapping/]) {
+      /ProvisionedConcurrency/, /VpcConfig/, /NatGateway/, /ReservedConcurrentExecutions/]) {
       assert.doesNotMatch(code, banned);
     }
   });
@@ -541,7 +650,7 @@ describe("3. rendered template.yaml structure", () => {
     assert.equal(scalar(parameter("NodeRuntime"), "Default"), "nodejs22.x");
     assert.deepEqual(listValues(fn, /^\s*Architectures:\s*$/), ["arm64"]);
     assert.match(fn, /MemorySize: 256\b/);
-    assert.match(fn, /Timeout: 10\b/);
+    assert.match(fn, /^      Timeout: !If \[EnableDurableAnalytics, 15, 10\]$/m);
     assert.match(fn, /AuthType: AWS_IAM/);
     assert.match(fn, /InvokeMode: BUFFERED/);
     assert.match(fn, /MARQUE_ORIGIN_BASE_URL: !Sub 'https:\/\/\$\{SiteOriginDomain\}\$\{OriginPathPrefix\}'/);
@@ -557,8 +666,8 @@ describe("3. rendered template.yaml structure", () => {
 
   test("analytics parameters: optional, off by default, wired to the handler's env vars, with LogFormat: Text", () => {
     const fn = resource("ReaderFunction");
-    assert.match(fn, /^      LoggingConfig:\n        LogFormat: Text$/m);
-    assert.equal(templateText.split("LoggingConfig:").length - 1, 1);
+    for (const id of ["ReaderFunction", "AnalyticsConsumerFunction"]) assert.match(resource(id), /^      LoggingConfig:\n        LogFormat: Text$/m, id);
+    assert.equal(templateText.split("LoggingConfig:").length - 1, 2);
     for (const [name, env, def, allowed] of [
       ["AnalyticsJson", "MARQUE_ANALYTICS_JSON", "'false'", ["'false'", "'true'"]],
       ["AnalyticsEnv", "MARQUE_ANALYTICS_ENV", "'production'", ["'production'", "'test'"]],
@@ -575,6 +684,161 @@ describe("3. rendered template.yaml structure", () => {
     assert.equal(parameterProblem(templateText, "AnalyticsPageAliases", '{"/pricing":"pricing"}'), null);
     // The template's defaults leave analytics off.
     assert.equal(extracted.configFromEnv({ MARQUE_ANALYTICS_JSON: "false", MARQUE_ANALYTICS_ENV: "production", MARQUE_ANALYTICS_PAGE_ALIASES: "" }).analyticsEnv.jsonLog, false);
+  });
+
+  test("durable analytics parameters: off and SQS by default, bounded, with only a reference to the token", () => {
+    const shape = (name) => {
+      const b = parameter(name);
+      return ["Type", "Default", "MinValue", "MaxValue"].map((key) => scalar(b, key));
+    };
+    assert.deepEqual(shape("AnalyticsDurable"), ["String", "'false'", undefined, undefined]);
+    assert.deepEqual(listValues(parameter("AnalyticsDurable"), /^\s*AllowedValues:\s*$/), ["'false'", "'true'"]);
+    assert.deepEqual(shape("AnalyticsDurableTransport"), ["String", "'sqs'", undefined, undefined]);
+    assert.deepEqual(listValues(parameter("AnalyticsDurableTransport"), /^\s*AllowedValues:\s*$/), ["'sqs'", "'sns'"]);
+    for (const [name, ...expected] of [
+      ["AnalyticsEnqueueTimeoutMs", "1000", "50", "3000"],
+      ["AnalyticsQueueVisibilityTimeoutSeconds", "180", "180", "43200"],
+      ["AnalyticsQueueMaxReceiveCount", "5", "1", "100"],
+      ["AnalyticsQueueRetentionSeconds", "345600", "60", "1209600"],
+      ["AnalyticsDlqRetentionSeconds", "1209600", "60", "1209600"],
+      ["AnalyticsConsumerBatchSize", "10", "1", "10"],
+    ]) assert.deepEqual(shape(name), ["Number", ...expected], name);
+    // AWS asks for a visibility timeout of at least six times the consumer's own timeout.
+    const consumerTimeout = Number(scalar(resource("AnalyticsConsumerFunction"), "Timeout"));
+    assert.equal(consumerTimeout, 30);
+    assert.ok(Number(scalar(parameter("AnalyticsQueueVisibilityTimeoutSeconds"), "MinValue")) >= 6 * consumerTimeout);
+    // The page's fetch and the longest enqueue wait fit in the reader's 15 s.
+    const fetchMs = Number(scalar(parameter("OriginTimeoutMs"), "MaxValue"));
+    assert.ok(fetchMs + 3000 + extracted.DEFAULT_ENQUEUE_MIN_REMAINING_MS <= 15_000, `${fetchMs} ms`);
+
+    const arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:marque/collector-AbCdEf";
+    for (const [name, valid, invalid] of [
+      ["AnalyticsCollectorUrl", ["", "https://collector.example/v1/events", "https://collector.example/v1/events?source=marque"],
+        ["http://collector.example/", "https://user:pw@collector.example/", "https://collector.example/#x", "https://a b.example/", "collector.example"]],
+      ["AnalyticsCollectorTokenSecretArn", ["", arn, arn.replace("arn:aws:", "arn:aws-us-gov:")],
+        ["a-plain-token", `${arn}*`, "*", "arn:aws:secretsmanager:us-east-1:123456789012:secret:*", "arn:aws:ssm:us-east-1:123456789012:parameter/x", ` ${arn}`]],
+    ]) {
+      assert.equal(scalar(parameter(name), "Default"), "''");
+      for (const value of valid) assert.equal(parameterProblem(templateText, name, value), null, `${name}=${value}`);
+      for (const value of invalid) assert.notEqual(parameterProblem(templateText, name, value), null, `${name}=${value}`);
+    }
+    // The token's value is never a parameter, a variable or a resolved reference.
+    const names = [...block(templateText, /^Parameters:\s*$/).matchAll(/^  (\w+):\s*$/gm)].map((m) => m[1]);
+    assert.deepEqual(names.filter((n) => /token|secret|password|key/i.test(n)), ["AnalyticsCollectorTokenSecretArn"]);
+    assert.doesNotMatch(templateText, /\{\{resolve:|NoEcho|SecretString:/);
+  });
+
+  test("AnalyticsDurable=true is refused without the collector URL and the secret ARN", () => {
+    const rule = block(block(templateText, /^Rules:\s*$/), /^  DurableAnalyticsNeedsCollector:\s*$/);
+    assert.match(rule, /^    RuleCondition: !Equals \[!Ref AnalyticsDurable, 'true'\]$/m);
+    assert.deepEqual([...rule.matchAll(/^      - Assert: (.+)$/gm)].map((m) => m[1]), [
+      "!Not [!Equals [!Ref AnalyticsCollectorUrl, '']]", "!Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]",
+    ]);
+    const conditions = block(templateText, /^Conditions:\s*$/);
+    const all = (id) => listValues(conditions, new RegExp(`^  ${id}: !And$`));
+    assert.deepEqual(all("EnableDurableAnalytics"), ["!Equals [!Ref AnalyticsDurable, 'true']", "!Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]"]);
+    assert.deepEqual(all("EnableDurableAnalyticsSns"), ["!Condition EnableDurableAnalytics", "!Equals [!Ref AnalyticsDurableTransport, 'sns']"]);
+    assert.deepEqual(all("EnableDurableAnalyticsDirectSqs"), ["!Condition EnableDurableAnalytics", "!Equals [!Ref AnalyticsDurableTransport, 'sqs']"]);
+  });
+
+  test("the reader's and the consumer's durable settings, and their outputs, exist only when it is on", () => {
+    const reader = resource("ReaderFunction");
+    for (const line of [
+      "MARQUE_ANALYTICS_DURABLE_MODE: !If [EnableDurableAnalytics, !Ref AnalyticsDurableTransport, 'off']",
+      "MARQUE_ANALYTICS_SQS_QUEUE_URL: !If [EnableDurableAnalyticsDirectSqs, !Ref AnalyticsQueue, '']",
+      "MARQUE_ANALYTICS_SNS_TOPIC_ARN: !If [EnableDurableAnalyticsSns, !Ref AnalyticsTopic, '']",
+      "MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS: !If [EnableDurableAnalytics, !Ref AnalyticsEnqueueTimeoutMs, '']",
+    ]) assert.ok(reader.includes(`\n          ${line}\n`), line);
+    // What those resolve to by default leaves durable analytics off.
+    const off = { MARQUE_ANALYTICS_DURABLE_MODE: "off", MARQUE_ANALYTICS_SQS_QUEUE_URL: "", MARQUE_ANALYTICS_SNS_TOPIC_ARN: "", MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS: "" };
+    assert.equal(extracted.configFromEnv(off).analyticsEnv.durable, null);
+
+    const consumer = resource("AnalyticsConsumerFunction");
+    for (const line of ["CodeUri: ./consumer", "Handler: consumer.handler", "Runtime: !Ref NodeRuntime"]) assert.ok(consumer.includes(`\n      ${line}\n`), line);
+    assert.deepEqual(block(consumer, /^        Variables:\s*$/).trim().split("\n").map((l) => l.trim()), [
+      "MARQUE_ANALYTICS_COLLECTOR_URL: !Ref AnalyticsCollectorUrl", "MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: !Ref AnalyticsCollectorTokenSecretArn",
+    ]);
+    const outputs = block(templateText, /^Outputs:\s*$/) + "\n";
+    const conditionOf = Object.fromEntries([...outputs.matchAll(/^  (Analytics\w+):\n    Condition: (\w+)$/gm)].map((m) => [m[1], m[2]]));
+    assert.deepEqual(conditionOf, {
+      AnalyticsQueueUrl: "EnableDurableAnalytics", AnalyticsQueueArn: "EnableDurableAnalytics",
+      AnalyticsDeadLetterQueueUrl: "EnableDurableAnalytics", AnalyticsDeadLetterQueueArn: "EnableDurableAnalytics",
+      AnalyticsConsumerFunctionArn: "EnableDurableAnalytics", AnalyticsTopicArn: "EnableDurableAnalyticsSns",
+      AnalyticsSubscriptionDeadLetterQueueUrl: "EnableDurableAnalyticsSns", AnalyticsSubscriptionDeadLetterQueueArn: "EnableDurableAnalyticsSns",
+    });
+    assert.equal(outputs.match(/^  Analytics/gm).length, 8);
+  });
+
+  test("queues: encrypted, kept when the stack lets go of them, with failed events moved to a dead-letter queue", () => {
+    for (const id of ["AnalyticsQueue", "AnalyticsDeadLetterQueue", "AnalyticsSubscriptionDeadLetterQueue"]) {
+      assert.equal(resourceKey(id, "DeletionPolicy"), "RetainExceptOnCreate", id);
+      assert.equal(resourceKey(id, "UpdateReplacePolicy"), "Retain", id);
+      assert.equal(scalar(resource(id), "SqsManagedSseEnabled"), "true", id);
+    }
+    const queue = resource("AnalyticsQueue");
+    assert.equal(scalar(queue, "VisibilityTimeout"), "!Ref AnalyticsQueueVisibilityTimeoutSeconds");
+    assert.equal(scalar(queue, "deadLetterTargetArn"), "!GetAtt AnalyticsDeadLetterQueue.Arn");
+    assert.equal(scalar(queue, "maxReceiveCount"), "!Ref AnalyticsQueueMaxReceiveCount");
+  });
+
+  test("SNS fan-out: a raw subscription with its own dead-letter queue, and only this topic may send", () => {
+    const subscription = resource("AnalyticsTopicSubscription");
+    for (const [key, value] of [["Protocol", "sqs"], ["RawMessageDelivery", "true"], ["TopicArn", "!Ref AnalyticsTopic"],
+      ["Endpoint", "!GetAtt AnalyticsQueue.Arn"], ["deadLetterTargetArn", "!GetAtt AnalyticsSubscriptionDeadLetterQueue.Arn"]]) {
+      assert.equal(scalar(subscription, key), value, key);
+    }
+    assert.deepEqual(listValues(subscription, /^    DependsOn:\s*$/), ["AnalyticsQueuePolicy", "AnalyticsSubscriptionDeadLetterQueuePolicy"]);
+    for (const [id, queue] of [["AnalyticsQueuePolicy", "AnalyticsQueue"], ["AnalyticsSubscriptionDeadLetterQueuePolicy", "AnalyticsSubscriptionDeadLetterQueue"]]) {
+      const policy = resource(id);
+      assert.deepEqual(listValues(policy, /^      Queues:\s*$/), [`!Ref ${queue}`]);
+      assert.equal(block(policy, /^        Statement:\s*$/).trimEnd(), [
+        "          - Sid: AllowAnalyticsTopic",
+        "            Effect: Allow",
+        "            Principal:",
+        "              Service: sns.amazonaws.com",
+        "            Action: sqs:SendMessage",
+        `            Resource: !GetAtt ${queue}.Arn`,
+        "            Condition:",
+        "              ArnEquals:",
+        "                'aws:SourceArn': !Ref AnalyticsTopic",
+        "              StringEquals:",
+        "                'aws:SourceAccount': !Ref 'AWS::AccountId'",
+      ].join("\n"), id);
+    }
+  });
+
+  test("least privilege: each role gets only its own actions on its own resource, never a wildcard or an account-wide managed policy", () => {
+    const code = stripComments(templateText);
+    // A SAM `Events:` trigger would attach AWSLambdaSQSQueueExecutionRole, which can read every queue.
+    assert.doesNotMatch(code, /AWSLambdaSQSQueueExecutionRole|ManagedPolicyArns|^\s+Policies:|^\s+Events:|SQSPollerPolicy|FullAccess/m);
+    assert.doesNotMatch(code, /(?:Resource|Action|Principal):\s*['"]?\*|^\s*- ['"]?(?:\*|\w+:\*)/m);
+    const statement = (id) => {
+      const lines = block(resource(id), /^        Statement:\s*$/).trim().split("\n").map((l) => l.trim().replace(/^- (?=\w+: )/, ""));
+      assert.equal(lines.filter((l) => l === "Effect: Allow").length, 1, `${id} has one statement`);
+      return lines.filter((l) => l !== "Effect: Allow");
+    };
+    const roleOf = (id) => listValues(resource(id), /^      Roles:\s*$/);
+    for (const [id, role, expected] of [
+      ["ReaderAnalyticsSqsPolicy", "ReaderFunctionRole", ["Action: sqs:SendMessage", "Resource: !GetAtt AnalyticsQueue.Arn"]],
+      ["ReaderAnalyticsSnsPolicy", "ReaderFunctionRole", ["Action: sns:Publish", "Resource: !Ref AnalyticsTopic"]],
+      ["AnalyticsConsumerQueuePolicy", "AnalyticsConsumerFunctionRole",
+        ["Action:", "- sqs:ReceiveMessage", "- sqs:DeleteMessage", "- sqs:GetQueueAttributes", "Resource: !GetAtt AnalyticsQueue.Arn"]],
+      ["AnalyticsConsumerSecretPolicy", "AnalyticsConsumerFunctionRole", ["Action: secretsmanager:GetSecretValue", "Resource: !Ref AnalyticsCollectorTokenSecretArn"]],
+    ]) {
+      assert.deepEqual(statement(id), expected, id);
+      assert.deepEqual(roleOf(id), [`!Ref ${role}`], id);
+    }
+    assert.deepEqual(resourceIds().filter((id) => resourceKey(id, "Type") === "AWS::IAM::Policy").length, 4);
+  });
+
+  test("sequencing: nothing publishes or polls before what it needs is in place", () => {
+    assert.equal(resourceKey("ReaderAnalyticsSnsPolicy", "DependsOn"), "AnalyticsTopicSubscription");
+    const mapping = resource("AnalyticsConsumerEventSourceMapping");
+    assert.deepEqual(listValues(mapping, /^    DependsOn:\s*$/), ["AnalyticsConsumerQueuePolicy", "AnalyticsConsumerSecretPolicy", "AnalyticsConsumerLogGroup"]);
+    assert.deepEqual(listValues(mapping, /^      FunctionResponseTypes:\s*$/), ["ReportBatchItemFailures"]);
+    for (const [key, value] of [["FunctionName", "!Ref AnalyticsConsumerFunction"], ["EventSourceArn", "!GetAtt AnalyticsQueue.Arn"], ["BatchSize", "!Ref AnalyticsConsumerBatchSize"]]) {
+      assert.equal(scalar(mapping, key), value);
+    }
   });
 
   test("parameters.example.json is a clean parameter array with no secrets or real hosts", () => {
@@ -689,26 +953,14 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
   });
 
   test("every module the extracted handler loads resolves inside the temp dir (fresh process, resolve hook)", () => {
-    const script = `
-      import { registerHooks } from "node:module";
-      const seen = [];
-      registerHooks({ resolve(specifier, context, next) { const r = next(specifier, context); seen.push({ specifier, url: r.url }); return r; } });
-      const handlerUrl = process.env.MARQUE_EXTRACTED_HANDLER_URL;
-      const mod = await import(handlerUrl);
-      const core = await import(new URL("./core/index.mjs", handlerUrl).href);
-      process.stdout.write(JSON.stringify({
-        seen,
+    const { result, seen } = runExtracted(extractDir, `
+      const mod = await load("handler.mjs");
+      const core = await load("core/index.mjs");
+      return {
         sameCore: mod.defaultCore.optimize === core.optimize && mod.isReader === core.isReader,
         exports: Object.keys(mod).sort(),
-      }));`;
-    const handlerUrl = pathToFileURL(path.join(extractDir, "handler.mjs")).href;
-    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-      cwd: extractDir,
-      encoding: "utf8",
-      env: { PATH: process.env.PATH, MARQUE_EXTRACTED_HANDLER_URL: handlerUrl },
-    });
-    assert.equal(run.status, 0, run.stderr);
-    const out = JSON.parse(run.stdout);
+      };`);
+    const out = { ...result, seen };
     const root = pathToFileURL(extractDir + path.sep).href;
     const fileUrls = out.seen.map((s) => s.url).filter((u) => u.startsWith("file:"));
     const modules = new Set(fileUrls);
@@ -723,6 +975,102 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.ok(!out.seen.some((s) => s.specifier.startsWith("../../")), "checkout fallback never attempted");
     assert.equal(out.sameCore, true);
     assert.ok(out.exports.includes("handler") && out.exports.includes("createHandler"));
+    assert.ok(!modules.has(`${root}analytics/queue.mjs`) && !modules.has(`${root}analytics/aws.mjs`), "durable analytics is off");
+  });
+
+  // Posts each resolved URL, or the specifier if it does not resolve. Its thread answers "flush" after every earlier post.
+  const RESOLVE_LOG_HOOK = `
+    let port;
+    export function initialize(data) {
+      port = data;
+      port.on("message", () => port.postMessage("flushed"));
+      port.unref();
+    }
+    export async function resolve(specifier, context, next) {
+      let url = specifier;
+      try {
+        const resolved = await next(specifier, context);
+        url = resolved.url;
+        return resolved;
+      } finally {
+        port.postMessage({ specifier, url });
+      }
+    }`;
+
+  /** Run `body` in a fresh process and return `{ result, seen, files }`: what it returns, every `{ specifier, url }` it resolved, and the files loaded. */
+  function runExtracted(dir, body) {
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { register } from "node:module"; // the synchronous hooks API is missing from Node 22.0.0
+      import { MessageChannel } from "node:worker_threads";
+      const seen = [];
+      const { port1, port2 } = new MessageChannel();
+      register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(RESOLVE_LOG_HOOK)}`)}, { data: port2, transferList: [port2] });
+      const load = (file) => import(process.env.MARQUE_EXTRACTED_ROOT + file);
+      const result = await (async () => { ${body} })();
+      await new Promise((resolve) => {
+        port1.on("message", (message) => (message === "flushed" ? resolve() : seen.push(message)));
+        port1.postMessage("flush");
+      });
+      port1.close();
+      process.stdout.write(JSON.stringify({ result, seen }));`], {
+      cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, MARQUE_EXTRACTED_ROOT: pathToFileURL(dir + path.sep).href },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(!run.stdout.includes(REPO_ROOT), "no reference back into the checkout");
+    const out = JSON.parse(run.stdout);
+    const root = pathToFileURL(dir + path.sep).href;
+    const files = new Set(out.seen.map((s) => s.url).filter((u) => !u.startsWith("node:")).map((u) => {
+      assert.ok(u.startsWith(root), `resolved outside the extracted zip: ${u}`); // an @aws-sdk/* name, too
+      return u.slice(root.length);
+    }));
+    return { ...out, files: [...files].sort() };
+  }
+
+  const READER_COLD_START = EXPECTED_BUNDLE.filter((f) => f.endsWith(".mjs") && !/(queue|aws)\.mjs$/.test(f));
+  const serve = (durableAnalytics) => `
+    const { createHandler } = await load("handler.mjs");
+    const sent = [];
+    const handler = createHandler({
+      originBaseUrl: ${JSON.stringify(ORIGIN_URL)}, paths: ["/pricing"], durableAnalytics: ${durableAnalytics},
+      fetch: async () => new Response("<!doctype html><title>t</title><main><p>" + "text ".repeat(200) + "</p></main><script></script>", { headers: { "content-type": "text/html" } }),
+    });
+    const { statusCode } = await handler(${JSON.stringify(createOacSignedEvent({ rawPath: "/pricing", userAgent: READER_UA }))});
+    return { statusCode, sent };`;
+
+  test("the reader loads the queue modules only with durable analytics on, and then from inside the zip", () => {
+    assert.equal(READER_COLD_START.length, 9);
+    const off = runExtracted(extractDir, serve("undefined"));
+    assert.deepEqual([off.result, off.files], [{ statusCode: 200, sent: [] }, READER_COLD_START]);
+
+    const on = runExtracted(extractDir, serve(`{
+      queueUrl: "https://sqs.us-east-1.amazonaws.com/123456789012/marque", sendMessage: async (params) => { sent.push(params); return { MessageId: "1" }; },
+    }`));
+    assert.equal(on.result.statusCode, 200);
+    assert.equal(JSON.parse(on.result.sent[0].MessageBody).schema, "marque.queue.v1");
+    assert.deepEqual(on.files, [...READER_COLD_START, "analytics/aws.mjs", "analytics/queue.mjs"].sort());
+  });
+
+  test("the extracted consumer delivers with nothing from outside its zip", () => {
+    assert.ok(consumerExtractDir.startsWith(TMP + path.sep) && consumerExtractDir !== extractDir);
+    assert.deepEqual(listFilesRecursive(consumerExtractDir), EXPECTED_CONSUMER_BUNDLE);
+    assert.equal(Buffer.compare(readFileSync(path.join(consumerExtractDir, "LICENSE")), REPO_LICENSE_BYTES), 0);
+    const { result, files } = runExtracted(consumerExtractDir, `
+      const { createConsumerHandler, handler } = await load("consumer.mjs");
+      const { createQueueEnvelope, serializeQueueEnvelope } = await load("analytics/queue.mjs");
+      const event = { schema: "marque.response.v1", ts: "2026-12-21T17:51:16Z", environment: "test", adapter: "aws", page: "/pricing",
+        reader: "Claude-User", result: "compact", reason: "optimized", htmlBytesBefore: 2, htmlBytesAfter: 1 };
+      const body = serializeQueueEnvelope(createQueueEnvelope(event, { idempotencyKey: "stored-key-1" }));
+      const keys = [];
+      const consume = createConsumerHandler({
+        collectorUrl: "https://collector.example/v1/events", token: "token",
+        fetch: async (_, { headers }) => { keys.push(headers["Idempotency-Key"]); return new Response(null, { status: 201, headers: { "Idempotency-Key": keys[0] } }); },
+      });
+      return { keys, response: await consume({ Records: [{ messageId: "m1", receiptHandle: "r1", body }] }), entrypoint: typeof handler };`);
+    assert.deepEqual(result, { keys: ["stored-key-1"], response: { batchItemFailures: [] }, entrypoint: "function" });
+    assert.deepEqual(files, EXPECTED_CONSUMER_BUNDLE.filter((f) => f.endsWith(".mjs") && files.includes(f)));
+    for (const needed of ["consumer.mjs", "analytics/http.mjs", "analytics/queue.mjs", "analytics/aws.mjs"]) assert.ok(files.includes(needed), needed);
+    const [file, exportName] = scalar(resource("AnalyticsConsumerFunction"), "Handler").split(".");
+    assert.deepEqual([`${file}.mjs`, exportName], ["consumer.mjs", "handler"]);
   });
 
   test("in this process too, the extracted handler uses the extracted core, not the repo core", async () => {

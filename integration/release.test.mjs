@@ -1,5 +1,5 @@
 // Release engineering contract for Marque 0.1.0: package metadata, the npm
-// core + analytics + CLI tarball, the curated reproducible source archive and the CI workflow.
+// core + cache + analytics + CLI tarball, the curated reproducible source archive and the CI workflow.
 //
 // Everything is written under os.tmpdir() and removed in `finally`; nothing is
 // left in the checkout. Offline only: npm runs with --offline and a temp cache.
@@ -54,10 +54,26 @@ const EXECUTABLES = [
   "adapters/cloudflare/verify.mjs",
   "adapters/static/access-log.mjs",
   "adapters/static/build.mjs",
+  "examples/analytics-collector/collector.mjs",
+  "examples/analytics-queue/ingress.mjs",
+  "examples/analytics-queue/worker.mjs",
   "integration/analytics-demo.mjs",
   "scripts/release-source.mjs",
 ];
-const ANALYTICS_FILES = ["analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "analytics/README.md"];
+const CACHE_FILES = ["cache/index.mjs", "cache/policy.mjs", "cache/memory.mjs", "cache/front.mjs", "cache/redis.mjs", "cache/README.md"];
+/** Development-only cache modules: the source archive carries them, the npm tarball never does. */
+const CACHE_DEV_FILES = ["cache/conformance.mjs", "cache/redis-live.mjs"];
+const ANALYTICS_FILES = [
+  "analytics/index.mjs",
+  "analytics/schema.mjs",
+  "analytics/sinks.mjs",
+  "analytics/http.mjs",
+  "analytics/queue.mjs",
+  "analytics/redis.mjs",
+  "analytics/aws.mjs",
+  "analytics/README.md",
+  "analytics/QUEUE.md",
+];
 const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/transport.mjs", "cli/README.md"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
@@ -67,13 +83,33 @@ const SHIPPED = [
   "CONTRIBUTING.md",
   ...HOST_ASSETS,
   ...CLI_FILES,
+  ...CACHE_FILES,
+  ...CACHE_DEV_FILES,
+  "cache/cache.test.mjs",
+  "cache/redis.test.mjs",
   ...ANALYTICS_FILES,
   "analytics/analytics.test.mjs",
+  "analytics/http.test.mjs",
+  "analytics/queue.test.mjs",
+  "analytics/redis.test.mjs",
+  "analytics/aws.test.mjs",
+  "adapters/aws/consumer.mjs",
+  "adapters/aws/consumer.test.mjs",
   "integration/analytics-demo.mjs",
   "adapters/cloudflare/verify.mjs",
   "adapters/static/access-log.mjs",
   "adapters/static/nginx-analytics.conf",
   "adapters/static/Caddyfile.analytics",
+  "adapters/vercel/CACHE.md",
+  "adapters/vercel/cache.mjs",
+  "adapters/vercel/cache.test.mjs",
+  "adapters/vercel/contracts.mjs",
+  "adapters/vercel/middleware.mjs",
+  "adapters/vercel/prebuilt.mjs",
+  "adapters/vercel/prebuilt-runtime.mjs",
+  "adapters/vercel/prebuilt.test.mjs",
+  "adapters/vercel/verify-pilot.mjs",
+  "adapters/vercel/verify-pilot.test.mjs",
   "integration/buyer-journey.test.mjs",
   "integration/check.test.mjs",
   "integration/check-content.test.mjs",
@@ -82,7 +118,19 @@ const SHIPPED = [
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
   "integration/analytics-adapters.test.mjs",
+  "integration/analytics-http-adapters.test.mjs",
+  "integration/analytics-collector.test.mjs",
+  "integration/analytics-queue.test.mjs",
+  "integration/analytics-queue-redis.live.mjs",
+  "integration/aws-queue.test.mjs",
+  "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
+  "examples/analytics-collector/collector.mjs",
+  "examples/analytics-collector/README.md",
+  "examples/analytics-queue/ingress.mjs",
+  "examples/analytics-queue/worker.mjs",
+  "examples/analytics-queue/redis-client.mjs",
+  "examples/analytics-queue/README.md",
 ];
 const CORE_EXPORTS = [
   "DEFAULT_MAX_BYTES",
@@ -93,6 +141,14 @@ const CORE_EXPORTS = [
   "optimize",
   "optimizeHtml",
   "shouldOptimize",
+];
+const HTTP_EXPORTS = [
+  "HTTP_SINK_DEFAULTS",
+  "IDEMPOTENCY_KEY_HEADER",
+  "createHttpSink",
+  "isValidBearerToken",
+  "isValidIdempotencyKey",
+  "parseRetryAfter",
 ];
 const ROOT_LICENSE = readFileSync(path.join(ROOT, "LICENSE"));
 const FIXTURE_HTML = `<!doctype html>
@@ -112,6 +168,38 @@ const REPORT_JSONL = [
 ]
   .map((over) => `${serializeEvent(createEvent({ ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/pricing", reader: "Claude-User", ...over }))}\n`)
   .join("");
+
+/** Start of every module smoke script: any network call fails the check, and `event` is one valid event. */
+const OFFLINE = `
+  globalThis.fetch = () => { throw new Error("network call"); };
+  const event = ${REPORT_JSONL.split("\n")[0]};`;
+const SQS_URL = "https://sqs.us-east-1.amazonaws.com/123456789012/marque";
+
+/** Script source of `visit(cache)`: one reader's request through `cache` and core's `optimize`, counting origin `fetches`. */
+const VISIT = `
+  let fetches = 0;
+  const visit = async (cache) => {
+    const request = new Request("https://site.example/pricing", { headers: { "user-agent": "Claude-User/1.0" } });
+    const { response, cacheStatus } = await cache.resolve({
+      request,
+      fetchUpstream: async () => {
+        fetches++;
+        return new Response(${JSON.stringify(FIXTURE_HTML)}, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+      },
+      transform: async (page) => {
+        const compact = await optimize(request, page, ["/pricing"]);
+        return { response: compact, rewritten: compact !== page };
+      },
+    });
+    return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text(), cacheStatus, fetches };
+  };`;
+
+function isCompact({ status, headers, body }, what) {
+  assert.equal(status, 200, what);
+  assert.equal(headers["cache-control"], "private, no-store", what);
+  assert.match(headers.vary, /\bUser-Agent\b/i, what);
+  assert.ok(body.includes("$15 per seat per month") && !/<script|<style|site\.css/.test(body), body);
+}
 
 const readJson = (p) => JSON.parse(readFileSync(p, "utf8"));
 const tmp = (label) => mkdtempSync(path.join(os.tmpdir(), `marque-release-${label}-`));
@@ -213,7 +301,13 @@ test("package.json and package-lock.json release invariants", () => {
   assert.deepEqual(pkg.exports, {
     ".": "./core/index.mjs",
     "./core": "./core/index.mjs",
+    "./cache": "./cache/index.mjs",
+    "./cache/redis": "./cache/redis.mjs",
     "./analytics": "./analytics/index.mjs",
+    "./analytics/http": "./analytics/http.mjs",
+    "./analytics/queue": "./analytics/queue.mjs",
+    "./analytics/redis": "./analytics/redis.mjs",
+    "./analytics/aws": "./analytics/aws.mjs",
     "./package.json": "./package.json",
   });
   for (const target of Object.values(pkg.exports)) assert.ok(!target.includes("cli/"), `exports must not expose cli/: ${target}`);
@@ -221,9 +315,14 @@ test("package.json and package-lock.json release invariants", () => {
   assert.ok(pkg.files.includes("core/*.mjs"));
   assert.ok(pkg.files.includes("!core/*.test.mjs"));
   assert.ok(pkg.files.includes("core/README.md"));
+  assert.ok(pkg.files.includes("cache/*.mjs"));
+  assert.ok(pkg.files.includes("cache/README.md"));
+  // npm applies `files` in order, so an exclusion works only after the pattern it narrows.
+  for (const f of ["cache/*.test.mjs", ...CACHE_DEV_FILES]) assert.ok(pkg.files.indexOf(`!${f}`) > pkg.files.indexOf("cache/*.mjs"), `package.json files excludes ${f}`);
   assert.ok(pkg.files.includes("analytics/*.mjs"));
-  assert.ok(pkg.files.includes("!analytics/*.test.mjs"));
+  assert.ok(pkg.files.indexOf("!analytics/*.test.mjs") > pkg.files.indexOf("analytics/*.mjs"), "package.json files excludes analytics tests");
   assert.ok(pkg.files.includes("analytics/README.md"));
+  assert.ok(pkg.files.includes("analytics/QUEUE.md"));
   assert.ok(pkg.files.includes("cli/*.mjs"));
   assert.ok(pkg.files.includes("!cli/*.test.mjs"));
   assert.ok(pkg.files.includes("cli/README.md"));
@@ -242,6 +341,8 @@ test("package.json and package-lock.json release invariants", () => {
   assert.equal(pkg.scripts.demo, "node integration/demo.mjs");
   assert.equal(pkg.scripts["demo:analytics"], "node integration/analytics-demo.mjs");
   assert.equal(pkg.scripts.test, "node core/scripts/run-tests.mjs");
+  assert.equal(pkg.scripts["test:analytics:redis"], "node --test integration/analytics-queue-redis.live.mjs");
+  assert.equal(pkg.scripts["test:cache:redis"], "node --test cache/redis-live.mjs");
   assert.equal(pkg.scripts["release:source"], "node scripts/release-source.mjs");
   assert.equal(pkg.scripts["verify:edge"], "node adapters/cloudflare/verify.mjs");
   assert.ok(!("prepublish" in pkg.scripts) && !("prepare" in pkg.scripts) && !("postinstall" in pkg.scripts));
@@ -253,7 +354,7 @@ test("package.json and package-lock.json release invariants", () => {
   assert.deepEqual(Object.keys(lock.packages), [""], "zero dependencies");
 });
 
-test("npm pack ships only the core, analytics and CLI and installs offline", async (t) => {
+test("npm pack ships only the core, cache, analytics and CLI and installs offline", async (t) => {
   const dir = tmp("pack");
   try {
     const env = { npm_config_cache: path.join(dir, "npm-cache") };
@@ -263,7 +364,7 @@ test("npm pack ships only the core, analytics and CLI and installs offline", asy
     assert.equal(info.filename, `marque-${VERSION}.tgz`);
     const files = info.files.map((f) => f.path).sort();
 
-    for (const f of ["LICENSE", "README.md", "package.json", "core/index.mjs", "core/README.md", "core/html.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", "CONTRIBUTING.md", ...HOST_ASSETS, ...ANALYTICS_FILES, ...CLI_FILES]) {
+    for (const f of ["LICENSE", "README.md", "package.json", "core/index.mjs", "core/README.md", "core/html.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", "CONTRIBUTING.md", ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) {
       assert.ok(files.includes(f), `tarball missing ${f}`);
     }
     assert.ok(!files.some((f) => f.startsWith("core/scripts/")), "tarball must not ship core/scripts/");
@@ -272,14 +373,22 @@ test("npm pack ships only the core, analytics and CLI and installs offline", asy
       assert.doesNotMatch(f, /\.test\.mjs$/, `tarball must not ship tests: ${f}`);
       assert.doesNotMatch(f, /^core\/scripts\//, `tarball must not ship ${f}`);
       if (HOST_ASSETS.includes(f)) continue;
-      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|analytics\/[^/]+\.mjs|analytics\/README\.md|cli\/[^/]+\.mjs|cli\/README\.md)$/, `unexpected tarball file ${f}`);
+      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE)\.md|cli\/[^/]+\.mjs|cli\/README\.md)$/, `unexpected tarball file ${f}`);
+    }
+
+    // The store conformance suite and the live-server harness ship as source, never in the tarball.
+    const sources = collectReleaseFiles(ROOT).files.map((f) => f.path);
+    for (const f of CACHE_DEV_FILES) {
+      assert.ok(sources.includes(f), `the source archive ships ${f}`);
+      assert.ok(!files.includes(f), `tarball must not ship ${f}`);
     }
 
     const extracted = path.join(dir, "extracted");
     mkdirSync(extracted);
     const listing = ok(run("tar", ["-tzf", tgz]), "tar -tzf").stdout.split("\n").filter(Boolean);
     assert.ok(!listing.some((p) => p.startsWith("package/core/scripts")), "package/core/scripts is not in the tarball");
-    for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
+    for (const f of CACHE_DEV_FILES) assert.ok(!listing.includes(`package/${f}`), `package/${f} is not in the tarball`);
+    for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
     ok(run("tar", ["-xzf", tgz, "-C", extracted]), "tar -xzf");
     assert.ok(readFileSync(path.join(extracted, "package", "LICENSE")).equals(ROOT_LICENSE), "LICENSE in tarball is byte-identical");
     for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) {
@@ -293,13 +402,13 @@ test("npm pack ships only the core, analytics and CLI and installs offline", asy
     ok(run("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", tgz], { cwd: consumer, env }), "npm install --offline");
     const installed = path.join(consumer, "node_modules", "marque");
 
-    /** Run `fn` with some installed directories renamed away. */
+    /** Run `fn` with some installed files or directories renamed away. */
     const withHidden = (dirs, fn) => {
       const moved = [];
       try {
         for (const name of dirs) {
           const from = path.join(installed, name);
-          assert.ok(existsSync(from), `installed package ships ${name}/`);
+          assert.ok(existsSync(from), `installed package ships ${name}`);
           renameSync(from, `${from}.hidden`);
           moved.push(from);
         }
@@ -310,36 +419,152 @@ test("npm pack ships only the core, analytics and CLI and installs offline", asy
     };
     const evaluate = (script, what) => JSON.parse(ok(run(process.execPath, ["--input-type=module", "-e", script], { cwd: consumer }), what).stdout);
 
-    await t.test("marque and marque/core load the Web-API core without cli/ or analytics/", () => {
+    await t.test("marque and marque/core load the Web-API core without cli/, cache/ or analytics/", () => {
       const script = `
         const out = {};
         for (const spec of ["marque", "marque/core"]) out[spec] = Object.keys(await import(spec)).sort();
         const { optimizeHtml } = await import("marque");
         out.html = optimizeHtml(${JSON.stringify(FIXTURE_HTML)});
         console.log(JSON.stringify(out));`;
-      const out = withHidden(["cli", "analytics"], () => evaluate(script, "consumer import"));
+      const out = withHidden(["cli", "cache", "analytics"], () => evaluate(script, "consumer import"));
       assert.deepEqual(out.marque, CORE_EXPORTS);
       assert.deepEqual(out["marque/core"], CORE_EXPORTS);
       assert.ok(!out.html.includes("<script") && !out.html.includes("<style") && !out.html.includes("site.css"), out.html);
       assert.ok(out.html.includes("$15 per seat per month"), out.html);
     });
 
-    await t.test("marque/analytics loads without cli/ and validates events", () => {
-      const script = `
-        const { createAnalyticsCollector, parseEventLine, validateEvent } = await import("marque/analytics");
-        const event = parseEventLine(${JSON.stringify(REPORT_JSONL.split("\n")[0])});
+    await t.test("marque/cache loads without cli/, analytics/ or the Redis store and answers a second reader from memory", () => {
+      const script = `${OFFLINE}${VISIT}
+        const { optimize } = await import("marque");
+        const { createCompactHtmlCache, createLayeredCacheStore, createMemoryCacheStore, isCacheStore } = await import("marque/cache");
+        const cache = createCompactHtmlCache();
+        const first = await visit(cache), second = await visit(cache);
+        const layered = createLayeredCacheStore({ backend: createMemoryCacheStore() });
+        const rejected = [{ maxEntries: 0 }, { frontCache: true }, { store: {} }].map((options) => {
+          try { return typeof createCompactHtmlCache(options); } catch (error) { return error.name; }
+        });
+        console.log(JSON.stringify({ first, second, layered: isCacheStore(layered), rejected }));`;
+      const { first, second, layered, rejected } = withHidden(["cli", "analytics", "cache/redis.mjs"], () => evaluate(script, "import marque/cache"));
+      isCompact(first, "first reader");
+      isCompact(second, "second reader");
+      assert.deepEqual([first.cacheStatus, second.cacheStatus, second.fetches], ["miss", "hit", 1]);
+      assert.equal(layered, true);
+      assert.deepEqual(rejected, ["TypeError", "TypeError", "TypeError"], "bad options are refused");
+    });
+
+    await t.test("marque/cache/redis loads without cli/ or analytics/ and shares a page through a fake client", () => {
+      const script = `${OFFLINE}${VISIT}
+        const { optimize } = await import("marque");
+        const { createCompactHtmlCache, isCacheStore } = await import("marque/cache");
+        const { createRedisCacheStore, isRedisCacheStore } = await import("marque/cache/redis");
+        const scripts = [], token = ["seed", "0", "0", "0"];
+        let page = [];
+        const sendCommand = async ([command, source, keyCount, ...rest]) => {
+          if (command === "EVALSHA") throw new Error("NOSCRIPT No matching script.");
+          const name = /^-- marque:cache:(\\w+)/.exec(source)[1];
+          const argv = rest.slice(Number(keyCount));
+          scripts.push(name);
+          if (name === "put") {
+            // Keep the entry's metadata and body, wherever the script says it takes them from.
+            const [, meta, body] = /'m:' \\.\\. id, ARGV\\[(\\d+)\\], 'b:' \\.\\. id, ARGV\\[(\\d+)\\]/.exec(source);
+            page = [argv[Number(meta) - 1], argv[Number(body) - 1]];
+          }
+          return { getUrl: [...token, "0", ...page], beginFetch: [...token, "1"], put: [1, "ok", 0, 0, ...token] }[name];
+        };
+        const stores = [1, 2].map(() => createRedisCacheStore({ sendCommand }));
+        const [one, two] = stores.map((store) => createCompactHtmlCache({ store }));
+        const first = await visit(one), second = await visit(two);
+        const recognized = stores.every((store) => isCacheStore(store) && isRedisCacheStore(store));
+        console.log(JSON.stringify({ first, second, recognized, scripts }));`;
+      const { first, second, recognized, scripts } = withHidden(["cli", "analytics"], () => evaluate(script, "import marque/cache/redis"));
+      isCompact(first, "first instance");
+      isCompact(second, "second instance");
+      assert.equal(second.body, first.body);
+      assert.deepEqual([first.cacheStatus, second.cacheStatus, second.fetches], ["miss", "hit", 1]);
+      assert.equal(recognized, true);
+      assert.deepEqual(scripts, ["getUrl", "beginFetch", "put", "getUrl"]);
+    });
+
+    // Each opt-in transport is hidden from the others: an entry point loads only if nothing in its graph imports a hidden one.
+    const without = (...names) => ["cli", "cache", ...names.map((name) => `analytics/${name}.mjs`)];
+
+    await t.test("marque/analytics validates events without cli/, cache/ or any transport, and re-exports none", () => {
+      const script = `${OFFLINE}
+        const analytics = await import("marque/analytics");
+        const { createAnalyticsCollector, parseEventLine, validateEvent } = analytics;
+        const parsed = parseEventLine(JSON.stringify(event));
         console.log(JSON.stringify({
           collector: typeof createAnalyticsCollector,
-          schema: event?.schema,
-          valid: validateEvent(event),
-          forged: validateEvent({ ...event, extra: 1 }).ok,
+          schema: parsed?.schema,
+          valid: validateEvent(parsed),
+          forged: validateEvent({ ...parsed, extra: 1 }).ok,
+          transports: ["createHttpSink", "createQueueSink", "createRedisQueue", "createSqsQueue"].filter((name) => name in analytics),
         }));`;
-      assert.deepEqual(withHidden(["cli"], () => evaluate(script, "import marque/analytics")), {
+      assert.deepEqual(withHidden(without("http", "queue", "redis", "aws"), () => evaluate(script, "import marque/analytics")), {
         collector: "function",
         schema: "marque.response.v1",
         valid: { ok: true },
         forged: false,
+        transports: [],
       });
+    });
+
+    await t.test("marque/analytics/http loads without cli/, cache/ or the queue modules", () => {
+      const script = `${OFFLINE}
+        const sink = await import("marque/analytics/http");
+        const deliver = sink.createHttpSink({ url: () => undefined, token: () => undefined });
+        const { reason, attempts } = await deliver(event);
+        console.log(JSON.stringify({ exports: Object.keys(sink).sort(), reason, attempts }));`;
+      assert.deepEqual(withHidden(without("queue", "redis", "aws"), () => evaluate(script, "import marque/analytics/http")), {
+        exports: HTTP_EXPORTS,
+        reason: "missing_url", // an unset collector URL fails the delivery before any request
+        attempts: 0,
+      });
+    });
+
+    await t.test("marque/analytics/queue loads without cli/, cache/ or a driver and stores an envelope in any queue", () => {
+      const script = `${OFFLINE}
+        const { createQueueEnvelope, createQueueSink, parseQueueEnvelope } = await import("marque/analytics/queue");
+        const { idempotencyKey } = createQueueEnvelope(event, { idempotencyKey: "installed-key-1" });
+        const items = [];
+        const queue = { name: "memory", enqueue: async (item) => ({ ok: true, messageId: String(items.push(item)) }) };
+        const { ok, driver, messageId } = await createQueueSink({ queue })(event, { idempotencyKey });
+        const { envelope: stored } = parseQueueEnvelope(items[0].body);
+        console.log(JSON.stringify({ ok, driver, messageId, stored, event }));`;
+      const out = withHidden(without("redis", "aws"), () => evaluate(script, "import marque/analytics/queue"));
+      assert.deepEqual([out.ok, out.driver, out.messageId], [true, "memory", "1"]);
+      assert.deepEqual([out.stored.schema, out.stored.idempotencyKey], ["marque.queue.v1", "installed-key-1"]);
+      assert.deepEqual(out.stored.event, out.event);
+    });
+
+    await t.test("marque/analytics/redis loads without cli/, cache/ or the HTTP and AWS modules and needs only sendCommand", () => {
+      const script = `${OFFLINE}
+        const { createRedisQueue } = await import("marque/analytics/redis");
+        const { createQueueSink } = await import("marque/analytics/queue");
+        const commands = [];
+        const queue = createRedisQueue({ sendCommand: async (args) => { commands.push(args); return [1, "1-0"]; } });
+        const { ok, messageId } = await createQueueSink({ queue })(event);
+        console.log(JSON.stringify({ ok, messageId, commands }));`;
+      const { ok: stored, messageId, commands } = withHidden(without("http", "aws"), () => evaluate(script, "import marque/analytics/redis"));
+      assert.deepEqual([stored, messageId, commands.length], [true, "1-0", 1]);
+      assert.deepEqual([commands[0][0], commands[0][3]], ["EVAL", "marque:analytics:events"]);
+      assert.equal(JSON.parse(commands[0].at(-1)).schema, "marque.queue.v1");
+    });
+
+    await t.test("marque/analytics/aws loads without cli/, cache/, the HTTP and Redis modules or an AWS SDK", () => {
+      const script = `${OFFLINE}
+        const { createAwsQueue, createSqsQueue } = await import("marque/analytics/aws");
+        const { createQueueSink } = await import("marque/analytics/queue");
+        const sent = [];
+        const options = { queueUrl: ${JSON.stringify(SQS_URL)}, sendMessage: async (params) => ({ MessageId: "sqs-" + sent.push(params) }) };
+        const results = [];
+        for (const queue of [createSqsQueue(options), createAwsQueue(options)]) results.push(await createQueueSink({ queue })(event));
+        const sdk = await import("@aws-sdk/client-sqs").then(() => "installed", (error) => error.code);
+        console.log(JSON.stringify({ results: results.map((r) => [r.ok, r.driver, r.messageId]), sent, sdk }));`;
+      const { results, sent, sdk } = withHidden(without("http", "redis"), () => evaluate(script, "import marque/analytics/aws"));
+      assert.deepEqual(results, [[true, "sqs", "sqs-1"], [true, "sqs", "sqs-2"]]);
+      for (const { QueueUrl, MessageBody } of sent) assert.deepEqual([QueueUrl, JSON.parse(MessageBody).schema], [SQS_URL, "marque.queue.v1"]);
+      assert.equal(sdk, "ERR_MODULE_NOT_FOUND", "no AWS SDK is installed");
     });
 
     await t.test("marque bin runs check --file", () => {
@@ -391,7 +616,45 @@ test("source release fails closed on any missing shipped file and writes nothing
     assert.equal(collectReleaseFiles(ws).files.find((f) => f.path === "cli/check.mjs").mode, 0o755);
     for (const rel of SHIPPED) assert.ok(REQUIRED_FILES.includes(rel), `REQUIRED_FILES lists ${rel}`);
 
-    for (const rel of ["CONTRIBUTING.md", "assets/hosts/cloudflare.svg", "cli/check.mjs", "cli/analyze.mjs", "analytics/schema.mjs", "adapters/cloudflare/verify.mjs", "integration/buyer-journey.test.mjs"]) {
+    for (const rel of [
+      "CONTRIBUTING.md",
+      "assets/hosts/cloudflare.svg",
+      "cli/check.mjs",
+      "cli/analyze.mjs",
+      ...CACHE_FILES,
+      ...CACHE_DEV_FILES,
+      "cache/redis.test.mjs",
+      "analytics/QUEUE.md",
+      "analytics/schema.mjs",
+      "analytics/http.mjs",
+      "analytics/queue.mjs",
+      "analytics/redis.mjs",
+      "analytics/aws.mjs",
+      "analytics/queue.test.mjs",
+      "analytics/redis.test.mjs",
+      "adapters/aws/consumer.mjs",
+      "adapters/cloudflare/verify.mjs",
+      "adapters/vercel/CACHE.md",
+      "adapters/vercel/cache.mjs",
+      "adapters/vercel/cache.test.mjs",
+      "adapters/vercel/contracts.mjs",
+      "adapters/vercel/prebuilt.mjs",
+      "adapters/vercel/prebuilt-runtime.mjs",
+      "adapters/vercel/verify-pilot.mjs",
+      "examples/analytics-collector/collector.mjs",
+      "examples/analytics-collector/README.md",
+      "examples/analytics-queue/ingress.mjs",
+      "examples/analytics-queue/worker.mjs",
+      "examples/analytics-queue/redis-client.mjs",
+      "examples/analytics-queue/README.md",
+      "integration/analytics-collector.test.mjs",
+      "integration/analytics-queue.test.mjs",
+      "integration/analytics-queue-redis.live.mjs",
+      "integration/aws-queue.test.mjs",
+      "integration/analytics-http-adapters.test.mjs",
+      "integration/buyer-journey.test.mjs",
+      "integration/portability-boundaries.test.mjs",
+    ]) {
       const abs = path.join(ws, ...rel.split("/"));
       const saved = readFileSync(abs);
       rmSync(abs);
@@ -446,7 +709,7 @@ test("source release fails closed on any missing shipped file and writes nothing
     writeFileSync(path.join(ws, "LICENSE"), ROOT_LICENSE);
 
     // Output-path guards.
-    for (const bad of [ws, path.join(ws, "core"), path.join(ws, "analytics"), path.join(ws, "adapters", "aws"), path.join(ws, "integration"), path.join(ws, "cli", "out"), path.join(ws, "assets"), path.join(ws, "assets", "hosts"), path.join(ws, "release")]) {
+    for (const bad of [ws, path.join(ws, "core"), path.join(ws, "cache"), path.join(ws, "analytics"), path.join(ws, "adapters", "aws"), path.join(ws, "integration"), path.join(ws, "cli", "out"), path.join(ws, "assets"), path.join(ws, "assets", "hosts"), path.join(ws, "release")]) {
       assert.throws(() => buildSourceRelease({ rootDir: ws, outDir: bad }), /refusing to write/, bad);
     }
     assert.equal(buildSourceRelease({ rootDir: ws, outDir: path.join(ws, "release", "dist"), dryRun: true }).written, false, "release/dist is allowed");
@@ -573,8 +836,40 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       "integration/tmp/capture.mjs",
       "integration/scratch/transcript.mjs",
       "cli/node_modules/x/index.mjs",
+      "cache/notes.txt",
+      "cache/dump.rdb",
       "analytics/events.jsonl",
       "analytics/notes.txt",
+      "analytics/http.sqlite",
+      "dump.rdb",
+      "appendonly.aof",
+      "analytics/dump.rdb",
+      "appendonlydir/appendonly.aof.1.base.rdb",
+      "integration/appendonlydir/capture.mjs",
+      "adapters/vercel/NOTES.md",
+      "adapters/vercel/.marque-cache/entry.json",
+      "adapters/vercel/data/cache.db",
+      "examples/analytics-collector/.env",
+      "examples/analytics-collector/scratch.mjs",
+      "examples/analytics-collector/notes.md",
+      "examples/analytics-collector/token",
+      "examples/analytics-collector/events.jsonl",
+      "examples/analytics-collector/collector.db",
+      "examples/analytics-collector/collector.db-wal",
+      "examples/analytics-collector/collector.db-shm",
+      "examples/analytics-collector/collector.db-journal",
+      "examples/analytics-collector/data/state.mjs",
+      "examples/analytics-collector/data/keys.log",
+      "examples/analytics-queue/.env",
+      "examples/analytics-queue/ingress.token",
+      "examples/analytics-queue/scratch.mjs",
+      "examples/analytics-queue/notes.md",
+      "examples/analytics-queue/dump.rdb",
+      "examples/analytics-queue/appendonlydir/aof.rdb",
+      "examples/analytics-queue/data/state.mjs",
+      "examples/analytics-queue/node_modules/redis/index.mjs",
+      "integration/data/events.mjs",
+      "integration/state/seen.mjs",
       "scripts/other.mjs",
       ".github/workflows/deploy.yml",
       ".github/pull_request_template.md",
@@ -603,9 +898,14 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
 
     for (const rel of [...decoys, "adapters/aws/credentials.txt"]) assert.ok(!released.includes(rel), `leaked ${rel}`);
     for (const p of released) {
-      assert.doesNotMatch(p, /(^|\/)(node_modules|dist|coverage|results|tmp|temp|scratch|\.cache|\.git)\//, p);
-      assert.doesNotMatch(p, /(^|\/)\.env|parameters\.json$|\.tgz$|\.log$|\.DS_Store$/, p);
+      assert.doesNotMatch(p, /(^|\/)(node_modules|dist|coverage|results|data|state|appendonlydir|tmp|temp|scratch|\.cache|\.git)\//, p);
+      assert.doesNotMatch(p, /(^|\/)\.env|parameters\.json$|\.tgz$|\.log$|\.(jsonl|ndjson|sqlite3?|db)(-\w+)?$|\.(rdb|aof)$|\.DS_Store$/, p);
     }
+    assert.deepEqual(
+      released.filter((p) => p.startsWith("examples/analytics-queue/")).sort(),
+      ["README.md", "ingress.mjs", "redis-client.mjs", "worker.mjs"].map((name) => `examples/analytics-queue/${name}`),
+      "examples/analytics-queue ships exactly four files",
+    );
     const tar = gunzipSync(readFileSync(result.archivePath)).toString("latin1");
     assert.ok(!tar.includes(marker), "no decoy bytes anywhere in the archive");
 
@@ -738,7 +1038,7 @@ test("tar writer: PAX long paths, stable output, path safety", () => {
   }
 });
 
-test("source archive extracts cleanly and runs offline", () => {
+test("source archive extracts cleanly and runs offline", async (t) => {
   const out = tmp("extract-out");
   const dest = tmp("extract");
   const work = tmp("extract-work");
@@ -768,9 +1068,143 @@ test("source archive extracts cleanly and runs offline", () => {
     const { input, totals } = JSON.parse(report.stdout);
     assert.deepEqual([totals.compact, totals.original, totals.errors, totals.compactShare, input.excludedByEnvironment], [6, 3, 2, 0.6667, 1]);
     ok(run("npm", ["run", "verify:edge"], { cwd: tree, env }), "npm run verify:edge (extracted)");
+    const pilot = ok(run(process.execPath, ["adapters/vercel/verify-pilot.mjs"], { cwd: tree }), "verify-pilot.mjs (extracted)");
+    assert.match(pilot.stdout, /OK:/);
     ok(run(process.execPath, ["--test", "examples/agent-discovery/discovery.test.mjs"], { cwd: tree }), "discovery.test.mjs (extracted)");
     const transform = ok(run(process.execPath, ["examples/agent-discovery/transform-check.mjs"], { cwd: tree }), "transform-check.mjs (extracted)");
     assert.match(transform.stdout, /"ok": true/);
+
+    // The checks below run the extracted modules in child processes. Their files stay in `work`, outside the tree.
+    const evaluate = (script, what, extraEnv) =>
+      JSON.parse(ok(run(process.execPath, ["--input-type=module", "-e", script], { cwd: tree, env: extraEnv }), `${what} (extracted)`).stdout);
+
+    await t.test("the extracted collector is an executable CLI, and its suite passes", () => {
+      const help = ok(run(path.join(tree, "examples", "analytics-collector", "collector.mjs"), ["--help"], { cwd: work }), "collector.mjs --help (extracted)");
+      for (const text of ["MARQUE_COLLECTOR_TOKEN", "--data-dir", "--token-file"]) assert.ok(help.stdout.includes(text), help.stdout);
+      assert.equal(help.stderr, "");
+      if (EXTRACTED_RUN) return; // the surrounding `npm test` already runs it
+      const suite = ok(run(process.execPath, ["--test", "--test-reporter=tap", "integration/analytics-collector.test.mjs"], { cwd: tree }), "analytics-collector.test.mjs (extracted)");
+      assert.match(suite.stdout, /^ok \d+ - .*\bqueue\b.*\brestart\b/m, "the queue restart test ran");
+      assert.match(suite.stdout, /^# skipped 0$/m);
+    });
+
+    await t.test("the extracted queue ingress and worker are executable CLIs with offline help", () => {
+      const documented = {
+        "ingress.mjs": ["MARQUE_QUEUE_REDIS_URL", "MARQUE_INGRESS_TOKEN", "--token-file", "--redis-url"],
+        "worker.mjs": ["MARQUE_QUEUE_REDIS_URL", "MARQUE_ANALYTICS_URL", "MARQUE_ANALYTICS_TOKEN", "--collector-url", "--token-file"],
+      };
+      for (const [name, texts] of Object.entries(documented)) {
+        const help = ok(run(path.join(tree, "examples", "analytics-queue", name), ["--help"], { cwd: work }), `${name} --help (extracted)`);
+        for (const text of texts) assert.ok(help.stdout.includes(text), `${name} --help documents ${text}:\n${help.stdout}`);
+        assert.equal(help.stderr, "", name);
+      }
+    });
+
+    await t.test("the extracted Vercel build serves readers a profiled compact page with HTTP analytics on", () => {
+      const dist = path.join(work, "dist");
+      const site = path.join(work, "site");
+      write(dist, "pricing/index.html", FIXTURE_HTML);
+      const unset = { MARQUE_ANALYTICS_URL: undefined, MARQUE_ANALYTICS_TOKEN: undefined, VERCEL_REGION: undefined };
+      const build = ["--static-dir", dist, "--out-dir", site, "--paths", "/pricing/", "--trailing-slash", "--profile", "--analytics-http", "--analytics-env", "test"];
+      ok(run(process.execPath, ["adapters/vercel/prebuilt.mjs", ...build], { cwd: tree, env: unset }), "prebuilt.mjs --profile --analytics-http (extracted)");
+      const { reader, browser, logged } = evaluate(`
+        const { createOutputRouter } = await import("./adapters/vercel/prebuilt.mjs");
+        const logged = [];
+        console.error = (line) => logged.push(line);
+        const route = await createOutputRouter(${JSON.stringify(site)});
+        const visit = async (userAgent) => {
+          const response = await route("/pricing/", { headers: { "user-agent": userAgent } });
+          return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
+        };
+        const result = { reader: await visit("Claude-User/1.0"), browser: await visit("Mozilla/5.0 Chrome/131.0.0.0") };
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({ ...result, logged }));`, "createOutputRouter", { ...unset, VERCEL_REGION: "iad1" });
+      isCompact(reader, "reader");
+      assert.match(reader.headers["server-timing"], /^marque;dur=\d+\.\d{3}$/);
+      assert.equal(reader.headers["x-marque-region"], "iad1");
+      assert.deepEqual([browser.status, browser.body], [200, FIXTURE_HTML]);
+      for (const name of ["server-timing", "x-marque-region"]) assert.ok(!(name in browser.headers), `browsers never get ${name}`);
+      // One delivery, for the reader. With no collector configured it fails on its own and the page is still served.
+      assert.deepEqual(logged.map((line) => JSON.parse(line)), [{ marque: "analytics_http_error", reason: "missing_url", status: null }]);
+    });
+
+    await t.test("the extracted optional cache answers a second reader from memory and never a browser", () => {
+      const { first, second, browser, stats } = evaluate(`
+        const { createCompactHtmlCache } = await import("./adapters/vercel/cache.mjs");
+        const { createHandler } = await import("./adapters/vercel/handler.mjs");
+        const headers = { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" };
+        let fetches = 0;
+        const upstream = async () => { fetches++; return new Response(${JSON.stringify(FIXTURE_HTML)}, { headers }); };
+        const cache = createCompactHtmlCache();
+        const { GET } = createHandler({ paths: ["/pricing"], upstream, cache });
+        const visit = async (userAgent) => {
+          const response = await GET(new Request("https://site.example/api/marque/pricing", { headers: { "user-agent": userAgent } }));
+          return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text(), fetches };
+        };
+        const first = await visit("Claude-User/1.0");
+        const second = await visit("ChatGPT-User/1.0");
+        const browser = await visit("Mozilla/5.0 Chrome/131.0.0.0");
+        console.log(JSON.stringify({ first, second, browser, stats: cache.stats() }));`, "createCompactHtmlCache");
+      isCompact(first, "first reader");
+      isCompact(second, "second reader");
+      assert.equal(second.body, first.body);
+      assert.deepEqual([first.fetches, second.fetches, browser.fetches], [1, 1, 2], "only the second reader skips the origin");
+      assert.deepEqual([stats.stored, stats.hits], [1, 1]);
+      assert.deepEqual([browser.status, browser.headers["cache-control"], browser.body], [200, "public, max-age=60", FIXTURE_HTML]);
+    });
+
+    await t.test("the extracted portable cache and queue drivers work end to end with fake clients", () => {
+      const { a, b, warm, purged, frontHits } = evaluate(`${OFFLINE}${VISIT}
+        const { optimize } = await import("./core/index.mjs");
+        const { createCompactHtmlCache, createMemoryCacheStore } = await import("./cache/index.mjs");
+        const store = createMemoryCacheStore();
+        const [one, two] = [1, 2].map(() => createCompactHtmlCache({ store, frontCache: true }));
+        const a = await visit(one), b = await visit(two), warm = await visit(two);
+        await one.invalidate("https://site.example/pricing");
+        console.log(JSON.stringify({ a, b, warm, purged: await visit(two), frontHits: two.stats().frontHits }));`, "cache/index.mjs");
+      for (const [name, page] of Object.entries({ a, b, warm, purged })) isCompact(page, name);
+      assert.deepEqual([a, b, warm, purged].map((page) => page.cacheStatus), ["miss", "hit", "hit", "miss"], "instances share pages and purges");
+      assert.deepEqual([warm.fetches, purged.fetches, frontHits], [1, 2, 1]);
+
+      const { redis, sqs, delivered } = evaluate(`${OFFLINE}
+        const { createHttpSink } = await import("./analytics/http.mjs");
+        const { createQueueSink, createQueueWorker } = await import("./analytics/queue.mjs");
+        const { createRedisQueue } = await import("./analytics/redis.mjs");
+        const { createSqsBatchHandler, createSqsQueue } = await import("./analytics/aws.mjs");
+        const delivered = [];
+        const collector = async (url, { headers }) => {
+          const key = new Headers(headers).get("idempotency-key");
+          delivered.push(key);
+          return new Response(null, { status: 204, headers: { "idempotency-key": key } });
+        };
+        const sink = createHttpSink({ url: "https://collector.example/events", token: "offline-test-token", fetch: collector });
+
+        const scripts = [];
+        let entry = null;
+        const sendCommand = async ([command, script, ...rest]) => {
+          if (command === "XGROUP") return "OK";
+          if (command === "XREADGROUP") return [["marque:analytics:events", [["1-0", entry]]]];
+          const name = /^-- marque:(\\w+)/.exec(script)[1];
+          scripts.push(name);
+          if (name === "enqueue") entry = rest.slice(-4);
+          return { enqueue: [1, "1-0"], claim: ["-", []], ack: [1, "acked"] }[name];
+        };
+        const queue = createRedisQueue({ sendCommand, consumer: "worker-1" });
+        await createQueueSink({ queue })(event, { idempotencyKey: "redis-key-1" });
+        const { ok, delivered: count } = await createQueueWorker({ queue, sink }).drainOnce();
+
+        const Records = [];
+        const sendMessage = async ({ MessageBody }) => {
+          Records.push({ messageId: "m-1", receiptHandle: "r-1", body: MessageBody, attributes: { ApproximateReceiveCount: "1" }, eventSource: "aws:sqs" });
+          return { MessageId: "m-1" };
+        };
+        await createQueueSink({ queue: createSqsQueue({ queueUrl: ${JSON.stringify(SQS_URL)}, sendMessage }) })(event, { idempotencyKey: "sqs-key-1" });
+        const sqs = await createSqsBatchHandler({ sink })({ Records });
+        console.log(JSON.stringify({ redis: { ok, count, scripts }, sqs, delivered }));`, "analytics/{queue,redis,aws}.mjs");
+      assert.deepEqual(redis, { ok: true, count: 1, scripts: ["enqueue", "claim", "ack"] });
+      assert.deepEqual(sqs, { batchItemFailures: [] });
+      assert.deepEqual(delivered, ["redis-key-1", "sqs-key-1"], "each delivery keeps the key it was queued with");
+    });
 
     // The extracted tree rebuilds the very archive it came from.
     const rebuilt = path.join(work, "rebuilt");
@@ -829,6 +1263,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "npm run demo",
     "npm run demo:analytics",
     "npm run verify:edge",
+    "node adapters/vercel/verify-pilot.mjs",
     "node --test examples/agent-discovery/discovery.test.mjs",
     "node examples/agent-discovery/transform-check.mjs",
     "npm pack",
@@ -837,7 +1272,6 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "#!/usr/bin/env node",
     "test -x node_modules/.bin/marque",
     "marque --help",
-    'import("marque/analytics")',
     "marque report --json",
     "npm run release:source",
     "sha256sum -c",
@@ -846,10 +1280,18 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   ]) {
     assert.ok(code.includes(step), `ci.yml must run: ${step}`);
   }
-  // Inside the extracted source tree: offline install, then the full suite, demo and edge verification.
+  // Every package export is imported on its own, with the modules it must not need hidden.
+  for (const subpath of Object.keys(readJson(path.join(ROOT, "package.json")).exports).filter((name) => name !== "./package.json")) {
+    assert.match(code, new RegExp(`^\\s*smoke ${path.posix.join("marque", subpath)} "[^"]*\\bcli\\b[^"]*" ['"]`, "m"), `ci.yml smoke-tests marque ${subpath}`);
+  }
+  assert.match(code, /^\s*smoke marque\/cache "[^"]*\bcache\/redis\.mjs\b[^"]*" '/m, "marque/cache loads with the Redis store hidden");
+  assert.doesNotMatch(code, /test:(?:cache|analytics):redis|redis-live\.mjs|\.live\.mjs/, "ci.yml runs no live-server tests");
+  // The pilot rehearsal is its own step in the checkout, before the archive exists, and runs again in the extracted tree below.
+  assert.match(code.slice(0, code.indexOf("tar -xzf")), /^\s*run: node adapters\/vercel\/verify-pilot\.mjs\s*$/m, "ci.yml runs verify-pilot.mjs in the checkout");
+  // Inside the extracted source tree: offline install, then the full suite, demo, edge and pilot verification.
   const extracted = code.slice(code.indexOf("tar -xzf"));
   assert.ok(extracted.length > "tar -xzf".length, "ci.yml extracts the source archive");
-  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge", 'npm run release:source -- --out "$RUNNER_TEMP/rebuilt"', 'cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name"']) {
+  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge", "node adapters/vercel/verify-pilot.mjs", "./examples/analytics-queue/ingress.mjs --help", "./examples/analytics-queue/worker.mjs --help", 'npm run release:source -- --out "$RUNNER_TEMP/rebuilt"', 'cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name"']) {
     assert.ok(extracted.includes(step), `ci.yml must run inside the extracted tree: ${step}`);
   }
   assert.ok(extracted.indexOf("npm ci --offline") < extracted.indexOf("npm test"), "npm ci before npm test in the extracted tree");
@@ -858,11 +1300,12 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   // npm pack smoke test rejects core/scripts and every non-runtime directory.
   const pack = code.slice(code.indexOf("npm pack smoke test"), code.indexOf("Reproducible source release"));
   assert.ok(pack.includes("grep -E '^package/(\\.github|adapters|examples|integration|scripts|release|core/scripts)/|\\.test\\.mjs$'"), "pack smoke test rejects package/core/scripts/");
+  assert.ok(pack.includes("grep -E '^package/cache/(conformance|redis-live)\\.mjs$'"), "pack smoke test rejects development-only cache modules");
   assert.ok(pack.includes(`grep '^package/assets/' "$pack/files.txt" | grep -vxFf "$pack/assets.txt"`), "pack smoke test rejects unexpected package/assets/ files");
   assert.ok(pack.includes("HOST_ASSET_FILES"), "pack smoke test derives host assets from the manifest");
   assert.ok(pack.includes("package/CONTRIBUTING.md"), "pack smoke test checks CONTRIBUTING.md");
   assert.ok(pack.includes("package/assets/"), "pack smoke test checks package/assets/");
-  for (const f of [...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
+  for (const f of [...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
   assert.doesNotMatch(yml, /allow-incomplete/, "ci.yml never uses an incomplete release mode");
   assert.doesNotMatch(code, /npm publish|--chrome|secrets\.|GITHUB_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN|registry-url/);
   assert.doesNotMatch(code, /\bcurl\b|\bwget\b/);

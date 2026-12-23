@@ -33,12 +33,10 @@ const ANSI_OR_CONTROL = /[\u001b\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
 // ---------------------------------------------------------------------------
 // Helpers
 
-let workDir;
+// Top-level await, not before(): Node 22.0.0 starts tests before an async root hook settles.
+const workDir = await mkdtemp(join(tmpdir(), "marque-check-test-"));
 let fixtureN = 0;
 
-before(async () => {
-  workDir = await mkdtemp(join(tmpdir(), "marque-check-test-"));
-});
 after(async () => {
   if (workDir) await rm(workDir, { recursive: true, force: true });
 });

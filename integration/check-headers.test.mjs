@@ -2,7 +2,7 @@
 //
 // Offline only: in-memory Responses from an injected fetch(), temp files and one
 // loopback 127.0.0.1:0 server. Temp files and the server are removed afterwards.
-import { after, before, describe, test } from "node:test";
+import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -21,9 +21,9 @@ const page = ({ css = "", body = "", text = TEXT } = {}) => `<!doctype html><htm
 const PAGE = page();
 const PUBLIC = { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" };
 
-let dir;
+// Top-level await, not before(): Node 22.0.0 starts tests before an async root hook settles.
+const dir = await mkdtemp(join(tmpdir(), "marque-check-headers-"));
 let fileN = 0;
-before(async () => (dir = await mkdtemp(join(tmpdir(), "marque-check-headers-"))));
 after(() => rm(dir, { recursive: true, force: true }));
 
 async function run(args, fetch) {

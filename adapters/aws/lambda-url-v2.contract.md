@@ -3,6 +3,7 @@
 | File | Role |
 | --- | --- |
 | [handler.mjs](handler.mjs) | Production Lambda handler exporting `handler` and `createHandler(deps)` |
+| [consumer.mjs](consumer.mjs) | Optional second Lambda for [durable analytics](#durable-analytics), exporting `handler` and `createConsumerHandler(deps)` |
 | [lambda-url-v2.fixtures.mjs](lambda-url-v2.fixtures.mjs) | Event, origin, and fetch fixtures plus response validators (no handler or core stand-ins) |
 | [lambda-url-v2.contract.test.mjs](lambda-url-v2.contract.test.mjs) | Contract suite running `handler.mjs` against real `core/` |
 | [package.json](package.json) | Zero dependencies, `#marque/core` subpath imports, and build/test scripts |
@@ -17,9 +18,9 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 
 ## Runtime and packaging
 
-- `export async function handler(event)` is an async single-argument ESM entrypoint with no callback and no npm or native dependencies. It runs on `nodejs22.x` and `nodejs24.x`. Configuration loads lazily from `process.env` on the first call and reloads only when those environment variables change, so importing the module never throws.
-- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, core?, fetch?, analytics?, writeLine? }`, defaulting `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` to off (see [Response analytics](#response-analytics)).
-- Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, and `analytics/*.mjs` at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown.
+- `export async function handler(event, context)` is an async ESM entrypoint with no callback and no npm or native dependencies. `context` is optional and is read only by [durable analytics](#durable-analytics), for `getRemainingTimeInMillis()`. It runs on `nodejs22.x` and `nodejs24.x`. Configuration loads lazily from `process.env` on the first call and reloads only when those environment variables change, so importing the module never throws.
+- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, core?, fetch?, analytics?, writeLine?, durableAnalytics? }`, defaulting `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
+- Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, and `analytics/*.mjs` at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown. `#marque/analytics/queue` and `#marque/analytics/aws` resolve the same way, but load only when durable analytics has its first event.
 - Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, and `UNSAFE_REQUEST_HEADERS` from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, `inspectResponseEligibility`, and `responseEligibility` (the fallback when a core has no `inspectResponseEligibility`) from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
 
 ### Environment variables
@@ -33,9 +34,16 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_REQUIRE_SERVICE_AUTH` | Optional `true` (default) or `false` (local development only) |
 | `MARQUE_FUNCTION_URL_DOMAIN` | Optional extra self-loop guard |
 | `MARQUE_ANALYTICS_JSON` | Exactly `true` writes one JSON line per analytics event to stdout (default off) |
-| `MARQUE_ANALYTICS_ENABLED` | Exactly `false` turns those lines off again |
+| `MARQUE_ANALYTICS_ENABLED` | Exactly `false` turns those lines and durable analytics off again |
 | `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Any other value is recorded as `test` |
 | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID. Invalid JSON and invalid aliases are ignored |
+| `MARQUE_ANALYTICS_DURABLE_MODE` | Exactly `sqs` or `sns` turns on [durable analytics](#durable-analytics). Anything else is off (default) |
+| `MARQUE_ANALYTICS_SQS_QUEUE_URL` | Queue URL, needed for `sqs` |
+| `MARQUE_ANALYTICS_SNS_TOPIC_ARN` | Topic ARN, needed for `sns` |
+| `MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS` | Integer from 50 to 5000 (default 1000, also for an invalid value) |
+| `MARQUE_ANALYTICS_AWS_REGION` | Optional. Default: the Lambda's own region |
+| `MARQUE_ANALYTICS_AWS_ENDPOINT` | Optional `https://` endpoint for SQS or SNS, without credentials, query, or fragment |
+| `MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP` | Exactly `true` also allows `http://` to loopback in the queue URL and endpoint. For local tests only |
 
 Missing or invalid configuration returns `500 config-invalid`, logs one `console.error` message line, and performs zero fetches. Analytics variables never cause that error.
 
@@ -195,6 +203,59 @@ With `analytics` or `MARQUE_ANALYTICS_JSON` set, the handler emits at most one `
 - The stdout write is fire and forget: never awaited, and not guaranteed to finish before Lambda freezes the environment.
 - A sink that throws, rejects, or never settles cannot change or delay the response.
 
+## Durable analytics
+
+Off by default. With `durableAnalytics` or `MARQUE_ANALYTICS_DURABLE_MODE` set, the handler queues the request's one event, the same event as above, and waits for the queue to confirm it before returning the response. This is the only analytics a response ever waits for.
+
+```js
+import { configFromEnv, createHandler } from "./handler.mjs";
+
+export const handler = createHandler({
+  ...configFromEnv(),
+  durableAnalytics: { queueUrl: process.env.QUEUE_URL, onError: ({ reason }) => console.warn("analytics", reason) },
+});
+```
+
+| Option | Meaning |
+| --- | --- |
+| `transport` | `sqs` (default) or `sns` |
+| `queueUrl`, `topicArn` | The target. A function is read for each event |
+| `sendMessage`, `publish` | Your own call instead of the SDK. It must resolve to the AWS response with its `MessageId` |
+| `client`, `loadSdk`, `region`, `endpoint`, `allowLoopbackHttp` | How to reach AWS. By default the SDK v3 client in the Lambda runtime |
+| `queue` | Any other [queue driver](../../analytics/QUEUE.md#write-your-own-driver), instead of all of the above |
+| `enqueueTimeoutMs` | Longest wait, 1 to 5000 (default 1000) |
+| `minRemainingMs` | Lambda time kept for returning the page (default 250) |
+| `maxRetries` | Extra attempts within the same wait, 0 to 5 (default 0) |
+| `onResult`, `onSuccess`, `onError` | Receive the diagnostic below |
+
+These options win over the environment one by one. `durableAnalytics: false` turns off both.
+
+- **The response never changes.** The envelope is final before the event is queued. A queue outage, a refused call, a timeout, a bad setting, and a hook that throws all leave it byte for byte the same, and none of them can reject the handler.
+- **The wait is bounded.** It ends after `enqueueTimeoutMs`, or `minRemainingMs` before `context.getRemainingTimeInMillis()` runs out, whichever is first. Loading the queue modules and the SDK counts. When no time is left, nothing is sent and the response is returned at once. When the wait ends during a send, that send is aborted. It may still have reached the queue.
+- **Only a `MessageId` confirms.** Without one the event counts as lost, with `queue_unconfirmed_ack`.
+- **A bad queue setting does not stop serving.** Each event then fails with `queue_misconfigured`, unlike the `500 config-invalid` of the serving settings.
+
+Every event gets one diagnostic: `{ ok, outcome, reason, attempts, retries, retryable, durationMs, idempotencyKey, messageId, driver }`. `reason` is `enqueued` or a `QUEUE_PRODUCER_REASONS` code from [`analytics/queue.mjs`](../../analytics/queue.mjs), never error text. `attempts: 0` means that nothing was sent.
+
+Durable analytics that was turned on by the environment writes one `console.error` line for each lost event, unless you pass `onError` or `onResult`:
+
+```json
+{"source":"marque-aws-reader","level":"error","code":"analytics_enqueue_failed","driver":"sqs","reason":"queue_auth_failed","retryable":false,"timedOut":false,"attempts":1}
+```
+
+It holds these fixed fields only, and never a page, queue URL, ARN, key, message ID, or error text. `timedOut` is also `true` when too little Lambda time was left to try. With `durableAnalytics` alone, nothing is logged by default.
+
+### Consumer
+
+[`consumer.mjs`](consumer.mjs) is the SQS side, packaged as its own Lambda (`consumer.handler`). Its header comments document every option and variable.
+
+- It takes an SQS event and returns `{ batchItemFailures }`. The event source mapping needs `FunctionResponseTypes: [ReportBatchItemFailures]`, or SQS deletes failed events too.
+- A record is left out of `batchItemFailures` only after the collector answered `200`, `201`, or `204` and echoed its `Idempotency-Key`. Everything else stays in the queue, including records the consumer cannot read and every record of a batch it cannot start. Your `RedrivePolicy` moves them to the dead-letter queue.
+- SQS retries a failed record after the queue's visibility timeout. The template leaves it that way (`AnalyticsQueueVisibilityTimeoutSeconds`): it passes no `changeVisibility` and grants no `sqs:ChangeMessageVisibility`. With your own `changeVisibility`, each retry gets its own delay: `defaultRetryDelayMs`, doubled for each delivery, or the collector's `Retry-After` if that is longer. `Retry-After: 0` therefore never means an immediate retry. The delay is capped at `maxRetryDelayMs` (default 60 seconds), rounded up to whole seconds, and never above SQS's 12 hours.
+- It stops `minRemainingMs` (default 2000) before the Lambda timeout and reports what is not finished.
+- The token comes from Secrets Manager and is cached for 5 minutes. After a `401` or `403` it is read again, at most once every 10 seconds. A refused token is not used again if that read fails.
+- It never throws. Each batch with a failure writes one `console.error` line of fixed codes and counts (`source: "marque-analytics-consumer"`). See the [README](README.md#what-the-page-waits-for).
+
 ## Template and packaging requirements
 
 These constraints are enforced by [`template.yaml`](template.yaml) and [`scripts/build.mjs`](scripts/build.mjs).
@@ -203,7 +264,7 @@ These constraints are enforced by [`template.yaml`](template.yaml) and [`scripts
 - Grant both `lambda:InvokeFunctionUrl` (with `FunctionUrlAuthType: AWS_IAM`) and `lambda:InvokeFunction` to `cloudfront.amazonaws.com`, scoped with `ArnLike: { "AWS:SourceArn": "arn:aws:cloudfront::<account>:distribution/<id>" }`.
 - Configure CloudFront OAC with origin type `lambda` and signing behavior `always`.
 - Pin `LoggingConfig: LogFormat: Text` so analytics lines reach CloudWatch Logs unwrapped.
-- Run arm64 Lambda on `nodejs22.x` or `nodejs24.x`, handler `handler.handler`, zero provisioned concurrency, and a Lambda timeout greater than `MARQUE_ORIGIN_TIMEOUT_MS`.
+- Run arm64 Lambda on `nodejs22.x` or `nodejs24.x`, handler `handler.handler`, zero provisioned concurrency, and a Lambda timeout greater than `MARQUE_ORIGIN_TIMEOUT_MS`, plus the enqueue timeout and `minRemainingMs` with durable analytics (the template uses 15 s instead of 10 s).
 - Verify extracted zip bundles by running the contract suite with `MARQUE_LAMBDA_URL_V2_SUBJECT` set to the extracted `handler.mjs`.
 
 ## Operational notes

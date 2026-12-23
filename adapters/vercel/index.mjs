@@ -1,11 +1,14 @@
 // Marque Vercel / Next.js adapter.
 //   rewrites.mjs  marqueRewrites(paths) → next.config.mjs `beforeFiles` (or vercel.json `rewrites`)
 //   handler.mjs   createHandler({ paths }) → { GET, HEAD, ... } for app/api/marque/[...path]/route.js
+//   middleware.mjs createMiddleware({ paths, loadPage }) → Routing Middleware for static sites (built by prebuilt.mjs)
 import { matchRewrite, marqueRewrites } from "./rewrites.mjs";
 import { createHandler } from "./handler.mjs";
 
 export { BYPASS_HEADER, FRAMEWORK_HEADERS, marqueHeaders, marqueRewrites, matchRewrite } from "./rewrites.mjs";
 export { createHandler } from "./handler.mjs";
+export { DEFAULT_CACHE_OPTIONS, createCompactHtmlCache, isCompactHtmlCache } from "../../cache/index.mjs";
+export { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, createMiddleware } from "./middleware.mjs";
 
 /**
  * Offline model of a Vercel deployment: routing rules in front, Marque handler
@@ -13,12 +16,12 @@ export { createHandler } from "./handler.mjs";
  * The handler's self-fetch goes back through `route`, exactly like the real
  * self-fetch goes back through Vercel routing, so the bypass header is what
  * terminates the loop.
- * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function }} options
+ * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function, cache?: boolean | object | null }} options
  * @returns {(request: Request) => Promise<Response>}
  */
-export function createHandleRequest({ paths, upstream, loadPage, prefix = "/api/marque", analytics, waitUntil }) {
+export function createHandleRequest({ paths, upstream, loadPage, prefix = "/api/marque", analytics, waitUntil, cache }) {
   const rules = marqueRewrites(paths, { prefix });
-  const handlers = createHandler({ paths, prefix, loadPage, analytics, waitUntil, upstream: (request) => route(request) });
+  const handlers = createHandler({ paths, prefix, loadPage, analytics, waitUntil, cache, upstream: (request) => route(request) });
 
   // The handler's route (app/api/marque/[...path]/route.js) is directly
   // reachable on the host, exactly as on Vercel; it enforces enrollment itself.

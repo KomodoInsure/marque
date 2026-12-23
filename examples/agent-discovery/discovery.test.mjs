@@ -83,9 +83,15 @@ const readLog = (path) =>
   existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 const countEvents = (records, event) => records.filter((r) => r.event === event).length;
 
-before(async () => {
+// Top-level await, not before(): Node 22.0.0 starts tests before an async root hook settles.
+try {
   for (const v of VARIANT_NAMES) servers[v] = await boot(v);
-});
+} catch (error) {
+  // after() is not registered yet, so clean up here.
+  for (const s of Object.values(servers)) await s.close();
+  rmSync(TMP, { recursive: true, force: true });
+  throw error;
+}
 
 after(async () => {
   for (const s of Object.values(servers)) await s.close();
