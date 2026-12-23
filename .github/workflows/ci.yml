@@ -67,7 +67,7 @@ jobs:
           for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/README.md package/cli/check.mjs package/cli/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/README.md package/cli/analyze.mjs package/cli/format.mjs package/cli/report.mjs package/cli/transport.mjs; do
+          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/README.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/report.mjs package/cli/transport.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           if grep -E '^package/(\.github|adapters|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then

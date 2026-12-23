@@ -14,7 +14,7 @@ With Node.js 22+, run this from the repository root. Replace the example URL wit
 node cli/check.mjs check https://example.com/pricing
 ```
 
-It makes one read-only request and prints a report showing what Marque removed, how many bytes it saved, what needs review, or why it skipped the page. Use `--preview-out page.html` to save the compact HTML to a file or `--preview` to print it to stdout.
+It makes one read-only request and prints a report showing the HTTP status and cache headers, what Marque removed, how many bytes it saved, what needs review, or why it skipped the page. Add `--verbose` for recorded safe headers, script names, and finding codes. Use `--preview-out page.html` to save the compact HTML to a file or `--preview` to print it to stdout.
 
 ## Install
 

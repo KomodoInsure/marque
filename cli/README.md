@@ -68,14 +68,15 @@ every assertion holds and nothing needs review.
 | `--user-agent <ua>` | Reader User-Agent. Default `Claude-User/1.0` |
 | `--timeout-ms <ms>` | URL fetch timeout, `100..60000`, default `10000` |
 | `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (1 MiB) |
-| `--expect-text <text>` | Visible text that must survive the rewrite |
-| `--forbid-text <text>` | Text that must not appear after the rewrite |
+| `--expect-text <text>` | Text that must survive the rewrite. Matches any substring of the visible text after the rewrite, with whitespace normalized |
+| `--forbid-text <text>` | Text that must not appear after the rewrite. Matches any substring of the visible text, with whitespace normalized. Best for unambiguous retired copy, because a short value can match inside another number or phrase |
 | `--expect-link <href>` | Link that must survive |
 | `--expect-canonical <href>` | Canonical URL that must survive |
 | `--expect-form <spec>` | Form that must survive, `METHOD:/action` or `/action` |
 | `--expect-tool <name>` | Declarative tool that must stay usable |
 | `--verified-equivalent <name>` | You confirmed by hand that a plain HTML equivalent of this tool works. It is never assumed |
 | `--json` | Machine-readable report on stdout |
+| `--verbose` | Adds the recorded safe headers, removed script and stylesheet labels, exact assertion reasons, and each finding with its code. Doesn't change `--json` or the exit code |
 | `--preview` | Rewritten HTML on stdout with the summary on stderr. Only for an eligible, smaller rewrite (see [Preview safety](#preview-safety)). Can't be combined with `--json` |
 | `--preview-out <path>` | Writes the rewritten HTML to a new file. Refuses to overwrite unless you pass `--force`, writes nothing on bypass or error, and never opens a browser |
 | `--force` | Lets `--preview-out` replace an existing file |
@@ -106,9 +107,17 @@ The human summary and `--json` report never include:
 - the raw HTML body or excerpts of it
 - the full URL. Only the target type (`url` or `file`) and the pathname appear,
   with no origin, query or credentials
-- request or response headers, `Cookie`, `Authorization` or `Set-Cookie`
+- request headers, or the values of sensitive headers (`Cookie`,
+  `Authorization`, `Proxy-Authorization`, `Set-Cookie`). A `Set-Cookie`
+  response header is reported only as `present`
 - raw upstream error text. Errors use stable codes such as `timeout`,
   `network_error` and `body_too_large`
+
+They do include public response metadata for diagnostics: the HTTP status and
+an allowlist of non-sensitive headers, such as `Content-Type`,
+`Cache-Control`, `Vary`, `Content-Encoding` and `Content-Length`. Values are
+normalized, and anything unrecognized shows as `other` or `malformed`. The
+same view of the local simulated rewrite is included too.
 
 Every printed string has control characters and ANSI escapes stripped.
 Rewritten HTML appears only when you ask for it with `--preview` or
@@ -116,18 +125,35 @@ Rewritten HTML appears only when you ask for it with `--preview` or
 
 ## Report fields
 
+The default summary shows what you need to decide: status, cache headers, bytes
+saved, failed assertions and what needs review, in plain language. `--verbose`
+adds the recorded safe headers, asset labels and finding codes. `--json` always has every field:
+
 `verdict`, `exitCode`, `mode`, `simulated`, `target { type, path }`,
+`status`, `responseHeaders`, `optimizedHeaders`,
 `decision { outcome, reason, bytesBefore, bytesAfter, bytesSaved, percentSaved }`,
 `assertions`, `findings`, `actions`, `removedAssets` (only after a rewrite), and
 `nextAction`, a one-line next step. For `review` it names what to check for
 each review finding on the page. For `pass` it covers this exact path only:
 the checks verify markup, not live cache isolation or staging behavior.
 
+`status` and `responseHeaders` describe the response Marque checked. In file
+mode they are simulated. Both are `null` when no response arrived.
+
+`optimizedHeaders` holds the headers of the local simulated rewrite, or `null`
+when there is no rewrite. Nothing is deployed, and your live site doesn't send
+them. `--verbose` prints them under `Local rewrite headers (simulated preview,
+not deployed)`.
+
+`Content-Length` is the size the server declared for the encoded response, for
+example after Brotli. `HTML bytes` (`bytesBefore` and `bytesAfter`) counts
+decoded HTML, so the two numbers aren't comparable.
+
 `removedAssets` covers removed scripts, `<style>` blocks (`stylesCount`),
 inline `style` attributes (`inlineStyleAttrsCount`), stylesheet links and
-preload links. The human `removed` line shows the `<style>` count as
-`style blocks`. It adds `style attributes` when any were removed. Inline
-`style` attributes appear only as a count, and their values are never printed.
+preload links. The human `Removed` line shows the `<style>` count as
+`style blocks` and leaves out anything with a zero count. Inline `style`
+attributes appear only as a count, and their values are never printed.
 
 `decision` is core's own `onDecision` snapshot (`source: "core"`), passed
 through unchanged. `reason` is core's snake_case code, for example
@@ -164,7 +190,9 @@ node cli/check.mjs check --file "$LV/home.html" --public --url http://127.0.0.1:
   --expect-text 'directly invited guests can still sign in by email' \
   --expect-link /docs/identity-and-guests \
   --expect-link /plan-fit
-# marque check: PASS (exit 0) ... assertions 4/4 passed
+# marque check: PASS (exit 0)  /
+# ...
+# Assertions (4/4 passed)
 ```
 
 **Review (exit 2).** With the agent `<head>` tags, the rewrite removes
@@ -173,9 +201,15 @@ result is `review` (`js_action_registration_hint`) and a person has to decide:
 
 ```sh
 node cli/check.mjs check --file "$LV/home-agent.html" --public --url http://127.0.0.1:8080/
-# marque check: REVIEW (exit 2)
-#     removed scripts: script[src=/assets/tools.js]
+# marque check: REVIEW (exit 2)  /
+# ...
+# Needs review
+#   - Removed scripts appear to register in-page tools, so confirm a plain HTML
+#     form or link works.
 ```
+
+Add `--verbose` to see the finding code and the script's label,
+`script[src=/assets/tools.js]`.
 
 **Blocked (exit 1).** The page requires the JS-only `check_compatibility`
 action, and that action doesn't survive script removal:
@@ -183,7 +217,10 @@ action, and that action doesn't survive script removal:
 ```sh
 node cli/check.mjs check --file "$LV/plan-fit.html" --public --url http://127.0.0.1:8080/plan-fit \
   --expect-tool check_compatibility
-# marque check: BLOCKED (exit 1) ... [block] missing_required_tool
+# marque check: BLOCKED (exit 1)  /plan-fit
+# ...
+# Assertions (0/1 passed, 1 failed)
+#   FAIL  expect-tool "check_compatibility" (tool not in transformed HTML)
 ```
 
 If you have confirmed by hand that the plain form works as the equivalent, say
@@ -194,7 +231,11 @@ still asks for review:
 node cli/check.mjs check --file "$LV/plan-fit.html" --public --url http://127.0.0.1:8080/plan-fit \
   --expect-form GET:/plan-fit/result \
   --expect-tool check_compatibility --verified-equivalent check_compatibility
-# marque check: REVIEW (exit 2) ... expect-tool "check_compatibility" - verified_plain_html_equivalent
+# marque check: REVIEW (exit 2)  /plan-fit
+# ...
+# Assertions (2/2 passed)
+#   ok    expect-form "GET:/plan-fit/result"
+#   ok    expect-tool "check_compatibility" (verified plain HTML equivalent)
 ```
 
 A file-mode pass covers only the fixture. Run `marque check <live-url>` with the
@@ -202,6 +243,33 @@ same assertions before you enroll the path.
 
 ## Findings worth knowing
 
+The default summary describes findings in plain language and leaves out the
+general CSS warning when a more specific one covers it. Every finding and its code appear in
+`--verbose` and `--json`.
+
+- `review` / `responsive_duplicate_content`: the same headings appear more than
+  once, or the same blocks of text do when no headings repeat. The page probably
+  ships separate desktop, tablet and mobile copies and hides the extras with
+  CSS. Marque strips stylesheets and scripts from the compact page, so a reader
+  may see every copy. Marque doesn't evaluate layout CSS, and the copies can
+  differ, so it never guesses which one to keep or deletes any. Fix it at the
+  source: put one copy of each section's content in the HTML, and use CSS to
+  style that copy into a different layout for each screen size.
+- `review` / `possible_counter_placeholder`: the server HTML holds a zero such
+  as `0K` where a script probably animates up to the real number. Marque strips
+  that script from the compact page, so a reader may see the initial zero.
+  Marque can't know the real number and never fills in or removes a counter.
+  Fix it at the source: put the final count in the initial HTML, and animate it
+  visually in the browser if you want to.
+
+  Don't guard a counter with `--forbid-text`. It matches substrings, so
+  `--forbid-text "0K customers and counting"` also fails on the correct
+  `20K customers and counting`. Check for `possible_counter_placeholder` in
+  `--json` or `--verbose` instead, or require the verified final figure with a
+  stable label first, such as `--expect-text "Customers served: 20K"`.
+  `--expect-text` matches substrings too, so with the number first,
+  `"20K customers"` would also match `120K customers`. Keep `--forbid-text` for
+  unambiguous retired copy.
 - `review` / `unparsed_inline_hiding_css`: an inline `<style>` hiding rule
   with a compound, conditional or at-rule selector could not be evaluated.
   The page is not passed silently because hidden text may become visible once

@@ -58,7 +58,7 @@ const EXECUTABLES = [
   "scripts/release-source.mjs",
 ];
 const ANALYTICS_FILES = ["analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "analytics/README.md"];
-const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/transport.mjs", "cli/README.md"];
+const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/transport.mjs", "cli/README.md"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
@@ -76,6 +76,8 @@ const SHIPPED = [
   "adapters/static/Caddyfile.analytics",
   "integration/buyer-journey.test.mjs",
   "integration/check.test.mjs",
+  "integration/check-content.test.mjs",
+  "integration/check-headers.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",

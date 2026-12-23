@@ -108,6 +108,9 @@ function cli(args, { script = CHECK, timeoutMs = 20_000 } = {}) {
   });
 }
 
+/** Undo word wrapping, to match text that may span lines. */
+const flat = text => text.replace(/\s+/g, " ");
+
 const finding = (report, code) => report.findings.find(f => f.code === code);
 const assertionOf = (report, kind) => report.assertions.filter(a => a.kind === kind);
 
@@ -289,8 +292,12 @@ describe("OPT-01: required JS-only action and verified equivalents", () => {
     const human = await check(["check", "--file", path, "--public", "--url", `${LV}/`]);
     assert.equal(human.code, EXIT_CODES.review);
     assert.match(human.out, /^marque check: REVIEW \(exit 2\)/);
-    assert.match(human.out, /removed scripts: script\[src=\/assets\/tools\.js\]/);
-    assert.match(human.out, /\[review\] js_action_registration_hint/);
+    assert.match(human.out, /^Needs review\n {2}- Removed scripts appear to register in-page tools/m);
+    assert.match(flat(human.out), /--expect-tool <name> --verified-equivalent <name>/);
+    assert.ok(!human.out.includes("tools.js") && !human.out.includes("js_action_registration_hint"));
+    const verbose = formatHuman(json.report, { verbose: true });
+    assert.match(verbose, /^ {2}Scripts +script\[src=\/assets\/tools\.js\]$/m);
+    assert.match(verbose, /^ {2}\[review\] js_action_registration_hint$/m);
   });
 
   test("Linden Vale advertised + --expect-tool check_compatibility -> blocked (exit 1)", async () => {
@@ -577,9 +584,11 @@ describe("CLI subprocess: URL mode against a loopback origin", () => {
     const human = await cli(args);
     assert.equal(human.code, 0, human.out + human.err);
     assert.match(human.out, /^marque check: PASS \(exit 0\)/);
-    assert.match(human.out, /target {6}url \/pricing/);
-    assert.match(human.out, /assertions {2}4\/4 passed/);
-    assert.match(human.out, /\[info\] structural_check_only/);
+    assert.match(human.out, /^marque check: PASS \(exit 0\) {2}\/pricing\n/);
+    assert.match(human.out, /^Response \(live URL\)\n {2}Status +200, text\/html; charset=utf-8\n/m);
+    assert.match(human.out, /^Assertions \(4\/4 passed\)$/m);
+    assert.ok(!human.out.includes("structural_check_only"), "info notes stay out of the default summary");
+    assert.ok(!human.out.includes("Needs review"));
     assert.equal(human.err, "");
 
     const json = await cli([...args, "--json"]);
@@ -591,6 +600,7 @@ describe("CLI subprocess: URL mode against a loopback origin", () => {
     assert.deepEqual(json.report.target, { type: "url", path: "/pricing" });
     assertCoreOptimized(json.report);
     assert.ok(finding(json.report, "structural_check_only"));
+    assert.match(formatHuman(json.report, { verbose: true }), /^ {2}\[info\] structural_check_only$/m);
     assert.match(json.report.nextAction, /\(\/pricing\)/);
     assert.match(json.report.nextAction, /markup only/);
     assert.match(json.report.nextAction, /cache isolation|staging/);
@@ -667,7 +677,7 @@ describe("CLI subprocess: URL mode against a loopback origin", () => {
       assert.equal(preview.code, EXIT_CODES.bypass, path);
       assert.equal(preview.out, "", `no HTML on stdout for ${path}`);
       assert.match(preview.err, /BYPASS \(exit 3\)/);
-      assert.match(preview.err, /preview {5}not printed/);
+      assert.match(preview.err, /^ {2}Preview +not printed/m);
 
       const out = join(dir, `out${path.replace(/\W/g, "-")}.html`);
       const written = await cli(["check", `${base}${path}`, "--preview-out", out, "--json"]);
@@ -719,7 +729,9 @@ describe("CLI subprocess: file mode", () => {
 
     const human = await cli(["check", "--file", pricingPath]);
     assert.equal(human.code, EXIT_CODES.bypass);
-    assert.match(human.out, /next: .*--public/);
+    assert.match(human.out, /^Response \(local file\)$/m);
+    assert.match(human.out, /^ {2}Cache-Control +\(missing\)$/m);
+    assert.match(human.out, /^Next\n(?: {2}.*\n)*.*--public/m);
   });
 
   test("--file --public -> pass (exit 0), simulated: true", async () => {
@@ -731,7 +743,7 @@ describe("CLI subprocess: file mode", () => {
 
     const human = await cli(["check", "--file", pricingPath, "--public"]);
     assert.equal(human.code, 0);
-    assert.match(human.out, /mode {8}file \(simulated: cache-control\)/);
+    assert.match(human.out, /^Response \(local file, simulated: cache-control\)$/m);
   });
 
   test("--file with simulated public Cache-Control + Set-Cookie -> bypass (exit 3), response_set_cookie", async () => {
@@ -766,10 +778,14 @@ describe("CLI subprocess: file mode", () => {
     const path = await fixtureFile(F.LV_ADVERTISED_HTML, "lv-adv");
     const review = await cli(["check", "--file", path, "--public", "--url", `${LV}/`]);
     assert.equal(review.code, EXIT_CODES.review);
-    assert.match(review.out, /removed scripts: script\[src=\/assets\/tools\.js\]/);
+    assert.match(review.out, /^Needs review$/m);
+    const verbose = await cli(["check", "--file", path, "--public", "--url", `${LV}/`, "--verbose"]);
+    assert.equal(verbose.code, EXIT_CODES.review);
+    assert.match(verbose.out, /^ {2}Scripts +script\[src=\/assets\/tools\.js\]$/m);
     const blocked = await cli(["check", "--file", path, "--public", "--url", `${LV}/`, "--expect-tool", TOOL]);
     assert.equal(blocked.code, EXIT_CODES.blocked);
-    assert.match(blocked.out, /\[block\] missing_required_tool/);
+    assert.match(blocked.out, /^ {2}FAIL {2}expect-tool "check_compatibility" \(tool not in transformed HTML\)$/m);
+    assert.match(blocked.out, /^Blocked\n {2}- Required tool "check_compatibility"/m);
   });
 
   test("missing file -> error (exit 4), file_not_found", async () => {
@@ -1146,8 +1162,8 @@ describe("Wave 2 regressions (CLI subprocess)", () => {
       };
       const json = JSON.parse(formatJson(report));
       assert.equal(json.findings[0].message, f.message);
-      const human = formatHuman(report);
-      assert.ok(human.includes(`partial_hydration_empty_mount: ${f.message}\n`), human);
+      const human = formatHuman(report, { verbose: true });
+      assert.ok(flat(human).includes(`[review] partial_hydration_empty_mount ${f.message} Next`), human);
       assert.ok(!human.includes("…"));
     }
   });
@@ -1165,11 +1181,14 @@ describe("Wave 2 regressions (CLI subprocess)", () => {
       const common = ["--public", ...(url ? ["--url", url] : []), ...args];
       const json = await fileCli(html, [...common, "--json"], "safety");
       const human = await fileCli(html, common, "safety");
+      const verbose = await fileCli(html, [...common, "--verbose"], "safety");
       assert.equal(json.code, exit, json.out + json.err);
       assert.equal(human.code, exit);
+      assert.equal(verbose.code, exit);
       assert.ok(finding(json.report, code), `${code} present`);
-      assert.match(human.out, new RegExp(`\\] ${code}: `));
-      for (const r of [json, human]) {
+      assert.ok(!human.out.includes(code), "no finding codes by default");
+      assert.match(verbose.out, new RegExp(`\\] ${code}$`, "m"));
+      for (const r of [json, human, verbose]) {
         const all = r.out + r.err;
         assert.ok(!RAW_TAG.test(all), `raw HTML tag in output: ${all.match(RAW_TAG)?.[0]}`);
         assert.ok(!ABS_URL.test(all), `absolute URL in output: ${all.match(ABS_URL)?.[0]}`);
@@ -1291,7 +1310,7 @@ describe("inline style attribute reporting", () => {
     const args = ["check", "--file", file, "--public"];
     const human = await cli(args);
     assert.equal(human.code, EXIT_CODES.pass, human.out + human.err);
-    assert.match(human.out, /\bstyle blocks 0, style attributes 2\b/);
+    assert.match(human.out, /^ {2}Removed +2 style attributes$/m);
     const json = await cli([...args, "--json", "--expect-text", "Hidden secret tier"]);
     assert.equal(json.report.removedAssets.stylesCount, 0);
     assert.equal(json.report.removedAssets.inlineStyleAttrsCount, 2);
@@ -1304,7 +1323,7 @@ describe("inline style attribute reporting", () => {
     const control = await checkFile(page("<p>Pro costs $49 per month.</p>", head, ""), `${KESTREL}/plans`);
     assert.equal(control.report.removedAssets.stylesCount, 1);
     assert.equal(control.report.removedAssets.inlineStyleAttrsCount, 0);
-    assert.doesNotMatch(formatHuman(control.report), /style attributes/);
+    assert.doesNotMatch(formatHuman(control.report), /style attribute/);
   });
 
   test("CLI output is summary-only unless a preview flag asks for the HTML", async () => {
@@ -1317,7 +1336,7 @@ describe("inline style attribute reporting", () => {
       assert.match(r.out, /^marque check: PASS/);
       assert.equal(r.err, "");
     }
-    assert.match(plain.out, /\bstyle blocks 1, style attributes 2\b/);
+    assert.match(plain.out, /^ {2}Removed +1 script, 1 style block, 2 style attributes$/m);
     assert.equal(json.report.verdict, "pass");
     assert.equal(json.report.removedAssets.stylesCount, 1);
     assert.equal(json.report.removedAssets.inlineStyleAttrsCount, 2);
@@ -1336,9 +1355,219 @@ describe("inline style attribute reporting", () => {
     const r = await cli(["check", "--file", file, "--public"]);
     assert.equal(r.code, EXIT_CODES.review, r.out + r.err);
     assert.match(r.out, /^marque check: REVIEW \(exit 2\)/);
-    assert.match(r.out, /\bstyle blocks 1, style attributes 2\b/);
-    assert.match(r.out, /\[review\] unparsed_inline_hiding_css\b/);
-    assert.match(r.out, /^next: .*when style blocks are removed/m);
-    assertNoLeak(r.out, r.err);
+    assert.match(r.out, /^ {2}Removed +1 style block, 2 style attributes$/m);
+    assert.match(flat(r.out), /Needs review - Removed style blocks contain CSS hiding rules Marque can't evaluate\./);
+    assert.match(flat(r.out), /Next Inspect with --preview-out page\.html\. Guard retired copy with --forbid-text\./);
+    const verbose = await cli(["check", "--file", file, "--public", "--verbose"]);
+    assert.match(verbose.out, /^ {2}\[review\] unparsed_inline_hiding_css$/m);
+    assertNoLeak(r.out, r.err, verbose.out, verbose.err);
+  });
+});
+
+// ===========================================================================
+// 12. Human summary layout: default, verbose and privacy
+
+describe("formatHuman layout", () => {
+  const FINDINGS = [
+    {
+      code: "unparsed_inline_hiding_css", severity: "review",
+      message: "Marque can't evaluate these CSS rules in the removed style blocks (@media(min-width: 1200px), @media(min-width: 810px) and (max-width: 1199.98px), @media(max-width: 809.98px) +2 more). Readers may see text those rules hid.",
+    },
+    {
+      code: "responsive_duplicate_content", severity: "review",
+      message: "3 headings repeat across CSS layout variants (5 extra copies).",
+    },
+    {
+      code: "possible_counter_placeholder", severity: "review",
+      message: 'An animated counter starts at a zero placeholder ("0K").',
+    },
+  ];
+  const makeReport = (overrides = {}) => ({
+    tool: "marque check", verdict: "review", exitCode: 2, mode: "url", simulated: false, simulatedHeaders: [],
+    target: { type: "url", path: "/plans" },
+    status: 200,
+    responseHeaders: {
+      "x-vercel-cache": "HIT", "content-type": "text/html", "content-encoding": "br", "content-length": "45799",
+      "cache-control": "public, max-age=0, must-revalidate", vary: "accept-encoding, accept", age: "12",
+    },
+    optimizedHeaders: { "cache-control": "private, no-store", vary: "Accept-Encoding, Accept, User-Agent" },
+    decision: { outcome: "optimized", reason: "optimized", bytesBefore: 561285, bytesAfter: 168325, bytesSaved: 392960, percentSaved: 70, source: "core" },
+    assertions: [], findings: FINDINGS,
+    actions: { forms: [], declarativeTools: [], linksCount: 60, hasCanonical: true, jsonLdCount: 1, hasAgentSearchMeta: false },
+    removedAssets: {
+      scripts: Array.from({ length: 14 }, (_, i) => `script[src=/assets/chunk-${i + 1}.js]`),
+      stylesCount: 5, inlineStyleAttrsCount: 1515, stylesheetLinks: [], preloadLinksCount: 15,
+    },
+    stats: { visibleCharsBefore: 6094, visibleCharsAfter: 6094 },
+    nextAction: "Before enrolling: check the page. Otherwise leave the path unenrolled; re-run after any change.",
+    ...overrides,
+  });
+  const bypass = (reason, overrides = {}) =>
+    makeReport({
+      verdict: "bypass", exitCode: 3, findings: [], actions: null, removedAssets: null, stats: null, optimizedHeaders: null,
+      decision: { outcome: "bypass", reason, bytesBefore: null, bytesAfter: null, bytesSaved: null, percentSaved: null, source: "core" },
+      nextAction: "Skipped by policy.",
+      ...overrides,
+    });
+  const narrow = text => text.split("\n").forEach(line => assert.ok(line.length <= 80, `too wide: ${line}`));
+
+  test("default: decisions first in 24 lines, encoded length apart from decoded bytes", () => {
+    const out = formatHuman(makeReport());
+    narrow(out);
+    assert.ok(out.trimEnd().split("\n").length <= 24, out);
+    assert.equal(out, `marque check: REVIEW (exit 2)  /plans
+
+Response (live URL)
+  Status         200, text/html
+  Cache-Control  public, max-age=0, must-revalidate
+  Vary           accept-encoding, accept
+  Transfer       br, 45,799 bytes encoded (Content-Length)
+
+Rewrite (decoded HTML)
+  HTML bytes     561,285 -> 168,325 (70% smaller, saved 392,960)
+  Text length    6,094 chars (unchanged)
+  Kept           60 links, canonical, 1 JSON-LD
+  Removed        14 scripts, 5 style blocks, 1,515 style attributes, 15 preloads
+
+Needs review
+  - 3 headings repeat across CSS layout variants (5 extra copies).
+  - An animated counter starts at a zero placeholder ("0K").
+
+Next
+  Inspect with --preview-out page.html. Render each section once and put final
+  counts in the initial HTML.
+
+Use --verbose for more headers, removed scripts, and finding codes.
+`);
+    const saved = formatHuman(makeReport({ preview: "written to page.html" }));
+    assert.match(flat(saved), /Next Read the saved compact HTML\. Render each section once and put final counts in the initial HTML\. Use --verbose/);
+    const shorter = formatHuman(makeReport({ stats: { visibleCharsBefore: 500, visibleCharsAfter: 400 } }));
+    assert.match(shorter, /^ {2}Text length {4}500 -> 400 chars$/m);
+    const noHeaders = formatHuman(makeReport({ responseHeaders: null }));
+    assert.match(noHeaders, /\nUse --verbose for removed scripts and finding codes\.\n$/);
+  });
+
+  test("verbose: aligned recorded headers, labelled local rewrite headers, intact labels, every finding", () => {
+    const report = makeReport();
+    const longPath = `/sites/${"a".repeat(120)}/main.mjs`;
+    report.removedAssets.scripts.push(`script[src=${longPath}] (module)`);
+    report.responseHeaders["cloudflare-cdn-cache-control"] = "max-age=60";
+    report.responseHeaders["cdn-cache-control"] = "max-age=30";
+    report.responseHeaders["cf-cache-status"] = "HIT";
+    const out = formatHuman(report, { verbose: true });
+    for (const [label, value] of [
+      ["Status", "200"], ["Content-Encoding", "br"], ["Content-Length", "45,799 bytes encoded"],
+      ["Cache-Control", "public, max-age=0, must-revalidate"], ["CDN-Cache-Control", "max-age=30"],
+      ["X-Vercel-Cache", "HIT"], ["CF-Cache-Status", "HIT"],
+    ]) assert.ok(out.includes(`\n  ${label.padEnd(19)}${value}\n`), label);
+    assert.match(out, /^ {2}Cloudflare-CDN-Cache-Control\n {21}max-age=60$/m);
+    assert.match(out, /\n\nLocal rewrite headers \(simulated preview, not deployed\)\n {2}Cache-Control +private, no-store\n/);
+    for (const label of report.removedAssets.scripts) assert.ok(flat(out).includes(label), label);
+    assert.ok(out.includes(longPath) && !out.includes("…"));
+    for (const f of FINDINGS) assert.ok(flat(out).includes(`[review] ${f.code} ${f.message}`), f.code);
+    assert.ok(!out.includes("--verbose"));
+    assert.match(formatHuman(makeReport(), { verbose: true }), /^ {2}Content-Encoding {2}br$/m);
+  });
+
+  test("finding combinations: short text per code, specific CSS findings win, unknown codes show their message", () => {
+    const only = (...codes) => flat(formatHuman(makeReport({
+      stats: { visibleCharsBefore: 6094, visibleCharsAfter: 5000 },
+      findings: codes.map(code => FINDINGS.find(f => f.code === code) ?? { code, severity: "review", message: `Message for ${code.replaceAll("_", " ")}.` }),
+    })));
+    const unparsed = only("unparsed_inline_hiding_css");
+    assert.match(unparsed, /Needs review - Removed style blocks contain CSS hiding rules Marque can't evaluate\. Next .*--forbid-text/);
+    assert.ok(!unparsed.includes("@media"));
+    for (const other of ["css_hidden_content_revealed", "responsive_duplicate_content"]) {
+      assert.ok(!only("unparsed_inline_hiding_css", other).includes("can't evaluate"), other);
+    }
+    assert.match(only("css_hidden_content_revealed"), /- Text hidden by removed style blocks becomes visible\. Add --forbid-text for retired copy\. Next/);
+    const mounts = only("partial_hydration_empty_mount", "empty_app_mount");
+    assert.equal(mounts.match(/App mount is empty/g).length, 1);
+    assert.match(mounts, /Next .*--expect-text/);
+    assert.match(only("visible_text_reduced"), /- Visible text shrank \(6,094 -> 5,000 chars\)\./);
+    assert.match(only("future_check"), /Needs review - Message for future check\. Next Inspect with --preview-out page\.html\. Use --verbose/);
+    assert.match(
+      only("responsive_duplicate_content", "possible_counter_placeholder", "visible_text_reduced"),
+      /Render each section once, put final counts in the initial HTML, and find the missing text\./,
+    );
+    const info = formatHuman(makeReport({ findings: [{ code: "structural_check_only", severity: "info", message: "Only markup." }] }));
+    assert.ok(!info.includes("Only markup."));
+  });
+
+  test("bypass: Next explains the skip once, reason codes stay in verbose", () => {
+    const nextAction = "Skipped by policy: only 200 responses are rewritten; leave this path unenrolled. [status_not_200]";
+    const report = bypass("status_not_200", { status: 301, responseHeaders: { "content-encoding": "gzip" }, nextAction });
+    const redirect = formatHuman(report);
+    assert.match(redirect, /^ {2}Status +301\n {2}Transfer +gzip$/m);
+    assert.match(flat(redirect), /Next Skipped by policy: only 200 responses are rewritten; leave this path unenrolled\. Use --verbose/);
+    assert.ok(!/^Result$|Outcome|status_not_200/m.test(redirect), redirect);
+    assert.match(redirect, /\nUse --verbose for more headers and details\.\n$/);
+    const verbose = formatHuman(report, { verbose: true });
+    assert.match(verbose, /^Result\n {2}Outcome +bypass \(status_not_200\)$/m);
+    assert.ok(flat(verbose).includes(nextAction));
+    assert.match(formatHuman({ ...report, nextAction: null }), /^ {2}Outcome +bypass \(status_not_200\)$/m);
+
+    const missing = formatHuman(bypass("cache_control_not_public", { responseHeaders: { "content-type": "text/html", "content-length": "1200" } }));
+    assert.match(missing, /^ {2}Cache-Control +\(missing\)$/m);
+    assert.match(missing, /^ {2}Transfer +1,200 bytes declared \(Content-Length\)$/m);
+
+    const headers = { "cdn-cache-control": "no-store", "surrogate-control": "max-age=1" };
+    const cdn = formatHuman(bypass("cdn_cache_control_forbidden", { responseHeaders: headers }));
+    assert.match(cdn, /^ {2}Status +200\n {2}CDN-Cache-Control {2}no-store\n {2}Surrogate-Control {2}max-age=1$/m);
+    assert.ok(!formatHuman(makeReport({ responseHeaders: headers })).includes("CDN-Cache-Control"));
+
+    const larger = formatHuman(bypass("not_smaller", { decision: { outcome: "optimized", reason: "not_smaller", bytesBefore: 1000, bytesAfter: 1001 } }));
+    assert.match(larger, /^Result\n {2}HTML bytes +1,000 -> 1,001$/m);
+  });
+
+  test("reports without header fields still format, and empty sections are omitted", () => {
+    const out = formatHuman(bypass("no_change", { status: undefined, responseHeaders: undefined, optimizedHeaders: undefined }), { verbose: true });
+    for (const title of ["Response", "Local rewrite headers", "Assertions", "Findings", "Needs review"]) assert.ok(!out.includes(title), title);
+    const usage = formatHuman({ verdict: "usage", exitCode: 5, error: { code: "usage", message: "missing target" }, nextAction: "Fix it." });
+    assert.equal(usage, "marque check: USAGE (exit 5)\n\nError\n  usage: missing target\n\nNext\n  Fix it.\n");
+  });
+
+  test("assertions: failures explained by default, exact reasons in verbose, one line when not evaluated", () => {
+    const assertions = [
+      { kind: "expect-text", target: "$49", ok: true, reason: "found_in_visible_text" },
+      { kind: "expect-tool", target: "quote", ok: true, reason: "verified_plain_html_equivalent" },
+      { kind: "forbid-text", target: "$99", ok: false, reason: "revealed_by_style_removal" },
+      { kind: "expect-tool", target: "plan", ok: false, reason: "tool_form_inert_action" },
+    ];
+    const findings = [{ code: "missing_required_tool", severity: "block", message: 'Required tool "plan" is missing.' }];
+    const report = makeReport({ verdict: "blocked", exitCode: 1, assertions, findings });
+    const out = formatHuman(report);
+    assert.match(out, /^Assertions \(2\/4 passed, 2 failed\)\n {2}ok {4}expect-text "\$49"\n {2}ok {4}expect-tool "quote" \(verified plain HTML equivalent\)$/m);
+    assert.match(out, /^ {2}FAIL {2}forbid-text "\$99" \(revealed by style removal\)$/m);
+    assert.match(out, /^ {2}FAIL {2}expect-tool "plan" \(tool form inert action\)$/m);
+    assert.match(out, /^Blocked\n {2}- Required tool "plan" is missing\.$/m);
+    assert.match(formatHuman(report, { verbose: true }), /^ {2}FAIL {2}forbid-text "\$99" - revealed_by_style_removal$/m);
+
+    const skipped = bypass("no_change", { assertions: [{ kind: "expect-text", target: "$49", ok: null, reason: "not evaluated: no rewrite" }] });
+    assert.match(formatHuman(skipped), /^Assertions \(not evaluated\)\n {2}1 assertion skipped because the page was not rewritten$/m);
+    assert.match(formatHuman(skipped, { verbose: true }), /^ {2}-- {4}expect-text "\$49" - not evaluated: no rewrite$/m);
+  });
+
+  test("privacy: secrets, tags, URLs and control characters never reach either view", () => {
+    const evil = '\u001b[31m<script src="https://evil.example/x?k=topsecret">\u0007\u009b';
+    const headers = {
+      "set-cookie": "session=topsecret", cookie: "topsecret", authorization: "Bearer topsecret",
+      "proxy-authorization": "Basic topsecret", "content-type": evil, [`x-${evil}`]: "v", vary: "<style>",
+    };
+    const report = makeReport({
+      target: { type: "url", path: `/p${evil}` }, responseHeaders: headers, optimizedHeaders: headers,
+      error: { code: "e", message: evil }, preview: evil, nextAction: evil, verdict: "blocked", exitCode: 1,
+      assertions: [{ kind: "expect-text", target: evil, ok: false, reason: evil }],
+      findings: [{ code: evil, severity: "block", message: evil }, { code: evil, severity: "review", message: `${evil} </style> <script` }],
+      removedAssets: { scripts: [evil], stylesheetLinks: [evil], stylesCount: 1 },
+    });
+    for (const verbose of [false, true]) {
+      const out = formatHuman(report, { verbose });
+      assert.ok(!out.includes("topsecret"), out);
+      assert.ok(!ANSI_OR_CONTROL.test(out.replace(/\n/g, "")));
+      assert.doesNotMatch(out, /<\/?(?:script|style)|https?:\/\//i);
+      if (verbose) for (const name of ["Set-Cookie", "Cookie", "Authorization"]) assert.match(out, new RegExp(`^ {2}${name} +\\[redacted\\]$`, "m"));
+    }
+    assert.match(formatHuman(makeReport({ responseHeaders: { "set-cookie": "present" } }), { verbose: true }), /^ {2}Set-Cookie +present$/m);
   });
 });

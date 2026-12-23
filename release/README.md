@@ -22,7 +22,7 @@ npm pack                          # marque-0.1.0.tgz in the current directory
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`,
-`report.mjs`, `analyze.mjs`, `format.mjs`, `transport.mjs`, `README.md`),
+`report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `transport.mjs`, `README.md`),
 the analytics modules and guide (`analytics/index.mjs`, `schema.mjs`,
 `sinks.mjs`, `README.md`), `adapters/cloudflare/verify.mjs`,
 `integration/analytics-demo.mjs`, the integration suites, `CONTRIBUTING.md` and the

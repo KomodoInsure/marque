@@ -1,16 +1,14 @@
-// Output for `marque check`: a human summary and a JSON report.
-//
-// Both are built only from the report object assembled in check.mjs, which
-// never holds raw HTML, full URLs, headers, cookies or upstream error text.
-// Every string is still sanitized here (C0/C1 controls and ANSI escapes
-// stripped, length capped) because assertion targets and findings can echo
-// operator input or page-derived names.
+// Output for `marque check`: a human summary and a JSON report, both built only
+// from the report assembled in check.mjs, which never holds raw HTML, full URLs,
+// raw header values or upstream error text. Strings are still sanitized here,
+// because assertion targets and findings can echo operator or page input. The
+// human summary also neutralizes HTML tags and absolute URLs, and redacts
+// credential-bearing headers.
 
 // ANSI CSI / OSC / single-character escapes, then any remaining C0, DEL, C1.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 const MAX_STRING = 600;
-const MAX_LISTED_SCRIPTS = 8;
 
 /** Strip ANSI escapes and control characters; collapse newlines/tabs; cap length. */
 export function sanitize(value, max = MAX_STRING) {
@@ -36,85 +34,271 @@ export function formatJson(report) {
   return `${JSON.stringify(sanitizeDeep(report), null, 2)}\n`;
 }
 
-const fmtInt = n => (typeof n === "number" && Number.isFinite(n) ? n.toLocaleString("en-US") : "n/a");
+// --- Human summary: text helpers
 
-function decisionLine(d) {
-  if (!d) return "not reached";
-  const parts = [`${sanitize(d.outcome)} (${sanitize(d.reason)})`];
-  if (d.bytesBefore !== null && d.bytesAfter !== null && d.bytesBefore !== undefined && d.bytesAfter !== undefined) {
-    parts.push(
-      `${fmtInt(d.bytesBefore)} -> ${fmtInt(d.bytesAfter)} bytes` +
-        (d.bytesSaved !== null ? `, saved ${fmtInt(d.bytesSaved)} (${d.percentSaved}%)` : ""),
-    );
-  } else if (d.bytesBefore !== null && d.bytesBefore !== undefined) {
-    parts.push(`${fmtInt(d.bytesBefore)} bytes in`);
-  }
-  return parts.join(", ");
+const WIDTH = 80;
+const MAX_TEXT = 4000; // messages, paths and labels are never cut in practice
+
+const isNum = n => typeof n === "number" && Number.isFinite(n);
+const fmtInt = n => (isNum(n) ? n.toLocaleString("en-US") : "n/a");
+const plural = (n, one) => `${fmtInt(n)} ${one}${n === 1 ? "" : "s"}`;
+const change = (before, after) => `${fmtInt(before)} -> ${fmtInt(after)}`;
+const list = v => (Array.isArray(v) ? v : []);
+
+// Tags, except the <url> and <name> placeholders used in command-line guidance.
+const TAG = /<(?!(?:url|name)>)\/?([a-z!][\w:-]*)[^<>]*>/gi;
+const OPEN_TAG = /<(?!(?:url|name)>)(?=[/a-z!])/gi;
+const URL_LIKE = /https?:\/\/[^\s"'<>()\[\]]*/gi;
+
+/** sanitize() for the human summary: also neutralizes HTML tags and absolute URLs. */
+function clean(value) {
+  const s = sanitize(value ?? "", MAX_TEXT).replace(URL_LIKE, "[url]").replace(TAG, "[$1]");
+  return s.replace(OPEN_TAG, "< ").trim();
 }
 
-function count(v) {
-  if (Array.isArray(v)) return v.length;
-  if (typeof v === "number") return v;
-  return 0;
+/** Word-wrap to WIDTH. `text` may be an array of tokens that must stay whole. */
+function wrap(text, first = "", hang = first) {
+  const [head, ...rest] = Array.isArray(text) ? text : text.split(/ +/).filter(Boolean);
+  if (head === undefined) return [];
+  const lines = [first + head];
+  for (const word of rest) {
+    if (lines.at(-1).length + 1 + word.length > WIDTH) lines.push(hang + word);
+    else lines[lines.length - 1] += ` ${word}`;
+  }
+  return lines;
 }
 
-/** Human-readable summary. Plain ASCII markers so it survives any terminal. */
-export function formatHuman(report) {
-  const r = report;
-  const lines = [];
-  lines.push(`marque check: ${String(r.verdict).toUpperCase()} (exit ${r.exitCode})`);
-  const target = r.target?.path ? `${r.target.type} ${sanitize(r.target.path)}` : r.target?.type ?? "unknown";
-  lines.push(`  target      ${target}`);
-  lines.push(`  mode        ${r.mode}${r.simulated ? ` (simulated: ${sanitize((r.simulatedHeaders ?? []).join(", ") || "yes")})` : ""}`);
-  if (r.error) lines.push(`  error       ${sanitize(r.error.code)}: ${sanitize(r.error.message)}`);
-  lines.push(`  decision    ${decisionLine(r.decision)}`);
+/** Comma-separated tokens for wrap(), so "1,515 style attributes" never splits. */
+const commaList = items =>
+  items.map((item, i) => (i < items.length - 1 ? `${item},` : item)).flatMap(item => (item.length > 60 ? item.split(" ") : [item]));
 
-  if (Array.isArray(r.assertions) && r.assertions.length) {
-    const evaluated = r.assertions.filter(a => a.ok !== null);
-    const passed = evaluated.filter(a => a.ok).length;
-    lines.push(
-      `  assertions  ${evaluated.length ? `${passed}/${evaluated.length} passed` : "not evaluated (no rewrite)"}`,
-    );
-    for (const a of r.assertions) {
-      const mark = a.ok === true ? "ok  " : a.ok === false ? "FAIL" : "--  ";
-      const reason = a.reason ? ` - ${sanitize(a.reason)}` : "";
-      lines.push(`    ${mark} ${sanitize(a.kind)} ${JSON.stringify(sanitize(a.target, 120))}${reason}`);
-    }
-  }
+/** Titled, aligned [label, value] rows without empty values; a very long label wraps its value. */
+function table(title, pairs) {
+  const shown = pairs.filter(([, value]) => value?.length);
+  const pad = Math.max(15, ...shown.map(([label]) => (label.length <= 22 ? label.length + 2 : 0)));
+  const hang = " ".repeat(2 + pad);
+  return section(title, shown.flatMap(([label, value]) =>
+    label.length < pad ? wrap(value, `  ${label.padEnd(pad)}`, hang) : [`  ${label}`, ...wrap(value, hang)],
+  ));
+}
 
-  if (Array.isArray(r.findings) && r.findings.length) {
-    lines.push("  findings");
-    for (const f of r.findings) {
-      lines.push(`    [${sanitize(f.severity)}] ${sanitize(f.code)}: ${sanitize(f.message)}`);
-    }
-  }
+/** A titled section, or nothing when it has no lines. */
+const section = (title, lines) => (lines.length ? [...wrap(title, "", "  "), ...lines] : []);
 
-  if (r.actions) {
-    const a = r.actions;
-    lines.push(
-      `  actions     forms ${count(a.forms)}, tools ${count(a.declarativeTools)}, links ${fmtInt(a.linksCount)}, ` +
-        `canonical ${a.hasCanonical ? "yes" : "no"}, json-ld ${fmtInt(a.jsonLdCount)}, ` +
-        `agent-search meta ${a.hasAgentSearchMeta ? "yes" : "no"}`,
-    );
+// --- Response headers
+
+const SENSITIVE_HEADER = /cookie|authorization|token|secret|api-?key|credential/i;
+const SAFE_MARKERS = new Set(["present", "redacted", "[redacted]", "none"]);
+
+/** Lowercase name -> safe value in report order, or null when none were recorded. */
+function headerMap(headers) {
+  if (!headers || typeof headers !== "object") return null;
+  const out = new Map();
+  for (const [key, raw] of Object.entries(headers)) {
+    const name = clean(key).toLowerCase();
+    const value = clean(raw);
+    const redact = SENSITIVE_HEADER.test(name) && !SAFE_MARKERS.has(value.toLowerCase());
+    out.set(name, redact ? "[redacted]" : value || "(empty)");
   }
-  if (r.removedAssets) {
-    const x = r.removedAssets;
-    const inlineStyleAttrs = count(x.inlineStyleAttrsCount);
-    lines.push(
-      `  removed     scripts ${count(x.scripts)}, style blocks ${fmtInt(x.stylesCount)}` +
-        (inlineStyleAttrs > 0 ? `, style attributes ${fmtInt(inlineStyleAttrs)}` : "") +
-        `, stylesheet links ${count(x.stylesheetLinks)}, preload links ${fmtInt(x.preloadLinksCount)}`,
-    );
-    if (Array.isArray(x.scripts) && x.scripts.length > 0) {
-      const shown = x.scripts.slice(0, MAX_LISTED_SCRIPTS).map(label => sanitize(label, 80));
-      const more = x.scripts.length - shown.length;
-      lines.push(`    removed scripts: ${shown.join(", ")}${more > 0 ? `, ... (+${more} more)` : ""}`);
+  return out;
+}
+
+const headerLabel = name => name.replace(/(^|-)(cdn|cf|[a-z])/g, part => part.toUpperCase());
+
+/** Content-Encoding, or "" when the body was not actually encoded. */
+const encodingOf = headers => (headers?.get("content-encoding") ?? "").replace(/^identity$/, "");
+
+/** Declared wire length; never to be confused with decoded HTML bytes. */
+function lengthText(headers) {
+  const value = headers.get("content-length");
+  if (!/^\d+$/.test(value ?? "")) return value;
+  return `${fmtInt(Number(value))} bytes ${encodingOf(headers) ? "encoded" : "declared"}`;
+}
+
+const allHeaderRows = headers =>
+  [...headers].map(([name, value]) => [headerLabel(name), name === "content-length" ? lengthText(headers) : value]);
+
+function responseTitle(r) {
+  if (r.mode === "url") return "Response (live URL)";
+  if (!r.simulated) return "Response (local file)";
+  return `Response (local file, simulated: ${clean(list(r.simulatedHeaders).join(", ")) || "yes"})`;
+}
+
+function responseSection(r, headers, verbose) {
+  const reason = String(r.decision?.reason ?? "");
+  const type = headers?.get("content-type");
+  const pairs = [];
+  if (isNum(r.status)) pairs.push(["Status", !verbose && type ? `${r.status}, ${type}` : String(r.status)]);
+  if (headers && verbose) pairs.push(...allHeaderRows(headers));
+  if (headers && reason === "cache_control_not_public" && !headers.has("cache-control")) pairs.push(["Cache-Control", "(missing)"]);
+  if (headers && !verbose) {
+    const isCdn = name => reason.startsWith("cdn_cache_control_") && /-cache-control$|^(surrogate|edge)-control$/.test(name);
+    for (const name of ["cache-control", ...[...headers.keys()].filter(isCdn), "vary"]) {
+      if (headers.has(name)) pairs.push([headerLabel(name), headers.get(name)]);
     }
+    const length = lengthText(headers);
+    pairs.push(["Transfer", [encodingOf(headers), length && `${length} (Content-Length)`].filter(Boolean).join(", ")]);
   }
-  if (r.stats && typeof r.stats.visibleCharsBefore === "number") {
-    lines.push(`  visible     ${fmtInt(r.stats.visibleCharsBefore)} -> ${fmtInt(r.stats.visibleCharsAfter)} chars`);
+  return table(responseTitle(r), pairs);
+}
+
+// --- Rewrite or bypass result
+
+const counted = pairs => pairs.filter(([n]) => n > 0).map(([n, label]) => plural(n, label));
+
+const keptItems = a => [
+  ...counted([[a.linksCount, "link"], [a.forms?.length, "form"], [a.declarativeTools?.length, "tool"]]),
+  a.hasCanonical && "canonical",
+  a.jsonLdCount > 0 && `${fmtInt(a.jsonLdCount)} JSON-LD`,
+  a.hasAgentSearchMeta && "agent-search meta",
+].filter(Boolean);
+
+const removedItems = x => counted([
+  [x.scripts?.length, "script"], [x.stylesCount, "style block"], [x.inlineStyleAttrsCount, "style attribute"],
+  [x.stylesheetLinks?.length, "stylesheet link"], [x.preloadLinksCount, "preload"],
+]);
+
+const isRewritten = d => d?.outcome === "optimized" && d.reason !== "not_smaller";
+
+function resultSection(r, headers, verbose) {
+  const d = r.decision;
+  const removed = r.removedAssets ?? {};
+  const { visibleCharsBefore: before, visibleCharsAfter: after } = r.stats ?? {};
+  const rewritten = isRewritten(d);
+  const pairs = [];
+  // By default, Next alone explains a skip in plain language.
+  if (d && !rewritten && (verbose || !r.nextAction)) pairs.push(["Outcome", `${clean(d.outcome)} (${clean(d.reason)})`]);
+  if (isNum(d?.bytesBefore)) {
+    const saved = rewritten && isNum(d.bytesSaved) ? ` (${d.percentSaved}% smaller, saved ${fmtInt(d.bytesSaved)})` : "";
+    pairs.push(["HTML bytes", isNum(d.bytesAfter) ? change(d.bytesBefore, d.bytesAfter) + saved : fmtInt(d.bytesBefore)]);
   }
-  if (r.preview) lines.push(`  preview     ${sanitize(r.preview)}`);
-  lines.push(`next: ${sanitize(r.nextAction, 600)}`);
-  return `${lines.join("\n")}\n`;
+  if (rewritten) {
+    if (isNum(before)) pairs.push(["Text length", before === after ? `${fmtInt(after)} chars (unchanged)` : `${change(before, after)} chars`]);
+    pairs.push(["Kept", commaList(keptItems(r.actions ?? {}))], ["Removed", commaList(removedItems(removed))]);
+    const labels = items => commaList(list(items).map(clean));
+    if (verbose) pairs.push(["Scripts", labels(removed.scripts)], ["Stylesheets", labels(removed.stylesheetLinks)]);
+  }
+  if (r.preview) pairs.push(["Preview", clean(r.preview)]);
+  const title = !rewritten ? "Result" : encodingOf(headers) ? "Rewrite (decoded HTML)" : "Rewrite";
+  return table(title, pairs);
+}
+
+// --- Assertions
+
+function assertionSection(r, verbose) {
+  const all = list(r.assertions);
+  if (!all.length) return [];
+  const evaluated = all.filter(a => typeof a.ok === "boolean");
+  if (!evaluated.length && !verbose) {
+    const why = r.error ? "the check did not finish" : "the page was not rewritten";
+    return ["Assertions (not evaluated)", `  ${plural(all.length, "assertion")} skipped because ${why}`];
+  }
+  const failed = evaluated.filter(a => !a.ok).length;
+  const score = `${evaluated.length - failed}/${evaluated.length} passed${failed ? `, ${failed} failed` : ""}`;
+  const lines = [`Assertions (${evaluated.length ? score : "not evaluated"})`];
+  for (const a of all) {
+    const mark = a.ok === true ? "ok" : a.ok === false ? "FAIL" : "--";
+    let note = "";
+    if (verbose) note = a.reason ? ` - ${clean(a.reason)}` : "";
+    else if (a.reason && (!a.ok || a.reason === "verified_plain_html_equivalent")) {
+      note = ` (${clean(a.reason).replaceAll("_", " ").replace("html", "HTML")})`;
+    }
+    lines.push(...wrap(`${clean(a.kind)} ${JSON.stringify(clean(a.target))}${note}`, `  ${mark.padEnd(6)}`, " ".repeat(8)));
+  }
+  return lines;
+}
+
+// --- Findings and next step
+
+const EMPTY_MOUNT = "App mount is empty without JavaScript. Confirm key text with --expect-text.";
+/** Default text for findings whose own message lists selectors or scripts. */
+const REVIEW_TEXT = {
+  unparsed_inline_hiding_css: "Removed style blocks contain CSS hiding rules Marque can't evaluate.",
+  css_hidden_content_revealed: "Text hidden by removed style blocks becomes visible. Add --forbid-text for retired copy.",
+  partial_hydration_empty_mount: EMPTY_MOUNT,
+  empty_app_mount: EMPTY_MOUNT,
+};
+
+const equivalentVerified = r => list(r.assertions).some(a => a.ok === true && a.reason === "verified_plain_html_equivalent");
+
+/** Review findings to show by default: a specific CSS finding covers the rules Marque couldn't evaluate. */
+function reviewsOf(r) {
+  const reviews = list(r.findings).filter(f => f.severity === "review");
+  const explained = reviews.some(f => f.code === "responsive_duplicate_content" || f.code === "css_hidden_content_revealed");
+  return explained ? reviews.filter(f => f.code !== "unparsed_inline_hiding_css") : reviews;
+}
+
+function reviewText(f, r) {
+  if (f.code === "js_action_registration_hint") {
+    const rest = equivalentVerified(r) ? "but a plain HTML equivalent is verified" : "so confirm a plain HTML form or link works";
+    return `Removed scripts appear to register in-page tools, ${rest}.`;
+  }
+  if (f.code === "visible_text_reduced" && isNum(r.stats?.visibleCharsBefore)) {
+    return `Visible text shrank (${change(r.stats.visibleCharsBefore, r.stats.visibleCharsAfter)} chars).`;
+  }
+  return Object.hasOwn(REVIEW_TEXT, f.code) ? REVIEW_TEXT[f.code] : clean(f.message);
+}
+
+const bullets = texts => [...new Set(texts)].flatMap(text => wrap(text, "  - ", "    "));
+
+function findingSections(r, verbose) {
+  const all = list(r.findings);
+  if (verbose) {
+    return [section("Findings", all.flatMap(f => [`  [${clean(f.severity)}] ${clean(f.code)}`, ...wrap(clean(f.message), "    ")]))];
+  }
+  return [
+    section("Blocked", bullets(all.filter(f => f.severity === "block").map(f => clean(f.message)))),
+    section("Needs review", bullets(reviewsOf(r).map(f => reviewText(f, r)))),
+  ];
+}
+
+/** "a", "a and b" or "a, b, and c". */
+const joinActions = items =>
+  items.length < 3 ? items.join(" and ") : `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
+
+/** Where to read the compact page, then a concrete action for each kind of finding it has. */
+function reviewNext(r) {
+  const codes = new Set(reviewsOf(r).map(f => f.code));
+  const has = (...names) => names.some(name => codes.has(name));
+  const actions = joinActions([
+    has("responsive_duplicate_content") && "render each section once",
+    has("possible_counter_placeholder") && "put final counts in the initial HTML",
+    has("css_hidden_content_revealed", "unparsed_inline_hiding_css") && "guard retired copy with --forbid-text",
+    has("partial_hydration_empty_mount", "empty_app_mount") && "confirm key text with --expect-text",
+    has("js_action_registration_hint") && !equivalentVerified(r) &&
+      "test a plain HTML equivalent and pass --expect-tool <name> --verified-equivalent <name>",
+    has("visible_text_reduced") && "find the missing text",
+  ].filter(Boolean));
+  const saved = String(r.preview ?? "").startsWith("written to");
+  const inspect = saved ? "Read the saved compact HTML." : "Inspect with --preview-out page.html.";
+  return actions ? `${inspect} ${actions[0].toUpperCase()}${actions.slice(1)}.` : inspect;
+}
+
+/** By default, tailored to review findings and without reason codes. */
+function nextText(r, verbose) {
+  if (!verbose && r.verdict === "review" && reviewsOf(r).length) return reviewNext(r);
+  return clean(verbose ? r.nextAction : String(r.nextAction).replace(/ \[[a-z0-9_]+\]$/, ""));
+}
+
+/**
+ * Plain-text summary for an 80-column terminal: by default what to decide, with
+ * `verbose` also the recorded safe headers, asset labels and every finding by code.
+ */
+export function formatHuman(r, { verbose = false } = {}) {
+  const headers = headerMap(r.responseHeaders);
+  const path = r.target?.path ? `  ${clean(r.target.path)}` : "";
+  const sections = [[`marque check: ${clean(r.verdict).toUpperCase()} (exit ${r.exitCode})${path}`]];
+  if (r.error) sections.push(["Error", ...wrap(`${clean(r.error.code)}: ${clean(r.error.message)}`, "  ", "    ")]);
+  sections.push(responseSection(r, headers, verbose));
+  const optimized = verbose && headerMap(r.optimizedHeaders);
+  if (optimized) sections.push(table("Local rewrite headers (simulated preview, not deployed)", allHeaderRows(optimized)));
+  sections.push(resultSection(r, headers, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));
+  if (r.nextAction) sections.push(["Next", ...wrap(nextText(r, verbose), "  ")]);
+  if (!verbose && headers) {
+    const more = isRewritten(r.decision) ? "more headers, removed scripts, and finding codes" : "more headers and details";
+    sections.push([`Use --verbose for ${more}.`]);
+  } else if (!verbose && (isRewritten(r.decision) || list(r.findings).length)) {
+    sections.push(["Use --verbose for removed scripts and finding codes."]);
+  }
+  return `${sections.filter(s => s.length).map(s => s.join("\n")).join("\n\n")}\n`;
 }

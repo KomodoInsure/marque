@@ -14,6 +14,13 @@
 // hiding CSS (compound/attribute selectors, @media/@supports, nested blocks) is
 // not evaluated; when such a <style> block is removed the result is "review"
 // (unparsed_inline_hiding_css) rather than a silent pass.
+//
+// Two more advisory checks look at what those removals do to the text. Neither
+// changes the page or proves a defect:
+//   responsive_duplicate_content  the same heading (or long text block) sits in
+//     differently hidden @media variants, so all copies show at once;
+//   possible_counter_placeholder  a standalone zero ("0K") with animation or
+//     counter evidence loses the script that would have counted it up.
 
 import { inspectHtml } from "../core/html.mjs";
 
@@ -73,6 +80,43 @@ const MAX_UNPARSED_HIDING = 20; // distinct unparsed hiding rules kept per docum
 const LIST_SHOWN = 3; // items named in a finding before "+N more"
 const TINY_MAIN = 200; // visible non-chrome characters
 const EMPTY_MOUNT = 20;
+
+// responsive_duplicate_content
+const MAX_MEDIA_SELECTORS = 256; // simple selectors kept per document, per direction
+const MAX_MEDIA_CONDITIONS = 16; // distinct @media conditions kept per selector
+const MAX_MEDIA_CONDITION = 200; // characters; blocks with longer conditions are not compared
+const MAX_HEADINGS = 500;
+const MAX_TEXT_BLOCKS = 300;
+const MAX_COPY_TEXT = 4000; // longer headings and blocks are not compared
+const HEADING = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
+const TEXT_BLOCK = new Set(["p", "li", "blockquote", "dd", "figcaption"]);
+const NOT_COPY = new Set(["form", "button", "a"]);
+
+// possible_counter_placeholder
+const MAX_ZEROS = 2000;
+const NEARBY_TEXT = 240;
+const COUNTER_ELEMENT = new Set([
+  "div", "span", "p", "strong", "b", "em", "h1", "h2", "h3", "h4", "h5", "h6", "dd", "dt", "td", "li",
+  "output", "data", "figure", "figcaption", "small", "mark",
+]);
+const NOT_COUNTER = new Set(["code", "pre", "kbd", "samp", "option", "textarea"]);
+const ZERO_SUFFIXED = /^0(?:\.0+)?\s*([kmb]\+?|\+)$/i;
+const ZERO_PLAIN = /^0(?:\.0+)?$/;
+// Text touching the zero that makes it part of a price, percentage, unit, time, range or longer number.
+const JOINED_BEFORE = /(?:[$€£¥₹₩]\s*|[\d.,:/-])$/;
+const JOINED_AFTER = /^(?:\s*%|[\d:/]|px\b|ms\b|[-–]\d)/i;
+const REAL_ZERO =
+  /\b(?:free|price|pricing|cost|costs|fee|fees|plan|plans|tier|tiers|deductible|deposit|trial|per\s+(?:month|year|seat|user)|monthly|annually|usd|eur|gbp|kelvin|absolute\s+zero|celsius|fahrenheit|error|code|status|exit|cart|items?\s+in\s+cart|notifications?|unread|balance|remaining|left)\b|[$€£¥₹₩]/i;
+const COUNTER_ATTRS = [
+  "data-count", "data-count-to", "data-target", "data-to", "data-end", "data-counter", "data-value", "data-number", "data-stat",
+];
+const COUNTER_NAME = /(?:^|[-_\s])(?:countup|counter-?up|odometer|animate-?number|number-?counter|stat-?counter)(?:$|[-_\s])/i;
+const TABULAR_NUMS = /\bfont-variant-numeric\s*:[^;]*\btabular-nums\b/i;
+const REVEAL_OPACITY = /(?:^|;)\s*opacity\s*:\s*0(?:\.0+|%|\.0*1)?(?:\s*!important)?\s*(?:;|$)/i;
+const REVEAL_TRANSFORM = /(?:^|;)\s*transform\s*:/i;
+const COUNTING_PHRASE = /\bcounting\b/i;
+const METRIC_WORD =
+  /\b(?:policies|customers|users|teams|companies|businesses|members|downloads|requests|transactions|orders|reviews|deployments|projects|subscribers|clients|patients|employees|countries|integrations|active|served|processed|delivered|analyzed|tracked|protected|trusted)\b/i;
 
 const NAMED = {
   amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", copy: "\u00a9", reg: "\u00ae",
@@ -208,6 +252,104 @@ const UA_EQUIVALENT = new Set([
 // Media queries that apply only to print never hide anything on screen.
 const PRINT_ONLY = /^@media\s+(?:only\s+)?print\s*$/i;
 
+/** Whether some query of an @media prelude can match a screen (not only print or speech). */
+function screenMedia(prelude) {
+  return /^@media\b/i.test(prelude) &&
+    prelude.slice(6).split(",").some((q) => !/^\s*(?:only\s+)?(?:print|speech)\b/i.test(q));
+}
+
+/** One spelling per @media prelude: `@media (max-width: 9px)` becomes "@media(max-width:9px)". */
+function normalizeMedia(prelude) {
+  return prelude.toLowerCase().replace(/\s+/g, " ").replace(/ ?([():,<>=]) ?/g, "$1").trim();
+}
+
+/** Record that `key` applies under the @media condition `cond`, within the caps. */
+function addCondition(map, key, cond) {
+  const conds = map.get(key);
+  if (conds) {
+    if (conds.size < MAX_MEDIA_CONDITIONS) conds.add(cond);
+  } else if (map.size < MAX_MEDIA_SELECTORS) map.set(key, new Set([cond]));
+}
+
+/** The (selector, condition) pairs of `map` that `kept` does not have. */
+function removedConditions(map, kept) {
+  const out = new Map();
+  for (const [key, conds] of map) {
+    const gone = [...conds].filter((cond) => !kept.get(key)?.has(cond));
+    if (gone.length) out.set(key, gone);
+  }
+  return out;
+}
+
+/** parseSimpleSelector that also reads CSS escapes: `.md\:hidden` becomes "*.md:hidden". */
+function parseEscapedSelector(sel) {
+  if (!sel.includes("\\")) return parseSimpleSelector(sel);
+  const m = /^([a-zA-Z][a-zA-Z0-9-]*)?([.#])((?:\\(?:[0-9a-fA-F]{1,6}\s|[^\n])|[\w\u00a0-\uffff-])+)$/.exec(sel.trim());
+  if (!m) return null;
+  const name = m[3].replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g, (_, hex, ch) => {
+    if (hex === undefined) return ch;
+    const cp = parseInt(hex, 16);
+    return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
+  });
+  return `${m[1] ? m[1].toLowerCase() : "*"}${m[2]}${name}`;
+}
+
+/** What a declaration block does to display and visibility: "hide", "show" or null (not set). */
+function hidingEffect(body) {
+  let display = null;
+  let vis = null;
+  for (const d of body.split(";")) {
+    const m = /^(display|visibility)\s*:\s*([a-z-]+)/.exec(d.trim().toLowerCase());
+    if (!m) continue;
+    if (m[1] === "display") display = m[2] === "none" ? "hide" : "show";
+    else vis = m[2] === "hidden" || m[2] === "collapse" ? "hide" : m[2] === "visible" ? "show" : vis;
+  }
+  return { display, vis };
+}
+
+/** Index just past the "}" matching the "{" at `open` (end of input when unclosed). */
+function blockEnd(css, open) {
+  let depth = 1;
+  let j = open + 1;
+  while (j < css.length && depth) {
+    if (css[j] === "{") depth++;
+    else if (css[j] === "}") depth--;
+    j++;
+  }
+  return j;
+}
+
+/**
+ * Add the simple selectors that direct rules of one @media body hide or show to
+ * `hides` / `shows`, under the block's condition `cond`. Later rules of the
+ * same body win; nested blocks are skipped.
+ */
+function scanMediaBody(body, cond, hides, shows) {
+  const display = new Map(); // selector key -> "hide" | "show"
+  const vis = new Map();
+  for (let i = 0; ; ) {
+    const brace = body.indexOf("{", i);
+    if (brace === -1) break;
+    const prelude = body.slice(i, brace).trim();
+    const end = blockEnd(body, brace);
+    const decls = body.slice(brace + 1, end - 1);
+    i = end;
+    if (prelude.includes("@") || decls.includes("{")) continue;
+    const effect = hidingEffect(decls);
+    if (!effect.display && !effect.vis) continue;
+    for (const sel of splitSelectors(prelude)) {
+      const key = parseEscapedSelector(sel);
+      if (!key) continue;
+      if (effect.display) display.set(key, effect.display);
+      if (effect.vis) vis.set(key, effect.vis);
+    }
+  }
+  for (const key of new Set([...display.keys(), ...vis.keys()])) {
+    const hidden = display.get(key) === "hide" || vis.get(key) === "hide";
+    addCondition(hidden ? hides : shows, key, cond);
+  }
+}
+
 function unparsedLabel(text) {
   // Selectors are page content: drop "<" and URL schemes so no markup or URL is echoed.
   return safeEcho(String(text).replace(/</g, "").replace(/\b[a-z][\w+.-]*:\/\//gi, ""), 80);
@@ -237,6 +379,9 @@ function splitSelectors(prelude) {
  * `unparsed` lists hiding CSS this static check does not evaluate: compound,
  * descendant, attribute or pseudo-class selectors of a top-level hiding rule,
  * and at-rules / nested blocks whose body contains a hiding declaration.
+ * `mediaHide` and `mediaShow` map the simple selectors that top-level,
+ * non-print @media blocks hide or show to the normalized conditions doing so.
+ * They only feed responsive_duplicate_content; the blocks stay in `unparsed`.
  */
 function scanHidingRules(css) {
   // display and visibility cascade independently: `visibility: visible` never
@@ -244,22 +389,14 @@ function scanHidingRules(css) {
   const hiddenDisplay = new Set();
   const hiddenVisibility = new Set();
   const unparsed = [];
+  const mediaHide = new Map(); // selector key -> Set of @media conditions
+  const mediaShow = new Map();
   const note = (text) => {
     const label = unparsedLabel(text);
     if (label && !unparsed.includes(label) && unparsed.length < MAX_UNPARSED_HIDING) unparsed.push(label);
   };
   const src = String(css).replace(/\/\*[\s\S]*?\*\//g, " ");
   let i = 0;
-  const skipBlock = (open) => {
-    let depth = 1;
-    let j = open + 1;
-    while (j < src.length && depth) {
-      if (src[j] === "{") depth++;
-      else if (src[j] === "}") depth--;
-      j++;
-    }
-    return j;
-  };
   while (i < src.length) {
     const brace = src.indexOf("{", i);
     const semi = src.indexOf(";", i);
@@ -269,24 +406,20 @@ function scanHidingRules(css) {
       continue;
     }
     const prelude = src.slice(i, brace).replace(/^[\s}]+/, "").trim();
-    const end = skipBlock(brace);
+    const end = blockEnd(src, brace);
     const body = src.slice(brace + 1, end - 1);
     i = end;
     if (prelude.startsWith("@") || body.includes("{")) {
+      if (screenMedia(prelude)) {
+        const cond = normalizeMedia(prelude);
+        if (cond.length <= MAX_MEDIA_CONDITION) scanMediaBody(body, cond, mediaHide, mediaShow);
+      }
       if (HIDING_DECL.test(body) && !PRINT_ONLY.test(prelude.replace(/\s+/g, " "))) {
         note(prelude.startsWith("@") ? prelude : `nested rules in ${prelude}`);
       }
       continue;
     }
-    const decls = body.split(";").map((d) => d.trim().toLowerCase());
-    let display = null; // "hide" | "show" | null (not set by this rule)
-    let vis = null;
-    for (const d of decls) {
-      const m = /^(display|visibility)\s*:\s*([a-z-]+)/.exec(d);
-      if (!m) continue;
-      if (m[1] === "display") display = m[2] === "none" ? "hide" : "show";
-      else vis = m[2] === "hidden" || m[2] === "collapse" ? "hide" : m[2] === "visible" ? "show" : vis;
-    }
+    const { display, vis } = hidingEffect(body);
     if (!display && !vis) continue;
     for (const sel of splitSelectors(prelude)) {
       const key = parseSimpleSelector(sel);
@@ -301,7 +434,8 @@ function scanHidingRules(css) {
       else if (vis === "show") hiddenVisibility.delete(key);
     }
   }
-  return { hidden: new Set([...hiddenDisplay, ...hiddenVisibility]), unparsed };
+  const hidden = new Set([...hiddenDisplay, ...hiddenVisibility]);
+  return { hidden, unparsed, mediaHide, mediaShow };
 }
 
 /**
@@ -342,6 +476,18 @@ function matchRule(rules, name, attrs) {
     }
   }
   return null;
+}
+
+/** The @media conditions of every selector in `rules` that matches the element, each prefixed with `tag`. */
+function matchConditions(rules, name, attrs, tag) {
+  const out = [];
+  if (!rules.size) return out;
+  const names = (attrs.get("class") ?? "").split(/[\t\n\f\r ]+/).filter(Boolean).map((c) => `.${c}`);
+  if (attrs.get("id")) names.push(`#${attrs.get("id")}`);
+  for (const n of names) {
+    for (const k of [`*${n}`, `${name}${n}`]) for (const cond of rules.get(k) ?? []) out.push(tag + cond);
+  }
+  return out;
 }
 
 function displayLabel(key) {
@@ -405,7 +551,14 @@ function inertHref(raw) {
   return v === "" || v.startsWith("#") || /^javascript:/i.test(v);
 }
 
-function walk(tokens, { own, ext, baseUrl }) {
+/** Fixed label for a standalone zero figure ("0K", "0M+", "0+", "0"), or null. */
+function zeroLabel(text) {
+  const m = ZERO_SUFFIXED.exec(text);
+  if (m) return `0${m[1].toUpperCase()}`;
+  return ZERO_PLAIN.test(text) ? "0" : null;
+}
+
+function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
   const doc = {
     visible: [],
     hidden: [],
@@ -428,7 +581,30 @@ function walk(tokens, { own, ext, baseUrl }) {
     jsonLdCount: 0,
     hasAgentSearchMeta: false,
     suspenseMarkers: [],
+    headings: [], // { text, variant }: only when responsive rules are given
+    textBlocks: [], // same shape
+    zeros: [], // { label, from, to, spots: [{ el, parents }] }: standalone zero figures
+    content: null, // text(el, max), before(zero), after(zero) over the content log below
   };
+  // Visible body text outside header/nav/footer and <svg>/<math>, as runs with
+  // collapsed whitespace. Each element keeps its [from, to) range, so reading
+  // the text of a small element never rescans the document.
+  const runs = [];
+  let runChars = 0;
+  const elementText = (el, max, separator = "") =>
+    el.charsTo - el.charsFrom > max * 2 ? null : normalizeText(runs.slice(el.from, el.to).join(separator));
+  doc.content = {
+    // Runs are spaced apart: `<b>0K</b><i>users</i>` reads as two words.
+    text: (el, max) => elementText(el, max, " "),
+    before: (z) => runs.slice(Math.max(0, z.from - 2), z.from).join(""),
+    after: (z) => runs.slice(z.to, z.to + 2).join(""),
+  };
+  const responsive = responsiveHide.size > 0 || responsiveShow.size > 0;
+  let lastBlockFrom = -1;
+  let retired = 0; // open elements hidden by `ext` that no removed @media rule shows
+  let notCopy = 0;
+  let notCounter = 0;
+  let lastLiteralFrom = -1; // start of the last <code>, <pre>... that held text
   const stack = [];
   const openMounts = [];
   const templates = []; // mirrors core: true when the <template> is inert
@@ -446,6 +622,11 @@ function walk(tokens, { own, ext, baseUrl }) {
 
   const push = (el) => {
     stack.push(el);
+    el.from = runs.length;
+    el.charsFrom = runChars;
+    if (el.retired) retired++;
+    if (NOT_COPY.has(el.name)) notCopy++;
+    if (NOT_COUNTER.has(el.name)) notCounter++;
     if (el.hide) hide++;
     if (el.ext) extHide++;
     if (el.chrome) chrome++;
@@ -456,7 +637,18 @@ function walk(tokens, { own, ext, baseUrl }) {
     if (el.mount) openMounts.push(el.mount);
   };
   const pop = () => {
-    const el = stack.pop();
+    const el = stack.at(-1);
+    el.to = runs.length;
+    el.charsTo = runChars;
+    if (el.to > el.from) {
+      if (responsive) recordCopy(el);
+      if (NOT_COUNTER.has(el.name)) lastLiteralFrom = el.from;
+      recordZero(el);
+    }
+    stack.pop();
+    if (el.retired) retired--;
+    if (NOT_COPY.has(el.name)) notCopy--;
+    if (NOT_COUNTER.has(el.name)) notCounter--;
     if (el.hide) hide--;
     if (el.ext) extHide--;
     if (el.chrome) chrome--;
@@ -491,6 +683,41 @@ function walk(tokens, { own, ext, baseUrl }) {
   function boundary() {
     if (inert || quiet || inHead) return;
     (hide ? doc.hidden : doc.visible).push(" ");
+    logRun(" ");
+  }
+  function logRun(text) {
+    if (hide || chrome || foreign || retired) return;
+    const run = text.replace(/\s+/g, " ");
+    if (!run || (run === " " && runs.at(-1)?.endsWith(" "))) return;
+    runs.push(run);
+    runChars += run.length;
+  }
+  /** Keep a substantive heading or text block with the responsive rules that apply to it. */
+  function recordCopy(el) {
+    const heading = HEADING.has(el.name);
+    if (!heading && (!TEXT_BLOCK.has(el.name) || notCopy || lastBlockFrom >= el.from)) return;
+    const into = heading ? doc.headings : doc.textBlocks;
+    if (into.length >= (heading ? MAX_HEADINGS : MAX_TEXT_BLOCKS)) return;
+    const text = elementText(el, MAX_COPY_TEXT)?.toLowerCase();
+    if (!text) return;
+    const chars = countChars(text);
+    if (heading ? chars < (text.includes(" ") ? 6 : 8) : chars < 40 || text.split(" ").length < 6) return;
+    if (!heading) lastBlockFrom = el.from; // an enclosing block repeats this text
+    into.push({ text, variant: [...new Set(stack.flatMap((x) => x.variants ?? []))].sort().join("|") });
+  }
+  /** Keep a standalone zero; wrappers holding nothing else are further spots of the same figure. */
+  function recordZero(el) {
+    if (!COUNTER_ELEMENT.has(el.name) || notCounter || lastLiteralFrom >= el.from || extHide || el.charsTo - el.charsFrom > 32) return;
+    const label = zeroLabel(elementText(el, 32));
+    if (!label) return;
+    const spot = { el, parents: stack.slice(-4, -1).reverse() };
+    const last = doc.zeros.at(-1);
+    if (last && last.from >= el.from) {
+      last.spots.push(spot);
+      if (last.label !== label) Object.assign(last, { label, from: el.from, to: el.to }); // <b>0</b>K
+    } else if (doc.zeros.length < MAX_ZEROS) {
+      doc.zeros.push({ label, from: el.from, to: el.to, spots: [spot] });
+    }
   }
 
   const onText = (t) => {
@@ -508,6 +735,7 @@ function walk(tokens, { own, ext, baseUrl }) {
       return;
     }
     doc.visible.push(text);
+    logRun(text);
     doc.visibleChars += n;
     // header/nav/footer win over <main>: chrome nested in main is still chrome.
     if (chrome) doc.chromeChars += n;
@@ -634,8 +862,13 @@ function walk(tokens, { own, ext, baseUrl }) {
     const selfHide = selfHidden(name, attrs, !foreign && name !== "svg" && name !== "math");
     const ownKey = selfHide ? null : matchRule(own, name, attrs);
     const extKey = selfHide || ownKey ? null : matchRule(ext, name, attrs);
+    // Showing rules matter only on elements hidden by default, whichever class hides them.
+    const shows = extKey ? matchConditions(responsiveShow, name, attrs, "S:") : [];
     const el = {
       name,
+      attrs,
+      variants: [...matchConditions(responsiveHide, name, attrs, "H:"), ...shows],
+      retired: Boolean(extKey) && !shows.length,
       hide: selfHide || Boolean(ownKey),
       ext: extKey ? displayLabel(extKey) : "",
       chrome: CHROME.has(name),
@@ -766,15 +999,24 @@ function styleTextOf(tokens) {
  * reader without script or stylesheets sees. `hiddenClasses` lists simple
  * selectors (".x", "#y", "p.z", or bare class names) that some *other*
  * stylesheet hid; text under them that is visible here is reported in
- * `revealed`. The document's own <style> rules are always applied. Throws
+ * `revealed`. `responsiveHide` / `responsiveShow` are the other document's
+ * `mediaHidingSelectors` / `mediaShowingSelectors` (selector -> @media
+ * conditions); the pairs this document no longer has label its `headings` and `textBlocks` with a responsive variant.
+ * The document's own <style> rules are always applied. Throws
  * (error.code "unparseable_html") when core cannot tokenize the input.
  */
-export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE } = {}) {
+export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map() } = {}) {
   if (typeof html !== "string") throw new TypeError("html must be a string");
   const base = validBase(baseUrl);
   const { tokens, reason } = tokenizeWithCore(html);
-  const { hidden: own, unparsed } = scanHidingRules(styleTextOf(tokens));
-  const doc = walk(tokens, { own, ext: normalizeRules(hiddenClasses), baseUrl: base });
+  const { hidden: own, unparsed, mediaHide, mediaShow } = scanHidingRules(styleTextOf(tokens));
+  const doc = walk(tokens, {
+    own,
+    ext: normalizeRules(hiddenClasses),
+    baseUrl: base,
+    responsiveHide: removedConditions(responsiveHide, mediaHide),
+    responsiveShow: removedConditions(responsiveShow, mediaShow),
+  });
   if (reason === "streamed_suspense") doc.suspenseMarkers.push("core: unresolved streamed boundary");
   return {
     coreReason: reason,
@@ -789,6 +1031,12 @@ export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE } 
     revealed: doc.revealed,
     cssHidingSelectors: [...own],
     unparsedHidingRules: unparsed,
+    mediaHidingSelectors: mediaHide,
+    mediaShowingSelectors: mediaShow,
+    headings: doc.headings,
+    textBlocks: doc.textBlocks,
+    zeros: doc.zeros,
+    content: doc.content,
     scripts: doc.scripts,
     stylesCount: doc.stylesCount,
     inlineStyleAttrsCount: doc.inlineStyleAttrsCount,
@@ -849,6 +1097,70 @@ function brief(items, shown = LIST_SHOWN) {
   return all.length > shown ? `${head} +${all.length - shown} more` : head;
 }
 
+/**
+ * Texts repeated across responsive variants: copies under two different sets
+ * of removed @media hiding conditions, or a copy that a removed @media rule showed
+ * next to any other copy. Returns the number of such texts and of extra copies.
+ */
+function responsiveCopies(items) {
+  const byText = new Map();
+  for (const { text, variant } of items) {
+    const group = byText.get(text) ?? { count: 0, variants: new Set() };
+    group.count++;
+    group.variants.add(variant);
+    byText.set(text, group);
+  }
+  let groups = 0;
+  let extra = 0;
+  for (const { count, variants } of byText.values()) {
+    const named = [...variants].filter(Boolean);
+    const shown = named.some((v) => v.includes("S:"));
+    if (named.length < 2 && !(shown && variants.size > 1)) continue;
+    groups++;
+    extra += count - 1;
+  }
+  return { groups, extra };
+}
+
+/** A counter target attribute holding a positive number, or a counter class/id. */
+function hasCounterMarkup({ attrs }) {
+  if (!attrs) return false;
+  const numeric = (v) => v !== undefined && /^\s*\+?[\d.,_ ]+[a-z%+]{0,3}\s*$/i.test(v) && /[1-9]/.test(v);
+  return COUNTER_ATTRS.some((name) => numeric(attrs.get(name))) ||
+    COUNTER_NAME.test(attrs.get("class") ?? "") || COUNTER_NAME.test(attrs.get("id") ?? "");
+}
+
+/** Whether a standalone zero of the original page looks like a counter's start value. */
+function looksLikeCounter(zero, content) {
+  if (JOINED_BEFORE.test(content.before(zero)) || JOINED_AFTER.test(content.after(zero))) return false;
+  let counter = false;
+  let tabular = false;
+  let reveal = false;
+  let revealMoves = false;
+  let counting = false;
+  let metric = false;
+  for (const { el, parents } of zero.spots) {
+    const own = content.text(el, NEARBY_TEXT) ?? "";
+    const near = parents.slice(0, 2).map((p) => content.text(p, NEARBY_TEXT))
+      .find((t) => t !== null && t.length > own.length && t.length <= NEARBY_TEXT) ?? own;
+    if (REAL_ZERO.test(near)) return false;
+    counting ||= COUNTING_PHRASE.test(near);
+    metric ||= METRIC_WORD.test(near);
+    [el, ...parents].forEach((x, level) => {
+      counter ||= hasCounterMarkup(x);
+      const style = x.attrs?.get("style") ?? "";
+      if (level < 2) tabular ||= TABULAR_NUMS.test(style);
+      if (REVEAL_OPACITY.test(style)) {
+        reveal = true;
+        revealMoves ||= REVEAL_TRANSFORM.test(style);
+      }
+    });
+  }
+  if (counter) return true;
+  if (zero.label === "0") return (tabular && (reveal || counting || metric)) || (reveal && counting);
+  return tabular || counting || (reveal && (revealMoves || metric));
+}
+
 function parseFormTarget(target, baseUrl) {
   const m = /^([A-Za-z]+):(?!\/\/)(.*)$/.exec(target);
   const method = m ? m[1].toUpperCase() : null;
@@ -903,7 +1215,12 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: 0, visibleCharsAfter: 0 });
   }
   try {
-    trans = extractDocument(transformedHtml, { baseUrl: base, hiddenClasses: orig.cssHidingSelectors });
+    trans = extractDocument(transformedHtml, {
+      baseUrl: base,
+      hiddenClasses: orig.cssHidingSelectors,
+      responsiveHide: orig.mediaHidingSelectors,
+      responsiveShow: orig.mediaShowingSelectors,
+    });
   } catch (error) {
     if (error?.code !== "unparseable_html") throw error;
     add("unparseable_html", "block", `The transformed HTML could not be tokenized (${error.message.replace(/^cannot parse HTML: /, "")}); nothing can be verified.`);
@@ -1015,6 +1332,42 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
       "review",
       `Marque can't evaluate these CSS rules in the removed style blocks (${brief(unparsedRemoved)}). Readers may see text those rules hid.`,
     );
+  }
+
+  // ---- breakpoint copies of the same content, all visible once @media rules are gone
+  if (removedAssets.stylesCount > 0) {
+    const headings = responsiveCopies(trans.headings);
+    const { groups, extra } = headings.groups ? headings : responsiveCopies(trans.textBlocks);
+    const what = headings.groups ? "heading" : "text block";
+    if (groups) {
+      add(
+        "responsive_duplicate_content",
+        "review",
+        `${groups} ${what}${groups === 1 ? "" : "s"} may repeat across screen sizes without CSS (${extra} extra ${extra === 1 ? "copy" : "copies"}).`,
+      );
+    }
+  }
+
+  // ---- counters whose script is gone, stuck at their initial zero
+  if (removedScripts.some((x) => x.kind === "js")) {
+    const surviving = new Map();
+    for (const { label } of trans.zeros) surviving.set(label, (surviving.get(label) ?? 0) + 1);
+    const stuck = [];
+    for (const zero of orig.zeros) {
+      const left = surviving.get(zero.label) ?? 0;
+      if (!left || !looksLikeCounter(zero, orig.content)) continue;
+      surviving.set(zero.label, left - 1);
+      stuck.push(zero.label);
+    }
+    if (stuck.length) {
+      add(
+        "possible_counter_placeholder",
+        "review",
+        stuck.length === 1
+          ? `An animated counter may read ${stuck[0]} without JavaScript.`
+          : `${stuck.length} animated counters may read ${brief(stuck)} without JavaScript.`,
+      );
+    }
   }
 
   // ---- informational notes (never change the status)

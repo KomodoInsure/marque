@@ -9,17 +9,24 @@
 // simulation (--public / --header / --status).
 import { open } from "node:fs/promises";
 import { inspectResponseEligibility, requestEligibility } from "../core/policy.mjs";
+import { extractSafeHeaders } from "./headers.mjs";
 
 export const DEFAULT_FILE_URL = "https://example.invalid/check";
 export const SIMULATED_PUBLIC_CACHE_CONTROL = "public, max-age=300";
 export const SIMULATED_CONTENT_TYPE = "text/html; charset=utf-8";
 
-/** Error with a stable, non-sensitive code. `message` never carries upstream text. */
+/**
+ * Error with a stable, non-sensitive code. `message` never carries upstream
+ * text. Failures after a response arrived also carry its `status` and its
+ * extractSafeHeaders() view as `responseHeaders`.
+ */
 export class TransportError extends Error {
-  constructor(code, message) {
+  constructor(code, message, details = {}) {
     super(message);
     this.name = "TransportError";
     this.code = code;
+    if (typeof details.status === "number") this.status = details.status;
+    if (details.responseHeaders !== undefined) this.responseHeaders = details.responseHeaders;
   }
 }
 
@@ -102,14 +109,16 @@ function networkErrorCode(err) {
  * reports its exact bypass reason.
  *
  * Returns one of:
- *   { kind: "ineligible", response, release }  core's policy already rules out
+ *   { kind: "ineligible", response, responseHeaders, release }  core's policy already rules out
  *                                      a rewrite; the body has NOT been read.
  *                                      The caller hands `response` to
  *                                      core.optimize (which returns it unread)
  *                                      and then calls `release()`.
- *   { kind: "eligible", response, bytes, release } body buffered (<= maxBytes)
+ *   { kind: "eligible", response, bytes, responseHeaders, release } body buffered (<= maxBytes)
  *                                      into a fresh Response with the same
  *                                      status and headers.
+ * `responseHeaders` is the safe diagnostic view of the upstream headers, taken
+ * before any policy check or body read.
  * Throws TransportError on network failure, timeout, or an otherwise eligible
  * body larger than maxBytes (declared or streamed).
  *
@@ -133,11 +142,16 @@ export async function fetchTarget(url, { request, paths, userAgent, timeoutMs, m
     throw new TransportError("network_error", code ? `network error (${code})` : "network error");
   }
 
+  // Captured first, so a later body failure can still report what arrived.
+  const status = typeof upstream?.status === "number" ? upstream.status : null;
+  const responseHeaders = extractSafeHeaders(upstream?.headers);
+  const received = { status, responseHeaders };
+
   const release = () => cancelBody(upstream);
 
   // Request side first: core never reads the body of an ineligible request.
   const reqCheck = requestEligibility(request, paths);
-  if (!reqCheck.ok) return { kind: "ineligible", response: upstream, release };
+  if (!reqCheck.ok) return { kind: "ineligible", response: upstream, responseHeaders, release };
 
   // Response side: core's exact checks (status, HTML, charset, Set-Cookie,
   // signatures, RFC 9111 Cache-Control, CDN cache headers, Content-Length).
@@ -147,9 +161,9 @@ export async function fetchTarget(url, { request, paths, userAgent, timeoutMs, m
   if (!respCheck.ok) {
     if (respCheck.reason === "too_large") {
       release();
-      throw new TransportError("body_too_large", `declared body exceeds --max-bytes (${maxBytes})`);
+      throw new TransportError("body_too_large", `declared body exceeds --max-bytes (${maxBytes})`, received);
     }
-    return { kind: "ineligible", response: upstream, release };
+    return { kind: "ineligible", response: upstream, responseHeaders, release };
   }
 
   let bytes;
@@ -158,18 +172,18 @@ export async function fetchTarget(url, { request, paths, userAgent, timeoutMs, m
   } catch (err) {
     release();
     const code = networkErrorCode(err);
-    if (code === "timeout") throw new TransportError("timeout", `body read timed out after ${timeoutMs} ms`);
-    throw new TransportError("network_error", "error while reading the response body");
+    if (code === "timeout") throw new TransportError("timeout", `body read timed out after ${timeoutMs} ms`, received);
+    throw new TransportError("network_error", "error while reading the response body", received);
   }
   if (bytes === null) {
-    throw new TransportError("body_too_large", `body exceeds --max-bytes (${maxBytes})`);
+    throw new TransportError("body_too_large", `body exceeds --max-bytes (${maxBytes})`, received);
   }
   const response = new Response(bytes, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers: upstream.headers,
   });
-  return { kind: "eligible", response, bytes, release: () => {} };
+  return { kind: "eligible", response, bytes, responseHeaders, release: () => {} };
 }
 
 /** Statuses the Response constructor refuses outright or refuses with a body. */
@@ -193,7 +207,7 @@ function syntheticResponse(status, headers) {
  *
  * @param {string} path
  * @param {{ maxBytes: number, public?: boolean, status?: number, headers?: Array<[string, string]> }} opts
- * @returns {Promise<{ response: object, bytes: Uint8Array, simulatedHeaders: string[] }>}
+ * @returns {Promise<{ response: object, bytes: Uint8Array, simulatedHeaders: string[], responseHeaders: Record<string, string> | null }>}
  */
 export async function loadFileFixture(path, { maxBytes, public: simulatePublic = false, status = 200, headers = [] }) {
   let handle;
@@ -242,7 +256,12 @@ export async function loadFileFixture(path, { maxBytes, public: simulatePublic =
   if (status < 200) response = syntheticResponse(status, h);
   else if (NULL_BODY_STATUSES.has(status)) response = new Response(null, { status, headers: h });
   else response = new Response(bytes, { status, headers: h });
-  return { response, bytes, simulatedHeaders: [...new Set(simulatedHeaders)] };
+  return {
+    response,
+    bytes,
+    simulatedHeaders: [...new Set(simulatedHeaders)],
+    responseHeaders: extractSafeHeaders(response.headers),
+  };
 }
 
 /**

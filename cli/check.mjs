@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as core from "../core/index.mjs";
 import { analyzeHtml, redactUrlPath } from "./analyze.mjs";
 import { formatHuman, formatJson, sanitize } from "./format.mjs";
+import { extractSafeHeaders } from "./headers.mjs";
 import {
   DEFAULT_FILE_URL,
   TransportError,
@@ -66,6 +67,7 @@ Assertions (repeatable):
 
 Output:
   --json                     Machine-readable JSON report
+  --verbose                  Show response headers and extra diagnostics
   --preview                  Print the rewritten HTML to stdout (summary on stderr)
   --preview-out <path>       Write the rewritten HTML to a new local file
   --force                    Let --preview-out overwrite an existing file
@@ -99,7 +101,7 @@ const LIST_OPTIONS = new Map([
   ["expect-tool", "expectTool"],
   ["verified-equivalent", "verifiedEquivalent"],
 ]);
-const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "help"]);
+const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help"]);
 
 function parseIntStrict(raw, name, min, max) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`--${name} must be an integer`);
@@ -124,6 +126,7 @@ export function parseArgs(argv) {
     json: false,
     preview: false,
     force: false,
+    verbose: false,
     help: false,
     seen: new Set(),
   };
@@ -254,6 +257,7 @@ export function buildPlan(opts) {
     preview: opts.preview,
     previewOut: opts["preview-out"],
     force: opts.force,
+    verbose: opts.verbose,
   };
 }
 
@@ -341,13 +345,15 @@ const NEXT_ACTIONS = {
 };
 
 // Guidance per review-severity finding code (analyze.mjs). Several distinct
-// codes on one page combine into one line.
+// codes on one page combine into one line, so keep each short: all of them
+// together must fit the formatter's 600-character limit.
 const REVIEW_GUIDANCE = {
-  css_hidden_content_revealed:
-    "CSS-hidden text may show when style blocks are removed: check it and add --forbid-text for retired or conditional copy",
-  partial_hydration_empty_mount:
-    "the app mount is empty without JavaScript: confirm the server HTML is complete with --expect-text",
-  visible_text_reduced: "find out why visible text shrank after the rewrite",
+  css_hidden_content_revealed: "check CSS-hidden text revealed without style blocks and add --forbid-text for retired copy",
+  partial_hydration_empty_mount: "the app mount is empty without JS: confirm server HTML with --expect-text",
+  visible_text_reduced: "check why visible text shrank",
+  responsive_duplicate_content: "render each section once and adjust its layout with CSS",
+  // No --forbid-text here: forbidding "0K users" would also block "20K users".
+  possible_counter_placeholder: "put final counts in the initial HTML or omit counters before hydration",
 };
 // Codes that share guidance are mentioned once.
 const REVIEW_GROUP = {
@@ -360,10 +366,11 @@ function jsActionGuidance(report) {
     a => a?.kind === "expect-tool" && a.ok === true && a.reason === "verified_plain_html_equivalent",
   );
   return verified
-    ? "the plain HTML equivalent is already verified: confirm the removed agent-tool script(s) are no longer needed"
-    : "check the removed agent-tool script(s); if the action is required, verify a plain HTML equivalent by hand and record it with --expect-tool <name> --verified-equivalent <name>";
+    ? "plain HTML equivalent is already verified: confirm removed agent-tool script(s) are not needed"
+    : "check removed agent-tool script(s), or verify a plain HTML equivalent with --expect-tool <name> --verified-equivalent <name>";
 }
 
+/** One line of guidance covering each distinct review-severity finding once. */
 function reviewNextAction(report) {
   const codes = [];
   for (const f of report.findings ?? []) {
@@ -443,6 +450,8 @@ function baseReport(plan) {
       : [],
     target: { type: plan.mode, path: safePath(plan.url) },
     status: null,
+    responseHeaders: null, // safe view of what the origin sent (extractSafeHeaders)
+    optimizedHeaders: null, // same view of the rewrite; only set for a real one
     decision: null,
     assertions: [],
     findings: [],
@@ -470,6 +479,7 @@ export async function check(plan, io = {}) {
   let response;
   let originalBytes = null;
   let release = () => {};
+  let responseHeaders;
   try {
     if (plan.mode === "file") {
       const loaded = await loadFileFixture(plan.file, {
@@ -479,6 +489,7 @@ export async function check(plan, io = {}) {
         headers: plan.headers,
       });
       response = loaded.response;
+      responseHeaders = loaded.responseHeaders;
       originalBytes = loaded.bytes;
     } else {
       const fetched = await fetchTarget(plan.url, {
@@ -490,6 +501,7 @@ export async function check(plan, io = {}) {
         fetch: io.fetch,
       });
       response = fetched.response;
+      responseHeaders = fetched.responseHeaders;
       release = fetched.release;
       if (fetched.kind === "eligible") originalBytes = fetched.bytes;
     }
@@ -498,10 +510,16 @@ export async function check(plan, io = {}) {
       err instanceof TransportError
         ? { code: err.code, message: err.message }
         : { code: "io_error", message: "unexpected input error" };
+    if (err instanceof TransportError) {
+      // Set only when the failure came after the response headers arrived.
+      if (typeof err.status === "number") report.status = err.status;
+      if (err.responseHeaders !== undefined) report.responseHeaders = err.responseHeaders;
+    }
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: input error", plan.url.href);
     return { report: finish(report, "error"), transformedHtml: null };
   }
   report.status = response.status;
+  report.responseHeaders = responseHeaders ?? extractSafeHeaders(response.headers);
 
   // Hand the response to core exactly as an adapter would.
   let coreDecision = null;
@@ -576,6 +594,7 @@ export async function check(plan, io = {}) {
     report.error = { code: "analysis_error", message: "analysis failed" };
     return { report: finish(report, "error"), transformedHtml };
   }
+  report.optimizedHeaders = extractSafeHeaders(result.headers);
   report.assertions = Array.isArray(analysis?.assertions) ? analysis.assertions : [];
   report.findings = Array.isArray(analysis?.findings) ? analysis.findings : [];
   report.actions = analysis?.actions ?? null;
@@ -654,7 +673,7 @@ export async function runCheck(argv, io = {}) {
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: preview error", plan.url.href);
     finish(report, "error");
     if (plan.json) stdout.write(formatJson(report));
-    else stderr.write(formatHuman(report));
+    else stderr.write(formatHuman(report, { verbose: plan.verbose }));
     return report.exitCode;
   }
 
@@ -697,12 +716,12 @@ export async function runCheck(argv, io = {}) {
     // Re-check: a --preview-out write error above turns the verdict into "error".
     const printable = previewable && report.verdict !== "error";
     if (!printable) report.preview = report.preview ?? "not printed: no eligible rewrite (bypass, error or unchanged)";
-    stderr.write(formatHuman(report));
+    stderr.write(formatHuman(report, { verbose: plan.verbose }));
     if (printable) stdout.write(transformedHtml);
   } else if (plan.json) {
     stdout.write(formatJson(report));
   } else {
-    stdout.write(formatHuman(report));
+    stdout.write(formatHuman(report, { verbose: plan.verbose }));
   }
   return report.exitCode;
 }
