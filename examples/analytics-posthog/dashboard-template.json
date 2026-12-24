@@ -6,7 +6,7 @@
   "projectId": null,
   "dashboard": {
     "name": "Marque AI Reader Delivery — site.example (production)",
-    "description": "GET requests from ChatGPT-User, Claude-User, Perplexity-User on the enrolled pages of site.example (production). The assistant is a hint from the User-Agent, which anyone can send. Requests a CDN answers from its cache never reach Marque and are not counted. PostHog telemetry cannot see events that never arrive: pair this dashboard with an external monitor on the Postgres outbox and its worker.",
+    "description": "GET requests from ChatGPT-User, Claude-User, Perplexity-User on the enrolled pages of site.example (production), going by a User-Agent that anyone can send and without the requests a CDN answered from its cache. PostHog cannot see events that never arrive: pair this dashboard with runtime error log alerts and, if you run a queue or outbox worker, an external monitor on it.",
     "tags": [
       "marque:managed",
       "marque:dashboard:reader-delivery:v1",
@@ -38,8 +38,11 @@
   "panels": [
     {
       "key": "reader_requests_over_time",
-      "name": "Marque [site.example/production] Reader Requests Over Time",
-      "description": "Daily GET requests on enrolled pages by assistant, with the total. The assistant comes from the User-Agent, which anyone can send. Requests a CDN answered from its cache are not seen.",
+      "name": "Requests by assistant · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Reader Requests Over Time"
+      ],
+      "description": "Daily GET requests on enrolled pages by assistant, going by a User-Agent that anyone can send and without the requests a CDN answered from its cache.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -75,8 +78,11 @@
     },
     {
       "key": "top_pages",
-      "name": "Marque [site.example/production] Top Enrolled Pages",
-      "description": "Enrolled pages by assistant requests. Delivered is compact plus original. Compact rate is compact / delivered, so errors are left out. Bytes saved are decoded UTF-8 bytes, original HTML minus the HTML or Markdown served, not wire bytes, and only where both sizes were measured. Events without metrics are in latency_unmeasured and in neither format.",
+      "name": "Top pages · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Top Enrolled Pages"
+      ],
+      "description": "Enrolled pages by assistant requests, with the compact share of delivered pages and the measured decoded bytes saved (original HTML minus the HTML or Markdown served, not wire bytes).",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -97,8 +103,11 @@
     },
     {
       "key": "compact_rate_over_time",
-      "name": "Marque [site.example/production] Compact Share Over Time",
-      "description": "Daily share of delivered pages that were compact: compact / (compact + original). Errors are left out and have their own panel. A day with no delivered page has no value.",
+      "name": "Compact responses · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Compact Share Over Time"
+      ],
+      "description": "Daily percentage of delivered pages that were compact instead of original, leaving out errors.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -128,8 +137,11 @@
     },
     {
       "key": "original_reasons",
-      "name": "Marque [site.example/production] Original Responses & Reasons",
-      "description": "Why assistants got the original page instead of a compact one, by fixed reason code. An original response is a safe fallback, not an error.",
+      "name": "Why readers got the original · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Original Responses & Reasons"
+      ],
+      "description": "Why assistants got the original page instead of a compact one, which is a safe fallback and not an error.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -150,11 +162,12 @@
     },
     {
       "key": "bytes_saved",
-      "name": "Marque [site.example/production] Decoded Representation Bytes Saved",
+      "name": "Decoded bytes saved · site.example (production)",
       "legacyNames": [
+        "Marque [site.example/production] Decoded Representation Bytes Saved",
         "Marque [site.example/production] Decoded HTML Bytes Saved"
       ],
-      "description": "Daily decoded UTF-8 bytes saved: the original HTML (bytes_before) minus the representation served (bytes_after, HTML or Markdown), not compressed bytes on the wire. Negative when the served one is larger. Responses without both sizes are counted in unmeasured_delivered and never guessed.",
+      "description": "Daily decoded UTF-8 bytes saved (original HTML minus the HTML or Markdown served, not compressed wire bytes), only where both sizes were measured.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -184,8 +197,11 @@
     },
     {
       "key": "serving_errors",
-      "name": "Marque [site.example/production] Reader Serving Errors by Reason",
-      "description": "Errors the origin or the adapter returned to an assistant, by reason, page and adapter. These are failed page requests. Problems delivering analytics events are in the outbox worker panel.",
+      "name": "Serving errors · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Reader Serving Errors by Reason"
+      ],
+      "description": "Failed page requests by reason, page and adapter, not analytics delivery failures, which appear in runtime error logs or, with a queue or outbox worker, in Queue health.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -206,8 +222,11 @@
     },
     {
       "key": "delivery_health",
-      "name": "Marque [site.example/production] Outbox Worker Health & Delivery Issues",
-      "description": "The heartbeats each outbox worker sent. An empty gauge is unknown, not 0. WARNING: PostHog cannot see events that never arrive, or a worker that cannot reach PostHog, so an empty or old row is not health. Pair this with an external monitor on the Postgres outbox's depth and oldest age, and on failed or missed cron and worker runs.",
+      "name": "Queue health · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Outbox Worker Health & Delivery Issues"
+      ],
+      "description": "For queue or outbox workers only, so empty on direct delivery: the latest heartbeat, backlog and delivery totals, where a blank gauge is unknown, not 0, and an empty or old row is not proof of health.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -228,8 +247,11 @@
     },
     {
       "key": "serving_latency_over_time",
-      "name": "Marque [site.example/production] Processing Time Over Time",
-      "description": "Exact daily p50 and p95 of handler processing time (ClickHouse quantileExact, the upper median when the count is even), over measured events only. Missing or legacy values are left out, never 0. Excludes TTFB and analytics delivery. zero_us_samples counts 0 us readings, below the timer's resolution. Cloudflare's clock only advances on I/O.",
+      "name": "Processing time · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Processing Time Over Time"
+      ],
+      "description": "Daily p50 and p95 handler processing time over measured requests only, not including TTFB or analytics delivery.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -262,8 +284,11 @@
     },
     {
       "key": "serving_latency_by_scope",
-      "name": "Marque [site.example/production] Processing Time by Adapter, Result, Format & Region",
-      "description": "Exact p50 and p95 processing time by adapter, scope (compact, original or error), format and region, over measured events only (ClickHouse quantileExact, the upper median when the count is even). Compare within an adapter: each times its own span, and Cloudflare's clock only advances on I/O. zero_us_samples counts 0 us readings, below the timer's resolution.",
+      "name": "Latency by region · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Processing Time by Adapter, Result, Format & Region"
+      ],
+      "description": "The p50 and p95 handler processing time by adapter, result, format and region over measured requests only, to compare within one adapter because each has its own clock and span.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -284,8 +309,11 @@
     },
     {
       "key": "telemetry_coverage_by_version",
-      "name": "Marque [site.example/production] Telemetry Coverage by Event Version",
-      "description": "Which events carry metrics. Separates base_v1 events, sent without them, from v1+metrics events by adapter, scope, format and region, and counts latency_measured, latency_unmeasured, compressed_estimated and compressed_unestimated. Errors have no size to estimate. Missing telemetry is counted here and never treated as 0.",
+      "name": "Measurement coverage · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Telemetry Coverage by Event Version"
+      ],
+      "description": "How many requests have a processing time and a compressed-size estimate, by event version, adapter, result, format and region, with missing ones counted as such and never as 0.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -306,8 +334,11 @@
     },
     {
       "key": "estimated_compressed_savings_totals",
-      "name": "Marque [site.example/production] Estimated Compressed Savings by Encoding",
-      "description": "Modeled savings by encoding (br or gzip) and format served (HTML or Markdown): both sizes estimated at build time with the same codec, NOT bytes observed on the wire. Delivered responses without an estimate (no supported Accept-Encoding, an adapter that makes none, or a legacy v1 event) are apart, as encoding (unestimated).",
+      "name": "Savings by format · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Estimated Compressed Savings by Encoding"
+      ],
+      "description": "Modeled compressed savings by encoding (br or gzip) and format (HTML or Markdown), estimated at build time and not observed on the wire, with responses that have no estimate as (unestimated).",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",
@@ -328,8 +359,11 @@
     },
     {
       "key": "estimated_compressed_savings_by_page",
-      "name": "Marque [site.example/production] Estimated Compressed Savings by Page",
-      "description": "Modeled savings per page by encoding (br or gzip) and format served (HTML or Markdown): both sizes estimated at build time with the same codec, NOT bytes observed on the wire. Only responses with both estimates are included. Negative when the representation served compresses to more bytes.",
+      "name": "Savings by page · site.example (production)",
+      "legacyNames": [
+        "Marque [site.example/production] Estimated Compressed Savings by Page"
+      ],
+      "description": "Modeled compressed savings per page by encoding (br or gzip) and format (HTML or Markdown), estimated at build time and not observed on the wire, only for responses with both estimates.",
       "tags": [
         "marque:managed",
         "marque:dashboard:reader-delivery:v1",

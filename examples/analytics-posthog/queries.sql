@@ -4,7 +4,7 @@
 -- Run one statement at a time, with `hog query check` or `hog query run`.
 
 -- reader_requests_over_time
--- Marque [site.example/production] Reader Requests Over Time
+-- Requests by assistant · site.example (production)
 SELECT
   toStartOfDay(timestamp) AS day,
   countIf(properties.marque_reader = 'ChatGPT-User') AS chatgpt_user,
@@ -21,7 +21,7 @@ ORDER BY day ASC
 LIMIT 1000;
 
 -- top_pages
--- Marque [site.example/production] Top Enrolled Pages
+-- Top pages · site.example (production)
 SELECT
   properties.marque_page AS page,
   count() AS requests,
@@ -45,7 +45,7 @@ ORDER BY requests DESC, page ASC
 LIMIT 50;
 
 -- compact_rate_over_time
--- Marque [site.example/production] Compact Share Over Time
+-- Compact responses · site.example (production)
 SELECT
   toStartOfDay(timestamp) AS day,
   round(100.0 * countIf(properties.marque_result = 'compact') / nullIf(countIf(properties.marque_result IN ('compact', 'original')), 0), 1) AS compact_rate_pct,
@@ -62,7 +62,7 @@ ORDER BY day ASC
 LIMIT 1000;
 
 -- original_reasons
--- Marque [site.example/production] Original Responses & Reasons
+-- Why readers got the original · site.example (production)
 SELECT
   properties.marque_reason AS reason,
   count() AS requests,
@@ -80,7 +80,7 @@ ORDER BY requests DESC, reason ASC
 LIMIT 50;
 
 -- bytes_saved
--- Marque [site.example/production] Decoded Representation Bytes Saved
+-- Decoded bytes saved · site.example (production)
 SELECT
   toStartOfDay(timestamp) AS day,
   sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved,
@@ -99,7 +99,7 @@ ORDER BY day ASC
 LIMIT 1000;
 
 -- serving_errors
--- Marque [site.example/production] Reader Serving Errors by Reason
+-- Serving errors · site.example (production)
 SELECT
   properties.marque_reason AS reason,
   properties.marque_page AS page,
@@ -117,7 +117,7 @@ ORDER BY errors DESC, reason ASC, page ASC
 LIMIT 50;
 
 -- delivery_health
--- Marque [site.example/production] Outbox Worker Health & Delivery Issues
+-- Queue health · site.example (production)
 SELECT
   properties.marque_worker_id AS worker_id,
   max(timestamp) AS last_heartbeat,
@@ -142,7 +142,7 @@ ORDER BY last_heartbeat DESC, worker_id ASC
 LIMIT 50;
 
 -- serving_latency_over_time
--- Marque [site.example/production] Processing Time Over Time
+-- Processing time · site.example (production)
 SELECT
   toStartOfDay(timestamp) AS day,
   round(quantileExact(0.5)(toInt64OrNull(toString(properties.marque_processing_us))) / 1000.0, 2) AS p50_processing_ms,
@@ -164,7 +164,7 @@ ORDER BY day ASC
 LIMIT 1000;
 
 -- serving_latency_by_scope
--- Marque [site.example/production] Processing Time by Adapter, Result, Format & Region
+-- Latency by region · site.example (production)
 SELECT
   properties.marque_adapter AS adapter,
   properties.marque_result AS scope,
@@ -189,7 +189,7 @@ ORDER BY measured_requests DESC, adapter ASC, scope ASC, format ASC, region ASC
 LIMIT 50;
 
 -- telemetry_coverage_by_version
--- Marque [site.example/production] Telemetry Coverage by Event Version
+-- Measurement coverage · site.example (production)
 SELECT
   if(coalesce(toString(properties.marque_metrics_schema), '') = 'marque.metrics.v1', 'v1+metrics', 'base_v1') AS event_version,
   properties.marque_adapter AS adapter,
@@ -211,7 +211,7 @@ ORDER BY requests DESC, event_version ASC, adapter ASC, scope ASC, format ASC, r
 LIMIT 50;
 
 -- estimated_compressed_savings_totals
--- Marque [site.example/production] Estimated Compressed Savings by Encoding
+-- Savings by format · site.example (production)
 SELECT
   coalesce(nullIf(toString(properties.marque_compression), ''), '(unestimated)') AS encoding,
   coalesce(nullIf(toString(properties.marque_format), ''), '(unreported)') AS format,
@@ -233,7 +233,7 @@ ORDER BY est_compressed_bytes_saved DESC, encoding ASC, format ASC
 LIMIT 50;
 
 -- estimated_compressed_savings_by_page
--- Marque [site.example/production] Estimated Compressed Savings by Page
+-- Savings by page · site.example (production)
 SELECT
   properties.marque_page AS page,
   properties.marque_compression AS encoding,

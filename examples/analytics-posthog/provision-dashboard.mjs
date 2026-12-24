@@ -41,6 +41,8 @@ Options:
   --project-id <id>      PostHog project. Must be the one hog is logged in to
   --host <url>           PostHog app host, such as https://us.posthog.com
   --hog-bin <path>       The PostHog CLI (default hog)
+  --no-worker-health     Leave out the delivery_health panel (${POSTHOG_DASHBOARD_PANEL_KEYS.length - 1} insights). For direct PostHog
+                         delivery, where no outbox worker would ever fill it. An existing one is kept
   --emit-template <path> Write the dashboard as JSON and exit. Offline
   --emit-sql <path>      Write the standalone queries and exit. Offline
   -h, --help             Show this help
@@ -64,6 +66,7 @@ const isObject = value => value !== null && typeof value === "object" && !Array.
 // --- Arguments -----------------------------------------------------------------
 
 const MODE_FLAGS = Object.freeze({ "--plan": "plan", "--dry-run": "dry-run", "--apply": "apply" });
+const NO_WORKER_HEALTH_FLAG = "--no-worker-health";
 const VALUE_FLAGS = Object.freeze({
   "--site": "site",
   "--environment": "environment",
@@ -85,12 +88,17 @@ const VALUE_FLAGS = Object.freeze({
 export function parseProvisionArgs(argv) {
   const given = {};
   let mode = null;
+  let noWorkerHealth = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") return { help: true };
     if (Object.hasOwn(MODE_FLAGS, arg)) {
       if (mode !== null && mode !== MODE_FLAGS[arg]) throw usageError("use only one of --plan, --dry-run and --apply");
       mode = MODE_FLAGS[arg];
+      continue;
+    }
+    if (arg === NO_WORKER_HEALTH_FLAG) {
+      noWorkerHealth = true; // like a mode, harmless when repeated
       continue;
     }
     const equals = arg.indexOf("=");
@@ -113,7 +121,9 @@ export function parseProvisionArgs(argv) {
   }
   let blueprint;
   try {
-    blueprint = buildPostHogDashboardBlueprint({ siteId: site, environment, title, days: Number(days), projectId });
+    blueprint = buildPostHogDashboardBlueprint({
+      siteId: site, environment, title, days: Number(days), projectId, includeWorkerHealth: !noWorkerHealth,
+    });
   } catch (error) {
     throw error instanceof TypeError ? usageError(error.message.replace(/^marque: PostHog dashboard option /, "option ")) : error;
   }

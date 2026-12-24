@@ -6,21 +6,29 @@ the PostHog CLI, and holds no credentials of its own.
 
 | Panel | Shows |
 |---|---|
-| Reader Requests Over Time | Daily requests by assistant |
-| Top Enrolled Pages | Requests, compact rate, errors, decoded bytes saved, formats and latency coverage per page |
-| Compact Share Over Time | `compact / (compact + original)`. Errors are left out |
-| Original Responses & Reasons | Why the original page was served |
-| Decoded Representation Bytes Saved | Decoded original HTML minus the HTML or Markdown served, not bytes on the wire. Unmeasured responses are counted apart |
-| Reader Serving Errors by Reason | Page requests that failed |
-| Outbox Worker Health & Delivery Issues | What each worker last reported. [Not enough on its own](#monitor-delivery-from-outside) |
-| Processing Time Over Time | Daily p50 and p95 of the adapter's processing time, measured events only |
-| Processing Time by Adapter, Result, Format & Region | The same, split up |
-| Telemetry Coverage by Event Version | How many events are `base_v1` or `v1+metrics`, and what they measured |
-| Estimated Compressed Savings by Encoding | Modeled `br` and `gzip` savings, not bytes on the wire. Responses without an estimate are apart |
-| Estimated Compressed Savings by Page | The same per page, only where there is an estimate |
+| Requests by assistant | Daily requests from each assistant |
+| Top pages | Requests, compact rate, errors, decoded bytes saved, formats and latency coverage per page |
+| Compact responses | Daily `compact / (compact + original)`. Errors are left out |
+| Why readers got the original | Why the original page was served. A safe fallback, not an error |
+| Decoded bytes saved | Decoded original HTML minus the HTML or Markdown served, not bytes on the wire. Unmeasured responses are counted apart |
+| Serving errors | Page requests that failed, by reason, page and adapter |
+| Queue health | What each queue or outbox worker last reported. Empty with direct delivery. [Not enough on its own](#monitor-delivery-from-outside) |
+| Processing time | Daily p50 and p95 of the adapter's processing time, measured events only |
+| Latency by region | The same, split by adapter, result, format and region |
+| Measurement coverage | How many events are `base_v1` or `v1+metrics`, and what they measured |
+| Savings by format | Modeled `br` and `gzip` savings by encoding and format, not bytes on the wire. Responses without an estimate are apart |
+| Savings by page | The same per page, only where there is an estimate |
 
-The last five need events with [metrics](../../analytics/POSTHOG.md#with-metrics). Without them the
-coverage panel shows only `base_v1`, the encoding panel only `(unestimated)`, and the other three
+In PostHog each insight is named `<label> · <siteId> (<environment>)`, such as
+`Requests by assistant · site.example (production)`. What it shows comes first, so a narrow tile still says it.
+
+**Direct or through a queue, the charts are the same.** Eleven of the panels read response events, which look
+the same whether your site sends them [directly](../../analytics/POSTHOG.md#direct-or-durable) or through a
+queue or outbox. Only `Queue health` needs a worker. With direct delivery it is empty on purpose, and you can
+[leave it out](#direct-delivery---no-worker-health).
+
+The last five need events with [metrics](../../analytics/POSTHOG.md#with-metrics). Without them
+`Measurement coverage` shows only `base_v1`, `Savings by format` only `(unestimated)`, and the other three
 stay empty. [How to read them](#reading-the-metrics-panels) is below.
 
 - `provision-dashboard.mjs`: the command
@@ -55,7 +63,7 @@ node examples/analytics-posthog/provision-dashboard.mjs --site site.example --pl
 ```
 
 **2. Dry run.** Checks the project, all twelve queries and every API input with `hog`, and
-changes nothing.
+changes nothing. With `--no-worker-health` there are eleven queries.
 
 ```sh
 node examples/analytics-posthog/provision-dashboard.mjs --site site.example --dry-run --project-id <PROJECT_ID>
@@ -95,25 +103,46 @@ node examples/analytics-posthog/provision-dashboard.mjs --site site.example |
   HOG_PROJECT_ID=<PROJECT_ID> hog query run -
 ```
 
+### Direct delivery: `--no-worker-health`
+
+If your site sends straight to PostHog, with no queue or outbox, add this flag to every command:
+
+```sh
+node examples/analytics-posthog/provision-dashboard.mjs --site site.example --no-worker-health --apply --project-id <PROJECT_ID>
+```
+
+You get eleven insights, without `Queue health` (`delivery_health`). The dashboard's own description then points
+to runtime error logs and live checks instead of a worker.
+
+**If the dashboard already has `Queue health`**, for example because you moved from an outbox to direct
+delivery, the flag updates the other eleven and leaves that one exactly as it is, even under its old name. Nothing
+is deleted. Remove the tile in PostHog if you no longer want it. Later runs with the flag do not add it back. A run
+without the flag does.
+
 ### Upgrade an earlier dashboard
 
-The same `--apply` upgrades a dashboard with seven insights in place. Do the dry run first.
+The same `--apply` upgrades a dashboard with seven insights (`0.1`) or twelve (`0.2.0`) in place. Do the dry run
+first.
 
-- The dashboard and its seven insights are updated. They keep their IDs, short IDs and links.
-- "Decoded HTML Bytes Saved" is **renamed** to "Decoded Representation Bytes Saved", because it now
-  covers Markdown too. It stays the same insight, found by its old name and its tags.
-- Five insights are created and added.
-- Tile layouts, your own tags, and the notes, widgets and insights you added are not touched.
-  Nothing is deleted or duplicated.
+- **All of Marque's insights are renamed**, from `Marque [<site>/<environment>] <old title>` to
+  `<label> · <site> (<environment>)`. "Marque [site.example/production] Reader Requests Over Time" becomes
+  "Requests by assistant · site.example (production)". Each stays the same insight, found by its old name and its
+  tags. "Decoded bytes saved" is found by either of its earlier titles, "Decoded HTML Bytes Saved" and "Decoded
+  Representation Bytes Saved".
+- **IDs, short IDs and links stay.** So do the tile layout, your own tags, the dashboard's name and tags, and the
+  notes, widgets and insights you added. Descriptions and queries are updated.
+- **A dashboard with seven insights gets the five newer ones.** Nothing is deleted or duplicated.
+- **With `--no-worker-health`**, `Queue health` is neither updated nor created.
+  [See above](#direct-delivery---no-worker-health).
 
 If you had renamed one of Marque's insights yourself, it is no longer recognized and a new one is
 created. Give it back its name first. If something of yours already has the new name, the run stops
 before the first write.
 
-**Once upgraded, do not run an older `provision-dashboard.mjs` against this dashboard.** It does not
-recognize the renamed "Decoded Representation Bytes Saved" and creates a second insight, "Decoded
-HTML Bytes Saved". The next run of this version then stops with `ambiguous_insight_match` until you
-remove that duplicate.
+**Once upgraded, do not run an older `provision-dashboard.mjs` against this dashboard.** It recognizes none of the
+new names, so it creates a second copy of every insight it knows. The next run of this version then stops with
+`ambiguous_insight_match`. To recover, delete the copies whose names start with `Marque [`, and run this version
+again.
 
 Update the HTTP ingress and the workers that send to PostHog before you turn metrics on, in
 [this order](../../analytics/POSTHOG.md#upgrade-in-this-order). The dashboard can come before or
@@ -130,6 +159,7 @@ after that: it reads both kinds of event.
 | `--project-id <id>` | required for `--apply` |
 | `--host <url>` | the host `hog` is logged in to, such as `https://us.posthog.com` |
 | `--hog-bin <path>` | `hog` |
+| `--no-worker-health` | off. Leaves out `Queue health`, for [direct delivery](#direct-delivery---no-worker-health) |
 | `--emit-template <path>`, `--emit-sql <path>` | write the JSON or SQL offline, then exit |
 
 Results are JSON on stdout, problems are one line on stderr. Exit codes: `0` ok, `4` error or
@@ -157,7 +187,7 @@ All reads and guards run before the first write.
 | `tool_unavailable`, `tool_schema_unsupported` | Update `hog`, or run `hog api refresh` |
 
 **An update puts back** the title, descriptions, queries, date range and property filters, and any
-insight you took off the dashboard. Your own tags, tile layout and extra tiles stay. To keep a
+insight you took off the dashboard, except `Queue health` with `--no-worker-health`. Your own tags, tile layout and extra tiles stay. To keep a
 changed insight, duplicate it, rename the copy and remove its `marque:` tags. If you change
 `--title`, you get a second dashboard that shares the same insights.
 
@@ -167,13 +197,13 @@ again. Do not run two at once: both could create the dashboard.
 ## Reading the metrics panels
 
 **A missing value is never `0`.** Events without a processing time are left out of the latency
-panels, and counted as `latency_unmeasured` in the coverage and page panels. Responses without an
+panels, and counted as `latency_unmeasured` in `Measurement coverage` and `Top pages`. Responses without an
 estimate are `compressed_unestimated`, or have the encoding `(unestimated)`. Their byte sums show
 `0` because nothing was added up, not because nothing was saved. A format or region that was not
 reported is `(unreported)`, in parentheses so that it cannot be mistaken for a region's own name.
 
-In the coverage and page panels `latency_measured + latency_unmeasured` is always `requests`. In the
-coverage panel `compressed_estimated + compressed_unestimated` is always the delivered responses. An
+In `Measurement coverage` and `Top pages`, `latency_measured + latency_unmeasured` is always `requests`. In
+`Measurement coverage`, `compressed_estimated + compressed_unestimated` is always the delivered responses. An
 event that claims a time but has none, or a negative one, is unmeasured.
 
 - **p50 and p95 are exact samples.** They come from ClickHouse's `quantileExact`, which takes the
@@ -182,8 +212,8 @@ event that claims a time but has none, or a negative one, is unmeasured.
 - **`zero_us_samples`** counts times of `0 µs`: measured, but shorter than the timer can show. Many
   of them mean that the true p50 is somewhere below the timer's resolution.
 - **Compare within one adapter.** Each times its own span. On Cloudflare the clock only advances on
-  I/O, so its times show waits rather than CPU work, and are often unmeasured. The daily chart
-  mixes all adapters of the site: use the split table if you have more than one.
+  I/O, so its times show waits rather than CPU work, and are often unmeasured. `Processing time`
+  mixes all adapters of the site: use `Latency by region` if you have more than one.
 - **Compressed savings are a model.** Both sizes are worked out during the build with one codec, the
   one the request's `Accept-Encoding` prefers. Your host may compress differently, and PostHog
   never sees the bytes that were sent. An adapter that makes no estimate is `(unestimated)`.
@@ -209,10 +239,41 @@ do not change. Two things still need care:
 
 ## Monitor delivery from outside
 
-**PostHog cannot show events that never arrive.** If the worker stops, cron never fires or PostHog
-is unreachable, the charts only go quiet, which looks like a day without assistants. The worker
-panel has the same limit: its heartbeats take the same path. Set up these alerts somewhere that
-does not depend on PostHog:
+**PostHog cannot show events that never arrive.** If delivery fails or PostHog is unreachable, the charts only go
+quiet, which looks like a day without assistants. Watch delivery somewhere that does not depend on PostHog. What to
+watch depends on how your site sends.
+
+### Direct delivery (no queue or outbox)
+
+There is no worker, so do not expect heartbeats in `Queue health`. Watch these instead:
+
+| Check | Source | Start with |
+|---|---|---|
+| Events are lost | Your host's runtime error logs. Vercel static and overlay builds log one `analytics_posthog_error` line for each | any `auth_failed`, `invalid_*`, `missing_*` or `vercel_env_mismatch` in production, or more than a few of the others in an hour |
+| Events still arrive | A live check: request an enrolled page as a reader, then look for the event in PostHog | once a day, and after each deployment |
+
+```sh
+curl -sS -o /dev/null -A 'Claude-User/1.0' https://site.example/pricing/
+
+HOG_PROJECT_ID=<PROJECT_ID> hog query run "SELECT timestamp, properties.marque_page, properties.marque_result
+  FROM events WHERE event = 'marque_reader_response' AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production' AND timestamp >= now() - INTERVAL 15 MINUTE
+  ORDER BY timestamp DESC LIMIT 20"
+```
+
+- **The live check counts as a visit.** On production, leave it out when you read small numbers.
+- **It catches what the log cannot:** work that the host ended early, and a valid token for the wrong project, which
+  PostHog can still answer with `200`.
+- **If you wired `createPostHogSink` yourself**, it logs only what your `onError` writes. Without that hook, a lost
+  event leaves no trace.
+
+A lost event cannot be sent again. [Direct or durable](../../analytics/POSTHOG.md#direct-or-durable) compares the
+two.
+
+### Queue or outbox delivery
+
+If the worker stops or cron never fires, the charts go quiet too. `Queue health` has the same limit: its heartbeats
+take the same path. Set up these alerts:
 
 | Alert | Source | Start with |
 |---|---|---|
@@ -226,7 +287,7 @@ does not depend on PostHog:
 `queue` is the Postgres outbox from [`analytics/postgres.mjs`](../../analytics/postgres.mjs). Run
 the check from another scheduler than the worker's, or one outage silences both.
 
-**Optional, inside PostHog:** alert when `minutes_since_heartbeat` in the worker panel reaches 30.
+**Optional, inside PostHog:** alert when `minutes_since_heartbeat` in `Queue health` reaches 30.
 A healthy, idle worker reports only every 15 minutes, so a lower limit gives false alarms. This
 catches a stopped worker while PostHog works, and nothing else. A worker that has been silent for
 longer than the dashboard's range disappears from the table instead of turning red.

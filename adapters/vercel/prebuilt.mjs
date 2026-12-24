@@ -10,7 +10,7 @@
 //   functions/_marque_middleware.func/   prebuilt-runtime.mjs and the policy files it imports, as .js,
 //                                        with the compact HTML of each enrolled page, and its Markdown
 //                                        with --markdown. The analytics files are there only with
-//                                        analytics on
+//                                        analytics on, and the PostHog one only with --analytics-posthog
 // and <out-dir>/.vercel/.marque-prebuilt.json, which marks that output as its own to replace.
 //
 // Also exports createOutputRouter(), an offline model of how Vercel serves that folder.
@@ -26,8 +26,9 @@ import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
 import { assertMarkdownHeadersKept, assertSiteOrigin } from "./contracts.mjs";
 import {
   EDGE_BUNDLE_LIMIT_BYTES, PACKAGE_ROOT, STATIC_ADAPTER_DIR, assertMiddlewarePath, assertPlainDirectory, checkPaths,
-  createFunctionBundle, createInternal404Route, createMiddlewareRoute, describeExtras, describePages, hasActiveMetrics,
-  hasExactNames, listPublicFiles, lstatOrNull, optimizeEnrolledHtml, realTarget, within,
+  POSTHOG_FLAGS, POSTHOG_USAGE, createFunctionBundle, createInternal404Route, createMiddlewareRoute, describeAnalytics,
+  describeArgumentError, describeExtras, describePages, hasActiveMetrics, hasExactNames, listPublicFiles, lstatOrNull,
+  optimizeEnrolledHtml, postHogOptionsFromFlags, realTarget, resolvePostHog, within,
 } from "./prebuilt-bundle.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, checkResponseHeaders } from "./prebuilt-runtime.mjs";
 import { assertExactPath, buildMarkdownResponseHeaders, conditionsMatch } from "./rewrites.mjs";
@@ -310,7 +311,11 @@ function swapIntoPlace(vercelDir, stage) {
  * @param {boolean} [options.analyticsHttp] POST each event to a collector you run, alone or as well as
  *   `analytics`. The deployment reads MARQUE_ANALYTICS_URL and MARQUE_ANALYTICS_TOKEN from its own
  *   environment. This build takes neither, and never reads or writes their values
- * @param {string} [options.analyticsEnv] "production" (default) or "test"
+ * @param {object | false} [options.analyticsPostHog] send each event straight to a PostHog project, alone or as well as
+ *   `analytics`, but not with `analyticsHttp`: `{ siteId, host, tokenEnv, hostEnv }`, as normalizePostHogOptions()
+ *   describes. The deployment reads the project token from its own environment. This build never does. A
+ *   "production" build sends only from Vercel's production environment, and a "test" build only outside it
+ * @param {string} [options.analyticsEnv] "production" (default) or "test". Required with `analyticsPostHog`
  * @param {boolean} [options.profile] for measuring a preview: compact pages carry `Server-Timing` with the
  *   function's own time and `X-Marque-Region` with the region it ran in. No other response changes
  * @param {boolean} [options.markdown] answer a reader whose Accept header prefers text/markdown with a Markdown
@@ -318,8 +323,8 @@ function swapIntoPlace(vercelDir, stage) {
  *   has one sets an X-Robots-Tag or Link that lacks what its `<head>` says, or an X-Content-Type-Options other
  *   than nosniff, because Vercel may put that value over the function's
  * @param {boolean} [options.metrics] add to each event the function's own time, the region it ran in, and the
- *   page's compressed sizes as this build estimates them. No response changes. With `analytics` and
- *   `analyticsHttp` both off nothing would carry them: no sizes are estimated or written, and the summary's
+ *   page's compressed sizes as this build estimates them. No response changes. With every
+ *   kind of analytics off nothing would carry them: no sizes are estimated or written, and the summary's
  *   `metrics` is false
  * @param {string | null} [options.siteOrigin] the site's public origin, such as "https://example.com". Markdown
  *   uses it for absolute links, and for the canonical URL of a page that names none
@@ -330,7 +335,7 @@ function swapIntoPlace(vercelDir, stage) {
  * @param {boolean} [options.quiet]
  */
 export async function buildStaticOutput({
-  staticDir, outDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsEnv = "production",
+  staticDir, outDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
   profile = false, markdown = false, metrics = false, siteOrigin = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH,
   trailingSlash = false, cleanUrls = false, headerRules = [], quiet = false,
 } = {}) {
@@ -338,9 +343,11 @@ export async function buildStaticOutput({
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
   const origin = assertSiteOrigin(siteOrigin);
-  if (!EVENT_ENVIRONMENTS.includes(analyticsEnv)) throw new TypeError(`marque: analyticsEnv must be one of ${EVENT_ENVIRONMENTS.join(", ")}`);
+  const posthog = resolvePostHog({ analyticsPostHog, analyticsHttp, analyticsEnv });
+  const resolvedAnalyticsEnv = analyticsEnv === undefined ? "production" : analyticsEnv;
+  if (!EVENT_ENVIRONMENTS.includes(resolvedAnalyticsEnv)) throw new TypeError(`marque: analyticsEnv must be one of ${EVENT_ENVIRONMENTS.join(", ")}`);
   if (enabled && (!Array.isArray(paths) || paths.length === 0)) throw new TypeError("marque: name at least one enrolled path, or turn Marque off");
-  const isMeasured = hasActiveMetrics({ metrics, analytics, analyticsHttp });
+  const isMeasured = hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
   // Without `markdown`: which pages have a Markdown version is known only once they are optimized, below.
   const config = buildConfig({ paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules });
 
@@ -378,8 +385,8 @@ export async function buildStaticOutput({
       enrolledSummary.push(summary);
     }
     bundle = createFunctionBundle({
-      pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsEnv,
-      profile: profile === true, markdown, metrics: isMeasured, middlewarePath,
+      pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsPostHog: posthog,
+      analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, markdown, metrics: isMeasured, middlewarePath,
     });
   }
 
@@ -403,7 +410,8 @@ export async function buildStaticOutput({
     paths: enrolledSummary.map((page) => page.path),
     analytics: bundle !== null && analytics === true,
     analyticsHttp: bundle !== null && analyticsHttp === true,
-    analyticsEnv,
+    analyticsPostHog: bundle !== null && posthog !== null ? { ...posthog } : false,
+    analyticsEnv: resolvedAnalyticsEnv,
     profile: bundle !== null && profile === true,
     markdown: bundle !== null && markdown,
     metrics: bundle !== null && isMeasured,
@@ -420,16 +428,15 @@ export async function buildStaticOutput({
 
 function describeBuild(summary, { metricsRequested }) {
   const {
-    outputDir, enabled, analytics, analyticsHttp, analyticsEnv, profile, staticFilesCount, funcBytes, funcGzipBytes, edgeLimitBytes, enrolledSummary,
+    outputDir, enabled, profile, staticFilesCount, funcBytes, funcGzipBytes, edgeLimitBytes, enrolledSummary,
   } = summary;
-  const sinks = [...(analytics ? ["JSON lines"] : []), ...(analyticsHttp ? ["HTTP POST"] : [])];
   return [
     `marque: built ${outputDir}`,
     `  static files  ${staticFilesCount}, unchanged`,
     ...(enabled ? [
       ...describePages(enrolledSummary),
       `  function      ${funcBytes} bytes, ${funcGzipBytes} after gzip (limit ${edgeLimitBytes})`,
-      `  analytics     ${sinks.length > 0 ? `${sinks.join(" and ")}, environment ${analyticsEnv}` : "off"}`,
+      describeAnalytics(summary),
       ...describeExtras(summary, { metricsRequested }),
       ...(profile ? ["  profile       on, for previews only: compact pages carry Server-Timing and X-Marque-Region"] : []),
     ] : ["  Marque        off: no function and no Marque routes"]),
@@ -562,7 +569,9 @@ const USAGE = `usage: node adapters/vercel/prebuilt.mjs --static-dir <dir> --out
   --analytics-http         POST each event to your own HTTPS collector (off by default). Works with or without
                            --analytics-json. Set MARQUE_ANALYTICS_URL and MARQUE_ANALYTICS_TOKEN on the
                            deployment: they are read there, never by this build
-  --analytics-env <env>    production (default) or test, for both kinds of analytics
+${POSTHOG_USAGE}
+  --analytics-env <env>    production (default) or test, for every kind of analytics. Required with
+                           --analytics-posthog
   --profile                for measuring a preview: add Server-Timing and X-Marque-Region to compact pages
                            (off by default)
   --markdown               answer readers whose Accept header prefers text/markdown with a Markdown version of
@@ -570,7 +579,8 @@ const USAGE = `usage: node adapters/vercel/prebuilt.mjs --static-dir <dir> --out
   --metrics                add the function's own time, its region and estimated compressed sizes to each
                            analytics event (off by default). The sizes are worked out by this build, not
                            measured on the wire. Without --analytics-json or --analytics-http this has no
-                           effect: no event would carry them, so no sizes are worked out
+                           effect: no event would carry them, so no sizes are worked out. --analytics-posthog
+                           counts as analytics here too
   --site-origin <origin>   the site's public origin, such as https://example.com, for --markdown: absolute links,
                            and the canonical URL of a page that names none
   --trailing-slash         redirect /a to /a/
@@ -582,7 +592,7 @@ const USAGE = `usage: node adapters/vercel/prebuilt.mjs --static-dir <dir> --out
 
 const FLAGS = {
   "static-dir": { type: "string" }, "out-dir": { type: "string" }, paths: { type: "string" }, off: { type: "boolean" },
-  "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" },
+  "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
   profile: { type: "boolean" }, markdown: { type: "boolean" }, metrics: { type: "boolean" }, "site-origin": { type: "string" },
   "trailing-slash": { type: "boolean" },
   "clean-urls": { type: "boolean" }, "headers-json": { type: "string" }, "middleware-path": { type: "string" },
@@ -592,14 +602,16 @@ const FLAGS = {
 /** @returns {Promise<number>} exit code: 0 built, 1 build refused, 2 bad arguments */
 export async function main(argv = process.argv.slice(2), log = console) {
   let flags;
+  let analyticsPostHog = false;
   try {
     flags = parseArgs({ args: argv, options: FLAGS }).values;
     if (!flags.help) {
       for (const name of ["static-dir", "out-dir"]) if (!flags[name]) throw new Error(`--${name} is required`);
       if (!flags.off && !flags.paths) throw new Error("--paths is required unless --off is given");
+      analyticsPostHog = postHogOptionsFromFlags(flags);
     }
   } catch (error) {
-    log.error(`marque: ${error.message}\n${USAGE}`);
+    log.error(`marque: ${describeArgumentError(error, argv)}\n${USAGE}`);
     return 2;
   }
   if (flags.help) {
@@ -622,6 +634,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       enabled: !flags.off,
       analytics: flags["analytics-json"],
       analyticsHttp: flags["analytics-http"],
+      analyticsPostHog,
       analyticsEnv: flags["analytics-env"],
       profile: flags.profile,
       markdown: flags.markdown,

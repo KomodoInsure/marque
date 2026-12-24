@@ -1,4 +1,4 @@
-// Release engineering contract for Marque 0.2.0: package metadata, the npm
+// Release engineering contract for Marque 0.3.0: package metadata, the npm
 // core + cache + analytics + CLI + Vercel overlay tarball (from npm pack and from the reproducible release:package),
 // the curated reproducible source archive and the CI workflow.
 //
@@ -53,7 +53,7 @@ import {
 import { createEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
 const PACKAGE = `marque-${VERSION}.tgz`;
@@ -164,6 +164,7 @@ const SHIPPED = [
   "integration/analytics-queue.test.mjs",
   "integration/analytics-queue-redis.live.mjs",
   "integration/analytics-overlay-postgres-posthog.test.mjs",
+  "integration/analytics-vercel-posthog-direct.test.mjs",
   "integration/aws-queue.test.mjs",
   "integration/measure.test.mjs",
   "integration/portability-boundaries.test.mjs",
@@ -241,6 +242,51 @@ const VISIT = `
     });
     return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text(), cacheStatus, fetches };
   };`;
+
+/** Direct PostHog delivery as the build options name it. The project token itself is only ever a runtime setting. */
+const POSTHOG_OPTIONS = { siteId: "site.example", host: "us", tokenEnv: "POSTHOG_PROJECT_TOKEN", hostEnv: "POSTHOG_HOST" };
+const POSTHOG_TOKEN = "phc_offline_test_token";
+/** No PostHog or Vercel setting reaches a function from the machine that runs this suite. */
+const POSTHOG_UNSET = { POSTHOG_PROJECT_TOKEN: undefined, POSTHOG_HOST: undefined, MARQUE_POSTHOG_TOKEN: undefined, MARQUE_POSTHOG_HOST: undefined, MARQUE_TEST_RUN_ID: undefined, VERCEL_ENV: undefined, VERCEL_URL: undefined };
+
+/** Script source: one reader and one browser through `respond(path, init)`, which `load` defines, with fetch a fake PostHog. */
+const visitWithPostHog = (load) => `
+  const requests = [], logged = [], pages = [];
+  globalThis.fetch = async (url, { method, body }) => { requests.push({ url: String(url), method, body: JSON.parse(body) }); return Response.json({ status: "Ok" }); };
+  console.error = (line) => logged.push(line);
+  ${load}
+  for (const userAgent of ["Claude-User/1.0", "Mozilla/5.0 Chrome/131.0.0.0"]) {
+    const response = await respond("/pricing/", { headers: { "user-agent": userAgent } });
+    pages.push({ status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() });
+  }
+  // Node gets here only once every delivery has settled.
+  process.once("beforeExit", () => console.log(JSON.stringify({ reader: pages[0], browser: pages[1], requests, logged })));`;
+
+/**
+ * Check a deployment built with POSTHOG_OPTIONS and analyticsEnv "test". `visit(env)` runs a visitWithPostHog() script
+ * with those settings, and `checkBrowser` gets the browser's response.
+ */
+function checkPostHogDelivery(visit, checkBrowser) {
+  for (const [host, origin] of [[undefined, "https://us.i.posthog.com"], ["https://posthog.example", "https://posthog.example"]]) {
+    const { reader, browser, requests, logged } = visit({ ...POSTHOG_UNSET, POSTHOG_PROJECT_TOKEN: POSTHOG_TOKEN, POSTHOG_HOST: host });
+    isCompact(reader, "reader");
+    checkBrowser(browser);
+    assert.deepEqual(logged, []);
+    assert.equal(requests.length, 1, "one event, for the reader and not the browser");
+    const [{ url, method, body }] = requests;
+    assert.deepEqual([url, method, body.api_key], [`${origin}/i/v0/e/`, "POST", POSTHOG_TOKEN]);
+    assert.deepEqual([body.event, body.distinct_id], ["marque_reader_response", "marque:v1:site.example:test:Claude-User"]);
+    const { $process_person_profile: profile, marque_site: site, marque_environment: environment, marque_page: page, marque_result: result } = body.properties;
+    assert.deepEqual([profile, site, environment, page, result], [false, "site.example", "test", "/pricing/", "compact"]);
+  }
+
+  // Without a token nothing is sent, one fixed line says why, and both visitors still get their page.
+  const { reader, browser, requests, logged } = visit(POSTHOG_UNSET);
+  isCompact(reader, "reader without a token");
+  checkBrowser(browser);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [{ marque: "analytics_posthog_error", reason: "missing_token", status: null }]);
+}
 
 function isCompact({ status, headers, body }, what) {
   assert.equal(status, 200, what);
@@ -682,6 +728,41 @@ async function checkInstalledPackage(t, consumer) {
     assert.equal(readFileSync(path.join(staticDir, "pricing", "index.html"), "utf8"), FIXTURE_HTML, "the built files are untouched");
   });
 
+  await t.test("marque/vercel/overlay builds functions that send personless events straight to PostHog", () => {
+    const siteDir = path.join(consumer, "posthog-native");
+    const staticDir = path.join(consumer, "posthog-dist");
+    const overlayDir = path.join(consumer, "posthog-site", ".vercel", "output");
+    mkdirSync(siteDir);
+    write(staticDir, "pricing/index.html", FIXTURE_HTML);
+    write(overlayDir, "static/pricing/index.html", FIXTURE_HTML);
+    write(overlayDir, "config.json", JSON.stringify({ version: 3, routes: [{ handle: "filesystem" }] }));
+    const options = { paths: ["/pricing/"], analyticsPostHog: POSTHOG_OPTIONS, analyticsEnv: "test", quiet: true };
+    // The build runs with a token set: checkPostHogDelivery() then shows that the function never took it along.
+    const built = evaluate(`${OFFLINE}
+      const { overlayBuildOutput, buildNativeStaticOutput } = await import("marque/vercel/overlay");
+      const overlay = await overlayBuildOutput(${JSON.stringify({ ...options, outputDir: overlayDir })});
+      const native = await buildNativeStaticOutput(${JSON.stringify({ ...options, siteDir, staticDir })});
+      console.log(JSON.stringify([overlay, native].map(({ outputDir, analyticsHttp, analyticsPostHog }) => ({ outputDir, analyticsHttp, analyticsPostHog }))));`, "PostHog builds", {
+      env: { ...POSTHOG_UNSET, POSTHOG_PROJECT_TOKEN: POSTHOG_TOKEN },
+    });
+    assert.equal(built.length, 2);
+    for (const { outputDir, analyticsHttp, analyticsPostHog } of built) {
+      assert.deepEqual([analyticsHttp, analyticsPostHog], [false, { ...POSTHOG_OPTIONS, host: "https://us.i.posthog.com" }]);
+      const isolated = tmp("posthog-function"); // no node_modules folder is above it
+      try {
+        cpSync(path.join(outputDir, "functions", "_marque_middleware.func"), isolated, { recursive: true });
+        const script = visitWithPostHog(`
+          const { default: middleware } = await import("./index.js");
+          const respond = (path, init) => middleware(new Request(new URL(path, "https://site.example"), init));`);
+        checkPostHogDelivery((env) => evaluate(script, "the PostHog function", { cwd: isolated, env }), (browser) => {
+          assert.deepEqual([browser.headers["x-middleware-next"], browser.body], ["1", ""], "browsers continue to the static file");
+        });
+      } finally {
+        rmSync(isolated, { recursive: true, force: true });
+      }
+    }
+  });
+
   await t.test("marque bin runs check --file", () => {
     const installedCli = path.join(installed, "cli", "check.mjs");
     assert.ok(readFileSync(installedCli, "utf8").startsWith("#!/usr/bin/env node\n"), "installed cli/check.mjs starts with a node shebang");
@@ -749,7 +830,7 @@ test("package.json and package-lock.json release invariants", () => {
 
   assert.equal(pkg.name, "marque");
   assert.equal(pkg.version, VERSION);
-  assert.equal(pkg.private, true, "0.2.0 is a private self-hosted release: never publish to npm");
+  assert.equal(pkg.private, true, "0.3.0 is a private self-hosted release: never publish to npm");
   assert.equal(pkg.license, "AGPL-3.0-only");
   assert.equal(pkg.type, "module");
   assert.match(pkg.engines.node, /^>=\s*(\d+)/);
@@ -939,6 +1020,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "integration/analytics-queue.test.mjs",
       "integration/analytics-queue-redis.live.mjs",
       "integration/analytics-overlay-postgres-posthog.test.mjs",
+      "integration/analytics-vercel-posthog-direct.test.mjs",
       "integration/aws-queue.test.mjs",
       "integration/analytics-http-adapters.test.mjs",
       "integration/buyer-journey.test.mjs",
@@ -1844,6 +1926,20 @@ test("source archive extracts cleanly and runs offline", async (t) => {
       for (const name of ["server-timing", "x-marque-region"]) assert.ok(!(name in browser.headers), `browsers never get ${name}`);
       // One delivery, for the reader. With no collector configured it fails on its own and the page is still served.
       assert.deepEqual(logged.map((line) => JSON.parse(line)), [{ marque: "analytics_http_error", reason: "missing_url", status: null }]);
+    });
+
+    await t.test("the extracted Vercel build sends personless events straight to PostHog", () => {
+      const dist = path.join(work, "posthog-dist");
+      const site = path.join(work, "posthog-site");
+      write(dist, "pricing/index.html", FIXTURE_HTML);
+      const build = ["--static-dir", dist, "--out-dir", site, "--paths", "/pricing/", "--trailing-slash", "--analytics-posthog", "--posthog-site-id", "site.example", "--posthog-host", "us", "--posthog-token-env", "POSTHOG_PROJECT_TOKEN", "--posthog-host-env", "POSTHOG_HOST", "--analytics-env", "test"];
+      ok(run(process.execPath, ["adapters/vercel/prebuilt.mjs", ...build], { cwd: tree, env: { ...POSTHOG_UNSET, POSTHOG_PROJECT_TOKEN: POSTHOG_TOKEN } }), "prebuilt.mjs --analytics-posthog (extracted)");
+      const script = visitWithPostHog(`
+        const { createOutputRouter } = await import("./adapters/vercel/prebuilt.mjs");
+        const respond = await createOutputRouter(${JSON.stringify(site)});`);
+      checkPostHogDelivery((env) => evaluate(script, "createOutputRouter with PostHog", env), (browser) => {
+        assert.deepEqual([browser.status, browser.body], [200, FIXTURE_HTML]);
+      });
     });
 
     await t.test("the extracted optional cache answers a second reader from memory and never a browser", () => {

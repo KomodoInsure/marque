@@ -40,7 +40,11 @@ const REGION = "iad1";
 // This file has a process of its own, so these need no restoring. Tests that change one do restore it.
 Object.assign(process.env, {
   VERCEL_REGION: REGION, MARQUE_ANALYTICS_URL: "https://collector.example/events", MARQUE_ANALYTICS_TOKEN: "test-token",
+  POSTHOG_PROJECT_TOKEN: "phc_test_token",
 });
+for (const name of ["VERCEL_ENV", "POSTHOG_HOST", "MARQUE_TEST_RUN_ID"]) delete process.env[name];
+/** Events straight to PostHog. It goes with every option but analyticsHttp. */
+const DIRECT = { analyticsPostHog: { siteId: "example.com", host: "us", tokenEnv: "POSTHOG_PROJECT_TOKEN", hostEnv: "POSTHOG_HOST" }, analyticsEnv: "test" };
 const networkCalls = [];
 globalThis.fetch = async (input) => {
   networkCalls.push(String(input?.url ?? input));
@@ -161,11 +165,48 @@ const assertSameEvents = (events, expected, label) => {
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+/** The marque.response.v1 event a request to PostHog stands for. It fails if a property is missing, unknown or contradicts another. */
+function eventOfCapture(body) {
+  const { api_key: apiKey, event, distinct_id: distinctId, uuid, timestamp, properties: { ...rest }, ...others } = JSON.parse(body);
+  assert.deepEqual([apiKey, event, others], ["phc_test_token", "marque_reader_response", {}]);
+  assert.match(uuid, /^[0-9a-f-]{36}$/);
+  /** Take one property, or null when it is absent. */
+  const take = (name) => {
+    const value = rest[name] ?? null;
+    delete rest[name];
+    return value;
+  };
+  const sizes = (prefix) => {
+    const [before, afterBytes, saved] = ["before", "after", "saved"].map((name) => take(`${prefix}_${name}`));
+    assert.equal(saved, before === null ? null : before - afterBytes);
+    return [before, afterBytes];
+  };
+  assert.deepEqual([take("$process_person_profile"), take("$geoip_disable"), take("$lib"), take("marque_site"), take("marque_is_test")], [false, true, "marque", "example.com", true]);
+  const read = Object.fromEntries(["schema", "environment", "adapter", "page", "reader", "result", "reason"].map((name) => [name, take(`marque_${name}`)]));
+  for (const result of ["compact", "original", "error"]) assert.equal(take(`marque_is_${result}`), read.result === result);
+  const [htmlBytesBefore, htmlBytesAfter] = sizes("marque_html_bytes");
+  assert.equal(take("marque_bytes_measured"), htmlBytesBefore !== null);
+  assert.equal(distinctId, `marque:v1:example.com:test:${read.reader}`);
+  const { schema, ...fields } = read;
+  const line = { schema, ts: timestamp, ...fields, htmlBytesBefore, htmlBytesAfter };
+  const metricsSchema = take("marque_metrics_schema");
+  if (metricsSchema !== null) {
+    const [compressedBytesBefore, compressedBytesAfter] = sizes("marque_compressed_bytes");
+    line.metrics = {
+      schema: metricsSchema, format: take("marque_format"), processingUs: take("marque_processing_us"), region: take("marque_region"), compression: take("marque_compression"),
+      compressedBytesBefore, compressedBytesAfter,
+    };
+    assert.deepEqual([take("marque_processing_measured"), take("marque_compressed_bytes_estimated")], [line.metrics.processingUs !== null, line.metrics.compression !== null]);
+  }
+  assert.deepEqual(rest, {}, "no other property");
+  return JSON.stringify(line);
+}
+
 /**
  * Run `fn`, and return what it returned with every event its built functions sent: as JSON lines and as
- * HTTP posts. A log line that is not an event, or any error line, fails the test.
+ * posts, over HTTP or to PostHog. A log line that is not an event, or any error line, fails the test.
  */
-async function captureEvents(fn, { json = true, http = false } = {}) {
+async function captureEvents(fn, { json = true, http = false, posthog = false } = {}) {
   const { log, error } = console;
   const { fetch } = globalThis;
   const lines = [];
@@ -174,6 +215,10 @@ async function captureEvents(fn, { json = true, http = false } = {}) {
   console.log = (...args) => lines.push(args.join(" "));
   console.error = (...args) => errors.push(args.join(" "));
   globalThis.fetch = async (url, { method, headers, body }) => {
+    if (posthog) {
+      posts.push(url === "https://us.i.posthog.com/i/v0/e/" && method === "POST" ? eventOfCapture(body) : `${method} ${url}`);
+      return Response.json({ status: "Ok" });
+    }
     assert.deepEqual([url, method, headers.Authorization], [process.env.MARQUE_ANALYTICS_URL, "POST", "Bearer test-token"]);
     posts.push(body);
     return new Response(null, { status: 204, headers: { "idempotency-key": headers["Idempotency-Key"] } });
@@ -187,8 +232,8 @@ async function captureEvents(fn, { json = true, http = false } = {}) {
     globalThis.fetch = fetch;
   }
   assert.deepEqual(errors, []);
-  if (json && http) assert.deepEqual([...posts].sort(), [...lines].sort(), "both sinks get the same events");
-  assert.deepEqual([lines.length > 0 && !json, posts.length > 0 && !http], [false, false], "no sink that was not asked for");
+  if (json && (http || posthog)) assert.deepEqual([...posts].sort(), [...lines].sort(), "both sinks get the same events");
+  assert.deepEqual([lines.length > 0 && !json, posts.length > 0 && !http && !posthog], [false, false], "no sink that was not asked for");
   return { result, events: (json ? lines : posts).map((line) => JSON.parse(line)) };
 }
 
@@ -276,7 +321,7 @@ const PROFILE_TRACES = /Server-Timing|X-Marque-Region/i;
 const withoutGenerator = (files) => [...files].map(([name, source]) => [name, source.replace(/^(\/\/ Generated by )adapters\/vercel\/(?:prebuilt|overlay)\.mjs/, "$1*")]);
 
 describe("vercel markdown and metrics: what the three builders write", () => {
-  const analyticsSets = [{}, { analytics: true }, { analyticsHttp: true }, { analytics: true, analyticsHttp: true }];
+  const analyticsSets = [{}, { analytics: true }, { analyticsHttp: true }, { analytics: true, analyticsHttp: true }, DIRECT, { ...DIRECT, analytics: true }];
   for (const [i, analytics] of analyticsSets.entries()) {
     test(`the same function from each, for every mix of markdown, metrics and profile, with ${JSON.stringify(analytics)}`, async () => {
       const unmeasured = new Map(); // the bundles without metrics, by the other two options
@@ -352,6 +397,32 @@ describe("vercel markdown and metrics: what the three builders write", () => {
             }
           }
         }
+      }
+    });
+  }
+
+  for (const name of BUILDER_NAMES) {
+    test(`${name}: with PostHog, the same responses as without any analytics, and each event's own metrics`, async () => {
+      const visits = PATHS.flatMap((p) => ["html", "markdown"].flatMap((format) => ["br", "gzip", null].map((codec) => ({ p, format, codec }))));
+      const ask = async (router) => {
+        const responses = [];
+        for (const { p, format, codec } of visits) {
+          responses.push(await snapshot(await router(requestTo(p, { headers: { accept: `text/${format}`, ...(codec && { "accept-encoding": codec }) } }))));
+        }
+        return responses;
+      };
+      const off = await build(name, { markdown: true, metrics: true, siteOrigin: SITE_ORIGIN });
+      assert.equal(off.summary.metrics, false, "nothing would carry them");
+      const { result: expected } = await captureEvents(async () => ask(await serve(off.outputDir)), { json: false });
+      assert.deepEqual(expected, visits.map(({ p, format }) => compactResponse(p, format)));
+
+      for (const analytics of [false, true]) {
+        const { outputDir, summary } = await build(name, { ...FULL, ...DIRECT, analytics });
+        assert.equal(summary.metrics, true);
+        const { result, events } = await captureEvents(async () => ask(await serve(outputDir)), { json: analytics, posthog: true });
+        assert.deepEqual(result, expected);
+        assertSameEvents(events, visits.map(({ p, format, codec }) => compactEvent(p, format, { reason: "prebuilt", codec })));
+        for (const { metrics } of events) assert.ok(Number.isSafeInteger(metrics.processingUs) && metrics.processingUs > 0, String(metrics.processingUs));
       }
     });
   }
@@ -442,9 +513,10 @@ describe("vercel markdown and metrics: a built site under mixed concurrent reque
       },
     });
 
-  for (const name of BUILDER_NAMES) {
-    test(`${name}: ${BATCH.length} requests in two orders, cold and warm`, async () => {
-      const { outputDir } = await build(name, { ...FULL, analyticsHttp: true });
+  const REMOTES = { "an HTTP collector": [{ analyticsHttp: true }, { http: true }], PostHog: [DIRECT, { posthog: true }] };
+  for (const [name, [remote, [analytics, sinks]]] of BUILDER_NAMES.flatMap((builder) => Object.entries(REMOTES).map((entry) => [builder, entry]))) {
+    test(`${name}, JSON lines and ${remote}: ${BATCH.length} requests in two orders, cold and warm`, async () => {
+      const { outputDir } = await build(name, { ...FULL, ...analytics });
       // Vercel itself adds a native build's header rules to its static files, from vercel.json.
       const staticHeaders = name === "native" ? {} : SITE_HEADERS;
       const expect = (item) => {
@@ -460,7 +532,7 @@ describe("vercel markdown and metrics: a built site under mixed concurrent reque
       for (const [order, batch] of Object.entries(ORDERS)) {
         const router = await serve(outputDir);
         for (const state of ["cold", "warm"]) {
-          await runBatch(`${name}, ${order}, ${state}`, batch, router, expect, (fn) => captureEvents(fn, { http: true }));
+          await runBatch(`${name}, ${order}, ${state}`, batch, router, expect, (fn) => captureEvents(fn, sinks));
         }
         const routed = batch.filter(({ type }) => ["page", "conditional", "bypass"].includes(type)).length;
         assert.equal(router.middlewareCalls, 2 * routed, "browsers, cookies and other methods never reach the function");
@@ -1307,10 +1379,11 @@ describe("vercel markdown and metrics: region", () => {
 
 describe("vercel markdown and metrics: assertPortableBundle", () => {
   const FLAGS = ["markdown", "metrics", "profile", "analytics", "analyticsHttp"];
-  const mixes = Array.from({ length: 2 ** FLAGS.length }, (_, bits) => Object.fromEntries(FLAGS.map((flag, i) => [flag, (bits & (1 << i)) !== 0])));
+  const flagMixes = Array.from({ length: 2 ** FLAGS.length }, (_, bits) => Object.fromEntries(FLAGS.map((flag, i) => [flag, (bits & (1 << i)) !== 0])));
+  const mixes = [...flagMixes, ...flagMixes.filter(({ analyticsHttp }) => !analyticsHttp).map((options) => ({ ...options, ...DIRECT }))];
   const pages = { "/coverage/": { html: "<p>Buffer, process.env and node:fs are page text.</p>", bytesBefore: 60, bytesAfter: 53 } };
   const bundleOf = (options) => createFunctionBundle({ pages, responseHeaders: {}, analyticsEnv: "test", middlewarePath: "_marque_middleware", ...options }).files;
-  const readsRegion = ({ metrics, profile, analytics, analyticsHttp }) => profile || (metrics && (analytics || analyticsHttp));
+  const readsRegion = ({ metrics, profile, analytics, analyticsHttp, analyticsPostHog }) => profile || (metrics && (analytics || analyticsHttp || analyticsPostHog !== undefined));
 
   test("for every mix of options, a bundle holds what those options need and nothing else", () => {
     for (const options of mixes) {
@@ -1318,6 +1391,7 @@ describe("vercel markdown and metrics: assertPortableBundle", () => {
       const files = bundleOf(options);
       const index = files.get("index.js");
       assert.equal(files.has("core/negotiation.js"), options.markdown, label);
+      assert.deepEqual([files.has("analytics/posthog.js"), index.includes("createPostHogSink")], Array(2).fill(options.analyticsPostHog !== undefined), label);
       assert.deepEqual([index.includes("VERCEL_REGION"), PROFILE_TRACES.test(index)], [readsRegion(options), options.profile], label);
       for (const name of ["core/markdown.js", "core/html.js", "core/optimize.js", "core/index.js", "adapters/vercel/rewrites.js", "adapters/vercel/handler.js"]) {
         assert.equal(files.has(name), false, `${name}: ${label}`);
@@ -1353,16 +1427,18 @@ describe("vercel markdown and metrics: assertPortableBundle", () => {
   });
 
   test("no module may use a Node API, whatever the options. Page text may name one, but not import it", () => {
-    const options = { markdown: true, metrics: true, profile: true, analytics: true, analyticsHttp: true };
-    const files = bundleOf(options);
-    const withCode = (name, code) => () => assertPortableBundle(new Map([...files, [name, `${files.get(name)}\n${code}\n`]]), options);
-    const modules = [...files.keys()].filter((name) => name.endsWith(".js"));
-    assert.ok(modules.includes("core/negotiation.js") && modules.includes("analytics/http.js"));
-    for (const name of modules) {
-      assert.throws(withCode(name, 'import "node:fs";'), /imports node:fs, which is not in the function bundle/, name);
-      for (const code of ['const fs = "node:fs";', "const b = Buffer.from([]);", 'const m = require("x");', 'const m = import("x");']) {
-        if (name === "pages.js") assert.doesNotThrow(withCode(name, code), code);
-        else assert.throws(withCode(name, code), /which the Edge runtime does not support/, `${name}: ${code}`);
+    for (const [remote, module] of [[{ analyticsHttp: true }, "analytics/http.js"], [DIRECT, "analytics/posthog.js"]]) {
+      const options = { markdown: true, metrics: true, profile: true, analytics: true, ...remote };
+      const files = bundleOf(options);
+      const withCode = (name, code) => () => assertPortableBundle(new Map([...files, [name, `${files.get(name)}\n${code}\n`]]), options);
+      const modules = [...files.keys()].filter((name) => name.endsWith(".js"));
+      assert.ok(modules.includes("core/negotiation.js") && modules.includes(module));
+      for (const name of modules) {
+        assert.throws(withCode(name, 'import "node:fs";'), /imports node:fs, which is not in the function bundle/, name);
+        for (const code of ['const fs = "node:fs";', "const b = Buffer.from([]);", 'const m = require("x");', 'const m = import("x");']) {
+          if (name === "pages.js") assert.doesNotThrow(withCode(name, code), code);
+          else assert.throws(withCode(name, code), /which the Edge runtime does not support/, `${name}: ${code}`);
+        }
       }
     }
   });

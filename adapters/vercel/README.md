@@ -1,6 +1,6 @@
 # Marque on Vercel and Next.js
 
-Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static pages use a small one, added to an [existing Vercel build](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or to a [static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static pages. Two more options are off by default: [Markdown](#opt-in-markdown) for readers that ask for it, and [serving metrics](#serving-metrics) in analytics events.
+Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static pages use a small one, added to an [existing Vercel build](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or to a [static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static pages. Two more options are off by default: [Markdown](#opt-in-markdown) for readers that ask for it, and [serving metrics](#serving-metrics) in analytics events. Static and overlay builds can also send those events [straight to PostHog](#direct-posthog-delivery---analytics-posthog--analyticsposthog), with no database or cron job.
 
 ```
 adapters/vercel/
@@ -240,12 +240,17 @@ node .../adapters/vercel/overlay.mjs --output-dir .vercel/output (--paths /a/,/b
 | `--off` | Remove Marque and restore the original `config.json`. Paths are ignored |
 | `--analytics-json` | Log one `marque.response.v1` JSON line per reader visit. Off by default |
 | `--analytics-http` | POST each event to your own HTTPS collector, with or without `--analytics-json`. Off by default. The deployment reads `MARQUE_ANALYTICS_URL` and `MARQUE_ANALYTICS_TOKEN`, and the build never does |
-| `--analytics-env <env>` | `production` (default) or `test`, for both kinds of analytics |
+| `--analytics-posthog` | Send each event [straight to a PostHog project](#direct-posthog-delivery---analytics-posthog--analyticsposthog), with or without `--analytics-json`. Off by default. Cannot be combined with `--analytics-http`. Needs `--posthog-site-id`, `--analytics-env`, and `--posthog-host` or `--posthog-host-env` |
+| `--posthog-site-id <id>` | The site's own ID in PostHog, such as `example.com`: up to 128 lowercase letters, digits, `.`, `_`, and `-` |
+| `--posthog-host <host>` | `us`, `eu`, or an `https:` URL. With `--posthog-host-env`, used when that setting is unset or empty |
+| `--posthog-token-env <name>` | The deployment's setting that holds the project token: `MARQUE_POSTHOG_TOKEN` (default) or `POSTHOG_PROJECT_TOKEN`. Only the one you name is read |
+| `--posthog-host-env <name>` | Read the host from the deployment's `MARQUE_POSTHOG_HOST` or `POSTHOG_HOST` |
+| `--analytics-env <env>` | `production` (default) or `test`, for every kind of analytics. Required with `--analytics-posthog`, which has no default |
 | `--preview-oidc-self-access` | For a [collector in the same protected preview](#a-collector-in-the-same-protected-preview---preview-oidc-self-access). Needs `--analytics-http` and `--analytics-env test` |
 | `--profile` | Add `Server-Timing` and `X-Marque-Region` to compact pages, for [measuring a preview](#function-region-optional-experiment). Off by default |
 | `--markdown` | Answer readers whose `Accept` prefers Markdown with a [Markdown version](#opt-in-markdown) of the page, where that is smaller. Off by default |
 | `--site-origin <origin>` | The site's public origin, such as `https://example.com`, for `--markdown`. Used for absolute links and canonical URLs |
-| `--metrics` | Add [serving metrics](#serving-metrics) to each analytics event. Off by default. Does nothing without `--analytics-json` or `--analytics-http` |
+| `--metrics` | Add [serving metrics](#serving-metrics) to each analytics event. Off by default. Does nothing without `--analytics-json`, `--analytics-http`, or `--analytics-posthog` |
 | `--middleware-path <name>` | Function name, one plain path segment. Default `_marque_middleware` |
 | `--quiet` | Print nothing on success |
 | `--help`, `-h` | Show the usage text |
@@ -253,10 +258,10 @@ node .../adapters/vercel/overlay.mjs --output-dir .vercel/output (--paths /a/,/b
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Done, including when there was nothing to change |
-| `1` | Refused or failed. This includes a flag value the build rejects, such as an invalid path, `--analytics-env`, or `--site-origin` |
-| `2` | Bad arguments: an unknown flag, no `--output-dir`, no paths without `--off`, or both `--paths` and `--paths-file` |
+| `1` | Refused or failed. This includes a flag value the build rejects, such as an invalid path, `--analytics-env`, or `--site-origin`, and `--analytics-posthog` with `--analytics-http` or without the flags it needs |
+| `2` | Bad arguments: an unknown flag, no `--output-dir`, no paths without `--off`, both `--paths` and `--paths-file`, or a `--posthog-*` flag without `--analytics-posthog` |
 
-[Analytics](#analytics) under the static site setup describes both analytics switches and how to roll out a collector. They work the same way here.
+[Analytics](#analytics) under the static site setup describes the JSON and HTTP switches and how to roll out a collector. [Direct PostHog delivery](#direct-posthog-delivery---analytics-posthog--analyticsposthog) covers the third. They work the same way here.
 
 ### From an installed package
 
@@ -278,7 +283,7 @@ const summary = await overlayBuildOutput({
 });
 ```
 
-- **`overlayBuildOutput(options)`** adds or removes the overlay and resolves to a summary. It throws when it refuses. The options are `outputDir`, `paths`, `enabled` (default `true`, and `false` is `--off`), `analytics` (`--analytics-json`), `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `siteOrigin`, `metrics`, `middlewarePath`, and `quiet`. It prints a report unless `quiet` is `true`.
+- **`overlayBuildOutput(options)`** adds or removes the overlay and resolves to a summary. It throws when it refuses. The options are `outputDir`, `paths`, `enabled` (default `true`, and `false` is `--off`), `analytics` (`--analytics-json`), `analyticsHttp`, [`analyticsPostHog`](#direct-posthog-delivery---analytics-posthog--analyticsposthog) (`{ siteId, host?, tokenEnv?, hostEnv? }`, default `false`), `analyticsEnv` (required with `analyticsPostHog`), `previewOidcSelfAccess`, `profile`, `markdown`, `siteOrigin`, `metrics`, `middlewarePath`, and `quiet`. It prints a report unless `quiet` is `true`.
 - **`buildNativeStaticOutput(options)`** builds a whole `.vercel/output` from static files. It has [its own section](#building-the-output-from-static-files-buildnativestaticoutput).
 - **`findOutputStaticSource(outputDir, config, enrolledPath)`** returns the static file Vercel serves for a path as `{ file, rel, contentType }`, or `null`. `config` is the parsed `config.json`, whose `overrides` are applied. It throws if the file is ambiguous, behind a symlink, or not UTF-8 HTML.
 - **`stateFileForOutput(outputDir)`** returns the path of the [state file](#running-it-again-and-the-state-file).
@@ -294,7 +299,8 @@ The `overlayBuildOutput` summary has these fields.
 | `staleState` | Whether the state file was left from before the site was built again |
 | `middlewarePath` | The function's name. After a rollback, the name of the one removed |
 | `paths` | Enrolled paths, empty for a rollback |
-| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `metrics` | The settings in effect. All but `analyticsEnv` are `false` for a rollback. `metrics` is also `false` when both kinds of analytics are off |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `metrics` | The settings in effect. All but `analyticsEnv` are `false` for a rollback. `metrics` is also `false` when every kind of analytics is off |
+| `analyticsPostHog` | The checked PostHog settings, `{ siteId, host, tokenEnv, hostEnv }`, or `false` when off or for a rollback. `host` is the full URL or `null`, `hostEnv` is a name or `null`. It holds names of settings, never their values |
 | `siteOrigin` | The checked site origin, or `null` |
 | `routesBefore`, `routesAfter` | Number of routes in `config.json` before and after this run. `routesBefore` includes Marque's own when an earlier overlay is still in place |
 | `funcBytes`, `funcGzipBytes` | Size of the function, `0` for a rollback |
@@ -356,7 +362,7 @@ node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output
 vercel deploy --prebuilt
 ```
 
-It is off by default and for previews only. The build refuses it without `--analytics-http` and `--analytics-env test`, so it cannot be combined with `production`. A build without the flag contains none of this code.
+It is off by default and for previews only. The build refuses it without `--analytics-http` and `--analytics-env test`, so it cannot be combined with `production` or with `--analytics-posthog`. A build without the flag contains none of this code.
 
 - **Root-relative URL.** `MARQUE_ANALYTICS_URL` may be a path such as `/api/marque-events/`, because a preview's host name is not known in advance. It is resolved at runtime against `VERCEL_URL`, never against the request, and only when `VERCEL_ENV` is `preview`. Anywhere else a path is an invalid URL, and the delivery fails. A full HTTPS URL still works.
 - **What is sent.** The function reads the `x-vercel-oidc-token` header that Vercel adds to the request and sends its value as `x-vercel-trusted-oidc-idp-token`. No other request header is forwarded. It checks only that the value has the shape of a JWT, not its signature or claims. It relies on Vercel to set or overwrite that header at the edge, and to verify the token on the deployment that receives it.
@@ -406,7 +412,7 @@ await buildNativeStaticOutput({
 | `staticDir` | Required. Absolute path of the built files, which are copied and never modified. It must not contain `.vercel` or be inside it |
 | `paths` | Exact enrolled paths. Ignored when `enabled` is `false` |
 | `enabled` | Default `true`. `false` [turns Marque off](#turning-it-off-and-what-it-will-replace) |
-| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `siteOrigin`, `metrics`, `middlewarePath` | The same as for [`overlayBuildOutput`](#calling-it-from-a-build-script) |
+| `analytics`, `analyticsHttp`, `analyticsPostHog`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `siteOrigin`, `metrics`, `middlewarePath` | The same as for [`overlayBuildOutput`](#calling-it-from-a-build-script) |
 | `headerRules` | The header rules in your `vercel.json`, derived from it by your script. Each is exactly `{ src, headers }`, with `src` a regular expression. Those that match an enrolled path are built into its compact page. None are written to `config.json`, because Vercel adds them from `vercel.json` itself |
 | `assetRoutes` | Header routes to write to `config.json`, each exactly `{ src, headers, continue: true }` |
 | `crons` | `{ path, schedule }` entries to write to `config.json`. `schedule` is a five-field cron expression that Vercel accepts: numbers only, without setting both day of month and day of week |
@@ -445,7 +451,8 @@ The new output is prepared beside the old one and swapped in when complete. A fa
 | `changed` | `true` if either happened. Every emitting run replaces the output, so this does not compare contents |
 | `enabled`, `middlewarePath` | As passed in, or the defaults |
 | `paths` | Enrolled paths, empty when off |
-| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `metrics` | The settings in effect. All but `analyticsEnv` are `false` when off. `metrics` is also `false` when both kinds of analytics are off |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `metrics` | The settings in effect. All but `analyticsEnv` are `false` when off. `metrics` is also `false` when every kind of analytics is off |
+| `analyticsPostHog` | The checked PostHog settings or `false`, as in the [`overlayBuildOutput` summary](#calling-it-from-a-build-script) |
 | `siteOrigin` | The checked site origin, or `null` |
 | `overrideCount`, `routesCount` | Number of clean-URL overrides, and of routes in the emitted `config.json` before Vercel merges its own |
 | `crons` | The checked `crons` |
@@ -479,6 +486,48 @@ The build also runs `core.optimize()` on each enrolled page, verifies the exact 
 `--trailing-slash` and `--clean-urls` add `308` redirects like the `vercel.json` settings of the same names. Use the ones your site uses today. The trailing-slash redirect also applies to files without an extension, including those under `/.well-known/`. With both options, every page must be a `<name>/index.html` file. The build refuses flat files such as `about.html`, because Vercel's Build Output overrides cannot serve them at a trailing-slash URL.
 
 **Static files only.** The deployment is your files plus the generated `config.json`. Your `vercel.json` is not read, and custom redirects and rewrites and serverless functions are not carried over. A custom `404.html` is not supported either, so the build refuses a site that has one, with or without `--off`. If your site needs any of them, use [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay).
+
+### Flags and options
+
+`prebuilt.mjs` also exports `buildStaticOutput(options)`, which takes the options in the second column and resolves to a summary. Import it from a checkout or source archive. It is not in the npm tarball.
+
+| Flag | Option | Effect |
+| --- | --- | --- |
+| `--static-dir <dir>` | `staticDir` | Required. The built site, copied unchanged |
+| `--out-dir <dir>` | `outDir` | Required. A [folder of its own](#output-folder) that receives `.vercel/output` |
+| `--paths <list>` | `paths` | Exact enrolled paths, comma-separated. An array in code |
+| `--off` | `enabled: false` | Build the same site [without Marque](#turning-it-off---off) |
+| `--analytics-json` | `analytics` | Log one `marque.response.v1` JSON line per reader visit |
+| `--analytics-http` | `analyticsHttp` | POST each event to your own HTTPS collector |
+| `--analytics-posthog` | `analyticsPostHog` | Send each event [straight to a PostHog project](#direct-posthog-delivery---analytics-posthog--analyticsposthog). `{ siteId, host?, tokenEnv?, hostEnv? }` in code, or `false`. Cannot be combined with `--analytics-http` |
+| `--posthog-site-id <id>` | `analyticsPostHog.siteId` | Required with PostHog. The site's own ID there, such as `example.com` |
+| `--posthog-host <host>` | `analyticsPostHog.host` | `us`, `eu`, or an `https:` URL. With `--posthog-host-env`, used when that setting is unset or empty |
+| `--posthog-token-env <name>` | `analyticsPostHog.tokenEnv` | The deployment's setting that holds the project token: `MARQUE_POSTHOG_TOKEN` (default) or `POSTHOG_PROJECT_TOKEN` |
+| `--posthog-host-env <name>` | `analyticsPostHog.hostEnv` | Read the host from the deployment's `MARQUE_POSTHOG_HOST` or `POSTHOG_HOST` |
+| `--analytics-env <env>` | `analyticsEnv` | `production` (default) or `test`, for every kind of analytics. Required with PostHog, which has no default |
+| `--profile` | `profile` | Add [timing and region headers](#function-region-optional-experiment) to compact pages, for measuring a preview |
+| `--markdown` | `markdown` | Serve [Markdown](#opt-in-markdown) to readers that prefer it |
+| `--site-origin <origin>` | `siteOrigin` | The site's public origin, for `--markdown` |
+| `--metrics` | `metrics` | Add [serving metrics](#serving-metrics) to each event. Does nothing with every kind of analytics off |
+| `--trailing-slash` | `trailingSlash` | Redirect `/a` to `/a/` |
+| `--clean-urls` | `cleanUrls` | Redirect `/a.html` and `/a/index.html` to the page's own URL |
+| `--headers-json <file>` | `headerRules` | Your site's [header rules](#keeping-your-sites-headers---headers-json). An array in code |
+| `--middleware-path <name>` | `middlewarePath` | Function name. Default `_marque_middleware` |
+| `--quiet` | `quiet` | Print nothing on success |
+| `--help`, `-h` | | Show the usage text |
+
+Every switch is off by default. The exit code is `0` when built, `1` when the build is refused, and `2` for bad arguments, including a `--posthog-*` flag without `--analytics-posthog`.
+
+| Summary field | Value |
+| --- | --- |
+| `outputDir` | Absolute path of `.vercel/output` |
+| `enabled`, `paths` | `false` and an empty list with `--off` |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `profile`, `markdown`, `metrics` | The settings in effect. All but `analyticsEnv` are `false` with `--off`. `metrics` is also `false` when every kind of analytics is off |
+| `analyticsPostHog` | The checked PostHog settings or `false`, as in the [`overlayBuildOutput` summary](#calling-it-from-a-build-script) |
+| `siteOrigin` | The checked site origin, or `null` |
+| `staticFilesCount` | Number of static files copied |
+| `funcBytes`, `funcGzipBytes`, `edgeLimitBytes` | The same as in the [`overlayBuildOutput` summary](#calling-it-from-a-build-script) |
+| `enrolledSummary` | One entry per page, with the sizes listed there |
 
 ### Keeping your site's headers (`--headers-json`)
 
@@ -539,12 +588,13 @@ Name the Vercel project with the `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` environ
 
 ### Analytics
 
-Off by default. Neither switch changes a response.
+Off by default. No switch changes a response.
 
 - `--analytics-json` writes one `marque.response.v1` JSON line per counted visit with `console.log`. Vercel's live log stream may not show every line. Use a live tail for spot checks only, and see [Counting events](#counting-events) before trusting a total.
 - `--analytics-http` POSTs each event to an HTTPS collector you run. It works with or without `--analytics-json`. [HTTP delivery](#http-delivery-to-your-own-collector) explains what counts as delivered.
+- `--analytics-posthog` sends each event straight to a PostHog project, with no collector, database, or cron job. It works with or without `--analytics-json`, but not with `--analytics-http`. [Direct PostHog delivery](#direct-posthog-delivery---analytics-posthog--analyticsposthog) has the setup.
 
-Add `--analytics-env test` for previews (the default is `production`). Coverage is partial here too, because requests with one of the 14 `missing` headers never reach the function. Compact events carry the reason `prebuilt` and the sizes measured at build time. Add `--metrics` for [serving metrics](#serving-metrics).
+Add `--analytics-env test` for previews (the default is `production`, except with `--analytics-posthog`, where you must choose). Coverage is partial here too, because requests with one of the 14 `missing` headers never reach the function. Compact events carry the reason `prebuilt` and the sizes measured at build time. Add `--metrics` for [serving metrics](#serving-metrics).
 
 To roll out `--analytics-http`, follow these steps.
 
@@ -559,7 +609,7 @@ To roll out `--analytics-http`, follow these steps.
 
 4. Set both variables in the Production environment, rebuild with `--analytics-http` and without `--analytics-env test`, and deploy.
 
-A failed delivery logs one `analytics_http_error` line with a fixed reason and an HTTP status. To roll back, rebuild without `--analytics-http` or `--analytics-json` and redeploy. Readers keep getting compact pages.
+A failed delivery logs one `analytics_http_error` line with a fixed reason and an HTTP status. To roll back, rebuild without `--analytics-http`, `--analytics-json`, or `--analytics-posthog` and redeploy. Readers keep getting compact pages.
 
 You can also export retained logs or set up a log drain on the Vercel side. For custom Edge middleware, pass any Web API sink as `analytics` to `createMiddleware`, as shown in [HTTP delivery](#http-delivery-to-your-own-collector).
 
@@ -729,11 +779,11 @@ Off by default. `metrics: true`, or `--metrics` on `overlay.mjs` and `prebuilt.m
 
 - **Region.** It is where the function ran, read from Vercel's `VERCEL_REGION` variable at runtime. Marque never takes it from a request header, which a client can set.
 - **Compressed sizes are estimates, not bytes on the wire.** The build compresses the original and each version it serves with Brotli (quality 4, text mode) and gzip (level 6). The function reports the pair for the coding the request's `Accept-Encoding` prefers, with Brotli on a tie. It reports `null` if the header names neither. Vercel compresses with its own settings.
-- **Static builds need an analytics switch.** With `--analytics-json` and `--analytics-http` both off, the build makes no size estimates, adds none to the function, and reports `metrics: false` in its summary.
+- **Static builds need an analytics switch.** With `--analytics-json`, `--analytics-http`, and `--analytics-posthog` all off, the build makes no size estimates, adds none to the function, and reports `metrics: false` in its summary.
 - **Not the same as `--profile`.** [`--profile`](#function-region-optional-experiment) adds `Server-Timing` and `X-Marque-Region` to responses, for measuring a preview. `--metrics` writes to events only.
 - **Markdown.** `htmlBytesAfter` is the size of what was served, so for a Markdown answer it is the Markdown's size. Turning on Markdown without `metrics` still adds the object, with only `format` filled in.
 
-**Upgrade whatever receives events first.** A collector from before `metrics` rejects events that have the object, and those events are lost. This applies to Markdown too. [Turn metrics on safely](../../analytics/README.md#turn-metrics-on-safely) has the order for both directions.
+**Upgrade whatever receives events first.** A collector from before `metrics` rejects events that have the object, and those events are lost. This applies to Markdown too. [Turn metrics on safely](../../analytics/README.md#turn-metrics-on-safely) has the order for both directions. Direct PostHog delivery has no receiver to upgrade, because the build bundles the sink it uses.
 
 ### HTTP delivery to your own collector
 
@@ -768,7 +818,7 @@ const handle = createMiddleware({ paths: ["/pricing/"], loadPage, analytics: { o
 export default (request, context) => handle(request, context);
 ```
 
-Builds made with `overlay.mjs` or `prebuilt.mjs` get the same sink from [`--analytics-http`](#analytics).
+Builds made with `overlay.mjs` or `prebuilt.mjs` get the same sink from [`--analytics-http`](#analytics). To reach PostHog without a collector, see [direct PostHog delivery](#direct-posthog-delivery---analytics-posthog--analyticsposthog).
 
 - **Request.** Each POST carries one event as JSON, `Authorization: Bearer <token>`, and a random `Idempotency-Key` that stays the same on every retry.
 - **Acknowledgement.** An event counts as delivered when the collector answers `200`, `201`, or `204` and echoes the `Idempotency-Key` header. The collector must store the event first and drop repeats of the same key.
@@ -792,6 +842,178 @@ node cli/check.mjs report events.jsonl
 ```
 
 The report covers only the events in that file and cannot tell whether any are missing. By default it summarizes `production` events and excludes `test` events, which include previews set up as above. Add `--environment test` or `--environment all` to include them.
+
+## Direct PostHog delivery (`--analytics-posthog` / `analyticsPostHog`)
+
+The Edge function of a static or overlay build can send each event straight to a PostHog project. It is off by default and never changes a response.
+
+It needs a PostHog project and its project token, and nothing else: no Postgres or Supabase, no Redis or Valkey, no cron job, and no `/api/marque-events` or `/api/marque-forward` routes. The price is durability. An event that PostHog does not confirm within about 10 seconds is lost. [What it costs you](#what-it-costs-you) has the details.
+
+### Turn it on
+
+1. In the Vercel project, check that the environment you deploy to has your PostHog project token, as `POSTHOG_PROJECT_TOKEN` or `MARQUE_POSTHOG_TOKEN`. If your site already uses one of these names, there is nothing to add.
+2. Build a preview with `--analytics-env test`, using one of the examples below, and deploy it.
+3. Send a reader request, then look for the `marque_reader_response` event in PostHog and for `analytics_posthog_error` in the deployment's runtime logs.
+
+   ```sh
+   curl -sS -o /dev/null -A 'Claude-User/1.0' 'https://<deployment>.vercel.app/pricing/'
+   ```
+
+4. Build again with `--analytics-env production` and deploy that to production.
+
+**Existing Vercel build (`overlay.mjs`).**
+
+```sh
+# Preview
+vercel build
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+  --analytics-posthog --posthog-site-id example.com --posthog-host us \
+  --posthog-token-env POSTHOG_PROJECT_TOKEN --analytics-env test
+vercel deploy --prebuilt
+
+# Production
+vercel build --prod
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+  --analytics-posthog --posthog-site-id example.com --posthog-host us \
+  --posthog-token-env POSTHOG_PROJECT_TOKEN --analytics-env production
+vercel deploy --prebuilt --prod
+```
+
+**Your own build script (`buildNativeStaticOutput`).** Add these options to [the script above](#building-the-output-from-static-files-buildnativestaticoutput). Marque does not guess the environment, so the script chooses it. `overlayBuildOutput` takes the same two options.
+
+```js
+await buildNativeStaticOutput({
+  siteDir,
+  staticDir: path.join(siteDir, "dist"),
+  paths: ["/pricing/"],
+  headerRules,
+  analyticsPostHog: {
+    siteId: "example.com",
+    host: "us",
+    tokenEnv: "POSTHOG_PROJECT_TOKEN", // the setting's name, never the token
+    hostEnv: "POSTHOG_HOST",           // optional
+  },
+  analyticsEnv: process.env.VERCEL_ENV === "production" ? "production" : "test",
+});
+```
+
+**Static site (`prebuilt.mjs`).**
+
+```sh
+node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
+  --paths /pricing/ --trailing-slash --clean-urls \
+  --analytics-posthog --posthog-site-id example.com --posthog-host us \
+  --posthog-token-env POSTHOG_PROJECT_TOKEN --analytics-env test
+```
+
+Add `--analytics-json` to log each event as well, for local diagnostics. Add `--metrics` for [serving metrics](#serving-metrics). Both work with PostHog. `--analytics-http` and `--preview-oidc-self-access` do not, and the build refuses them.
+
+### Token and host settings
+
+| Option | Flag | Value |
+| --- | --- | --- |
+| `siteId` | `--posthog-site-id` | Required. An ID you choose. Keep it the same for the life of the site, because [the dashboard](../../examples/analytics-posthog/README.md) filters on it |
+| `host` | `--posthog-host` | `"us"`, `"eu"`, or an `https:` URL without credentials, a query, or a fragment, such as a self-hosted PostHog |
+| `tokenEnv` | `--posthog-token-env` | `"MARQUE_POSTHOG_TOKEN"` (default) or `"POSTHOG_PROJECT_TOKEN"` |
+| `hostEnv` | `--posthog-host-env` | `"MARQUE_POSTHOG_HOST"` or `"POSTHOG_HOST"`. Optional |
+
+Give `host`, `hostEnv`, or both. `analyticsPostHog: false`, the default, is off.
+
+- **Credentials never go into the build.** `tokenEnv` and `hostEnv` name environment variables. There is no option or flag for a token, and the build refuses any other key or name. It never reads the values and never writes them to the bundle, its report, or a log. The function reads them on the deployment for each event.
+- **Use the token you already have.** With `tokenEnv: "POSTHOG_PROJECT_TOKEN"` you create no new variable and paste nothing. Only the name you choose is read. If it is empty, delivery fails as `missing_token` and never falls back to the other name.
+- **Project tokens only.** A personal API key (`phx_`) fails as `invalid_token`.
+- **With both `host` and `hostEnv`,** the runtime setting wins, and `host` is used when it is unset or empty. A setting that holds an invalid value fails as `invalid_host`. It never falls back, so events cannot go to a region you did not mean.
+- **`POSTHOG_HOST` must be a full `https:` URL.** `us` and `eu` are short names for the build option only. Use the ingestion host, such as `https://us.i.posthog.com`.
+
+### Production and Preview stay apart
+
+You choose the environment twice, and both must agree.
+
+1. **At build time,** `analyticsEnv` is required with PostHog. There is no default, unlike the other kinds of analytics.
+2. **At runtime,** the function checks Vercel's `VERCEL_ENV` before it sends anything.
+
+| Build | Sends when | Otherwise |
+| --- | --- | --- |
+| `production` | `VERCEL_ENV` is exactly `production` | Sends nothing |
+| `test` | `VERCEL_ENV` is anything but `production` | Sends nothing |
+
+A build in the wrong place serves its pages unchanged and logs this line for each event it drops:
+
+```json
+{"marque":"analytics_posthog_error","reason":"vercel_env_mismatch","status":null}
+```
+
+- **Do not promote a `test` build to production as it is.** It would send nothing. Build again with `production`.
+- **Keep Vercel's system environment variables exposed** in the project's settings. Without `VERCEL_ENV`, a `production` build sends nothing, and a `test` build cannot tell that it runs in production.
+- **Tag a test run** by setting `MARQUE_TEST_RUN_ID` in the Preview environment, up to 64 letters, digits, `.`, `_`, and `-`. Events carry it as `marque_test_run_id`. A `production` build never reads it.
+- **Separate projects are safer.** Give Preview and Production different values of `POSTHOG_PROJECT_TOKEN`. With one project, filter every insight on `marque_environment`.
+
+### What it costs you
+
+- **No durability after retries.** There is no local queue, outbox, or replay. An event is lost if PostHog stays unreachable past the budget, if it answers with a permanent error, or if Vercel ends the `waitUntil` work early. If events must survive an outage, keep [a queue or outbox](../../analytics/POSTHOG.md#direct-or-durable).
+- **Bounded retries.** Delivery runs in `context.waitUntil`, so the reader never waits for it. It uses the defaults of `createPostHogSink`: 3 seconds for each attempt (`timeoutMs: 3000`), 2 retries (`maxRetries: 2`), and 10 seconds in total (`maxTotalMs: 10000`). Builds have no option to change them.
+- **Strict acknowledgement.** An event counts as delivered only on a `200` whose JSON body confirms it. Every retry repeats the same event UUID, so PostHog can remove repeats.
+- **Failures are only in the logs.** Each lost event writes one `analytics_posthog_error` line with a fixed `reason` and the HTTP `status`, or `null`. It never holds a token, URL, or header. [All reasons](../../analytics/POSTHOG.md#what-counts-as-delivered) are in the PostHog guide. If Vercel ends the work early, there may be no line at all.
+- **No heartbeat.** There is no worker, so the dashboard's `Queue health` panel stays empty. Alert on the error line and [check a live page now and then](../../examples/analytics-posthog/README.md#monitor-delivery-from-outside).
+- **Bundle size.** `analytics/posthog.js`, and `analytics/http.js` for its helpers, are in the function only with this option. They add about 19 KB after gzip to a build with `--analytics-json`, toward the 1 MB limit. Other builds carry no PostHog code.
+
+### With `createHandler` or `createMiddleware`
+
+These have no `analyticsPostHog` option. Pass them a sink:
+
+```js
+// app/api/marque/[...path]/route.js
+import { after } from "next/server";
+import { createHandler } from "../../../../lib/marque/adapters/vercel/handler.mjs";
+import { createPostHogSink, POSTHOG_HOSTS } from "../../../../lib/marque/analytics/posthog.mjs";
+
+const environment = process.env.VERCEL_ENV === "production" ? "production" : "test";
+const sink = createPostHogSink({
+  host: POSTHOG_HOSTS.us,
+  token: () => process.env.POSTHOG_PROJECT_TOKEN,
+  siteId: "example.com",
+  environment,
+  onError: ({ reason, status }) => console.error(JSON.stringify({ marque: "analytics_posthog_error", reason, status })),
+});
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
+export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
+  paths: ["/pricing", "/guides/migration"],
+  analytics: { onEvent: sink, environment },
+  waitUntil: (promise) => after(() => promise),
+});
+```
+
+`createMiddleware` takes the same `analytics` option and uses the platform's `context.waitUntil` when you [pass `context` through](#http-delivery-to-your-own-collector).
+
+**Supply `onError`.** Without it, a sink you wire yourself loses events without a word. Only the generated functions log failures by themselves, and only they check `VERCEL_ENV` for you.
+
+### Move from a Postgres or Supabase outbox
+
+Sites on `0.2.0` could reach PostHog through `--analytics-http`, an outbox, and a cron job. That still works, and you do not have to move. To switch to direct delivery, follow these steps in order. The names below are those of [`examples/analytics-postgres/`](../../examples/analytics-postgres/README.md).
+
+**Never send the same visits both ways.** Direct delivery and the outbox give an event different UUIDs, so PostHog would count it twice. One build cannot have both `--analytics-http` and `--analytics-posthog`, so switch in one deployment. You can also turn HTTP off first, but visits in between are not counted.
+
+1. **Check a preview.** Set `POSTHOG_PROJECT_TOKEN`, and `POSTHOG_HOST` if you use it, separately for Preview and Production. Use the `siteId` your forwarder sends, so that your charts continue. Build with `--analytics-env test`, deploy the preview, and find its events in PostHog.
+2. **Cut over production.** In one build, replace `--analytics-http` with `--analytics-posthog` and set `--analytics-env production`. **Keep the cron job, `/api/marque-events`, and `/api/marque-forward` in this deployment.** Older deployments may still be sending, and the outbox still holds events.
+3. **Drain the outbox.** Wait until no older deployment serves traffic and `/api/marque-events` gets no more requests. A delivery already under way can retry for about 10 seconds. Then run this where [the maintenance command is set up](../../examples/analytics-postgres/README.md#operate-it):
+
+   ```sh
+   node maintenance.mjs inspect
+   ```
+
+   Continue when `pendingCount` and `leasedCount` are both `0`, and still are after another cron run. If `deadLetterCount` is above `0`, find out why, then `replay` those events and let them drain, or decide to give them up. A replayed event keeps its UUID.
+4. **Retire the old parts.** Only now remove the cron schedule, `/api/marque-events`, and `/api/marque-forward`, then `MARQUE_ANALYTICS_URL`, `MARQUE_ANALYTICS_TOKEN`, and the database settings. Keep the table for as long as you want its history. Turn off the alerts on the outbox and its cron job, and set up [those for direct delivery](../../examples/analytics-posthog/README.md#monitor-delivery-from-outside). From now on, update the PostHog dashboard with [`--no-worker-health`](../../examples/analytics-posthog/README.md#direct-delivery---no-worker-health).
+
+**To roll back,** redeploy in one of these ways:
+
+- **PostHog off:** build without `--analytics-posthog` and the `--posthog-*` flags. Readers keep getting compact pages.
+- **Marque off:** `--off`, or `enabled: false` for `buildNativeStaticOutput`.
+- **Back to the outbox:** build with `--analytics-http` again. This works only while your collector or intake route, outbox, and forwarder are still there, which is a reason not to hurry step 4.
+
+Direct delivery leaves nothing behind to drain. Events it lost cannot be replayed.
 
 ## Verify on a deployment
 
@@ -838,6 +1060,8 @@ To turn off one feature and keep compact HTML, change its setting and deploy aga
 | `prebuilt.mjs` | Build without `--markdown` | Build without `--metrics` | `--off` |
 | Your own `createMiddleware` | `markdown: false` | `metrics: false` | Remove the call from your middleware |
 
+To stop only PostHog delivery, build without `--analytics-posthog`, or with `analyticsPostHog: false`.
+
 Leaving an option out is the same as `false`. Events have a `metrics` object while either feature is on, so turn both off before you [downgrade a collector](../../analytics/README.md#turn-metrics-on-safely).
 
 ## Tests
@@ -855,5 +1079,7 @@ node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapt
 `prebuilt.test.mjs` covers both `createMiddleware` and `createPrebuiltMiddleware`. It runs the same acceptance suite, then builds a synthetic static site with `--analytics-json`, `--analytics-http`, both, analytics off, and Marque off, and checks what each visitor gets, that compact pages are prepared once and served unchanged, the files in the function, every refused build, and that a failed build leaves the previous output intact.
 
 `markdown-metrics.test.mjs` covers Markdown and serving metrics in all three static builders, `createHandler` with and without a cache, and `createMiddleware`. It compares whole responses and events under mixed concurrent requests. It also covers the canonical, robots, and `nosniff` headers, damaged page entries, pages that do not convert, `Accept-Encoding`, timing, region, and what each function bundle may contain.
+
+`integration/analytics-vercel-posthog-direct.test.mjs` covers direct PostHog delivery. Run it with `node --test integration/analytics-vercel-posthog-direct.test.mjs`.
 
 `verify-pilot.test.mjs` runs the preview verifier against its offline rehearsal and local loopback servers, and checks that each fault it looks for fails its own check.

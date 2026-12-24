@@ -18,18 +18,18 @@ export default {
 
 ## Install and packaging
 
-The package is `marque` version `0.2.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
+The package is `marque` version `0.3.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
 
 ```sh
 # in the marque source checkout
 npm pack --dry-run                         # inspect included files
-npm pack                                   # writes marque-0.2.0.tgz
+npm pack                                   # writes marque-0.3.0.tgz
 
 # in your project
-npm install /path/to/marque/marque-0.2.0.tgz
+npm install /path/to/marque/marque-0.3.0.tgz
 ```
 
-The `marque-0.2.0.tgz` tarball ships five things.
+The `marque-0.3.0.tgz` tarball ships five things.
 
 - The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
 - The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
@@ -103,7 +103,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 
 ### Local preview check
 
-Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.2.0` tarball.
+Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.3.0` tarball.
 
 ```sh
 marque check https://example.com/pricing          # live URL (source checkout: node cli/check.mjs check <url>)
