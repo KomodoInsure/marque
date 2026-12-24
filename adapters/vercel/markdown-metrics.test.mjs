@@ -345,7 +345,7 @@ describe("vercel markdown and metrics: what the three builders write", () => {
             assert.deepEqual(withoutGenerator(prebuilt), withoutGenerator(overlay), label);
 
             const [index, pages] = [prebuilt.get("index.js"), prebuilt.get("pages.js")];
-            assert.deepEqual([prebuilt.has("core/negotiation.js"), prebuilt.has("core/markdown.js")], [markdown, false], label);
+            assert.deepEqual([index.includes('"./core/negotiation.js"'), prebuilt.has("core/markdown.js")], [markdown, false], label);
             assert.equal(PROFILE_TRACES.test(index), profile, label);
             assert.equal(index.includes("process.env.VERCEL_REGION"), profile || isMeasured, label);
             assert.deepEqual([index.includes("markdown: true"), index.includes("metrics: true")], [markdown, isMeasured], label);
@@ -1390,10 +1390,10 @@ describe("vercel markdown and metrics: assertPortableBundle", () => {
       const label = JSON.stringify(options);
       const files = bundleOf(options);
       const index = files.get("index.js");
-      assert.equal(files.has("core/negotiation.js"), options.markdown, label);
+      assert.equal(index.includes('"./core/negotiation.js"'), options.markdown, label);
       assert.deepEqual([files.has("analytics/posthog.js"), index.includes("createPostHogSink")], Array(2).fill(options.analyticsPostHog !== undefined), label);
       assert.deepEqual([index.includes("VERCEL_REGION"), PROFILE_TRACES.test(index)], [readsRegion(options), options.profile], label);
-      for (const name of ["core/markdown.js", "core/html.js", "core/optimize.js", "core/index.js", "adapters/vercel/rewrites.js", "adapters/vercel/handler.js"]) {
+      for (const name of ["core/markdown.js", "core/actions.js", "core/html.js", "core/optimize.js", "core/index.js", "adapters/vercel/rewrites.js", "adapters/vercel/handler.js"]) {
         assert.equal(files.has(name), false, `${name}: ${label}`);
         assert.throws(() => assertPortableBundle(new Map([...files, [name, ""]]), options), /must not be in the function bundle/, `${name}: ${label}`);
       }
@@ -1468,5 +1468,138 @@ describe("a form that CSS hides", () => {
       assert.equal(response.headers.get("content-type"), MARKDOWN_TYPE);
       assertActions(await response.text());
     }
+  });
+
+  /** What every path must send, whichever converter it uses. */
+  const MARKDOWN = htmlToMarkdown(optimizeHtml(HTML), { url: `${SITE_ORIGIN}/coverage/`, originalHtml: HTML });
+  const OPTIONS = { paths: ["/coverage/"], markdown: true, siteOrigin: SITE_ORIGIN };
+  const reader = (accept = "text/markdown") => requestTo("/coverage/", { headers: { accept } });
+  const curl = () => requestTo("/coverage/", { ua: "curl/8.0", headers: WANTS_MARKDOWN });
+  const assertMarkdown = async (response, label) => {
+    assert.deepEqual([response.status, response.headers.get("content-type")], [200, MARKDOWN_TYPE], label);
+    const body = await response.text();
+    assertActions(body);
+    assert.equal(body, MARKDOWN, label);
+  };
+  /** An upstream for the page that counts what it is asked for. */
+  const createCounted = (answer = respond) => {
+    const upstream = async () => { upstream.calls++; return answer(); };
+    return Object.assign(upstream, { calls: 0 });
+  };
+  /** Core's converter as it is, and as a site's own, which also keeps what it was given. */
+  const converters = () => {
+    const seen = [];
+    return [
+      ["core's converter", {}, null],
+      ["the site's own converter", { htmlToMarkdown: (html, given) => { seen.push({ html, ...given }); return htmlToMarkdown(html, given); } }, seen],
+    ];
+  };
+  /** A converter gets the compact page, and with it the whole original: only that one says what is hidden. */
+  const assertSeen = (seen, count, label) => {
+    if (seen === null) return;
+    assert.ok(!optimizeHtml(HTML).includes("display:none") && HTML.includes("<style>.hide{display:none}</style>"));
+    assert.deepEqual(seen, Array(count).fill({ html: optimizeHtml(HTML), url: `${SITE_ORIGIN}/coverage/`, originalHtml: HTML }), label);
+  };
+
+  test("the compact page alone would show it, so these tests can fail", () => {
+    assert.match(htmlToMarkdown(optimizeHtml(HTML), { url: `${SITE_ORIGIN}/coverage/` }), /concealed/);
+  });
+
+  test("is in no reader's Markdown with a cache, cold or warm, and the cache still holds the compact HTML", async () => {
+    for (const [label, custom, seen] of converters()) {
+      const upstream = createCounted();
+      const send = createHandleRequest({ ...OPTIONS, ...custom, upstream, cache: true });
+      const assertHtml = async (calls) => {
+        const response = await send(reader("text/html"));
+        assert.deepEqual([response.headers.get("content-type"), await response.text()], [HTML_TYPE, optimizeHtml(HTML)], label);
+        assert.equal(upstream.calls, calls, label);
+      };
+      await assertMarkdown(await send(reader()), `${label}, cold`);
+      assert.equal(upstream.calls, 1, label);
+      await assertHtml(2); // Markdown stored nothing
+      await assertHtml(2);
+      await assertMarkdown(await send(reader()), `${label}, warm`);
+      assert.equal(upstream.calls, 3, "Markdown goes past the cache");
+      await assertHtml(3); // and leaves it as it was
+      assertSeen(seen, 2, label);
+    }
+  });
+
+  test("is in no Markdown by Accept from the request handler, with a cache or without", async () => {
+    for (const cache of [false, true]) {
+      for (const [name, custom, seen] of converters()) {
+        const label = `${name}, cache: ${cache}`;
+        const upstream = createCounted();
+        const send = createHandleRequest({ ...OPTIONS, ...custom, markdownByAccept: true, upstream, cache });
+        await assertMarkdown(await send(curl()), label);
+        assert.equal(upstream.calls, 1, label);
+        const compact = await send(reader("text/html"));
+        assert.equal(await compact.text(), optimizeHtml(HTML), label);
+        assert.equal(upstream.calls, 2, label);
+        await assertMarkdown(await send(curl()), `${label}, after a reader's HTML`);
+        assert.equal(upstream.calls, 3, `${label}: this client never touches the cache`);
+        assert.equal(await (await send(reader("text/html"))).text(), optimizeHtml(HTML), label);
+        assert.equal(upstream.calls, cache ? 3 : 4, label);
+        assertSeen(seen, 2, label);
+      }
+    }
+  });
+
+  test("is in no Markdown from the middleware, for a reader or by Accept", async () => {
+    for (const [source, loadPage] of [["a Response", respond], ["a string", () => HTML]]) {
+      for (const [name, custom, seen] of converters()) {
+        const label = `${name}, ${source}`;
+        const send = createMiddleware({ ...OPTIONS, ...custom, markdownByAccept: true, loadPage });
+        await assertMarkdown(await send(curl()), label);
+        await assertMarkdown(await send(reader()), label);
+        assertSeen(seen, 2, label);
+      }
+    }
+  });
+
+  test("is in no Markdown from a function built ahead of time, for a reader or by Accept", async () => {
+    const { outputDir } = await build("prebuilt", { ...OPTIONS, markdownByAccept: true }, { staticDir: staticSite({ "/coverage/": HTML }) });
+    assert.equal(readBundle(outputDir).has("core/actions.js"), false);
+    const send = await serve(outputDir);
+    await assertMarkdown(await send(reader()), "reader");
+    await assertMarkdown(await send(curl()), "by Accept");
+    assert.equal(await (await send(requestTo("/coverage/", { ua: "curl/8.0" }))).text(), HTML);
+  });
+
+  test("actions that make the Markdown no smaller than the page leave a client that is not a reader the original", async () => {
+    const page = pageOf({ body: `<p>Plain guides to business policies, limits and exclusions.</p>${Array.from({ length: 12 }, (_, i) => form(`find-${i}`)).join("")}` });
+    const compact = optimizeHtml(page);
+    const url = `${SITE_ORIGIN}/coverage/`;
+    const markdown = htmlToMarkdown(compact, { url, originalHtml: page });
+    assert.ok(bytesOf(compact) < bytesOf(page) && bytesOf(markdown) >= bytesOf(page), `${bytesOf(markdown)} of ${bytesOf(page)}`);
+    assert.ok(bytesOf(markdown.slice(0, markdown.indexOf("## Actions"))) < bytesOf(compact), "only the actions make it larger");
+
+    const answer = () => new Response(page, { headers: { "content-type": HTML_TYPE, "cache-control": PUBLIC } });
+    for (const [name, custom] of converters()) {
+      const options = { ...OPTIONS, ...custom, markdownByAccept: true };
+      for (const cache of [false, true]) {
+        const label = `${name}, cache: ${cache}`;
+        const send = createHandleRequest({ ...options, upstream: createCounted(answer), cache });
+        const assertOriginal = async () => {
+          const { status, headers, body } = await snapshot(await send(curl()));
+          assert.deepEqual([status, headers, body], [200, { "content-type": HTML_TYPE, "cache-control": PUBLIC }, page], label);
+        };
+        await assertOriginal();
+        const { headers, body } = await snapshot(await send(reader()));
+        assert.deepEqual([headers["content-type"], body], [HTML_TYPE, compact], `${label}: a reader still gets the compact page`);
+        assert.equal(await (await send(reader("text/html"))).text(), compact, label);
+        await assertOriginal();
+      }
+      for (const loadPage of [answer, () => page]) {
+        const send = createMiddleware({ ...options, loadPage });
+        const passed = await send(curl());
+        assert.deepEqual([passed.headers.get(MIDDLEWARE_NEXT_HEADER), passed.body], ["1", null], `${name}: the static file answers`);
+        assert.equal(await (await send(reader())).text(), compact, name);
+      }
+    }
+    const { outputDir } = await build("prebuilt", { ...OPTIONS, markdownByAccept: true }, { staticDir: staticSite({ "/coverage/": page }) });
+    const send = await serve(outputDir);
+    assert.equal(await (await send(curl())).text(), page);
+    assert.equal(await (await send(reader())).text(), compact);
   });
 });

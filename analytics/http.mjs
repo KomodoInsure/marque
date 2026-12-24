@@ -1,10 +1,11 @@
-// An opt-in event sink that POSTs each marque.response.v1 event to a collector
-// you run. Standard Web APIs only. Best-effort delivery with bounded retries and
-// no durable local queue: an event is lost in a long outage or when waitUntil
-// work ends early, and duplicated when an ACK is lost.
+// An opt-in event sink that POSTs each event, a marque.response.v1 or a
+// marque.agent_observation.v1, to a collector you run. Standard Web APIs only.
+// Best-effort delivery with bounded retries and no durable local queue: an event
+// is lost in a long outage or when waitUntil work ends early, and duplicated when
+// an ACK is lost.
 // The sink never throws and its promise never rejects. No URL, credential,
 // header, body or error text reaches an error or diagnostic.
-import { serializeEvent } from "./schema.mjs";
+import { serializeAnalyticsEvent } from "./schema.mjs";
 
 export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
 
@@ -385,7 +386,7 @@ export function createHttpSink(options) {
       return diagnostic;
     };
 
-    const body = callHook(serializeEvent, event) ?? null;
+    const body = callHook(serializeAnalyticsEvent, event) ?? null;
     if (body === null) return finish(permanent("invalid_event", null));
     const target = readSetting(readUrl, parseUrl, "missing_url", "invalid_url");
     if (target.reason) return finish(permanent(target.reason, null));

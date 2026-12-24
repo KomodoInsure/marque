@@ -1094,18 +1094,18 @@ describe("direct PostHog: rollback and size", () => {
 
   test("every kind of build is far below Vercel's limit, and only a PostHog build holds anything of PostHog", async (t) => {
     const builds = { ...MODES, "posthog+markdown+metrics": { ...MODES.posthog, ...EXTRAS } };
-    const base = ["adapters/vercel/contracts.js", "adapters/vercel/prebuilt-runtime.js", "core/policy.js", "core/reader.js", "index.js", "pages.js"];
+    const base = ["adapters/vercel/contracts.js", "adapters/vercel/prebuilt-runtime.js", "core/agents.js", "core/negotiation.js", "core/policy.js", "core/reader.js", "index.js", "pages.js"];
     const json = [...base, "analytics/index.js", "analytics/schema.js", "analytics/sinks.js"];
     const http = [...json, "analytics/http.js"];
     const posthog = [...http, "analytics/posthog.js"];
-    const modules = { off: base, json, http, posthog, "posthog+json": posthog, "posthog+markdown+metrics": [...posthog, "core/negotiation.js"] };
+    const modules = { off: base, json, http, posthog, "posthog+json": posthog, "posthog+markdown+metrics": posthog };
     const sizes = {};
     for (const [name, options] of Object.entries(builds)) {
       const { files, report } = await deploy({ analyticsEnv: "test", ...options });
       const all = Buffer.from([...files.values()].join(""));
       const { funcBytes, funcGzipBytes } = report;
       assert.equal(funcBytes, all.length, name);
-      assert.ok(funcGzipBytes > 0 && funcGzipBytes < funcBytes && funcGzipBytes < EDGE_BUNDLE_LIMIT_BYTES / 20, `${name}: ${funcGzipBytes}`);
+      assert.ok(funcGzipBytes > 0 && funcGzipBytes < funcBytes && funcGzipBytes < EDGE_BUNDLE_LIMIT_BYTES / 10, `${name}: ${funcGzipBytes}`);
       assert.deepEqual([...files.keys()].filter((rel) => rel.endsWith(".js")).sort(), [...modules[name]].sort(), name);
       sizes[name] = funcGzipBytes;
       t.diagnostic(`${name}: funcBytes ${funcBytes}, funcGzipBytes ${funcGzipBytes} (${((100 * funcGzipBytes) / EDGE_BUNDLE_LIMIT_BYTES).toFixed(2)}% of ${EDGE_BUNDLE_LIMIT_BYTES})`);

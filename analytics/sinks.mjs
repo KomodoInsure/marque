@@ -2,7 +2,11 @@
 // where options.waitUntil is an optional `(promise) => void`. The sinks built
 // here never throw, and any promise they return never rejects, so telemetry
 // cannot affect serving.
-import { serializeEvent, toAnalyticsEngineDataPoint } from "./schema.mjs";
+import {
+  serializeAnalyticsEvent,
+  toAgentObservationAnalyticsEngineDataPoint,
+  toAnalyticsEngineDataPoint,
+} from "./schema.mjs";
 
 const noop = () => undefined;
 
@@ -17,10 +21,11 @@ function markIsolated(sink) {
   return sink;
 }
 
-/** A copy that shares no object with the event, whose only nested one is `metrics`. */
+/** A copy that shares no object with the event, whose only nested ones are `metrics` and `agent`. */
 function copyEvent(event) {
   const copy = { ...event };
   if (copy.metrics !== null && typeof copy.metrics === "object") copy.metrics = { ...copy.metrics };
+  if (copy.agent !== null && typeof copy.agent === "object") copy.agent = { ...copy.agent };
   return copy;
 }
 
@@ -72,7 +77,8 @@ export function createCallbackSink(fn) {
 }
 
 /**
- * A sink that writes each valid event as one JSON line, without a newline.
+ * A sink that writes each valid event, of either schema, as one JSON line
+ * without a newline.
  * @param {(line: string) => unknown} [write] defaults to console.log
  * @returns {Function | null} null when write is given but is not a function
  */
@@ -80,13 +86,14 @@ export function createJsonLineSink(write = line => globalThis.console?.log?.(lin
   if (typeof write !== "function") return null;
   return markIsolated((event, options) =>
     isolate(() => {
-      const line = serializeEvent(event);
+      const line = serializeAnalyticsEvent(event);
       return line === null ? undefined : write(line);
     }, options?.waitUntil));
 }
 
 /**
- * A sink for a Cloudflare Workers Analytics Engine dataset binding.
+ * A sink for a Cloudflare Workers Analytics Engine dataset binding. It drops
+ * agent observations, whose data points would inflate the stored reader counts.
  * @param {{ writeDataPoint: (point: object) => unknown }} dataset
  * @returns {Function | null} null when the binding is missing or not a dataset
  */
@@ -95,6 +102,22 @@ export function createAnalyticsEngineSink(dataset) {
   return markIsolated((event, options) =>
     isolate(() => {
       const point = toAnalyticsEngineDataPoint(event);
+      return point === null ? undefined : dataset.writeDataPoint(point);
+    }, options?.waitUntil));
+}
+
+/**
+ * A sink for the Workers Analytics Engine dataset that holds agent observations.
+ * It drops marque.response.v1 events. Do not give it the dataset of
+ * createAnalyticsEngineSink(): the two have different columns.
+ * @param {{ writeDataPoint: (point: object) => unknown }} dataset
+ * @returns {Function | null} null when the binding is missing or not a dataset
+ */
+export function createAgentObservationAnalyticsEngineSink(dataset) {
+  if (dataset == null || typeof dataset !== "object" || typeof dataset.writeDataPoint !== "function") return null;
+  return markIsolated((event, options) =>
+    isolate(() => {
+      const point = toAgentObservationAnalyticsEngineDataPoint(event);
       return point === null ? undefined : dataset.writeDataPoint(point);
     }, options?.waitUntil));
 }

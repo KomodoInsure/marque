@@ -12,7 +12,7 @@ import { realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import {
-  POSTHOG_DASHBOARD_PANEL_KEYS, buildPostHogDashboardBlueprint, renderStandaloneQueriesSql,
+  POSTHOG_AGENT_OBSERVATION_PANEL_KEYS, POSTHOG_DASHBOARD_PANEL_KEYS, buildPostHogDashboardBlueprint, renderStandaloneQueriesSql,
 } from "../../analytics/posthog-dashboard.mjs";
 import { isValidPostHogHost, isValidSiteId } from "../../analytics/posthog.mjs";
 
@@ -43,6 +43,10 @@ Options:
   --hog-bin <path>       The PostHog CLI (default hog)
   --no-worker-health     Leave out the delivery_health panel (${POSTHOG_DASHBOARD_PANEL_KEYS.length - 1} insights). For direct PostHog
                          delivery, where no outbox worker would ever fill it. An existing one is kept
+  --include-agent-observations
+                         Add ${POSTHOG_AGENT_OBSERVATION_PANEL_KEYS.length} insights about every detected agent (${POSTHOG_DASHBOARD_PANEL_KEYS.length + POSTHOG_AGENT_OBSERVATION_PANEL_KEYS.length} insights, or ${POSTHOG_DASHBOARD_PANEL_KEYS.length + POSTHOG_AGENT_OBSERVATION_PANEL_KEYS.length - 1} with
+                         --no-worker-health). For a site with observeAgents on. Without this flag
+                         existing ones are kept, but not updated
   --emit-template <path> Write the dashboard as JSON and exit. Offline
   --emit-sql <path>      Write the standalone queries and exit. Offline
   -h, --help             Show this help
@@ -66,7 +70,11 @@ const isObject = value => value !== null && typeof value === "object" && !Array.
 // --- Arguments -----------------------------------------------------------------
 
 const MODE_FLAGS = Object.freeze({ "--plan": "plan", "--dry-run": "dry-run", "--apply": "apply" });
-const NO_WORKER_HEALTH_FLAG = "--no-worker-health";
+/** On when given. Like a mode, harmless when repeated. */
+const SWITCH_FLAGS = Object.freeze({
+  "--no-worker-health": "noWorkerHealth",
+  "--include-agent-observations": "includeAgentObservations",
+});
 const VALUE_FLAGS = Object.freeze({
   "--site": "site",
   "--environment": "environment",
@@ -88,7 +96,7 @@ const VALUE_FLAGS = Object.freeze({
 export function parseProvisionArgs(argv) {
   const given = {};
   let mode = null;
-  let noWorkerHealth = false;
+  const switches = { noWorkerHealth: false, includeAgentObservations: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") return { help: true };
@@ -97,8 +105,8 @@ export function parseProvisionArgs(argv) {
       mode = MODE_FLAGS[arg];
       continue;
     }
-    if (arg === NO_WORKER_HEALTH_FLAG) {
-      noWorkerHealth = true; // like a mode, harmless when repeated
+    if (Object.hasOwn(SWITCH_FLAGS, arg)) {
+      switches[SWITCH_FLAGS[arg]] = true;
       continue;
     }
     const equals = arg.indexOf("=");
@@ -122,7 +130,8 @@ export function parseProvisionArgs(argv) {
   let blueprint;
   try {
     blueprint = buildPostHogDashboardBlueprint({
-      siteId: site, environment, title, days: Number(days), projectId, includeWorkerHealth: !noWorkerHealth,
+      siteId: site, environment, title, days: Number(days), projectId,
+      includeWorkerHealth: !switches.noWorkerHealth, includeAgentObservations: switches.includeAgentObservations,
     });
   } catch (error) {
     throw error instanceof TypeError ? usageError(error.message.replace(/^marque: PostHog dashboard option /, "option ")) : error;

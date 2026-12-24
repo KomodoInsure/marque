@@ -1,7 +1,8 @@
 # Send events to PostHog
 
-`createPostHogSink` sends `marque.response.v1` events straight to a PostHog project from
-your server or Edge function, so you can chart them next to your product data. It is opt-in, has no
+`createPostHogSink` sends `marque.response.v1` events, and
+[`marque.agent_observation.v1`](#marque_agent_observation) ones if you turn them on, straight to a PostHog
+project from your server or Edge function, so you can chart them next to your product data. It is opt-in, has no
 dependency and does not use the PostHog SDK. Marque itself stays vendor-neutral: this is one
 destination among [several](./README.md#record-events), and nothing loads it until you do.
 
@@ -243,6 +244,28 @@ them, and do not turn a missing property into `0` in your own queries.
 - **Expect no processing time from Cloudflare Workers in production.** Workers stop the clock
   between I/O, and the timed work has none, so it is normally unmeasured.
 
+#### With an agent
+
+A collector with `observeAgents: true` adds an `agent` object, `marque.agent.v1`, and a `format` to each event. A reader
+response with one is still the same `marque_reader_response`, with the same `distinct_id`, and gains
+these properties. Without `agent` it has **none** of them, and is sent exactly as before.
+
+| Property | Value |
+|---|---|
+| `marque_agent_schema` | `marque.agent.v1` |
+| `marque_agent_family` | The agent's product name from Marque's own closed list, such as `Claude-User` or `GPTBot`. Left out when no agent was identified |
+| `marque_agent_kind` | `reader`, `fetcher`, `browser`, `search`, `training` or `unknown` |
+| `marque_agent_verification` | `verified`, `claimed` or `unknown` |
+| `marque_prefers_markdown` | Whether the request's `Accept` header prefers Markdown to HTML |
+| `marque_format` | `html` or `markdown`, as served. Left out when it is not known, as on errors and some originals |
+
+- **`claimed` is only a name.** It comes from headers that anyone can send. `verified` means that your host
+  or a signature check confirmed it, which your `getAgentEvidence` or your adapter has to supply.
+- **Contradicting signals give `unknown`,** never a best guess. `marque_reader` still says which reader the
+  `User-Agent` named.
+- **`marque_format` does not need [metrics](#with-metrics) here.** An event that has both says the same in both.
+  Without `metrics`, none of the other metrics properties are there.
+
 To tell old and new events apart in HogQL:
 
 ```sql
@@ -250,6 +273,8 @@ To tell old and new events apart in HogQL:
 properties.marque_metrics_schema = 'marque.metrics.v1'
 -- Base v1 events
 properties.marque_metrics_schema IS NULL
+-- Events from a collector that observes agents, of either name
+properties.marque_agent_schema = 'marque.agent.v1'
 -- Only events with a processing time, for a quantile
 coalesce(toString(properties.marque_processing_measured), 'false') = 'true'
   AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL
@@ -262,8 +287,8 @@ the two middle ones, not their average.
 
 #### Upgrade in this order
 
-An older version of Marque's analytics refuses an event with `metrics` as `invalid_event`. What
-that costs depends on where it happens:
+An older version of Marque's analytics refuses an event with `metrics` as `invalid_event`. The same goes for
+`agent` and for `marque.agent_observation.v1`. What that costs depends on where it happens:
 
 - **An older HTTP ingress loses the event.** It answers `400`, which is final: the sender does not
   retry, and nothing is dead-lettered.
@@ -274,20 +299,68 @@ So:
 1. Update everything that receives events first: collectors, queue workers and forwarders, the
    PostHog sink in them, **and the HTTP ingress** (`marque/analytics/ingress`). They still take base
    v1 events.
-2. Only then turn on metrics or Markdown where events are made. Markdown adds `metrics` too.
-3. Update the [dashboard](#build-the-dashboard) whenever you like. It shows both kinds of event.
+2. With a Postgres outbox from an earlier version, run the migration SQL that [QUEUE.md](./QUEUE.md) documents,
+   from `createPostgresAgentObservationMigrationSql()`, before you turn on `observeAgents`. The old table cannot store `marque.agent_observation.v1`, and **Marque never migrates
+   it by itself**. Metrics alone need no migration, and direct delivery has no table.
+3. Only then turn on metrics, Markdown or `observeAgents` where events are made. Markdown adds `metrics` too.
+4. Update the [dashboard](#build-the-dashboard) whenever you like. It shows both kinds of event.
 
 **To go back:**
 
-1. Turn metrics and Markdown off where events are made, and wait until no older deployment serves
-   traffic.
-2. Empty the queue or outbox of events with `metrics` while the new workers still run: pending,
+1. Turn metrics, Markdown and `observeAgents` off where events are made, and wait until no older deployment
+   serves traffic.
+2. Empty the queue or outbox of events with `metrics` or `agent`, observations included, while the new workers still run: pending,
    leased **and dead-lettered** ones. Replay the dead letters, or remove those you do not need.
 3. Downgrade the ingress first, then the workers, forwarders and the PostHog sink in them. An ingress
    that is still new could otherwise accept an event that the older worker cannot read.
 
 [The table in QUEUE.md](./QUEUE.md#events-with-metrics) has both orders, and how to recover events that
 an older worker dead-lettered.
+
+### `marque_agent_observation`
+
+One visit to an enrolled page by anyone but the three named readers: another known agent, such as `OAI-SearchBot`,
+`FirecrawlAgent` or `ChatGPT-Agent`, any client that prefers Markdown, or one that names several of these agents at once. Only a collector with `observeAgents: true`
+makes them, from `marque.agent_observation.v1` events:
+
+```js
+const collector = createAnalyticsCollector({ paths: ["/pricing"], onEvent: sink, observeAgents: true });
+```
+
+`distinct_id` is `marque:v1:<site>:<environment>:agent:<family>`, or `...:agent:unknown` when no agent was identified.
+The properties are those of [`marque_reader_response`](#marque_reader_response), with three differences:
+
+- `marque_schema` is `marque.agent_observation.v1`.
+- There is **no `marque_reader`**. The four [agent properties](#with-an-agent) and `marque_agent_schema` are always there,
+  except `marque_agent_family` when no agent was identified.
+- `marque_format` does not need `metrics`. It is left out when the format is not known. The other metrics
+  properties appear only when the event has `metrics`.
+
+`marque_reason` can also say why an agent got the original: `markdown_unavailable`, `markdown_not_preferred`,
+`ambiguous_agent`, `interactive_agent`, `signed_browser_hint`, `navigation_request` or `crawler_not_eligible`.
+A client whose names contradict each other has the kind `unknown`, no family and the reason `ambiguous_agent`.
+
+**Reader counts never go up because of this.** Each request gives at most one event. A named reader's visit stays a
+`marque_reader_response`, and everything else has the other name, so a query on `marque_reader_response` counts
+what it always did. An ordinary browser gives no event at all.
+
+To count every detected visit, take both names, and only the events with an agent:
+
+```sql
+-- Detected visits per day
+SELECT toStartOfDay(timestamp) AS day, count() AS visits
+FROM events
+WHERE event IN ('marque_reader_response', 'marque_agent_observation')
+  AND properties.marque_site = 'site.example' AND properties.marque_environment = 'production'
+  AND properties.marque_agent_schema = 'marque.agent.v1'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY day ORDER BY day ASC LIMIT 1000
+```
+
+Reader responses from before `observeAgents` have no `marque_agent_schema`, so they are not in that number.
+
+[The dashboard README](../examples/analytics-posthog/README.md#query-agent-visits-yourself) has queries for
+verification and for the format that was asked for and served.
 
 ### `marque_worker_heartbeat`
 
@@ -321,19 +394,27 @@ await derivePostHogEventUuid(idempotencyKey);
 ### Build the dashboard
 
 [`examples/analytics-posthog/`](../examples/analytics-posthog/README.md) in the source checkout
-creates a dashboard for these two events with the `hog` CLI, in a way you can repeat for each
+creates a dashboard for these events with the `hog` CLI, in a way you can repeat for each
 project. It updates a dashboard from an earlier version in place. For direct delivery, add
-`--no-worker-health` to leave out the one panel that needs heartbeats.
+`--no-worker-health` to leave out the one panel that needs heartbeats. With `observeAgents` on, add
+`--include-agent-observations` for four panels about every detected agent. A Vercel site that sends directly and
+observes agents uses both, and gets 15 insights:
+
+```sh
+node examples/analytics-posthog/provision-dashboard.mjs --site site.example \
+  --no-worker-health --include-agent-observations --apply --project-id <PROJECT_ID>
+```
 
 ## Privacy and your product metrics
 
 - **No person is created.** Every event has `$process_person_profile: false`, and its
-  `distinct_id` names a site and an assistant, not a visitor. Leave these events out of
-  insights that count unique users.
-- **No `$pageview`.** The two event names are Marque's own, so page views, sessions and web
+  `distinct_id` names a site and an assistant, agent or worker, not a visitor. Every visit by the same
+  agent shares it. Leave these events out of insights that count unique users.
+- **No `$pageview`.** The three event names are Marque's own, so page views, sessions and web
   analytics do not change.
 - **No location.** `$geoip_disable: true` is always set. `$lib` is `marque`.
-- **No request data.** No visitor IP, URL, query, header or raw `User-Agent` is sent. PostHog
+- **No request data.** No visitor IP, URL, query, header or raw `User-Agent` is sent. The agent properties
+  hold only words from fixed lists and one boolean. An unknown client is `unknown`, without a name. PostHog
   still sees the address your server connects from and may store it as `$ip`. Turn on its
   setting to discard client IP data if you do not want that.
 - **Project tokens only.** A project token can only write events. A personal API key (`phx_`)
@@ -445,7 +526,9 @@ interval.
   ran or that PostHog is unreachable. **Pair it with a monitor outside this path**: a check that
   cron ran, and an alert on the outbox's age and dead letters. With direct delivery there is no
   heartbeat at all: alert on your runtime error logs instead.
-- **The assistant is a hint.** It comes from the `User-Agent`, which anyone can send.
+- **The assistant is a hint.** It comes from the `User-Agent`, which anyone can send. So does an agent, unless
+  `marque_agent_verification` is `verified`.
+- **An agent that hides is not seen.** One that sends a browser's headers gives no event.
 - **CDN cache hits are invisible.** Requests that never reach the adapter are not counted.
 - **Bytes are not wire bytes.** They are decoded sizes of the original HTML and of the HTML or
   Markdown served. The compressed sizes are estimates from the build.

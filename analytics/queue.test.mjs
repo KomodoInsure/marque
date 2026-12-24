@@ -74,15 +74,18 @@ function runtimeGraph(url, seen = new Map()) {
   return seen;
 }
 
-test("the queue's closure is schema and reader, on Web APIs only, and index does not load it", () => {
+test("the queue's closure is schema and the core it reads, on Web APIs only, and index does not load it", () => {
   const graph = runtimeGraph(new URL("./queue.mjs", import.meta.url));
-  assert.deepEqual([...graph.keys()].sort(), ["analytics/queue.mjs", "analytics/schema.mjs", "core/reader.mjs"]);
+  assert.deepEqual([...graph.keys()].sort(), [
+    "analytics/queue.mjs", "analytics/schema.mjs", "core/agents.mjs", "core/negotiation.mjs", "core/reader.mjs",
+  ]);
   const forbidden = ['"node:', "'node:", "process.", "Buffer", "require(", "import(", "__dirname", "__filename", "global."];
   for (const [name, source] of graph) {
     for (const text of forbidden) assert.ok(!source.includes(text), `${name} contains ${text}`);
   }
   assert.deepEqual([...runtimeGraph(new URL("./index.mjs", import.meta.url)).keys()].sort(), [
-    "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "core/policy.mjs", "core/reader.mjs",
+    "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "core/agents.mjs", "core/negotiation.mjs", "core/policy.mjs",
+    "core/reader.mjs",
   ]);
 });
 
@@ -1597,4 +1600,156 @@ test("a worker keeps metrics and the key through retries, reclaims and dead lett
     ["invalid_event", true, false, null], ["server_error", false, true, keyOf("stuck")],
   ]);
   assert.equal(memory.pending.size, 0);
+});
+
+// --- Agents ------------------------------------------------------------------------
+
+/** Who made a request, as `observeAgents` records it. */
+const agent = (overrides = {}) => ({
+  schema: "marque.agent.v1", family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true, ...overrides,
+});
+const readerAgent = (overrides = {}) => agent({ family: "Claude-User", kind: "reader", ...overrides });
+/** Neither a known family nor a preference for Markdown. An observation needs one, unless its reason is "ambiguous_agent". */
+const NO_SIGNAL = agent({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+/** A request from an agent that is no reader. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  agent: agent(), result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
+});
+/** The one observation without a signal: the request names agents that contradict each other. */
+const ambiguous = () => observation({ agent: NO_SIGNAL, result: "original", reason: "ambiguous_agent", format: null });
+/** A request from a reader. With an agent, an event carries its format itself. */
+const readerEvent = ({ metrics: measured, ...overrides } = {}) => event({
+  ...(measured !== undefined && { metrics: measured }), agent: readerAgent(), format: "markdown", ...overrides,
+});
+/** Every way an agent can make an event invalid. The text "s3cr3t" must never come back. */
+const MALFORMED_AGENT_EVENTS = [
+  observation({ agent: NO_SIGNAL }), observation({ agent: undefined }), observation({ agent: null }), observation({ reader: "Claude-User" }),
+  observation({ agent: agent({ s3cr3t: 1 }) }), observation({ agent: agent({ family: "s3cr3t" }) }), observation({ agent: agent({ kind: "reader" }) }),
+  observation({ agent: agent({ verification: "unknown" }) }), observation({ agent: agent({ verification: "s3cr3t" }) }),
+  observation({ agent: agent({ family: null }) }), observation({ agent: agent({ prefersMarkdown: "s3cr3t" }) }), observation({ format: "s3cr3t" }),
+  observation({ result: "error", reason: "upstream_5xx", htmlBytesBefore: null, htmlBytesAfter: null }), observation({ reason: "s3cr3t" }),
+  observation({ metrics: metrics({ format: "html" }) }), observation({ metrics: null }), observation({ schema: "marque.agent_observation.v2" }),
+  readerEvent({ agent: agent({ family: "s3cr3t" }) }), readerEvent({ agent: null }), readerEvent({ agent: agent({ s3cr3t: 1 }) }), event({ format: "markdown" }),
+  // An agent that is not the reader, and an agent and a format without each other.
+  readerEvent({ agent: readerAgent({ family: "Perplexity-User" }) }), readerEvent({ agent: agent() }), event({ agent: readerAgent() }),
+  readerEvent({ format: "s3cr3t" }), readerEvent({ metrics: metrics({ format: "html" }) }), readerEvent({ reason: "ambiguous_agent", result: "original", format: null }),
+  { ...ambiguous(), reason: "not_optimized" }, { ...ambiguous(), reason: "interactive_agent" },
+];
+
+/** One event of each new shape. */
+const AGENT_EVENTS = [
+  readerEvent(), readerEvent({ metrics: metrics(), agent: readerAgent({ verification: "verified" }) }),
+  observation(), observation({ metrics: metrics() }),
+  observation({ agent: agent({ family: "GPTBot", kind: "training", prefersMarkdown: false }), result: "original", reason: "crawler_not_eligible", format: null }),
+  ambiguous(),
+];
+
+test("the same envelope schema wraps events of both schemas, in canonical order at every level", () => {
+  for (const each of AGENT_EVENTS) {
+    const canonical = envelope({ event: each });
+    const text = JSON.stringify(canonical);
+    assert.equal(JSON.stringify(createQueueEnvelope(reversed(each), { idempotencyKey: KEY, enqueuedAt: canonical.enqueuedAt })), text);
+    assert.deepEqual(validateQueueEnvelope(reversed(canonical)), { ok: true });
+    assert.equal(serializeQueueEnvelope(reversed(canonical)), text);
+    for (const input of [text, JSON.stringify(reversed(canonical)), reversed(canonical)]) {
+      const parsed = parseQueueEnvelope(input);
+      assert.deepEqual([parsed.ok, JSON.stringify(parsed.envelope)], [true, text]);
+    }
+    const mine = structuredClone(each);
+    const copy = createQueueEnvelope(mine);
+    mine.agent.family = "s3cr3t";
+    assert.deepEqual(copy.event, each, "a copy, not the producer's own object");
+    assert.equal(copy.schema, "marque.queue.v1");
+  }
+});
+
+test("the largest observation fits an envelope", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const largest = observation({
+    page: `/${"a".repeat(254)}`, agent: agent({ family: "Google-GeminiNotebook" }), htmlBytesBefore: max, htmlBytesAfter: max,
+    metrics: metrics({ processingUs: 3_600_000_000, region: "r".repeat(32), compression: "gzip", compressedBytesBefore: max, compressedBytesAfter: max }),
+  });
+  const text = serializeQueueEnvelope(envelope({ idempotencyKey: "k".repeat(128), event: largest }));
+  assert.ok(text !== null && text.length < MAX_QUEUE_ENVELOPE_BYTES / 3, String(text?.length));
+});
+
+test("a malformed or tampered agent event invalidates its envelope", async () => {
+  for (const bad of MALFORMED_AGENT_EVENTS) {
+    assert.equal(createQueueEnvelope(bad), null, inspect(bad));
+    assert.equal(serializeQueueEnvelope(envelope({ event: bad })), null);
+    for (const check of [validateQueueEnvelope, parseQueueEnvelope]) {
+      assert.deepEqual(check(envelope({ event: bad })), { ok: false, reason: "invalid_event" }, inspect(bad));
+    }
+    const { sink, calls } = producer();
+    const result = await sink(bad);
+    assert.deepEqual([...pickEnqueue(result), calls.length], [false, "invalid_event", 0, false, 0]);
+    assert.ok(!inspect(result).includes("s3cr3t"));
+  }
+  // Text changed in the queue, and an envelope that names the event's schema as its own.
+  const text = JSON.stringify(envelope({ event: observation() }));
+  for (const [from, to, reason] of [
+    ['"kind":"fetcher"', '"kind":"reader"', "invalid_event"], ['"FirecrawlAgent"', '"Claude-User"', "invalid_event"],
+    ["marque.agent_observation.v1", "marque.response.v1", "invalid_event"], ["marque.queue.v1", "marque.agent_observation.v1", "invalid_schema"],
+  ]) {
+    assert.ok(text.includes(from));
+    assert.deepEqual(parseQueueEnvelope(text.replace(from, to)), { ok: false, reason });
+  }
+  let reads = 0;
+  const shifty = Object.defineProperty(observation(), "agent", { get: () => (reads++ < 1 ? agent() : agent({ family: "s3cr3t" })), enumerable: true });
+  assert.equal(createQueueEnvelope(shifty), null);
+});
+
+test("the sink stores a frozen agent, the same for every attempt", async () => {
+  for (const each of AGENT_EVENTS) {
+    const attempts = [];
+    const vandal = ({ envelope: given, body, idempotencyKey }) => {
+      assert.throws(() => { given.event.agent.family = "changed"; }, TypeError);
+      assert.throws(() => { delete given.event.agent; }, TypeError);
+      attempts.push([JSON.stringify(given), body, idempotencyKey]);
+      return attempts.length < 3 ? { ok: false, reason: "queue_unavailable" } : stored();
+    };
+    const { sink } = producer(vandal, { maxRetries: 5 });
+    const mine = reversed(each);
+    const pending = sink(mine, { idempotencyKey: KEY });
+    mine.agent.family = "changed";
+    assert.deepEqual(pickEnqueue(await pending), [true, "enqueued", 3, false]);
+    const want = JSON.stringify(envelope({ enqueuedAt: "2026-12-21T17:51:16Z", event: each }));
+    assert.deepEqual(attempts, Array(3).fill([want, want, KEY]));
+    assert.equal(Object.isFrozen(mine.agent), false, "the caller's object is left alone");
+  }
+});
+
+test("a worker delivers both schemas, keeps the key through retries, and dead-letters what can be replayed", async () => {
+  const events = { reader: AGENT_EVENTS[1], observed: observation(), stuck: observation({ metrics: metrics() }), broken: observation({ agent: NO_SIGNAL }) };
+  const items = Object.entries(events).map(([id, each]) => message(id, { body: JSON.stringify(envelope({ idempotencyKey: keyOf(id), event: each })) }));
+  const memory = memoryQueue(items);
+  const { deadLetter } = memory.queue;
+  const deadBodies = [];
+  memory.queue.deadLetter = (original, info) => { deadBodies.push(original.body); return deadLetter(original, info); };
+  const attempts = {};
+  let isStuck = true;
+  const sink = (given, options) => {
+    const { idempotencyKey: key } = options;
+    (attempts[key] ??= []).push(JSON.stringify(given));
+    return ((key === keyOf("stuck") && isStuck) || attempts[key].length < 2 ? unavailable : acked)(given, options);
+  };
+  const work = queue => createQueueWorker({ queue, sink, defaultRetryDelayMs: 0, maxDeliveries: 2 }).drainOnce({ waitTimeMs: 0 });
+
+  assert.deepEqual(counts(await work(memory.queue)), [4, 0, 3, 0, 1, 3]);
+  for (const entry of memory.pending.values()) entry.dueAt = 0;
+  assert.deepEqual(counts(await work(memory.queue)), [3, 2, 0, 0, 1, 0]);
+  assert.deepEqual(deadBodies, [items[3].body, items[2].body]);
+  assert.deepEqual(memory.dead.map(info => [info.reason, info.poison, info.exhausted, info.idempotencyKey]), [
+    ["invalid_event", true, false, null], ["server_error", false, true, keyOf("stuck")],
+  ]);
+  assert.ok(!inspect(memory.dead).includes("Firecrawl"));
+
+  // Replaying the stored text delivers the same event under the same key.
+  isStuck = false;
+  const replayed = memoryQueue([{ id: "again", body: deadBodies[1], deliveryCount: 1 }]);
+  assert.equal((await work(replayed.queue)).delivered, 1);
+  assert.deepEqual(attempts, Object.fromEntries([["reader", 2], ["observed", 2], ["stuck", 3]].map(([id, times]) => [
+    keyOf(id), Array(times).fill(JSON.stringify(events[id])),
+  ])));
 });

@@ -49,6 +49,39 @@ Replace `https://example.com` with your site's public origin. Marque uses it for
 
 nginx and Caddy serve compact HTML only. [Routing by host](integration/ADAPTER_ROUTES.md#markdown-markdown-true) has the exact headers and fallbacks.
 
+## Optional support for other agents
+
+By default Marque optimizes only for three reader names: `ChatGPT-User`, `Claude-User`, and `Perplexity-User`. When [reporting](#optional-reporting) is enabled, only those three are counted. Two more options cover other agents. Both are off by default, and neither turns on the other.
+
+- **`markdownByAccept: true`** also gives Markdown to any other client that prefers `text/markdown`, unless it names a browser agent or crawler that Marque lists, or its headers look like a browser loading a page. It needs `markdown: true`. If the page can't be converted or wouldn't get smaller, the client gets the original, never compact HTML.
+- **`observeAgents: true`** also counts other known agents (crawlers included), unknown clients that prefer Markdown, and requests with conflicting agent names or evidence (recorded as unknown even without a Markdown preference). It needs [reporting](#optional-reporting) and never changes the page's content.
+
+| Host | Markdown by `Accept` | Count other agents |
+| --- | --- | --- |
+| [Cloudflare Workers](adapters/cloudflare/README.md#agents-beyond-the-named-readers) | `MARQUE_MARKDOWN_BY_ACCEPT = "true"` | `MARQUE_OBSERVE_AGENTS = "true"`, with JSON lines, a callback, or a [separate Analytics Engine dataset](adapters/cloudflare/README.md#store-observed-agents-in-analytics-engine) |
+| [AWS](adapters/aws/README.md#opt-in-agent-routing) | Build with `--markdown-by-accept` | Build with `--observe-agents`. Read the [limits](#aws-limits) first |
+| [Vercel static sites](adapters/vercel/README.md) | `--markdown-by-accept` on `prebuilt.mjs` or `overlay.mjs` | `--observe-agents` on either |
+| [Vercel Route Handler or custom middleware](adapters/vercel/README.md) | `markdownByAccept: true`, also in `marqueRewrites` if you use it | `observeAgents: true`, also in `marqueRewrites` if you use it |
+| [Node.js](adapters/static/README.md#clients-without-a-known-name) | `markdownByAccept: true` | [`observeAgents: true`](adapters/static/README.md#observe-more-agents) |
+| nginx and Caddy | Not available | Not available |
+
+These always get the original page:
+
+- **Browser page loads.** Marque recognizes them by navigation headers, such as `Sec-Fetch-Mode: navigate` or `Upgrade-Insecure-Requests`, and by their not asking for Markdown. A browser-like `User-Agent` alone doesn't rule a client out, because some real agents send one.
+- **Listed agents and crawlers.** These are agents that drive a browser (`Claude-Agent`, `Google-Agent`, `ChatGPT-Agent`) and the [search and training crawlers Marque lists](integration/ADAPTER_ROUTES.md#listed-crawlers). A crawler that isn't listed counts as an unknown client, so `markdownByAccept` gives it Markdown if it asks without navigation headers.
+- **Requests that contradict themselves.** An example is `Claude-User` with navigation headers, signature headers, or a crawler's name. This covers the three assistants too, even with both options off.
+
+An agent's name is a claim, because anyone can send any header. Marque calls an agent `verified` only on evidence from your platform or your own code. [Routing by host](integration/ADAPTER_ROUTES.md#agent-identity-and-evidence) explains how to supply it.
+
+### AWS limits
+
+On AWS, both options send extra requests through the Lambda instead of straight to your origin:
+
+- **Size and errors.** A page over `MaxResponseBytes` (4 MiB by default, within the 6 MB Function URL response limit) returns `502`. If your origin is slow or fails, the client gets the Lambda's error response.
+- **Headers.** Your origin sees `User-Agent: Marque-Origin-Fetch/1`, not the agent's. The response has `Cache-Control: private, no-store` in place of your cache headers.
+- **Cost.** Each request is a Lambda invocation, and crawlers can send many.
+- **Undercounting.** Signed-in, query-string, conditional, and non-`GET` requests go straight to your origin and are never counted, so treat agent counts as a lower bound.
+
 ## Optional compact-page cache
 
 Caching is off by default. Choose what fits your traffic:
@@ -65,7 +98,7 @@ Compact responses always send `Cache-Control: private, no-store` and include `Us
 
 ## Optional reporting
 
-Reporting is off by default. Turn it on to count compact, original, and error responses by page and assistant. Every host uses the same `marque.response.v1` events and `marque report` command. Events omit the raw `User-Agent`, URL, query, headers, cookies, and IP.
+Reporting is off by default. Turn it on to count compact, original, and error responses by page and assistant. Every host uses the same `marque.response.v1` events and `marque report` command. With `observeAgents`, other agents get separate `marque.agent_observation.v1` events, so your assistant totals don't change. Events omit the raw `User-Agent`, URL, query, headers, cookies, and IP.
 
 | Send events to | Choose it when | How |
 | --- | --- | --- |
@@ -80,7 +113,7 @@ A queue protects an event once the queue has confirmed it. Until then, an event 
 
 **Serving metrics.** `metrics: true`, also off by default, adds a `marque.metrics.v1` object to each event with the format served, Marque's processing time, and the region and compressed sizes where the host knows them. Anything it can't measure is `null`. nginx and Caddy logs don't have it.
 
-`htmlBytesAfter` is the decoded UTF-8 size of what was actually served. That can be Markdown despite the field's name, so check `metrics.format` (`html` or `markdown`). `marque report` shows the formats separately and never calls Markdown HTML.
+`htmlBytesAfter` is the decoded UTF-8 size of what was actually served. That can be Markdown despite the field's name, so check `format` (on observed events) or `metrics.format` (`html` or `markdown`). `marque report` shows the formats separately and never calls Markdown HTML.
 
 Try `npm run demo:analytics` offline, then see the [analytics guide](analytics/README.md). To see what a deployed page really transfers, [measure it](cli/MEASURE.md).
 
@@ -109,7 +142,7 @@ Keep these differences in mind when you compare numbers:
 
 ## Limits
 
-- Only anonymous `GET` requests from `ChatGPT-User`, `Claude-User`, or `Perplexity-User` qualify. `HEAD`, `POST`, and requests with cookies, authorization, or query parameters get the original.
+- Only anonymous `GET` requests from `ChatGPT-User`, `Claude-User`, or `Perplexity-User` qualify, unless you turn on [`markdownByAccept`](#optional-support-for-other-agents). `HEAD`, `POST`, and requests with cookies, authorization, or query parameters get the original.
 - List exact, public paths. Runtime adapters require `Cache-Control: public`, while static prebuilds approve files at build time.
 - No JavaScript or CSS runs. Facts must appear in the initial HTML, and CSS-hidden text can surface.
 - `User-Agent` is an unverified hint anyone can fake.

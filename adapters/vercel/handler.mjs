@@ -8,12 +8,16 @@
 //
 // Standard Request/Response only. The HTML and Markdown work is core's: nothing here parses HTML.
 import * as core from "../../core/index.mjs";
-import { optimize, shouldOptimize, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
+import { inspectRequestDelivery, optimize, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
 import { CDN_CACHE_HEADERS, parseHtmlContentType } from "../../core/policy.mjs";
-import { createAnalyticsCollector } from "../../analytics/index.mjs";
+import { READER_FAMILIES } from "../../core/reader.mjs";
+import { createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
 import { createCompactHtmlCache, isCompactHtmlCache } from "../../cache/index.mjs";
-import { assertSiteOrigin, computeProcessingUs, hasConditionalHeader, mergeVaryHeader, normalizeRegion } from "./contracts.mjs";
+import {
+  NO_EVIDENCE, VERCEL_BOT_HEADERS, assertObservationOptions, assertSiteOrigin, computeProcessingUs, createServingEvidenceReader,
+  hasCanonicalLinkHeader, hasConditionalHeader, mergeVaryHeader, normalizeRegion,
+} from "./contracts.mjs";
 import {
   BYPASS_HEADER, CACHE_STATUS_HEADERS, FRAMEWORK_HEADERS, ROOT_SEGMENT, assertExactPath, buildMarkdownResponseHeaders,
   extractHtmlMarkdownMetadata,
@@ -47,10 +51,12 @@ const FORWARDED_UNSAFE = new Set([
 ]);
 
 // Never sent to upstream: secrets, session state, platform routing state and
-// anything computed per hop. The bypass header is set fresh on every self-fetch.
+// anything computed per hop, such as what Vercel says about the client being a bot.
+// The bypass header is set fresh on every self-fetch.
 const NEVER_FORWARD = new Set([
   ...UNSAFE_REQUEST_HEADERS.filter((h) => !FORWARDED_UNSAFE.has(h)),
   ...INTERNAL_ROUTING_HEADERS,
+  ...VERCEL_BOT_HEADERS,
   BYPASS_HEADER,
   "host",
   "connection",
@@ -78,6 +84,24 @@ const hasExtraCfAccess = (request) => [...request.headers.keys()].some((h) => h.
 function analyticsOptions(analytics) {
   if (typeof analytics === "function") return { onEvent: analytics };
   return analytics !== null && typeof analytics === "object" ? analytics : null;
+}
+
+// What core finds before it looks at the unsafe headers. A `cf-access-*` header it does not list must not hide that.
+const BEFORE_UNSAFE_HEADER = new Set(["invalid_input", "method_not_get", "path_not_enrolled", "query_string"]);
+
+/**
+ * Why a request gets the original page, as its event may say it. A marque.response.v1 event has no name for
+ * some of core's reasons, such as "interactive_agent", and would say "not_optimized": a request that names a
+ * reader but is refused is a bypass. An agent observation has all of them.
+ * @param {string | null} deliveryReason from core's inspectRequestDelivery()
+ * @param {{ reader: string | null } | null | undefined} tracker
+ * @param {boolean} [isCfAccess] whether the request has a `cf-access-*` header, which core lists only in part
+ * @returns {string | null}
+ */
+export function bypassReason(deliveryReason, tracker, isCfAccess = false) {
+  if (isCfAccess && !BEFORE_UNSAFE_HEADER.has(deliveryReason)) return "unsafe_request_header";
+  if (tracker?.reader != null && !isReasonForResult(deliveryReason, "original")) return "request_bypass";
+  return deliveryReason;
 }
 
 /**
@@ -167,20 +191,54 @@ const release = (response) => { response.body?.cancel?.()?.catch?.(() => {}); };
 const varyOnAccept = (headers) => headers.set("vary", mergeVaryHeader(headers.get("vary"), ["User-Agent", "Accept"]));
 
 /**
- * What the opt-in `markdown` and `metrics` options do, for createHandler() and for createMiddleware(). With
- * both off, every response and event is exactly what it is without them.
+ * What the opt-in `markdown`, `metrics` and `observeAgents` options do, for createHandler() and for
+ * createMiddleware(). With all of them off, every response and event is exactly what it is without them.
  * @param {object} options as for createHandler()
  * @throws {TypeError} on invalid options
  */
 export function createServingExtras({
-  markdown = false, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  markdown = false, metrics = false, observeAgents = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
 } = {}) {
-  for (const [name, value] of Object.entries({ markdown, metrics })) {
+  for (const [name, value] of Object.entries({ markdown, metrics, observeAgents })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
   const origin = assertSiteOrigin(siteOrigin);
   const convert = htmlToMarkdown ?? core.htmlToMarkdown;
   const prefers = prefersMarkdown ?? corePrefersMarkdown;
+
+  /**
+   * A page's HTML as Markdown in UTF-8, or why there is none, in core's own words.
+   * @param {string} html
+   * @param {string} path the page's own
+   * @param {number} limitBytes what the Markdown must be smaller than
+   * @param {string} [originalHtml] what core made `html` from, unless it is still the original
+   * @returns {Promise<{ bytes: Uint8Array } | { reason: "markdown_unavailable" | "no_change" }>}
+   */
+  async function convertHtml(html, path, limitBytes, originalHtml) {
+    try {
+      const text = await convert(html, { url: origin === null ? undefined : new URL(path, origin).href, originalHtml });
+      if (typeof text !== "string" || text.trim() === "" || text.includes("\0") || !text.isWellFormed()) return { reason: "markdown_unavailable" };
+      const bytes = new TextEncoder().encode(text);
+      return bytes.byteLength < limitBytes ? { bytes } : { reason: "no_change" };
+    } catch {
+      return { reason: "markdown_unavailable" };
+    }
+  }
+
+  /** The Markdown answer for a page, from `headers` and what the page's own `<head>` says. */
+  function markdownResponse(bytes, { html, path, statusText, headers: own, bytesBefore }) {
+    const metadata = extractHtmlMarkdownMetadata(html, { enrolledPath: path, siteOrigin: origin });
+    const headers = new Headers(buildMarkdownResponseHeaders(Object.fromEntries(own), metadata));
+    headers.set("content-type", "text/markdown; charset=utf-8");
+    headers.set("cache-control", "private, no-store");
+    headers.set("x-content-type-options", "nosniff");
+    return {
+      response: new Response(bytes, { status: 200, statusText, headers }),
+      format: "markdown",
+      // Core's own reason and sizes are about the HTML: for a page it left alone, that nothing changed.
+      facts: { reason: "optimized", htmlBytesBefore: bytesBefore, htmlBytesAfter: bytes.byteLength },
+    };
+  }
 
   /**
    * A page with nothing left to remove as Markdown, or null when it does not convert or is no smaller than
@@ -194,23 +252,102 @@ export function createServingExtras({
   async function toMarkdown(page, readHeaders, { path, bytesBefore, bytesAfter, originalHtml }) {
     try {
       const html = await page.clone().text();
-      const text = await convert(html, { url: origin === null ? undefined : new URL(path, origin).href, originalHtml });
-      if (typeof text !== "string" || text.trim() === "" || text.includes("\0") || !text.isWellFormed()) return null;
-      const bytes = new TextEncoder().encode(text);
-      if (!(bytes.byteLength < bytesAfter && bytes.byteLength < bytesBefore)) return null;
-      const metadata = extractHtmlMarkdownMetadata(html, { enrolledPath: path, siteOrigin: origin });
-      const headers = new Headers(buildMarkdownResponseHeaders(Object.fromEntries(readHeaders()), metadata));
-      headers.set("content-type", "text/markdown; charset=utf-8");
-      headers.set("cache-control", "private, no-store");
-      headers.set("x-content-type-options", "nosniff");
-      return {
-        response: new Response(bytes, { status: 200, statusText: page.statusText, headers }),
-        format: "markdown",
-        // Core's own reason and sizes are about the HTML: for a page it left alone, that nothing changed.
-        facts: { reason: "optimized", htmlBytesBefore: bytesBefore, htmlBytesAfter: bytes.byteLength },
-      };
+      const { bytes } = await convertHtml(html, path, Math.min(bytesBefore, bytesAfter), originalHtml);
+      if (!bytes) return null;
+      return markdownResponse(bytes, { html, path, statusText: page.statusText, headers: readHeaders(), bytesBefore });
     } catch {
       return null; // the HTML answers
+    }
+  }
+
+  /** The headers of a page core left alone, as they are on one it rewrites. */
+  function rewrittenHeaders(page, finishHeaders) {
+    const headers = new Headers(page.headers);
+    for (const name of STALE_HEADERS) headers.delete(name);
+    finishHeaders(headers);
+    varyOnAccept(headers);
+    return headers;
+  }
+
+  /**
+   * core.optimize(), with its decision, and with the wait for the body left out of the measured time: core
+   * says when it has the whole body. It gives up on a binary or oversized one before the end, and so does this.
+   * The stopwatch is running when it returns.
+   * @param {object} [coreOptions] more options for core, such as the evidence it is to judge the request by
+   * @returns {Promise<{ response: Response, rewritten: boolean, decision: object | null, originalHtml?: string }>}
+   *   `response` is `page` itself, with its body still readable, unless `rewritten`. With `markdown` on, a page
+   *   rewritten as compact HTML comes with its original text, which says which of its forms are hidden. When
+   *   `coreOptions` has core make the Markdown itself, core reads that text itself, and there is none here
+   */
+  async function optimizePage(request, page, paths, stopwatch, coreOptions) {
+    let decision = null;
+    let originalHtml;
+    const options = { ...coreOptions, onDecision: (snapshot) => { decision = snapshot; } };
+    if (markdown && !coreOptions?.markdown) options.onOriginalHtml = (html) => { originalHtml = html; };
+    if (stopwatch !== IDLE_STOPWATCH) options.onProcessingStart = () => { stopwatch.resume(); };
+    stopwatch.pause();
+    try {
+      const response = await optimize(request, page, paths, options);
+      return { response, rewritten: response !== page, decision, originalHtml };
+    } finally {
+      stopwatch.resume(); // does nothing if core already said that it has the body
+    }
+  }
+
+  /** representMarkdownOnly() with core's own converter: core does it all, but for the headers only Vercel needs. */
+  async function markdownByCore(request, page, paths, stopwatch, { path, evidence, finishHeaders }) {
+    // Core names only a canonical URL that the page declares. A reader's Markdown also gets the page's own URL
+    // when there is none, and so must this. Only the original HTML tells the two cases apart.
+    const copy = origin === null ? null : attempt(() => page.clone());
+    const { response, rewritten, decision } = await optimizePage(request, page, paths, stopwatch, {
+      ...evidence, markdown: true, markdownByAccept: true, url: origin === null ? null : new URL(path, origin).href,
+    });
+    if (!rewritten) {
+      if (copy) release(copy);
+      return { served: null, decision };
+    }
+    finishHeaders(response.headers);
+    if (copy && !hasCanonicalLinkHeader(response.headers.get("link"))) {
+      try {
+        const { canonicalUrl, ambiguousCanonical } = extractHtmlMarkdownMetadata(await copy.text(), { enrolledPath: path, siteOrigin: origin });
+        const { link } = buildMarkdownResponseHeaders({ link: response.headers.get("link") ?? undefined }, { canonicalUrl, ambiguousCanonical });
+        if (link) response.headers.set("link", link);
+      } catch {
+        // The Markdown is good without it.
+      }
+    } else if (copy) release(copy);
+    return {
+      served: { response, format: "markdown", facts: { reason: "optimized", htmlBytesBefore: decision.bytesBefore, htmlBytesAfter: decision.bytesAfter } },
+      decision,
+    };
+  }
+
+  /**
+   * representMarkdownOnly() with the site's own converter, which core cannot call. The request is already
+   * accepted, so core is asked about the page alone, as for a reader. It works on a copy, and the compact
+   * HTML it makes is only ever the converter's input, as it is for readers: it never leaves this function.
+   */
+  async function markdownByConverter(request, page, paths, stopwatch, { path, finishHeaders }) {
+    const asReader = new Request(request.url, { headers: { "user-agent": READER_FAMILIES[0] } });
+    const copy = attempt(() => page.clone()) ?? page; // core refuses a page that cannot be copied, too
+    const { response, rewritten, decision, originalHtml } = await optimizePage(asReader, copy, paths, stopwatch);
+    if (!rewritten && decision?.reason !== "no_change") {
+      if (copy !== page) release(copy);
+      return { served: null, decision };
+    }
+    const { bytesBefore } = decision;
+    const failed = (reason) =>
+      ({ served: null, decision: { outcome: reason === "no_change" ? "unchanged" : "fallback", reason, bytesBefore, bytesAfter: bytesBefore } });
+    try {
+      const html = await response.text();
+      // This client cannot have the compact HTML, so Markdown only has to be smaller than the original.
+      const { bytes, reason } = await convertHtml(html, path, bytesBefore, originalHtml);
+      if (!bytes) return failed(reason);
+      const served = markdownResponse(bytes, { html, path, statusText: page.statusText, headers: rewrittenHeaders(page, finishHeaders), bytesBefore });
+      release(page);
+      return { served, decision };
+    } catch {
+      return failed("markdown_unavailable");
     }
   }
 
@@ -221,28 +358,7 @@ export function createServingExtras({
     /** Paused, for one request. `tracker` is null for a request that is not counted, and then nothing is timed. */
     createStopwatch: (tracker) => (metrics && tracker ? createStopwatch(nowMs ?? monotonicNow) : IDLE_STOPWATCH),
 
-    /**
-     * core.optimize(), with its decision, and with the wait for the body left out of the measured time: core
-     * says when it has the whole body. It gives up on a binary or oversized one before the end, and so does this.
-     * The stopwatch is running when it returns.
-     * @returns {Promise<{ response: Response, rewritten: boolean, decision: object | null, originalHtml?: string }>}
-     *   `response` is `page` itself, with its body still readable, unless `rewritten`. With `markdown` on, a
-     *   rewritten page comes with its original text, which says which of its forms are hidden
-     */
-    async optimizePage(request, page, paths, stopwatch) {
-      let decision = null;
-      let originalHtml;
-      const options = { onDecision: (snapshot) => { decision = snapshot; } };
-      if (markdown) options.onOriginalHtml = (html) => { originalHtml = html; };
-      if (stopwatch !== IDLE_STOPWATCH) options.onProcessingStart = () => { stopwatch.resume(); };
-      stopwatch.pause();
-      try {
-        const response = await optimize(request, page, paths, options);
-        return { response, rewritten: response !== page, decision, originalHtml };
-      } finally {
-        stopwatch.resume(); // does nothing if core already said that it has the body
-      }
-    },
+    optimizePage,
 
     /**
      * The version of a compact page to send. With `markdown` on, both versions vary on Accept, and a page
@@ -278,25 +394,32 @@ export function createServingExtras({
      */
     async representUnchanged({ response: page, decision }, { path, finishHeaders }) {
       if (!markdown || decision?.outcome !== "unchanged" || decision.reason !== "no_change") return null;
-      const readHeaders = () => {
-        const headers = new Headers(page.headers);
-        for (const name of STALE_HEADERS) headers.delete(name);
-        finishHeaders(headers);
-        varyOnAccept(headers);
-        return headers;
-      };
-      const converted = await toMarkdown(page, readHeaders, { path, ...decision });
+      const converted = await toMarkdown(page, () => rewrittenHeaders(page, finishHeaders), { path, ...decision });
       if (converted === null) return null;
       release(page);
       return converted;
     },
 
     /**
-     * The event fields the two options add, none without them. Stops the clock, so call it last: what the
+     * The Markdown of a page for a client that asks for it and is not a reader (core's "markdown_only"), or
+     * null when the original answers. Never compact HTML. Like optimizePage(), it leaves the stopwatch running.
+     * @param {Request} request one that core allows Markdown
+     * @param {Response} page still readable when `served` is null
+     * @param {string[]} paths
+     * @param {object} stopwatch
+     * @param {{ path: string, evidence?: object, finishHeaders: (headers: Headers) => void }} options the page's own
+     *   path, the evidence core is to judge the request by, and what the adapter does to the headers of every
+     *   page that is rewritten. That must not replace `Link` or `X-Robots-Tag`
+     * @returns {Promise<{ served: { response: Response, format: "markdown", facts: object } | null, decision: object | null }>}
+     */
+    representMarkdownOnly: (...args) => (convert === core.htmlToMarkdown ? markdownByCore : markdownByConverter)(...args),
+
+    /**
+     * The event fields the options add, none without them. Stops the clock, so call it last: what the
      * analytics sink does is not Marque's serving time. Nothing is compressed here, so nothing is claimed.
      */
     eventFields(format, stopwatch) {
-      if (!metrics) return markdown ? { format } : {};
+      if (!metrics) return markdown || observeAgents ? { format } : {};
       return {
         format,
         processingUs: stopwatch.us(),
@@ -350,7 +473,7 @@ export function resolveTarget(requestUrl, prefix, paths) {
  * @param {(request: Request) => Promise<Response>} [options.upstream] fetch-compatible; defaults to global fetch
  * @param {(path: string, request: Request) => Promise<Response | null | undefined>} [options.loadPage]
  *   optional direct page source (e.g. a static file), called only for requests
- *   core.shouldOptimize accepts that are not conditional; null/undefined falls back to
+ *   core.inspectRequestDelivery accepts that are not conditional; null/undefined falls back to
  *   upstream, and so does a request with If-Match, If-None-Match, If-Modified-Since or
  *   If-Unmodified-Since, which only the app can answer. `path` is
  *   the enrolled path ("/" for the homepage: map it to "index.html" yourself).
@@ -371,6 +494,22 @@ export function resolveTarget(requestUrl, prefix, paths) {
  *   with the compact page as Markdown, and send `Accept` in `Vary` with every rewritten response. A page
  *   that does not convert, or gets no smaller, is served as compact HTML, or as it is when there was nothing
  *   to remove. The cache holds HTML only, so each Markdown answer loads the page again.
+ * @param {boolean} [options.markdownByAccept] off by default, and nothing without `markdown`: also answer other
+ *   clients whose Accept header prefers Markdown, unless they may be a browser or a crawler. They get Markdown
+ *   or the original page, never compact HTML, and never touch the cache. marqueRewrites() needs it too
+ * @param {boolean} [options.observeAgents] off by default: analytics events also say which agent made the request,
+ *   and other known agents and clients that ask for Markdown get marque.agent_observation.v1 events. No response
+ *   changes, and it does nothing without `analytics`. marqueRewrites() needs it too
+ * @param {boolean} [options.trustVercelVerifiedBot] off by default, and nothing without `observeAgents`: believe
+ *   Vercel's own verified-bot request headers. Only for a deployment where Vercel sets them: anywhere else a
+ *   client can. A verified identity can only have a request refused; it never gets one a rewritten page
+ * @param {((request: Request) => object | undefined) | null} [options.getAgentEvidence] none by default:
+ *   trusted evidence about a request's agent, as core's classifyAgent() takes it, never copied from headers a client
+ *   can write. Synchronous, and asked once for each GET, with the public URL. It is used whatever the other options
+ *   say, and can only have a request refused: it never gets one a rewritten page. Events use it too, unless
+ *   `analytics` has a `getAgentEvidence` of its own, which is for events alone and never changes a response.
+ *   A `verifySignature` in it runs at most once for each request. When the function throws or returns a promise,
+ *   `markdownByAccept` is off for that request, and named readers are served as always
  * @param {boolean} [options.metrics] off by default: analytics events also say the format, the time Marque
  *   itself took, and the region it ran in. No response changes, and it does nothing without `analytics`.
  *   Waiting for the page, the cache and the analytics sink is not counted
@@ -379,12 +518,13 @@ export function resolveTarget(requestUrl, prefix, paths) {
  *   stay relative, and a page that does not name an absolute canonical URL gets no canonical `Link`
  * @param {() => number | undefined} [options.nowMs] a monotonic clock in milliseconds, for `metrics`
  * @param {() => string | undefined} [options.readRegion] for `metrics`; defaults to the VERCEL_REGION variable
- * @param {(html: string, options: { url?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
+ * @param {(html: string, options: { url?: string, originalHtml?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
  * @param {(accept: string | null) => boolean} [options.prefersMarkdown] defaults to core's
  */
 export function createHandler({
   paths, prefix = "/api/marque", upstream, loadPage, decodedUpstream, analytics, waitUntil, cache,
-  markdown = false, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
+  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p.startsWith("/"))) {
     throw new TypeError("marque: createHandler needs a non-empty array of exact paths");
@@ -393,12 +533,17 @@ export function createHandler({
   if (typeof prefix !== "string" || !prefix.startsWith("/") || prefix.endsWith("/")) {
     throw new TypeError(`marque: bad prefix ${JSON.stringify(prefix)}`);
   }
-  const extras = createServingExtras({ markdown, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown });
+  const active = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
+  const extras = createServingExtras({ markdown, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown });
+  const readEvidence = createServingEvidenceReader({ getAgentEvidence, trustVercelVerifiedBot: active.trustVercelVerifiedBot });
   const enrolled = Object.freeze([...paths]);
   const fetchUpstream = upstream ?? ((request) => globalThis.fetch(request));
   const stripDecodedEncoding = decodedUpstream ?? upstream === undefined;
   const collectorOptions = analyticsOptions(analytics);
-  const collector = collectorOptions && createAnalyticsCollector({ ...collectorOptions, paths: enrolled, adapter: "vercel" });
+  const collector = collectorOptions && createAnalyticsCollector({ ...collectorOptions, paths: enrolled, adapter: "vercel", observeAgents });
+  // Each event gets the evidence its request was judged by, unless the analytics has a source of its own.
+  const hasAnalyticsEvidence = observeAgents && typeof collectorOptions?.getAgentEvidence === "function";
+  const sharesEvidence = observeAgents && readEvidence !== null && !hasAnalyticsEvidence;
   const pageCache = compactCache(cache, markdown);
 
   // The request the reader actually made: original URL and headers, no bypass marker.
@@ -467,9 +612,9 @@ export function createHandler({
 
   // Run core on a loaded page and clean up whichever response is served. With `wantsMarkdown`, `served` is the
   // Markdown of a page that core left as it was, if it has any: that must be made before clean() takes the body.
-  async function rewrite({ orig, target, stopwatch }, page, wantsMarkdown = false) {
+  async function rewrite({ orig, target, evidence, stopwatch }, page, wantsMarkdown = false) {
     try {
-      const optimized = await extras.optimizePage(orig, page, enrolled, stopwatch);
+      const optimized = await extras.optimizePage(orig, page, enrolled, stopwatch, evidence);
       const { response, rewritten, decision, originalHtml } = optimized;
       if (rewritten) {
         finishHeaders(response.headers);
@@ -496,7 +641,31 @@ export function createHandler({
     return served.response;
   }
 
-  // HTML only: a request for Markdown must neither read, replace nor revoke what the cache holds.
+  /** The answer to a client that is not a reader but asks for Markdown: that, or the page as it is. */
+  async function serveMarkdownOnly({ orig, target, evidence, tracker, stopwatch }, page) {
+    const { served, decision } = await extras.representMarkdownOnly(orig, page, enrolled, stopwatch, { path: target, evidence, finishHeaders });
+    if (decision) tracker?.observeDecision(decision);
+    if (served === null) {
+      const response = clean(page);
+      tracker?.recordResponse(response, { rewritten: false, ...extras.eventFields(originalFormat(response), stopwatch) });
+      return response;
+    }
+    tracker?.recordResponse(served.response, { rewritten: true, ...served.facts, ...extras.eventFields(served.format, stopwatch) });
+    return served.response;
+  }
+
+  /** The app's own answer to a request Marque leaves alone. */
+  async function serveOriginal(visit, reason) {
+    const { orig, tracker, stopwatch } = visit;
+    const page = await selfFetch(visit);
+    stopwatch.resume();
+    const final = clean(page);
+    tracker?.recordBypassResponse(final, orig, enrolled, { reason, ...extras.eventFields(originalFormat(final), stopwatch) });
+    return final;
+  }
+
+  // HTML, for readers only: any other client, and any request for Markdown, must neither read, replace nor
+  // revoke what the cache holds.
   async function serveCached(visit) {
     const { orig, tracker, stopwatch } = visit;
     const { response, rewritten, decision, htmlBytesBefore, htmlBytesAfter } = await pageCache.resolve({
@@ -525,11 +694,18 @@ export function createHandler({
     if (!target) return notFound("not-enrolled");
 
     const orig = originalRequest(request, target);
-    // Null for anything not counted: analytics off, non-GET, non-reader, internal subrequest.
-    const tracker = collector ? collector.startRequest(request, { path: target, waitUntil }) : null;
+    const evidenceState = readEvidence && request.method === "GET" ? readEvidence(orig) : NO_EVIDENCE;
+    // Null for anything not counted: analytics off, non-GET, internal subrequest, and a client that is not a
+    // reader or, with `observeAgents`, not a known agent and not asking for Markdown.
+    const tracker = collector
+      // The analytics' own function gets a copy: `orig` still decides what is served.
+      ? collector.startRequest(hasAnalyticsEvidence ? originalRequest(request, target) : orig, {
+        path: target, waitUntil, ...(sharesEvidence ? { agentEvidence: evidenceState.analytics ?? null } : {}),
+      })
+      : null;
     const stopwatch = extras.createStopwatch(tracker);
     try {
-      return await respond({ request, target, orig, tracker, stopwatch });
+      return await respond({ request, target, orig, evidence: evidenceState.serving, evidenceFailed: evidenceState.failed, tracker, stopwatch });
     } catch (error) {
       // loadPage threw, or a page source returned something that is not a usable Response.
       // The tracker emits once, so an upstream failure recorded by selfFetch() keeps its reason.
@@ -539,39 +715,37 @@ export function createHandler({
   }
 
   async function respond(visit) {
-    const { request, target, orig, tracker, stopwatch } = visit;
+    const { request, target, orig, evidence, evidenceFailed, tracker, stopwatch } = visit;
     stopwatch.resume();
-    const passthroughOnly =
-      request.method !== "GET" || PASSTHROUGH_ONLY.some((h) => request.headers.has(h)) || hasExtraCfAccess(request);
-    if (passthroughOnly) {
-      const page = await selfFetch(visit);
-      stopwatch.resume();
-      const final = clean(page);
-      // Core names the reason. The fallback covers `cf-access-*` headers core does not list.
-      tracker?.recordBypassResponse(final, orig, enrolled, {
-        fallbackReason: "unsafe_request_header", ...extras.eventFields(originalFormat(final), stopwatch),
-      });
-      return final;
-    }
+    // When the site's own function failed nobody knows who is asking, so only named readers are served.
+    const allowMarkdownByAccept = active.markdownByAccept && !evidenceFailed;
+    // Core only ever refuses a request because of the evidence.
+    const delivery = inspectRequestDelivery(orig, enrolled, { ...evidence, markdown, markdownByAccept: allowMarkdownByAccept });
+    const isCfAccess = hasExtraCfAccess(request);
+    const passthroughOnly = request.method !== "GET" || PASSTHROUGH_ONLY.some((h) => request.headers.has(h)) || isCfAccess;
 
     // loadPage and the cache serve only what Marque may optimize: the full core
-    // request check (reader user-agent, plain GET, no query, none of core's unsafe
-    // headers, no `Cache-Control: no-transform` and no malformed request
-    // Cache-Control) and no `cf-access-*` header. Everything else (HEAD, POST,
-    // ?plan=team, Cookie, RSC, Range, no-transform, a browser user-agent, ...)
-    // goes to the real app so it gets the app's real answer.
-    const isEligible = shouldOptimize(orig, enrolled);
-    const wantsMarkdown = isEligible && extras.wantsMarkdown(orig);
+    // request check (reader user-agent or an accepted wish for Markdown, plain GET,
+    // no query, none of core's unsafe headers, no `Cache-Control: no-transform` and
+    // no malformed request Cache-Control) and no `cf-access-*` header. Everything
+    // else (HEAD, POST, ?plan=team, Cookie, RSC, Range, no-transform, a browser or
+    // crawler user-agent, ...) goes to the real app so it gets the app's real answer.
+    if (passthroughOnly || !delivery.ok) return serveOriginal(visit, bypassReason(delivery.reason, tracker, isCfAccess));
+    const isReader = delivery.mode === "reader";
+    const wantsMarkdown = extras.wantsMarkdown(orig);
+    // Core says that it does, but a site's own `prefersMarkdown` has the last word.
+    if (!isReader && !wantsMarkdown) return serveOriginal(visit, "markdown_not_preferred");
     stopwatch.pause();
-    if (isEligible) {
-      // A page from loadPage is not compared with the reader's validators, so a conditional request skips it:
-      // the app gets the condition, and its 304 or 412 comes back as it is. A 200 is optimized as always.
-      // The request is its own copy: the caller may change it, and `orig` still decides eligibility.
-      const page = loadPage && !hasConditionalHeader(orig) && await loadPage(target, originalRequest(request, target));
-      if (page) return serve(visit, page, wantsMarkdown);
-      if (pageCache && !wantsMarkdown) return serveCached(visit);
-    }
-    return serve(visit, await selfFetch(visit), wantsMarkdown);
+
+    const serveLoaded = (page) =>
+      (isReader ? serve(visit, page, wantsMarkdown) : serveMarkdownOnly(visit, page));
+    // A page from loadPage is not compared with the client's validators, so a conditional request skips it:
+    // the app gets the condition, and its 304 or 412 comes back as it is. A 200 is optimized as always.
+    // The request is its own copy: the caller may change it, and `orig` still decides eligibility.
+    const page = loadPage && !hasConditionalHeader(orig) && await loadPage(target, originalRequest(request, target));
+    if (page) return serveLoaded(page);
+    if (pageCache && isReader && !wantsMarkdown) return serveCached(visit);
+    return serveLoaded(await selfFetch(visit));
   }
 
   const handlers = { GET: handle, HEAD: handle };

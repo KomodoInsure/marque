@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { createHttpSink, isValidBearerToken, isValidIdempotencyKey } from "../analytics/http.mjs";
 import { createAnalyticsCollector } from "../analytics/index.mjs";
-import { createEvent, serializeEvent } from "../analytics/schema.mjs";
+import { createEvent, serializeAnalyticsEvent, serializeEvent } from "../analytics/schema.mjs";
 import { runReport } from "../cli/report.mjs";
 import {
   CollectorError,
@@ -226,8 +226,8 @@ async function cli(argv, env = {}, signal = AbortSignal.abort()) {
 }
 
 /** The collector as its own process. */
-async function spawnCollector(dataDir) {
-  const child = spawn(process.execPath, [COLLECTOR, "--data-dir", dataDir, "--port", "0"], {
+async function spawnCollector(dataDir, args = []) {
+  const child = spawn(process.execPath, [COLLECTOR, "--data-dir", dataDir, "--port", "0", ...args], {
     env: { ...process.env, MARQUE_COLLECTOR_TOKEN: TOKEN }, stdio: ["ignore", "pipe", "pipe"],
   });
   after(() => child.kill("SIGKILL"));
@@ -254,6 +254,7 @@ describe("startup and CLI", () => {
     assert.ok(Object.isFrozen(DEFAULT_COLLECTOR_OPTIONS));
     assert.deepEqual(DEFAULT_COLLECTOR_OPTIONS, {
       host: "127.0.0.1", port: 8787, ingestPath: "/v1/events", healthPath: "/healthz", maxBodyBytes: 4096, requestTimeoutMs: 5000,
+      observeAgents: false,
     });
   });
 
@@ -299,10 +300,11 @@ describe("startup and CLI", () => {
     };
     assert.deepEqual(parseCollectorArgs([], env), {
       help: false, dataDir: "env-dir", token: TOKEN, tokenFile: null, host: "::1", port: 9000, ingestPath: "/v1/events", maxBodyBytes: 4096,
+      observeAgents: false,
     });
     assert.deepEqual(
       parseCollectorArgs(["--data-dir=d", "--host", "0.0.0.0", "--port=0", "--path", "/in", "--max-body-bytes", "999"], env),
-      { help: false, dataDir: "d", token: TOKEN, tokenFile: null, host: "0.0.0.0", port: 0, ingestPath: "/in", maxBodyBytes: 999 },
+      { help: false, dataDir: "d", token: TOKEN, tokenFile: null, host: "0.0.0.0", port: 0, ingestPath: "/in", maxBodyBytes: 999, observeAgents: false },
     );
   });
 
@@ -1815,5 +1817,393 @@ describe("events with metrics", () => {
       await collector.close();
     }
     assert.deepEqual(calls.map(([k, text, given]) => [k, text, JSON.stringify(given)]), MIXED.map((over, i) => [key(i), line(over), line(over)]));
+  });
+});
+
+// --- Agents ----------------------------------------------------------------------------------------
+
+describe("events with agents", () => {
+  const agent = (over = {}) => ({
+    schema: "marque.agent.v1", family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true, ...over,
+  });
+  const readerAgent = (over = {}) => agent({ family: "Claude-User", kind: "reader", ...over });
+  /** Neither a known family nor a preference for Markdown: only valid in an observation of agents that contradict each other. */
+  const NO_SIGNAL = agent({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+  const metrics = (over = {}) => ({
+    schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+    compressedBytesBefore: 420, compressedBytesAfter: 170, ...over,
+  });
+  const observation = (over = {}) => ({
+    schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "vercel", page: "/pricing",
+    agent: agent(), result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 1000, htmlBytesAfter: 400, ...over,
+  });
+  const reader = over => event({ agent: readerAgent(), format: "markdown", ...over });
+  const text = value => {
+    const canonical = serializeAnalyticsEvent(value);
+    assert.equal(canonical, JSON.stringify(value), "fixture is a valid event in canonical order");
+    return canonical;
+  };
+  const reversed = value => (value === null || typeof value !== "object" ? value
+    : Object.fromEntries(Object.entries(value).reverse().map(([name, inner]) => [name, reversed(inner)])));
+
+  const READER = reader();
+  const OBSERVED = observation();
+  const AMBIGUOUS = observation({ agent: NO_SIGNAL, result: "original", reason: "ambiguous_agent", format: null });
+  /** What one site sends: both schemas, with and without metrics, in turn. */
+  const MIXED = [
+    event(), OBSERVED, READER, observation({ page: "/docs", metrics: metrics() }),
+    reader({ page: "/docs", metrics: metrics(), agent: readerAgent({ verification: "verified" }) }), AMBIGUOUS,
+  ];
+  const isObservation = value => value.schema === "marque.agent_observation.v1";
+  const journalLine = (value, i) => `{"k":"${key(i)}","e":${text(value)}}\n`;
+  const JOURNAL = MIXED.map(journalLine);
+  const RESPONSES = MIXED.filter(value => !isObservation(value)).map(value => `${text(value)}\n`);
+  const OBSERVATIONS = MIXED.filter(isObservation).map(value => `${text(value)}\n`);
+  const CLEAN = { events: MIXED.length, journalTruncatedBytes: 0, eventsTruncatedBytes: 0, eventsReplayed: 0, observationsTruncatedBytes: 0, observationsReplayed: 0 };
+
+  const observationsOf = dir => join(dir, "agent-observations.jsonl");
+  const filesOf = dir => [journalOf, eventsOf, observationsOf].map(pathOf => read(pathOf(dir)));
+  const WHOLE = [JOURNAL, RESPONSES, OBSERVATIONS].map(lines => lines.join(""));
+  /** A data directory with these files. One that is null does not exist. */
+  const seed = (...contents) => {
+    const dataDir = freshDir();
+    for (const [i, pathOf] of [journalOf, eventsOf, observationsOf].entries()) {
+      if (typeof contents[i] === "string") writeFileSync(pathOf(dataDir), contents[i]);
+    }
+    return dataDir;
+  };
+  const observing = (options, fn) => withCollector({ observeAgents: true, ...options }, fn);
+  const postValue = (url, n, value) => post(url, JSON.stringify(value), { "Idempotency-Key": key(n) });
+  const report = async file => {
+    const [stdout, stderr] = [capture(), capture()];
+    assert.equal(await runReport([file, "--json"], { stdout, stderr }), 0);
+    assert.equal(stderr.text, "");
+    return JSON.parse(stdout.text);
+  };
+  /** Startup fails with `code`, and leaves the three files as they were. */
+  async function failsClosed(dataDir, code, options = { observeAgents: true }, message) {
+    const before = [filesOf(dataDir), readdirSync(dataDir).sort()];
+    await assert.rejects(createCollectorServer({ dataDir, token: TOKEN, port: 0, ...options }).listen(), error => {
+      assert.ok(failsWith(code)(error), `${error.code} is not ${code}`);
+      if (message !== undefined) assert.match(error.message, message);
+      return true;
+    });
+    assert.deepEqual([filesOf(dataDir), readdirSync(dataDir).sort()], before, "nothing was changed");
+  }
+
+  test("by default an observation is a 400, and a response with an agent is stored in events.jsonl", () => withCollector({}, async collector => {
+    const { url, dataDir, recovery } = collector;
+    assert.equal(collector.observationsPath, null);
+    assert.deepEqual(recovery, { events: 0, journalTruncatedBytes: 0, eventsTruncatedBytes: 0, eventsReplayed: 0 });
+    for (const value of MIXED.filter(isObservation)) {
+      assertRefused(await postValue(url, 1, value), 400, "invalid_event", { reason: "invalid_keys" });
+      assert.deepEqual(outcome(await sinkTo(url)(value)), { ok: false, reason: "client_error", status: 400, attempts: 1, retryable: false });
+    }
+    assertNothingStored(collector);
+
+    assertAck(await postValue(url, 1, reversed(READER)), 201, key(1));
+    assertAck(await postValue(url, 1, READER), 200, key(1));
+    assert.deepEqual(filesOf(dataDir), [journalLine(READER, 1), `${text(READER)}\n`, null]);
+  }));
+
+  test("observeAgents is a boolean and nothing else", async () => {
+    for (const observeAgents of ["true", 1, 0, null, {}, []]) {
+      assert.throws(() => createCollectorServer({ dataDir: freshPath(), token: TOKEN, observeAgents }), failsWith("invalid_options"));
+      assert.throws(() => createCollectorServer({ store: { commit() {} }, token: TOKEN, observeAgents }), failsWith("invalid_options"));
+      assert.throws(() => createCollectorStore({ dataDir: freshPath(), observeAgents }), failsWith("invalid_options"));
+    }
+    const dataDir = freshPath();
+    assert.equal(createCollectorStore({ dataDir }).observationsPath, null);
+    assert.equal(createCollectorStore({ dataDir, observeAgents: true }).observationsPath, observationsOf(dataDir));
+    assert.equal(createCollectorServer({ dataDir, token: TOKEN, observeAgents: true }).observationsPath, observationsOf(dataDir));
+  });
+
+  test("--observe-agents is a flag without a value", async () => {
+    const env = { MARQUE_COLLECTOR_TOKEN: TOKEN };
+    assert.equal(parseCollectorArgs(["--data-dir", "d"], env).observeAgents, false);
+    assert.equal(parseCollectorArgs(["--observe-agents", "--data-dir", "d"], env).observeAgents, true);
+    assert.equal(parseCollectorArgs(["--data-dir", "d", "--observe-agents", "--port", "0"], env).port, 0);
+    for (const argv of [["--observe-agents=true"], ["--observe-agents=canary"], ["--observe-agents", "canary"]]) {
+      const { code, stderr } = await cli(["--data-dir", "d", ...argv], env);
+      assert.equal(code, 5);
+      assert.match(stderr, /unknown option/);
+      assert.doesNotMatch(stderr, /canary/);
+    }
+    assert.match((await cli(["--help"])).stdout, /--observe-agents/);
+  });
+
+  test("the collector process takes both schemas with --observe-agents, and not without it", async () => {
+    const dataDir = freshPath();
+    const observingProcess = await spawnCollector(dataDir, ["--observe-agents"]);
+    for (const [i, value] of MIXED.entries()) assertAck(await postValue(observingProcess.url, i, value), 201, key(i));
+    await observingProcess.stop("SIGKILL");
+    assert.deepEqual(filesOf(dataDir), WHOLE);
+
+    const { code, stdout, stderr } = await cli(["--data-dir", dataDir, "--port", "0"], { MARQUE_COLLECTOR_TOKEN: TOKEN });
+    assert.deepEqual([code, stdout], [4, ""]);
+    assert.match(stderr, /journal\.jsonl has an invalid line; nothing was changed/);
+    assert.deepEqual(filesOf(dataDir), WHOLE);
+
+    appendFileSync(observationsOf(dataDir), "torn-canary");
+    const again = await cli(["--data-dir", dataDir, "--port", "0", "--observe-agents"], { MARQUE_COLLECTOR_TOKEN: TOKEN });
+    assert.equal(again.code, 0);
+    assert.match(again.stdout, new RegExp(`with ${MIXED.length} stored events`));
+    assert.match(again.stderr, /11/);
+    assert.doesNotMatch(again.stderr, /canary/);
+    assert.deepEqual(filesOf(dataDir), WHOLE);
+  });
+
+  test("the HTTP sink delivers both schemas, each to its own file, and events.jsonl stays clean for the report", () => observing({}, async ({ url, dataDir, recovery, eventsPath, observationsPath }) => {
+    assert.deepEqual(recovery, { ...CLEAN, events: 0 });
+    const keys = [];
+    const sink = sinkTo(url);
+    for (const value of MIXED) {
+      const result = await sink(value);
+      assert.deepEqual(outcome(result), { ok: true, reason: "ack", status: 201, attempts: 1, retryable: false });
+      keys.push(result.idempotencyKey);
+    }
+    assert.deepEqual([read(eventsPath), read(observationsPath)], [WHOLE[1], WHOLE[2]]);
+    assert.deepEqual(linesOf(journalOf(dataDir)), MIXED.map((value, i) => `{"k":"${keys[i]}","e":${text(value)}}`));
+
+    const { input, totals, agentObservations } = await report(eventsPath);
+    assert.deepEqual([input.lines, input.validEvents, input.invalidLines], [RESPONSES.length, RESPONSES.length, 0]);
+    assert.deepEqual([totals.compact, totals.original, totals.errors], [3, 0, 0]);
+    assert.ok(!agentObservations?.totals.compact);
+    // The other file is readable by the same command, and counts no reader.
+    const observed = await report(observationsPath);
+    assert.deepEqual([observed.input.lines, observed.input.invalidLines, observed.totals.compact], [OBSERVATIONS.length, 0, 0]);
+    assert.deepEqual([observed.agentObservations.totals.compact, observed.agentObservations.totals.original], [2, 1]);
+  }));
+
+  test("a key is one event across both schemas, whatever the key order, also after a restart", async () => {
+    const dataDir = freshPath();
+    await observing({ dataDir }, async ({ url }) => {
+      for (const [i, value] of MIXED.entries()) assertAck(await postValue(url, i, reversed(value)), 201, key(i));
+    });
+    assert.deepEqual(filesOf(dataDir), WHOLE);
+    for (let restart = 0; restart < 2; restart++) {
+      await observing({ dataDir }, async ({ url, recovery }) => {
+        assert.deepEqual(recovery, CLEAN);
+        for (const [i, value] of MIXED.entries()) {
+          assertAck(await postValue(url, i, value), 200, key(i));
+          assertAck(await postValue(url, i, reversed(value)), 200, key(i));
+        }
+        for (const [i, value] of [
+          [0, OBSERVED], [0, READER], [1, event()], [1, READER], [2, event()], [2, OBSERVED],
+          [1, observation({ agent: agent({ verification: "verified" }) })], [1, observation({ metrics: metrics() })],
+          [2, reader({ format: "html" })], [2, reader({ agent: NO_SIGNAL })], [5, OBSERVED],
+        ]) assertRefused(await postValue(url, i, value), 409, "idempotency_conflict");
+      });
+      assert.deepEqual(filesOf(dataDir), WHOLE);
+    }
+  });
+
+  test("an agent or observation outside the contract is a 400 with a fixed code, in either mode", async () => {
+    // Refused by the shared rules for marque.response.v1, so in both modes.
+    const responses = [
+      [reader({ page: "/x" }), { agent: readerAgent({ family: "Perplexity-User" }) }, "invalid_agent"], // not the event's reader
+      [READER, { agent: agent() }, "invalid_agent"],
+      [READER, { agent: null }, "invalid_agent"], [READER, { agent: readerAgent({ canary: 1 }) }, "invalid_agent_keys"],
+      [READER, { agent: readerAgent({ family: "canary" }) }, "invalid_agent_family"],
+      [READER, { format: "canary" }, "invalid_format"], [reader({ metrics: metrics() }), { format: "html" }, "invalid_format"],
+      [event(), { agent: readerAgent() }, "invalid_keys"], [event(), { format: "markdown" }, "invalid_keys"],
+      [event({ result: "original", reason: "no_change" }), { reason: "interactive_agent" }, "invalid_reason"],
+    ];
+    const observations = [
+      [OBSERVED, { agent: NO_SIGNAL }, "agent_no_signal"], [AMBIGUOUS, { reason: "not_optimized" }, "agent_no_signal"],
+      [OBSERVED, { agent: agent({ kind: "reader" }) }, "invalid_agent"], [OBSERVED, { agent: agent({ kind: "canary" }) }, "invalid_agent_kind"],
+      [OBSERVED, { reader: "Claude-User" }, "invalid_keys"], [OBSERVED, { ip: "canary" }, "invalid_keys"], [OBSERVED, { schema: "canary" }, "invalid_keys"],
+      [OBSERVED, { page: "/a?canary" }, "invalid_page"], [OBSERVED, { reason: "canary" }, "invalid_reason"],
+      [OBSERVED, { result: "original", reason: "no_change" }, "invalid_format"], [OBSERVED, { metrics: metrics({ region: "canary region" }) }, "invalid_region"],
+    ];
+    for (const [observeAgents, cases] of [[false, responses], [true, [...responses, ...observations]]]) {
+      await withCollector({ observeAgents }, async collector => {
+        for (const [base, over, reason] of cases) {
+          const res = await postValue(collector.url, 1, { ...base, ...over });
+          assertRefused(res, 400, "invalid_event", { reason });
+          assert.doesNotMatch(res.text, /canary/);
+        }
+        assert.doesNotMatch(JSON.stringify(collector.logs), /canary/);
+        assertNothingStored(collector);
+        assert.equal(read(observationsOf(collector.dataDir)), observeAgents ? "" : null);
+      });
+    }
+  });
+
+  test("a crash leaves either projection behind the journal, and startup completes both", async () => {
+    const cut = (lines, count, partial = 0) => lines.slice(0, count).join("") + (partial > 0 ? lines[count].slice(0, partial) : "");
+    for (const [events, observations, expected] of [
+      [WHOLE[1], WHOLE[2], {}],
+      [WHOLE[1], null, { observationsReplayed: 3 }],
+      [WHOLE[1], "", { observationsReplayed: 3 }],
+      [WHOLE[1], cut(OBSERVATIONS, 1), { observationsReplayed: 2 }],
+      [WHOLE[1], cut(OBSERVATIONS, 1, 40), { observationsTruncatedBytes: 40, observationsReplayed: 2 }],
+      [WHOLE[1], `${WHOLE[2]}{"schema"`, { observationsTruncatedBytes: 9 }],
+      [cut(RESPONSES, 1, 30), cut(OBSERVATIONS, 2, 50), { eventsTruncatedBytes: 30, eventsReplayed: 2, observationsTruncatedBytes: 50, observationsReplayed: 1 }],
+      [null, null, { eventsReplayed: 3, observationsReplayed: 3 }],
+    ]) {
+      const dataDir = seed(WHOLE[0], events, observations);
+      await observing({ dataDir }, async ({ url, recovery }) => {
+        assert.deepEqual(recovery, { ...CLEAN, ...expected });
+        assert.deepEqual(filesOf(dataDir), WHOLE);
+        for (const [i, value] of MIXED.entries()) assertAck(await postValue(url, i, value), 200, key(i));
+      });
+      assert.deepEqual(filesOf(dataDir), WHOLE);
+    }
+
+    // The journal itself was cut off inside an observation: that one was never confirmed.
+    const torn = JOURNAL[5].slice(0, JOURNAL[5].indexOf("ambiguous"));
+    const dataDir = seed(JOURNAL.slice(0, 5).join("") + torn, WHOLE[1], cut(OBSERVATIONS, 2));
+    await observing({ dataDir }, async ({ url, recovery }) => {
+      assert.deepEqual(recovery, { ...CLEAN, events: 5, journalTruncatedBytes: torn.length });
+      assertAck(await postValue(url, 5, AMBIGUOUS), 201, key(5));
+    });
+    assert.deepEqual(filesOf(dataDir), WHOLE);
+  });
+
+  test("an observation is confirmed only once all its writes are durable, and a retry stores it once", async () => {
+    const io = () => { throw Object.assign(new Error("EIO: canary-io-detail"), { code: "EIO" }); };
+    for (const op of ["writeJournal", "syncJournal", "writeObservations", "syncObservations"]) {
+      let broken = true;
+      const real = op.startsWith("sync")
+        ? handle => handle.sync()
+        : async (handle, bytes, position) => { await handle.write(bytes, 0, bytes.byteLength, position); };
+      const partial = async (handle, bytes, position) => { await handle.write(bytes, 0, 20, position); io(); };
+      const fsOps = { [op]: (...args) => (broken ? (op.startsWith("sync") ? io() : partial(...args)) : real(...args)) };
+      await observing({ fsOps }, async ({ url, dataDir, logs }) => {
+        assertRefused(await postValue(url, 1, OBSERVED), 503, "storage_unavailable");
+        assert.equal(read(eventsOf(dataDir)), "", op);
+        const journaled = op.endsWith("Observations");
+        // Once journaled, the observation owns its key even before it is confirmed.
+        if (journaled) assertRefused(await postValue(url, 1, READER), 409, "idempotency_conflict");
+        broken = false;
+        assertAck(await postValue(url, 1, OBSERVED), 201, key(1));
+        assertAck(await postValue(url, 1, OBSERVED), 200, key(1));
+        assertAck(await postValue(url, 2, READER), 201, key(2));
+        assert.deepEqual(filesOf(dataDir), [journalLine(OBSERVED, 1) + journalLine(READER, 2), `${text(READER)}\n`, `${text(OBSERVED)}\n`], op);
+        assert.doesNotMatch(JSON.stringify(logs), /canary/);
+      });
+    }
+  });
+
+  test("an observation waits for its own fsyncs, after the journal's", async () => {
+    const order = [];
+    const { fsOps } = instrumentedFs({ journal: () => { order.push("journal"); }, events: () => { order.push("events"); } });
+    const syncObservations = async handle => { await handle.sync(); order.push("observations"); };
+    await observing({ fsOps: { ...fsOps, syncObservations } }, async ({ url }) => {
+      assertAck(await postValue(url, 1, OBSERVED), 201, key(1));
+      assert.deepEqual(order.splice(0), ["journal", "observations"]);
+      assertAck(await postValue(url, 2, READER), 201, key(2));
+      assert.deepEqual(order, ["journal", "events"]);
+    });
+  });
+
+  test("a data directory from before observations is upgraded in place, and refuses to go back once it holds one", async () => {
+    const dataDir = freshPath();
+    const before = [event(), event({ page: "/docs", metrics: metrics() })];
+    await withCollector({ dataDir }, async ({ url }) => {
+      for (const [i, value] of before.entries()) assertAck(await postValue(url, i, value), 201, key(i));
+    });
+    const old = filesOf(dataDir);
+    assert.equal(old[2], null);
+
+    // Turned on, with nothing observed yet: the old files are as they were, and it can still be turned off.
+    await observing({ dataDir }, ({ recovery }) => assert.deepEqual(recovery, { ...CLEAN, events: 2 }));
+    assert.deepEqual(filesOf(dataDir), [old[0], old[1], ""]);
+    await withCollector({ dataDir }, async ({ url, recovery }) => {
+      assert.deepEqual(recovery, { events: 2, journalTruncatedBytes: 0, eventsTruncatedBytes: 0, eventsReplayed: 0 });
+      assertAck(await postValue(url, 0, before[0]), 200, key(0));
+      assertAck(await postValue(url, 2, READER), 201, key(2));
+    });
+
+    await observing({ dataDir }, async ({ url }) => {
+      for (const [i, value] of [...before, READER].entries()) assertAck(await postValue(url, i, value), 200, key(i));
+      assertAck(await postValue(url, 3, OBSERVED), 201, key(3));
+    });
+    assert.deepEqual(filesOf(dataDir), [
+      old[0] + journalLine(READER, 2) + journalLine(OBSERVED, 3), `${old[1]}${text(READER)}\n`, `${text(OBSERVED)}\n`,
+    ]);
+    await failsClosed(dataDir, "corrupt_journal", { observeAgents: false });
+    await failsClosed(dataDir, "corrupt_journal", {});
+    await observing({ dataDir }, ({ recovery }) => assert.deepEqual(recovery, { ...CLEAN, events: 4 }));
+  });
+
+  test("a refused downgrade does not repair anything either", async () => {
+    const dataDir = seed(`${WHOLE[0]}{"k":"torn`, RESPONSES[0] + RESPONSES[1].slice(0, 20), OBSERVATIONS[0].slice(0, 20));
+    await failsClosed(dataDir, "corrupt_journal", { observeAgents: false });
+    await observing({ dataDir }, () => assert.deepEqual(filesOf(dataDir), WHOLE));
+  });
+
+  test("a damaged agent-observations.jsonl stops startup, and says which file it is", async () => {
+    const message = /^agent-observations\.jsonl does not match journal\.jsonl; nothing was changed$/;
+    for (const observations of [
+      OBSERVATIONS[1], // not the first
+      OBSERVATIONS[0] + OBSERVATIONS[2], // one is missing
+      OBSERVATIONS[0].replace("1000", "1001"),
+      `${WHOLE[2]}${OBSERVATIONS[0]}`, // more than the journal has
+      OBSERVATIONS[0] + RESPONSES[0],
+      `${JSON.stringify(reversed(OBSERVED))}\n`,
+      "canary\n",
+    ]) {
+      // With damage that could be repaired in the other files, which must stay too.
+      await failsClosed(seed(`${WHOLE[0]}torn`, RESPONSES[0], observations), "corrupt_events", undefined, message);
+    }
+    await failsClosed(seed(null, null, OBSERVATIONS[0]), "corrupt_events", undefined, message);
+    // An observation in events.jsonl is damage to that file.
+    await failsClosed(seed(WHOLE[0], OBSERVATIONS[0], WHOLE[2]), "corrupt_events", undefined, /^events\.jsonl /);
+
+    const linked = seed(WHOLE[0], WHOLE[1]);
+    writeFileSync(join(linked, "elsewhere"), WHOLE[2]);
+    symlinkSync(join(linked, "elsewhere"), observationsOf(linked));
+    await failsClosed(linked, "unsafe_data_file");
+  });
+
+  test("only base events may have another key order in the journal", async () => {
+    const line = (value, k = key(0)) => `{"k":"${k}","e":${JSON.stringify(value)}}\n`;
+    for (const value of [OBSERVED, READER, MIXED[3], MIXED[4]]) {
+      for (const changed of [reversed(value), { ...value, agent: reversed(value.agent) }]) await failsClosed(seed(line(changed)), "corrupt_journal");
+      await failsClosed(seed(line(value).replace('"agent":{', '"agent":{"canary":1,')), "corrupt_journal");
+    }
+    // One key for two events, across the schemas.
+    await failsClosed(seed(line(OBSERVED) + line(READER)), "corrupt_journal");
+    await observing({ dataDir: seed(line(reversed(event())) + line(OBSERVED, key(1))) }, async ({ url, recovery }) => {
+      assert.deepEqual([recovery.eventsReplayed, recovery.observationsReplayed], [1, 1]);
+      assertAck(await postValue(url, 0, event()), 200, key(0));
+    });
+  });
+
+  test("a default store refuses an observation, which would leave a journal it cannot open", async () => {
+    const dataDir = freshPath();
+    const store = createCollectorStore({ dataDir });
+    await store.open();
+    try {
+      await assert.rejects(store.commit(key(1), text(OBSERVED)), failsWith("storage_error"));
+      assert.deepEqual(await store.commit(key(1), text(READER)), { status: "created" });
+    } finally {
+      await store.close();
+    }
+    assert.deepEqual(filesOf(dataDir), [journalLine(READER, 1), `${text(READER)}\n`, null]);
+  });
+
+  test("a custom store gets both schemas only with observeAgents", async () => {
+    for (const observeAgents of [false, true]) {
+      const calls = [];
+      const store = { observationsPath: "elsewhere", commit: async (...args) => { calls.push(args); return { status: "created" }; } };
+      const collector = createCollectorServer({ token: TOKEN, port: 0, store, observeAgents });
+      assert.equal(collector.observationsPath, "elsewhere");
+      const { url } = await collector.listen();
+      try {
+        for (const [i, value] of MIXED.entries()) {
+          const res = await postValue(url, i, reversed(value));
+          if (observeAgents || !isObservation(value)) assertAck(res, 201, key(i));
+          else assertRefused(res, 400, "invalid_event", { reason: "invalid_keys" });
+        }
+      } finally {
+        await collector.close();
+      }
+      const expected = MIXED.map((value, i) => [key(i), text(value), text(value)]).filter((_, i) => observeAgents || !isObservation(MIXED[i]));
+      assert.deepEqual(calls.map(([k, canonical, given]) => [k, canonical, JSON.stringify(given)]), expected);
+    }
+    assert.equal(createCollectorServer({ token: TOKEN, store: { commit() {} } }).observationsPath, null);
   });
 });

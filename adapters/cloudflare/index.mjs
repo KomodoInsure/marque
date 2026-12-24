@@ -2,11 +2,13 @@
 // on Workers (and under Node 22+ / Bun for tests). All optimisation and policy
 // decisions come from core, and optional response analytics from analytics/; this
 // file only wires them to a Worker.
-import { optimize, shouldOptimize } from "../../core/index.mjs";
+import { inspectRequestDelivery, optimize, shouldOptimize } from "../../core/index.mjs";
 import {
+  createAgentObservationAnalyticsEngineSink,
   createAnalyticsCollector,
   createAnalyticsEngineSink,
   createJsonLineSink,
+  EVENT_REASONS_BY_RESULT,
   isSafePageAlias,
   normalizeEnvironment,
   readerFamily,
@@ -15,8 +17,8 @@ import {
 // Exact URL paths. Never wildcards or prefixes. Keep in step with wrangler.toml routes.
 export const DEFAULT_PATHS = Object.freeze(["/pricing", "/guides/migration"]);
 
-// Collectors kept per Analytics Engine binding, and for all env objects without
-// one. A deployment needs one; more only appear when its settings change.
+// Collectors kept per combination of Analytics Engine bindings, and for all env
+// objects without one. A deployment needs one; more only appear when its settings change.
 const MAX_COLLECTOR_CACHE = 16;
 
 // Framework navigation / RSC / server-action requests (RSC, Next-Router-*, Next-Action,
@@ -88,15 +90,100 @@ function resolveSiteOrigin(envValue, codeSiteOrigin) {
   return parseSiteOrigin(envValue);
 }
 
+// The trusted evidence core takes while serving. It can only turn a request down.
+const SERVING_EVIDENCE_KEYS = ["host", "verifiedSignature", "verifySignature"];
+// The trusted evidence core's classifyAgent() takes, and all that is kept of a custom answer.
+const EVIDENCE_KEYS = [...SERVING_EVIDENCE_KEYS, "clientIp", "ipRanges"];
+
+/** The given keys of `source` that are set. */
+const pickSet = (source, keys) =>
+  Object.fromEntries(keys.map((key) => [key, source?.[key]]).filter(([, value]) => value !== undefined));
+
+/** Whether a value is a promise or acts like one. A rejection is absorbed: nobody waits for it. */
+function isAsyncResult(value) {
+  if (typeof value?.then !== "function") return false;
+  Promise.resolve(value).catch(() => {});
+  return true;
+}
+
 /**
- * The request core sees when it may write Markdown, which names the page and
- * resolves its links with this URL. The incoming host can be a workers.dev name,
- * a loopback address or whatever a client sent, so only siteOrigin is used.
+ * A signature check that runs on its first use and at most once, always on the
+ * request the Worker received. Core asks for it in each of its own steps, and the
+ * check may be costly or accept a nonce only once. A check that throws or returns
+ * a promise proves nothing, which core reads from undefined.
  */
-function publicRequest(request, siteOrigin) {
-  const url = new URL(request.url);
-  if (url.origin === siteOrigin) return request;
-  return new Request(siteOrigin + url.pathname + url.search, { method: request.method, headers: request.headers });
+function verifyOnce(verify, evidence, request) {
+  let isDone = false;
+  let answer;
+  return function verifySignature() {
+    if (!isDone) {
+      isDone = true;
+      try {
+        const result = Reflect.apply(verify, evidence, [request]);
+        answer = isAsyncResult(result) ? undefined : result;
+      } catch {
+        // No answer.
+      }
+    }
+    return answer;
+  };
+}
+
+/**
+ * The default evidence source: none. Core verifies an agent only when the platform
+ * names its family. Cloudflare's own flags (verifiedBot, signedAgent and
+ * verifiedBotCategory on the request's `cf`) say that some bot was verified, not
+ * which one, and joining them to a User-Agent would verify a name anyone can type.
+ * A deployment that can map a platform signal to a family passes `getAgentEvidence`.
+ * @returns {{}}
+ */
+export function getCloudflareAgentEvidence() {
+  return {};
+}
+
+/**
+ * An evidence source: the given function, isolated, or the default without one.
+ * It gets the request the Worker received, whose `cf` a copy would not have, and
+ * is asked once per request, however many of its users ask. So is its verifySignature.
+ * Only EVIDENCE_KEYS are kept, so an answer can set no other option of core's.
+ * Null means that a custom source failed: it threw or returned a promise.
+ * @param {unknown} custom
+ * @returns {(request: Request) => object | null}
+ */
+function wrapAgentEvidence(custom) {
+  if (typeof custom !== "function") return getCloudflareAgentEvidence;
+  const answers = new WeakMap();
+  const ask = (request) => {
+    try {
+      const evidence = custom(request);
+      if (isAsyncResult(evidence)) return null;
+      const kept = pickSet(evidence, EVIDENCE_KEYS);
+      if (typeof kept.verifySignature === "function") kept.verifySignature = verifyOnce(kept.verifySignature, evidence, request);
+      return kept;
+    } catch {
+      return null;
+    }
+  };
+  return function safeAgentEvidence(request) {
+    if (request === null || typeof request !== "object") return null;
+    if (!answers.has(request)) answers.set(request, ask(request));
+    return answers.get(request);
+  };
+}
+
+/**
+ * Who vouches for an agent, for serving and for analytics. The Worker's own source
+ * is shared by both. One set under `analytics` labels events only and never reaches
+ * serving: turning analytics on or off must not change a response.
+ * @param {unknown} workerSource
+ * @param {unknown} analyticsSource
+ */
+function evidenceSources(workerSource, analyticsSource) {
+  const servingEvidence = wrapAgentEvidence(workerSource);
+  return {
+    servingEvidence,
+    analyticsEvidence: typeof workerSource === "function" ? servingEvidence : wrapAgentEvidence(analyticsSource),
+  };
 }
 
 /**
@@ -128,8 +215,8 @@ function analyticsOptions(analytics) {
   return analytics !== null && typeof analytics === "object" ? { ...analytics } : null;
 }
 
-const createCollector = (options, enrolled) =>
-  createAnalyticsCollector({ ...options, paths: enrolled, adapter: "cloudflare" });
+const createCollector = (options, enrolled, agentEvidence) =>
+  createAnalyticsCollector({ ...options, getAgentEvidence: (request) => agentEvidence(request) ?? {}, paths: enrolled, adapter: "cloudflare" });
 
 /** A copy of an alias map's entries. Never throws: an unreadable map has none. */
 function aliasEntries(aliases) {
@@ -152,6 +239,14 @@ function envAliasEntries(json) {
 }
 
 /**
+ * An Analytics Engine binding as it is, or null for anything else.
+ * @param {unknown} binding
+ * @returns {{ writeDataPoint: Function } | null}
+ */
+const datasetFrom = (binding) =>
+  (binding !== null && typeof binding === "object" && typeof binding.writeDataPoint === "function" ? binding : null);
+
+/**
  * Whether this `env` turns on an analytics destination. Allocates nothing.
  * @param {Record<string, unknown> | null | undefined} env
  * @returns {boolean}
@@ -159,8 +254,20 @@ function envAliasEntries(json) {
 function hasEnvAnalytics(env) {
   if (!env || env.MARQUE_ANALYTICS_ENABLED === "false") return false;
   if (env.MARQUE_ANALYTICS_JSON === "true") return true;
-  const dataset = env.MARQUE_ANALYTICS;
-  return dataset !== null && typeof dataset === "object" && typeof dataset.writeDataPoint === "function";
+  return datasetFrom(env.MARQUE_ANALYTICS) !== null || datasetFrom(env.MARQUE_AGENT_ANALYTICS) !== null;
+}
+
+/** Collectors for one MARQUE_ANALYTICS binding, or for none, by MARQUE_AGENT_ANALYTICS binding and then settings. */
+const createBuckets = () => ({ byAgent: new WeakMap(), withoutAgent: new Map() });
+
+/** The value of `key`, made on its first use. */
+function getOrCreate(map, key, create) {
+  let value = map.get(key);
+  if (value === undefined) {
+    value = create();
+    map.set(key, value);
+  }
+  return value;
 }
 
 /**
@@ -171,21 +278,26 @@ function hasEnvAnalytics(env) {
  * or aliases. Collectors hold no request state, and nothing about a request or
  * its ctx is kept here.
  * @param {object | null} base from analyticsOptions()
- * @returns {(route: { enrolled: string[] }, override: string, env: Record<string, unknown> | null | undefined) => object | null}
+ * @param {(request: Request) => object | null} getAgentEvidence
+ * @returns {(route: { enrolled: string[] }, override: string, env: Record<string, unknown> | null | undefined, observeAgents: boolean) => object | null}
  */
-function createCollectorCache(base) {
+function createCollectorCache(base, getAgentEvidence) {
   const baseAliases = aliasEntries(base?.pageAliases);
-  const byDataset = new WeakMap(); // weak, so a binding is not kept alive from here
-  const withoutDataset = new Map();
+  const baseDataset = datasetFrom(base?.analyticsEngine);
+  const baseAgentDataset = datasetFrom(base?.agentAnalyticsEngine);
+  const byDataset = new WeakMap(); // weak, here and in createBuckets(), so no binding is kept alive from here
+  const withoutDataset = createBuckets();
 
-  return function collectorFor(route, override, env) {
+  return function collectorFor(route, override, env, observeAgents) {
     const disabled = Boolean(env && env.MARQUE_ANALYTICS_ENABLED === "false");
     // Skip a destination the programmatic options already write to: one event, one row.
-    const binding = disabled ? null : env?.MARQUE_ANALYTICS;
-    const isDataset = binding !== null && typeof binding === "object" && typeof binding.writeDataPoint === "function";
-    const dataset = isDataset && binding !== base?.analyticsEngine ? binding : null;
+    const binding = disabled ? null : datasetFrom(env?.MARQUE_ANALYTICS);
+    const dataset = binding !== baseDataset ? binding : null;
+    // Agent observations have their own binding, which gets nothing else, so it is not even read without them.
+    const agentBinding = disabled || !observeAgents ? null : datasetFrom(env?.MARQUE_AGENT_ANALYTICS);
+    const agentDataset = agentBinding !== baseAgentDataset ? agentBinding : null;
     const json = !disabled && env?.MARQUE_ANALYTICS_JSON === "true" && base?.jsonLog !== true;
-    if (base === null && dataset === null && !json) return null;
+    if (base === null && dataset === null && agentDataset === null && !json) return null;
 
     // The deployment's own label wins. Only an unset or empty one falls back: 0 and
     // false are unrecognised, so "test".
@@ -195,24 +307,27 @@ function createCollectorCache(base) {
     const aliases = env?.MARQUE_ANALYTICS_PAGE_ALIASES;
     const aliasesJson = typeof aliases === "string" ? aliases : "";
 
-    let bucket = dataset === null ? withoutDataset : byDataset.get(dataset);
-    if (!bucket) {
-      bucket = new Map();
-      byDataset.set(dataset, bucket);
-    }
-    const key = `${override}\0${json ? 1 : 0}\0${environment}\0${aliasesJson}`;
+    const buckets = dataset === null ? withoutDataset : getOrCreate(byDataset, dataset, createBuckets);
+    const bucket = agentDataset === null ? buckets.withoutAgent : getOrCreate(buckets.byAgent, agentDataset, () => new Map());
+    const key = `${override}\0${json ? 1 : 0}\0${observeAgents ? 1 : 0}\0${environment}\0${aliasesJson}`;
     let collector = bucket.get(key);
     if (!collector) {
       collector = createCollector({
         ...base,
+        // The collector knows that each of these holds one kind of event, and does not track a
+        // request it has nowhere to store. A general sink, needed for a second dataset, gets both.
+        analyticsEngine: baseDataset ?? dataset,
+        agentAnalyticsEngine: baseAgentDataset ?? agentDataset,
         sinks: [
           ...(Array.isArray(base?.sinks) ? base.sinks : []),
-          dataset && createAnalyticsEngineSink(dataset),
+          baseDataset && dataset && createAnalyticsEngineSink(dataset),
+          baseAgentDataset && agentDataset && createAgentObservationAnalyticsEngineSink(agentDataset),
           json && createJsonLineSink(),
         ].filter(Boolean),
         environment,
+        observeAgents,
         pageAliases: new Map([...baseAliases, ...envAliasEntries(aliasesJson)]),
-      }, route.enrolled);
+      }, route.enrolled, getAgentEvidence);
       if (bucket.size >= MAX_COLLECTOR_CACHE) bucket.delete(bucket.keys().next().value); // oldest first
       bucket.set(key, collector);
     }
@@ -224,14 +339,15 @@ function createCollectorCache(base) {
  * This request's analytics tracker, or null when analytics is off or the request
  * is not counted. Never throws. Cheapest checks first: with analytics off neither
  * the request nor any label is read, and with it on, browsers and crawlers are
- * dismissed before labels or aliases are read or a collector is looked up.
+ * dismissed before labels or aliases are read or a collector is looked up. With
+ * `observeAgents` on, the collector alone decides which clients are counted.
  */
-function startTracker(request, route, override, base, collectorFor, env, ctx) {
+function startTracker(request, route, override, base, collectorFor, env, ctx, observeAgents, getAgentEvidence) {
   try {
     if (base === null && !hasEnvAnalytics(env)) return null;
     if (route.enrolled.length === 0 || request == null || request.method !== "GET") return null;
-    if (readerFamily(request.headers?.get?.("user-agent")) === null) return null;
-    const collector = collectorFor(route, override, env);
+    if (!observeAgents && readerFamily(request.headers?.get?.("user-agent")) === null) return null;
+    const collector = collectorFor(route, override, env, observeAgents);
     if (collector === null) return null;
     const waitUntil = ctx && typeof ctx.waitUntil === "function"
       ? (promise) => {
@@ -242,7 +358,7 @@ function startTracker(request, route, override, base, collectorFor, env, ctx) {
         }
       }
       : undefined;
-    return collector.startRequest(request, { waitUntil });
+    return collector.startRequest(request, observeAgents ? { waitUntil, agentEvidence: getAgentEvidence(request) ?? {} } : { waitUntil });
   } catch {
     return null;
   }
@@ -267,6 +383,21 @@ function monotonicNow() {
 function elapsedMicroseconds(startedAt) {
   const elapsedMs = monotonicNow() - startedAt;
   return Number.isFinite(elapsedMs) && elapsedMs > 0 ? Math.max(1, Math.round(elapsedMs * 1000)) : null;
+}
+
+/**
+ * Why core leaves this request alone, for an observed agent's event, or undefined to
+ * let analytics work it out. Events about a named reader keep their own fixed list of
+ * reasons, so any other one is recorded there as "request_bypass".
+ */
+function bypassReason(request, enrolled, tracker, options) {
+  try {
+    const reason = inspectRequestDelivery(request, enrolled, options).reason;
+    if (typeof reason !== "string") return undefined;
+    return tracker.reader === null || EVENT_REASONS_BY_RESULT.original.includes(reason) ? reason : "request_bypass";
+  } catch {
+    return undefined;
+  }
 }
 
 /** What a rewritten response is: its own type says so, and core's decision only when it has none. */
@@ -295,20 +426,33 @@ function servingMeta({ markdown, metrics }, format = null, processingUs = null) 
 /**
  * Build the request handler for one enrolled path list. Everything in its second
  * argument is passed per request, so one handler serves requests with different
- * env flags and analytics destinations. Without a siteOrigin, Markdown stays off.
+ * env flags and analytics destinations. Without a siteOrigin, Markdown stays off,
+ * and without Markdown so does markdownByAccept.
  * @param {string[]} enrolled
  * @param {(request: Request) => Promise<Response>} upstream
  * @param {((snapshot: unknown) => void) | undefined} safeOnDecision
- * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, tracker?: object | null }) => Promise<Response>}
+ * @param {(request: Request) => object | null} servingEvidence
+ * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, markdownByAccept?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, tracker?: object | null }) => Promise<Response>}
  */
-function makeHandler(enrolled, upstream, safeOnDecision) {
+function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
   return async function handleRequest(request, {
-    readerNoTransform = false, markdown: isMarkdownOn = false, siteOrigin = null, metrics = false, tracker = null,
+    readerNoTransform = false, markdown: isMarkdownOn = false, markdownByAccept = false, siteOrigin = null, metrics = false,
+    observeAgents = false, tracker = null,
   } = {}) {
     const markdown = isMarkdownOn && siteOrigin !== null;
+    // What the Worker's own source knows about the sender always reaches core, where it can
+    // only turn a request down. When the source fails nobody knows who is asking, so only
+    // named readers are served.
+    const evidence = enrolled.length > 0 ? servingEvidence(request) : null;
+    const byAccept = markdown && markdownByAccept && evidence !== null;
+    const defensive = pickSet(evidence, SERVING_EVIDENCE_KEYS);
+    const hasPolicyOptions = byAccept || Object.keys(defensive).length > 0;
+    const policy = { ...(markdown ? { markdown: true } : {}), ...(byAccept ? { markdownByAccept: true } : {}), ...defensive };
     let eligible = false;
     try {
-      eligible = enrolled.length > 0 && shouldOptimize(request, enrolled);
+      eligible = enrolled.length > 0 && (hasPolicyOptions
+        ? shouldOptimize(request, enrolled, policy)
+        : shouldOptimize(request, enrolled));
     } catch {
       eligible = false;
     }
@@ -323,7 +467,10 @@ function makeHandler(enrolled, upstream, safeOnDecision) {
       throw error;
     }
     if (!eligible) {
-      tracker.recordBypassResponse(originResponse, request, enrolled, metrics ? servingMeta({ markdown, metrics }) : undefined);
+      // Why the page was left alone is a fact about serving, so only its evidence counts here.
+      const reason = observeAgents ? bypassReason(request, enrolled, tracker, policy) : undefined;
+      const meta = metrics || reason ? { ...(metrics ? servingMeta({ markdown, metrics }) : {}), ...(reason ? { reason } : {}) } : undefined;
+      tracker.recordBypassResponse(originResponse, request, enrolled, meta);
       return originResponse;
     }
 
@@ -347,16 +494,19 @@ function makeHandler(enrolled, upstream, safeOnDecision) {
     const isTimed = metrics && tracker !== null;
     let startedAt = NaN;
     const processingTime = () => (Number.isFinite(startedAt) ? elapsedMicroseconds(startedAt) : null);
-    const options = {
-      ...(observer ? { onDecision: observer } : {}),
-      ...(markdown ? { markdown: true } : {}),
-      ...(isTimed ? { onProcessingStart: () => { startedAt = monotonicNow(); } } : {}),
-    };
     let result;
     try {
-      const coreRequest = markdown ? publicRequest(request, siteOrigin) : request;
-      result = await (observer || markdown
-        ? optimize(coreRequest, originResponse, enrolled, options)
+      // Markdown names the page and resolves its links with `url`. The incoming host can be a
+      // workers.dev name, a loopback address or whatever a client sent, so only siteOrigin is
+      // used. Core still gets the request as it came in, which is what a signature covers.
+      const options = {
+        ...(observer ? { onDecision: observer } : {}),
+        ...policy,
+        ...(markdown ? { url: siteOrigin + new URL(request.url).pathname } : {}),
+        ...(isTimed ? { onProcessingStart: () => { startedAt = monotonicNow(); } } : {}),
+      };
+      result = await (observer || markdown || hasPolicyOptions
+        ? optimize(request, originResponse, enrolled, options)
         : optimize(request, originResponse, enrolled));
     } catch {
       // Fail toward the original. optimize reads a clone, so the body is intact.
@@ -391,22 +541,29 @@ function makeHandler(enrolled, upstream, safeOnDecision) {
  * pass a function to receive each event, or createAnalyticsCollector() options.
  * `markdown`, `siteOrigin` and `metrics` are as for createWorker(), except that
  * there is no env here, so `markdown: true` without a `siteOrigin` throws.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean }} options
+ * `observeAgents`, `markdownByAccept` and `getAgentEvidence` are the same too.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createHandleRequest({
   paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence,
 } = {}) {
   const publicOrigin = assertSiteOrigin(siteOrigin);
   if (markdown === true && publicOrigin === null) throw new TypeError("siteOrigin is required when markdown is true");
   const enrolled = normalizePaths(paths);
-  // Only core's own decision snapshot reaches the observer; this adapter adds nothing.
-  const handler = makeHandler(enrolled, upstream, wrapOnDecision(onDecision));
   const options = analyticsOptions(analytics);
-  const collector = options && createCollector(options, enrolled);
+  const { servingEvidence, analyticsEvidence } = evidenceSources(getAgentEvidence, options?.getAgentEvidence);
+  // Only core's own decision snapshot reaches the observer; this adapter adds nothing.
+  const handler = makeHandler(enrolled, upstream, wrapOnDecision(onDecision), servingEvidence);
+  const isObserving = observeAgents === true || options?.observeAgents === true;
+  const collector = options && createCollector({ ...options, observeAgents: isObserving }, enrolled, analyticsEvidence);
+  const track = (request) =>
+    (isObserving ? collector.startRequest(request, { agentEvidence: analyticsEvidence(request) ?? {} }) : collector.startRequest(request));
   return function handleRequest(request) {
     return handler(request, {
-      markdown: markdown === true, siteOrigin: publicOrigin, metrics: metrics === true, tracker: collector ? collector.startRequest(request) : null,
+      markdown: markdown === true, markdownByAccept: markdownByAccept === true, siteOrigin: publicOrigin, metrics: metrics === true,
+      observeAgents: isObserving, tracker: collector ? track(request) : null,
     });
   };
 }
@@ -419,7 +576,9 @@ export function createHandleRequest({
  *
  * Response analytics is off by default. `analytics` turns it on for the whole
  * Worker; per env, a `MARQUE_ANALYTICS` Analytics Engine binding or
- * `MARQUE_ANALYTICS_JSON` set to the exact string "true" does. See README.md.
+ * `MARQUE_ANALYTICS_JSON` set to the exact string "true" does. A second binding,
+ * `MARQUE_AGENT_ANALYTICS`, stores the agents that `observeAgents` adds, and only
+ * those. In code it is `analytics.agentAnalyticsEngine`. See README.md.
  *
  * `markdown` lets core answer readers whose Accept prefers it with Markdown.
  * `metrics` adds the serving format and processing time to analytics events, and
@@ -431,18 +590,33 @@ export function createHandleRequest({
  * names the page and resolves its links with it, never with the request's own host.
  * `MARQUE_SITE_ORIGIN` replaces it per env. While Markdown is on without a valid one,
  * readers keep getting compact HTML. An invalid option throws here.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean }} options
+ *
+ * Two more independent options, both off by default. `observeAgents` lets analytics
+ * count agents beyond the named readers and never changes a response; it can also be
+ * set as `analytics.observeAgents`, and does nothing without analytics.
+ * `markdownByAccept` lets core answer other clients whose Accept prefers Markdown,
+ * and does nothing unless Markdown is on with a valid site origin. Per env,
+ * `MARQUE_OBSERVE_AGENTS` and `MARQUE_MARKDOWN_BY_ACCEPT` override them like
+ * `MARQUE_MARKDOWN` does. `getAgentEvidence(request)` supplies platform verification
+ * for either one, such as `{ host: { verified: true, family } }`. It is synchronous,
+ * gets the original request with its `cf`, and must never take a family from a header.
+ * Even with both off, what it proves can turn down a named reader, never let one in.
+ * `analytics.getAgentEvidence` is used without it, for events alone.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined }} options
  */
 export function createWorker({
   paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence,
 } = {}) {
   const codeSiteOrigin = assertSiteOrigin(siteOrigin);
   const safeOnDecision = wrapOnDecision(onDecision);
   const baseAnalytics = analyticsOptions(analytics);
-  const collectorFor = createCollectorCache(baseAnalytics);
+  const { servingEvidence, analyticsEvidence } = evidenceSources(getAgentEvidence, baseAnalytics?.getAgentEvidence);
+  const codeObserveAgents = observeAgents === true || baseAnalytics?.observeAgents === true;
+  const collectorFor = createCollectorCache(baseAnalytics, analyticsEvidence);
   const enroll = (list) => {
     const enrolled = normalizePaths(list);
-    return { enrolled, handler: makeHandler(enrolled, upstream, safeOnDecision) };
+    return { enrolled, handler: makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) };
   };
   const fallback = enroll(paths);
   const byEnv = new Map();
@@ -468,12 +642,15 @@ export function createWorker({
           byEnv.set(override, route);
         }
       }
+      const isObserving = envFlag(env?.MARQUE_OBSERVE_AGENTS, codeObserveAgents);
       return route.handler(request, {
         readerNoTransform,
         markdown: envFlag(env?.MARQUE_MARKDOWN, markdown === true),
+        markdownByAccept: envFlag(env?.MARQUE_MARKDOWN_BY_ACCEPT, markdownByAccept === true),
         siteOrigin: resolveSiteOrigin(env?.MARQUE_SITE_ORIGIN, codeSiteOrigin),
         metrics: envFlag(env?.MARQUE_METRICS, metrics === true),
-        tracker: startTracker(request, route, override, baseAnalytics, collectorFor, env, ctx),
+        observeAgents: isObserving,
+        tracker: startTracker(request, route, override, baseAnalytics, collectorFor, env, ctx, isObserving, analyticsEvidence),
       });
     },
   };

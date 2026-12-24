@@ -103,10 +103,13 @@ function networkErrorCode(err) {
  *
  * One read-only GET (only a User-Agent header, redirects never followed). The
  * buffering gate is core's own policy, not an approximation of it:
- * `requestEligibility(request, paths)` and `inspectResponseEligibility(response,
- * maxBytes)` from core/policy.mjs. A body is read only when both allow it, so
- * an ineligible response (whatever its size) is never read and core.optimize
- * reports its exact bypass reason.
+ * `requestEligibility(request, paths, eligibilityOptions)` and
+ * `inspectResponseEligibility(response, maxBytes)` from core/policy.mjs. A body
+ * is read only when both allow it, so an ineligible response (whatever its
+ * size) is never read and core.optimize reports its exact bypass reason.
+ *
+ * `request` and `eligibilityOptions` (core's delivery options) only feed that
+ * local gate: neither changes what is sent.
  *
  * Returns one of:
  *   { kind: "ineligible", response, responseHeaders, release }  core's policy already rules out
@@ -123,9 +126,12 @@ function networkErrorCode(err) {
  * body larger than maxBytes (declared or streamed).
  *
  * @param {URL} url
- * @param {{ request: Request, paths: string[], userAgent: string, timeoutMs: number, maxBytes: number, fetch?: typeof fetch }} opts
+ * @param {{ request: Request, paths: string[], userAgent: string, timeoutMs: number, maxBytes: number, eligibilityOptions?: { markdown?: boolean, markdownByAccept?: boolean }, fetch?: typeof fetch }} opts
  */
-export async function fetchTarget(url, { request, paths, userAgent, timeoutMs, maxBytes, fetch: fetchImpl = globalThis.fetch }) {
+export async function fetchTarget(
+  url,
+  { request, paths, userAgent, timeoutMs, maxBytes, eligibilityOptions = {}, fetch: fetchImpl = globalThis.fetch },
+) {
   const signal = AbortSignal.timeout(timeoutMs);
   let upstream;
   try {
@@ -150,7 +156,7 @@ export async function fetchTarget(url, { request, paths, userAgent, timeoutMs, m
   const release = () => cancelBody(upstream);
 
   // Request side first: core never reads the body of an ineligible request.
-  const reqCheck = requestEligibility(request, paths);
+  const reqCheck = requestEligibility(request, paths, eligibilityOptions);
   if (!reqCheck.ok) return { kind: "ineligible", response: upstream, responseHeaders, release };
 
   // Response side: core's exact checks (status, HTML, charset, Set-Cookie,

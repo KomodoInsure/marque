@@ -12,9 +12,10 @@ import { describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { EVENT_EXTENDED_KEYS, parseEventLine, validateEvent } from "../../analytics/index.mjs";
+import { EVENT_EXTENDED_KEYS, parseEventLine, validateAnalyticsEvent, validateEvent } from "../../analytics/index.mjs";
 import { aggregateStream } from "../../cli/report.mjs";
 import * as core from "../../core/index.mjs";
+import { AGENT_PATTERN_SOURCE } from "../../core/agents.mjs";
 import { inspectHtml } from "../../core/html.mjs";
 import { READER_PATTERN_FLAGS, READER_PATTERN_SOURCE, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import { makeRequest, registerAcceptanceSuite } from "../../integration/acceptance/harness.mjs";
@@ -740,6 +741,7 @@ describe("static: bypass headers fall back to the origin", () => {
 
 const nginx = await readFile(path.join(HERE, "nginx.conf"), "utf8");
 const caddy = await readFile(path.join(HERE, "Caddyfile"), "utf8");
+const caddyAnalytics = await readFile(path.join(HERE, "Caddyfile.analytics"), "utf8");
 
 function nginxRegex() {
   const m = nginx.match(/map \$http_user_agent \$marque_ua \{[^}]*?"~\*([^"]+)"\s+1;/);
@@ -753,7 +755,54 @@ function caddyRegex() {
   return new RegExp(m[1], "i");
 }
 
+/** A PCRE from nginx.conf as a RegExp: \\z is JS $ without the m flag. */
+const pcre = (source, flags) => new RegExp(source.replace(/\\z$/, "$"), flags);
+
+/** The [regex, value] pairs of an nginx map, in order. Its source must be `from`. */
+function nginxMap(from, name) {
+  const start = nginx.indexOf(`map ${from} $${name} {`);
+  assert.ok(start >= 0, `nginx.conf maps ${from} to $${name}`);
+  const block = nginx.slice(start, nginx.indexOf("\n}", start));
+  return [...block.matchAll(/^\s*"~\*([^"]+)"\s+("")?(\d*);$/gm)].map((m) => [pcre(m[1], "i"), m[3]]);
+}
+
+/** Whether the request conditions of a Caddyfile's @marque match, as Caddy reads them. An unknown line fails. */
+function caddyMatcher(text, start, end) {
+  const from = text.indexOf(start) + start.length;
+  const lines = text.slice(from, text.indexOf(end, from)).split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  const checks = lines.flatMap((line) => {
+    let m;
+    if (line.startsWith("file ")) return [];
+    if (line === "method GET") return [(request) => request.method === "GET"];
+    if (line.startsWith("expression ")) {
+      const paths = [...line.matchAll(/orig_uri\.path\} == "([^"]+)"/g)].map((p) => p[1]);
+      return [(request) => paths.includes(new URL(request.url).pathname) && new URL(request.url).search === ""];
+    }
+    if ((m = /^not header ([\w-]+) (\*|"")$/.exec(line))) return [({ headers }) => (m[2] === "*" ? !headers.has(m[1]) : headers.get(m[1]) !== "")];
+    if ((m = /^(not )?header_regexp User-Agent `\(\?i\)([^`]+)`$/.exec(line))) {
+      const regex = new RegExp(m[2], "i");
+      return [({ headers }) => regex.test(headers.get("user-agent") ?? "") !== Boolean(m[1])];
+    }
+    if ((m = /^not expression `!\{http\.request\.header\.([\w-]+)\}\.matches\("\(\?i\)([^"\\]+)"\)`$/.exec(line))) {
+      const regex = new RegExp(m[2], "i");
+      return [({ headers }) => regex.test(headers.get(m[1]) ?? "")];
+    }
+    return assert.fail(`unexpected matcher line: ${line}`);
+  });
+  assert.ok(checks.length > 30);
+  // Caddy adds up `not` lines, but keeps only the last of several `expression` lines.
+  assert.equal(lines.filter((line) => line.startsWith("expression ")).length, 1);
+  return (request) => (checks.every((check) => check(request)) ? variantPath(new URL(request.url).pathname) : null);
+}
+
+// Listed here and not taken from core, so that a change to core's list shows up as a parity failure.
+const BROWSER_HEADERS = ["signature", "signature-input", "signature-agent", "sec-fetch-user", "upgrade-insecure-requests", "sec-purpose", "purpose"];
+
 describe("static: nginx.conf and Caddyfile agree with core", () => {
+  const caddyMatchers = [
+    ["Caddyfile", caddyMatcher(caddy, "\t@marque {\n", "\n\t}\n")],
+    ["Caddyfile.analytics", caddyMatcher(caddyAnalytics, "(marque_conditions) {\n", "\n}\n")],
+  ];
   const extra = [
     "foo-Claude-User/1.0", "Claude-User-beta/1.0", "Mozilla/5.0 (Claude-User)", "x;ChatGPT-User;y",
     "claude-user/2", "Perplexity-User", "Perplexity-Users/1", "ChatGPT-User\t1", "(ChatGPT-User/1.0",
@@ -778,7 +827,20 @@ describe("static: nginx.conf and Caddyfile agree with core", () => {
     assert.equal(caddyRegex().source, new RegExp(fromCore).source);
   });
 
-  const required = [...UNSAFE_REQUEST_HEADERS, ...FRAMEWORK_HEADERS, ...CONDITIONAL_HEADERS, "cache-control"];
+  test("the snippets refuse exactly the other agents that core knows, by the same token rules", () => {
+    const readers = Object.keys(USER_AGENTS.readers);
+    const [, tokens] = /\(\?:([\w|-]+)\)\(\?=/.exec(AGENT_PATTERN_SOURCE);
+    const others = tokens.split("|").filter((token) => !readers.includes(token));
+    for (const name of [...core.AGENT_FAMILIES.filter((family) => !readers.includes(family)), "Google-NotebookLM"]) assert.ok(others.includes(name), name);
+    const source = `(?:^|[\\s(;])(?:${others.join("|")})(?:[/\\s;)]|$)`;
+    for (const [name, text] of [["Caddyfile", caddy], ["Caddyfile.analytics", caddyAnalytics]]) {
+      assert.deepEqual([...text.matchAll(/^\s*not header_regexp User-Agent `\(\?i\)([^`]+)`$/gm)].map((m) => m[1]), [source], name);
+    }
+    const map = nginxMap("$http_user_agent", "marque_ua");
+    assert.deepEqual(map.map(([regex, value]) => [regex.source, value]), [[new RegExp(source).source, "0"], [nginxRegex().source, "1"]], "nginx.conf: first match wins");
+  });
+
+  const required = [...UNSAFE_REQUEST_HEADERS, ...FRAMEWORK_HEADERS, ...CONDITIONAL_HEADERS, "cache-control", ...BROWSER_HEADERS];
 
   test("nginx.conf bypasses every unsafe, framework and Cache-Control header", () => {
     const key = nginx.match(/map "([^"]+)" \$marque \{/)[1];
@@ -795,6 +857,23 @@ describe("static: nginx.conf and Caddyfile agree with core", () => {
     assert.match(caddy, /\{http\.request\.orig_uri\.query\} == ""/);
     assert.match(caddy, /file \/_marque\{http\.request\.orig_uri\.path\}\/index\.html/, "missing variant -> no match -> original page");
   });
+
+  const MULTI_AGENT_UAS = [
+    "ChatGPT-User/1.0 Claude-Agent/1.0", "Claude-User/1.0 GPTBot/1.0", "Claude-User/1.0 Google-NotebookLM/1.0", "gptbot claude-user",
+    "Mozilla/5.0 (compatible; Googlebot/2.1; Claude-User/1.0)", "ExaUser/1.0 Perplexity-User/1.0",
+  ];
+  // Sec-Fetch-* headers, and whether a programmatic fetch() sends them.
+  const FETCH_METADATA = [
+    [{ "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", "sec-fetch-site": "cross-site" }, true],
+    ...["cors", "no-cors", "same-origin", "websocket", "CORS", " cors "].map((mode) => [{ "sec-fetch-mode": mode }, true]),
+    ...["same-origin", "same-site", "cross-site", "Same-Site"].map((site) => [{ "sec-fetch-site": site }, true]),
+    [{ "sec-fetch-dest": "Empty" }, true],
+    ...["navigate", "nested-navigate", "bogus", "cors, navigate", "cors;x", "cors|empty", "|", "corsx", "xcors", "1"].map((mode) => [{ "sec-fetch-mode": mode }, false]),
+    ...["document", "iframe", "image", "bogus", "empty, document", "empty|"].map((dest) => [{ "sec-fetch-dest": dest }, false]),
+    ...["none", "bogus", "cross-site, none", "|cross-site"].map((site) => [{ "sec-fetch-site": site }, false]),
+    [{ "sec-fetch-mode": "cors", "sec-fetch-dest": "document", "sec-fetch-site": "cross-site" }, false],
+    [{ "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", "sec-fetch-site": "none", "sec-fetch-user": "?1", "upgrade-insecure-requests": "1" }, false],
+  ];
 
   // $marque_variant as [key, file] pairs, without its volatile and default lines.
   const variantEntries = () => {
@@ -818,9 +897,11 @@ describe("static: nginx.conf and Caddyfile agree with core", () => {
     assert.ok(!nginxKeyMatches("~^1:/pricing\\z", "1:/PRICING"));
   });
 
-  test("emulated nginx maps pick the same variant as selectVariant", () => {
+  test("emulated nginx maps and Caddy matchers pick the same variant as selectVariant", () => {
     const key = nginx.match(/map "([^"]+)" \$marque \{/)[1];
-    const ua = nginxRegex();
+    const uaMap = nginxMap("$http_user_agent", "marque_ua");
+    const navigationMap = nginxMap('"$http_sec_fetch_mode|$http_sec_fetch_dest|$http_sec_fetch_site"', "marque_navigation");
+    const lookup = (map, value, fallback) => (map.find(([regex]) => regex.test(value)) ?? [null, fallback])[1];
     const variants = variantEntries();
     const emulate = (request) => {
       const url = new URL(request.url);
@@ -828,7 +909,10 @@ describe("static: nginx.conf and Caddyfile agree with core", () => {
       // which is what WHATWG URL.search gives too.
       const args = url.search.replace(/^\?/, "");
       const k = key.replace(/\$[a-z_]+/g, (v) => {
-        if (v === "$marque_ua") return ua.test(request.headers.get("user-agent") ?? "") ? "1" : "0";
+        if (v === "$marque_ua") return lookup(uaMap, request.headers.get("user-agent") ?? "", "0");
+        if (v === "$marque_navigation") {
+          return lookup(navigationMap, ["mode", "dest", "site"].map((name) => request.headers.get(`sec-fetch-${name}`) ?? "").join("|"), "1");
+        }
         if (v === "$request_method") return request.method;
         if (v === "$args") return args;
         return request.headers.get(v.slice("$http_".length).replaceAll("_", "-")) ?? "";
@@ -837,21 +921,38 @@ describe("static: nginx.conf and Caddyfile agree with core", () => {
       return variants.find(([variantKey]) => nginxKeyMatches(variantKey, `${marque}:${url.pathname}`))?.[1] ?? null;
     };
     const headerSets = [{}, ...required.map((h) => ({ [h]: BYPASS_HEADERS[h] ?? "1" })),
-      { "cache-control": 'ext="unclosed, no-transform' }, { accept: "text/html" }];
+      { "cache-control": 'ext="unclosed, no-transform' }, { accept: "text/html" }, ...FETCH_METADATA.map(([headers]) => headers)];
     let checked = 0;
     for (const p of ["/pricing", "/pricing?", "/pricing?plan=team", "/guides/migration", "/app", "/account", "/pricing-estimator",
       "/PRICING", "/Pricing", "/pricing/", "/guides/MIGRATION"]) {
-      for (const agent of [READER_UA, BROWSER_UA, "ChatGPT-User/1.0", "foo-Claude-User/1.0"]) {
+      for (const agent of [READER_UA, BROWSER_UA, "ChatGPT-User/1.0", "foo-Claude-User/1.0", "Claude-User/1.0 ChatGPT-User/1.0", ...MULTI_AGENT_UAS]) {
         for (const method of ["GET", "HEAD"]) {
           for (const headers of headerSets) {
             const request = req(p, agent, headers, method);
-            assert.equal(emulate(request), selectVariant(request, ENROLLED_PATHS), `${method} ${p} ${agent} ${JSON.stringify(headers)}`);
+            const want = selectVariant(request, ENROLLED_PATHS);
+            const label = `${method} ${p} ${agent} ${JSON.stringify(headers)}`;
+            assert.equal(emulate(request), want, `nginx.conf ${label}`);
+            for (const [name, match] of caddyMatchers) assert.equal(match(request), want, `${name} ${label}`);
             checked++;
           }
         }
       }
     }
     assert.ok(checked > 1000);
+
+    // What the shared answer is, for the cases above that name a reader and still look like someone else.
+    const variant = variantPath("/pricing");
+    for (const h of BROWSER_HEADERS) assert.equal(selectVariant(req("/pricing", READER_UA, { [h]: "1" }), ENROLLED_PATHS), null, h);
+    for (const ua of MULTI_AGENT_UAS) assert.equal(selectVariant(req("/pricing", ua), ENROLLED_PATHS), null, ua);
+    for (const [headers, isProgrammatic] of FETCH_METADATA) {
+      assert.equal(selectVariant(req("/pricing", READER_UA, headers), ENROLLED_PATHS), isProgrammatic ? variant : null, JSON.stringify(headers));
+    }
+    // nginx cannot see an empty header. Caddy can.
+    for (const name of ["sec-fetch-mode", "sec-fetch-dest", "sec-fetch-site", ...BROWSER_HEADERS]) {
+      const request = req("/pricing", READER_UA, { [name]: "" });
+      assert.equal(selectVariant(request, ENROLLED_PATHS), null, name);
+      for (const [file, match] of caddyMatchers) assert.equal(match(request), null, `${file} empty ${name}`);
+    }
   });
 
   test("snippets: exact paths, internal variants, private no-store, Vary, no ETag", () => {
@@ -2212,4 +2313,519 @@ ${"<p>Every plan includes support, exports and an audit log.</p>".repeat(5)}${fo
     assert.match(markdownVariants.get("/plans"), /## Actions[^]*\/shown/);
     assert.doesNotMatch(markdownVariants.get("/plans"), /concealed/);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Opt-in agent observation and Markdown for clients core has no name for
+
+/**
+ * index.mjs on the real core and analytics, with a note taken of what it passes
+ * to each: core's `calls` as argument lists, and the collectors' `configs`.
+ */
+async function loadWithSpies() {
+  return withTmp(async (tmp) => {
+    const real = (file) => JSON.stringify(new URL(`../../${file}`, import.meta.url).href);
+    for (const name of ["html", "markdown", "negotiation", "optimize"]) {
+      await put(path.join(tmp, "core", `${name}.mjs`), `export * from ${real(`core/${name}.mjs`)};\n`);
+    }
+    await put(path.join(tmp, "core", "index.mjs"), `
+      import { inspectRequestDelivery as inspect } from ${real("core/index.mjs")};
+      export * from ${real("core/index.mjs")};
+      export const calls = [];
+      export function inspectRequestDelivery(...args) { calls.push(args); return inspect(...args); }
+    `);
+    await put(path.join(tmp, "analytics", "index.mjs"), `
+      import { createAnalyticsCollector as create } from ${real("analytics/index.mjs")};
+      export * from ${real("analytics/index.mjs")};
+      export const configs = [];
+      export function createAnalyticsCollector(options) { configs.push(options); return create(options); }
+    `);
+    await put(path.join(tmp, "adapters", "static", "index.mjs"), await readFile(path.join(HERE, "index.mjs"), "utf8"));
+    const load = (file) => import(pathToFileURL(path.join(tmp, file)).href);
+    const adapter = await load("adapters/static/index.mjs");
+    return { adapter, calls: (await load("core/index.mjs")).calls, configs: (await load("analytics/index.mjs")).configs };
+  });
+}
+
+describe("static: opt-in agent observation and markdownByAccept", () => {
+  const MD = { accept: "text/markdown" };
+  const NEGOTIATED = "Accept-Encoding, User-Agent, Accept";
+  const UNNAMED_UA = "ExampleFetcher/1.0";
+  const INTERACTIVE_UAS = ["Claude-Agent", "Google-Agent", "ChatGPT-Agent"].map((name) => `Mozilla/5.0 (compatible; ${name}/1.0)`);
+  const CRAWLER_UAS = ["GPTBot/1.2", "ClaudeBot/1.0", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"];
+  const BOTH_ON = { markdown: true, markdownByAccept: true };
+  const spied = loadWithSpies();
+  const installed = { createDirHandler, createHandleRequest };
+
+  const snapshot = async (response) => ({ status: response.status, headers: [...response.headers], body: await response.text() });
+  const file = (dist, name) => path.join(dist, "_marque", "pricing", name);
+  const get = (ua, headers = MD, p = "/pricing") => req(p, ua, headers);
+  const ORIGINAL = "public, max-age=300";
+
+  /** Both handlers of `adapter` over the same pages, with compact HTML and Markdown for each. */
+  async function withHandlers(adapter, fn) {
+    await withTmp(async (tmp) => {
+      const dist = path.join(tmp, "dist");
+      await put(path.join(dist, "pricing", "index.html"), PRICING_HTML);
+      await put(path.join(dist, "guides", "migration", "index.html"), MIGRATION_HTML);
+      await generateStaticDir({ distDir: dist, paths: ENROLLED_PATHS, markdown: true });
+      assert.ok(existsSync(file(dist, "index.md")) && existsSync(file(dist, "index.html")));
+      await fn({
+        dist,
+        dir: async (options) => adapter.createDirHandler({ distDir: dist, paths: ENROLLED_PATHS, ...options }),
+        prebuilt: (options) => adapter.createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, origin: ORIGIN_URL, ...options }),
+      });
+    });
+  }
+  const each = ({ dir, prebuilt }) => [["createDirHandler", dir], ["createHandleRequest", prebuilt]];
+
+  async function assertOriginal(handle, request, label) {
+    const response = await handle(request);
+    assert.equal(response.headers.get("cache-control"), ORIGINAL, label);
+    assert.equal(await response.text(), PRICING_HTML, label);
+  }
+
+  test("off by default: no option, or a value other than true, changes any response or core call", async () => {
+    const { adapter, calls } = await spied;
+    await withHandlers(adapter, async (handlers) => {
+      const requests = () => [
+        get(READER_UA), get(READER_UA, {}), get(READER_UA, { ...MD, cookie: "a=b" }), get(UNNAMED_UA), get(BROWSER_UA),
+        ...[...INTERACTIVE_UAS, ...CRAWLER_UAS].map((ua) => get(ua)), req("/nope", UNNAMED_UA, MD), req("/pricing", UNNAMED_UA, MD, "HEAD"),
+      ];
+      const responses = async (handle) => {
+        const out = [];
+        for (const request of requests()) out.push(await snapshot(await handle(request)));
+        return out;
+      };
+      for (const [name, make] of each(handlers)) {
+        for (const markdown of [false, true]) {
+          const want = await responses(await make({ markdown }));
+          for (const options of [
+            { markdownByAccept: false, observeAgents: false }, { markdownByAccept: "true" }, { markdownByAccept: 1 }, { observeAgents: true },
+            { observeAgents: true, analytics: () => {} }, { analytics: { onEvent() {}, observeAgents: true, getAgentEvidence: () => ({ host: { verified: true, family: "GPTBot" } }) } },
+          ]) {
+            calls.length = 0;
+            assert.deepEqual(await responses(await make({ markdown, ...options })), want, `${name} ${JSON.stringify(options)}`);
+            assert.ok(calls.length > 0 && calls.every((call) => call.length === 2), "core gets no options");
+          }
+        }
+        // Accept alone turns nothing on while Markdown is off.
+        const off = await responses(await make({ markdown: false }));
+        for (const markdown of [false, undefined, "true", 1]) {
+          assert.deepEqual(await responses(await make({ markdown, markdownByAccept: true })), off, `${name}: markdown ${markdown}`);
+        }
+      }
+    });
+    assert.equal(adapter.selectVariant(get(UNNAMED_UA), ENROLLED_PATHS, { markdownByAccept: true }), null);
+    assert.equal(adapter.selectVariant(get(READER_UA), ENROLLED_PATHS, { markdownByAccept: true }), variantPath("/pricing"));
+  });
+
+  test("an unnamed client that prefers Markdown gets Markdown, and nobody else's answer changes", async () => {
+    await withHandlers(installed, async (handlers) => {
+      for (const [name, make] of each(handlers)) {
+        const handle = await make(BOTH_ON);
+        for (const ua of [READER_UA, UNNAMED_UA]) assertVariantHeaders(await handle(get(ua)), { type: "text/markdown", vary: NEGOTIATED });
+        assertVariantHeaders(await handle(get(READER_UA, {})), { vary: NEGOTIATED });
+        for (const accept of ["text/html", "*/*", "text/html, text/markdown", "text/markdown;q=0", "text/markdown;;"]) {
+          await assertOriginal(handle, get(UNNAMED_UA, { accept }), `${name} ${accept}`);
+        }
+        await assertOriginal(handle, get(UNNAMED_UA, {}), name);
+        for (const ua of [...INTERACTIVE_UAS, ...CRAWLER_UAS]) await assertOriginal(handle, get(ua), `${name} ${ua}`);
+        await assertOriginal(handle, get(BROWSER_UA, { ...MD, "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" }), `${name} navigation`);
+        for (const [header, value] of Object.entries(BYPASS_HEADERS)) {
+          await assertOriginal(handle, get(UNNAMED_UA, { ...MD, [header]: value }), `${name} ${header}`);
+        }
+      }
+    });
+  });
+
+  test("selectVariant: Markdown path or null for an unnamed client, never the compact HTML path", async () => {
+    assert.equal(selectVariant(get(UNNAMED_UA), ENROLLED_PATHS, BOTH_ON), markdownVariantPath("/pricing"));
+    assert.equal(selectVariant(get(UNNAMED_UA, {}), ENROLLED_PATHS, BOTH_ON), null);
+    assert.equal(selectVariant(get(UNNAMED_UA), ENROLLED_PATHS, { ...BOTH_ON, prefersMarkdown: () => false }), null);
+    assert.equal(selectVariant(get(UNNAMED_UA, {}), ENROLLED_PATHS, { ...BOTH_ON, prefersMarkdown: () => true }), null);
+    assert.equal(selectVariant(get(UNNAMED_UA, MD, "/pricing?a=1"), ENROLLED_PATHS, BOTH_ON), null);
+    assert.equal(selectVariant(get(READER_UA, {}), ENROLLED_PATHS, BOTH_ON), variantPath("/pricing"));
+    for (const ua of [...INTERACTIVE_UAS, ...CRAWLER_UAS]) assert.equal(selectVariant(get(ua), ENROLLED_PATHS, BOTH_ON), null, ua);
+  });
+
+  test("without usable Markdown a named reader gets compact HTML, and an unnamed client the original", async () => {
+    await withHandlers(installed, async ({ dist, dir, prebuilt }) => {
+      const handle = await dir(BOTH_ON);
+      const markdown = await readFile(file(dist, "index.md"), "utf8");
+      const check = async (label) => {
+        assertVariantHeaders(await handle(get(READER_UA)), { vary: NEGOTIATED });
+        await assertOriginal(handle, get(UNNAMED_UA), label);
+      };
+      for (const text of ["", "{", "null", '{"link":""}', '{"set-cookie":"a=b"}']) {
+        await put(file(dist, "index.md.json"), text);
+        await check(`index.md.json ${text}`);
+      }
+      await rm(file(dist, "index.md.json"));
+      assertVariantHeaders(await handle(get(UNNAMED_UA)), { type: "text/markdown", vary: NEGOTIATED });
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        await chmod(file(dist, "index.md"), 0o000);
+        await check("unreadable index.md");
+      }
+      await rm(file(dist, "index.md"));
+      await check("missing index.md");
+      await rm(file(dist, "index.html"));
+      for (const ua of [READER_UA, UNNAMED_UA]) await assertOriginal(handle, get(ua), "no variant at all");
+      await put(file(dist, "index.md"), markdown);
+      assertVariantHeaders(await handle(get(UNNAMED_UA)), { type: "text/markdown", vary: NEGOTIATED });
+
+      // Skipped by the build, rather than lost afterwards.
+      const skipped = await prebuilt({ ...BOTH_ON, htmlToMarkdown: () => null });
+      assert.equal(skipped.markdownVariants.size, 0);
+      assertVariantHeaders(await skipped(get(READER_UA)), { vary: NEGOTIATED });
+      await assertOriginal(skipped, get(UNNAMED_UA), "not converted");
+    });
+  });
+
+  test("verified evidence keeps the original for an interactive agent that does not name itself", async () => {
+    const evidence = (value) => selectVariant(get(UNNAMED_UA), ENROLLED_PATHS, { ...BOTH_ON, getAgentEvidence: () => value });
+    assert.equal(evidence({ host: { verified: true, family: "ChatGPT-Agent" } }), null);
+    for (const nothing of [null, undefined]) assert.equal(evidence(nothing), markdownVariantPath("/pricing"));
+  });
+
+  test("headers are never evidence, and core gets only evidence from the hook", async () => {
+    const { adapter, calls } = await spied;
+    const pick = (options, headers = {}) => {
+      calls.length = 0;
+      return [adapter.selectVariant(get(UNNAMED_UA, { ...MD, ...headers }), ENROLLED_PATHS, { ...BOTH_ON, ...options }), calls.map((call) => call[2])];
+    };
+    const plain = { markdown: true, markdownByAccept: true };
+    const claims = { "x-verified-bot": "true", "cf-verified-bot": "true", "x-vercel-verified-bot": "1", forwarded: "for=192.0.2.1" };
+    assert.deepEqual(pick({}, claims), [markdownVariantPath("/pricing"), [plain]]);
+    // Core reads this one itself, and only to turn a request down.
+    assert.deepEqual(pick({}, { "signature-agent": '"https://chatgpt.com"' }), [null, [plain]]);
+    assert.deepEqual(pick({ getAgentEvidence: { host: { verified: true } } }), [markdownVariantPath("/pricing"), [plain]], "only a function is a hook");
+    const host = { verified: true, family: "Google-Agent" };
+    const answer = { host, markdown: false, markdownByAccept: false, verified: true, clientIp: "192.0.2.1" };
+    assert.deepEqual(pick({ getAgentEvidence: () => answer }), [null, [{ ...plain, host, clientIp: "192.0.2.1" }]], "evidence sets no other option");
+  });
+
+  test("the hook's evidence reaches core without markdownByAccept, and only for a request that could be rewritten", async () => {
+    const { adapter, calls } = await spied;
+    const host = { verified: true, family: "GPTBot" };
+    let asked = 0;
+    const getAgentEvidence = () => { asked++; return { host }; };
+    for (const options of [{}, { markdown: true }, { markdownByAccept: true }, { markdown: true, markdownByAccept: false }]) {
+      const label = JSON.stringify(options);
+      calls.length = asked = 0;
+      assert.equal(adapter.selectVariant(get(READER_UA), ENROLLED_PATHS, { ...options, getAgentEvidence }), null, label);
+      assert.deepEqual(calls.at(-1)[2], { host, markdown: options.markdown === true, markdownByAccept: false }, label);
+      assert.equal(asked, 1, label);
+      for (const request of [get(BROWSER_UA), get(UNNAMED_UA), req("/nope", READER_UA), get(READER_UA, { cookie: "a=b" })]) {
+        assert.equal(adapter.selectVariant(request, ENROLLED_PATHS, { ...options, getAgentEvidence }), null, label);
+      }
+      assert.equal(asked, 1, `${label}: evidence cannot change a refusal`);
+      // A failed hook leaves a named reader as it is without one.
+      const failed = () => { throw new Error("leak"); };
+      assert.equal(adapter.selectVariant(get(READER_UA, {}), ENROLLED_PATHS, { ...options, getAgentEvidence: failed }), variantPath("/pricing"), label);
+      assert.equal(calls.at(-1).length, 2, label);
+    }
+  });
+
+  test("a hook that throws or returns a promise means the original for unnamed clients, and changes nothing for readers", async () => {
+    const { adapter } = await spied;
+    await withHandlers(adapter, async (handlers) => {
+      for (const [name, make] of each(handlers)) {
+        for (const getAgentEvidence of [() => { throw new Error("leak"); }, async () => null, () => Promise.reject(new Error("leak"))]) {
+          const events = [];
+          const handle = await make({ ...BOTH_ON, observeAgents: true, analytics: (event) => { events.push(event); }, getAgentEvidence });
+          await assertOriginal(handle, get(UNNAMED_UA), name);
+          assertVariantHeaders(await handle(get(READER_UA)), { type: "text/markdown", vary: NEGOTIATED });
+          assert.equal(events.length, 2, `${name}: both are still recorded`);
+        }
+      }
+    });
+  });
+
+  test("the collector gets observeAgents and the hook, which is asked once per request", async () => {
+    const { adapter, configs } = await spied;
+    const evidence = { host: { verified: true, family: "MistralAI-User" } };
+    await withHandlers(adapter, async (handlers) => {
+      for (const [name, make] of each(handlers)) {
+        const configOf = async (options) => {
+          configs.length = 0;
+          const handle = await make(options);
+          assert.equal(configs.length, 1, name);
+          return { config: configs[0], handle };
+        };
+        const onEvent = () => {};
+        for (const [options, want] of [
+          [{ analytics: onEvent }, false], [{ analytics: { onEvent } }, false], [{ analytics: onEvent, observeAgents: "true" }, false],
+          [{ analytics: onEvent, observeAgents: true }, true], [{ analytics: { onEvent, observeAgents: true } }, true],
+          [{ analytics: onEvent, ...BOTH_ON }, false], // Markdown by Accept counts nobody new
+        ]) {
+          const { config } = await configOf(options);
+          assert.equal(config.observeAgents, want, `${name} ${JSON.stringify(options)}`);
+          assert.ok(!("getAgentEvidence" in config), "no evidence source by default");
+          assert.equal(config.adapter, "static");
+        }
+
+        const asked = [];
+        const getAgentEvidence = (request) => { asked.push(request); return evidence; };
+        const { config, handle } = await configOf({ ...BOTH_ON, analytics: onEvent, observeAgents: true, getAgentEvidence });
+        const request = get(UNNAMED_UA);
+        assertVariantHeaders(await handle(request), { type: "text/markdown", vary: NEGOTIATED });
+        assert.deepEqual(config.getAgentEvidence(request), evidence);
+        assert.deepEqual([asked.length, asked[0] === request], [1, true], name);
+
+        // Given to analytics only, it informs events and never picks a page.
+        const own = () => ({ host: { verified: true, family: "ChatGPT-Agent" } });
+        const forEvents = await configOf({ ...BOTH_ON, analytics: { onEvent, observeAgents: true, getAgentEvidence: own } });
+        assert.equal(forEvents.config.getAgentEvidence, own);
+        assertVariantHeaders(await forEvents.handle(get(UNNAMED_UA)), { type: "text/markdown", vary: NEGOTIATED });
+      }
+    });
+  });
+
+  describe("real core and analytics, end to end", () => {
+    const TS = "2026-12-21T17:51:16Z";
+    const SIGNED = { "signature-agent": '"https://chatgpt.com"', "signature-input": 'sig1=("@authority");created=1797768000', signature: "sig1=:dGVzdA==:" };
+    const AGENTS = [
+      ["Claude-Agent/1.0", MD, "Claude-Agent", "browser", "interactive_agent"],
+      ["ChatGPT-Agent/1.0", { ...MD, ...SIGNED }, "ChatGPT-Agent", "browser", "interactive_agent"],
+      [BROWSER_UA, { ...MD, ...SIGNED }, "ChatGPT-Agent", "browser", "interactive_agent"], // only the signature names it
+      ["GPTBot/1.2", MD, "GPTBot", "training", "crawler_not_eligible"],
+    ];
+    const agent = (family, kind, verification, prefersMarkdown = true) =>
+      ({ schema: "marque.agent.v1", family, kind, verification, prefersMarkdown });
+    const UNNAMED = agent(null, "unknown", "unknown");
+    const bytes = { htmlBytesBefore: null, htmlBytesAfter: null };
+    const origin = { ts: TS, environment: "production", adapter: "static", page: "/pricing" };
+    const observation = (who, result, reason, format = null) =>
+      ({ schema: "marque.agent_observation.v1", ...origin, agent: who, result, reason, format, ...bytes });
+    /** A reader's event without its `metrics`, which has its own tests above. */
+    const visit = (who, result, reason, format = null) =>
+      ({ schema: "marque.response.v1", ...origin, reader: "Claude-User", result, reason, ...bytes, ...(who && { agent: who, format }) });
+
+    /** Run `fn(name, open, dist)` for each handler; `open(options)` gives a handler and `take()`, its valid events so far. */
+    async function withObserved(fn) {
+      await withHandlers(installed, async (handlers) => {
+        for (const [name, make] of each(handlers)) {
+          const open = async (options) => {
+            const events = [];
+            const handle = await make({ observeAgents: true, analytics: { onEvent: (event) => { events.push(event); }, now: () => TS }, ...options });
+            const take = () => events.splice(0).map((event) => {
+              assert.deepEqual(validateAnalyticsEvent(event), { ok: true }, `${name}: ${JSON.stringify(event)}`);
+              return event;
+            });
+            return { handle, take };
+          };
+          await fn(name, open, handlers.dist);
+        }
+      });
+    }
+    const withoutMetrics = (events) => events.map(({ metrics, ...event }) => event);
+
+    test("a named reader keeps its schema and gains `agent`: claimed, and verified only by the hook", async () => {
+      await withObserved(async (name, open) => {
+        const forged = { "x-verified-bot": "true", "cf-verified-bot": "true" };
+        for (const [getAgentEvidence, verification] of [
+          [undefined, "claimed"], [() => null, "claimed"], [() => ({ verified: true }), "claimed"], [async () => ({ host: { verified: true, family: "Claude-User" } }), "claimed"],
+          [() => ({ host: { verified: true, family: "Claude-User" } }), "verified"],
+        ]) {
+          for (const flags of [{}, BOTH_ON]) {
+            const { handle, take } = await open({ ...flags, getAgentEvidence });
+            const format = flags.markdown === true ? "markdown" : "html";
+            assertVariantHeaders(await handle(get(READER_UA, { ...MD, ...forged })), format === "markdown" ? { type: "text/markdown", vary: NEGOTIATED } : {});
+            assert.deepEqual(take(), [visit(agent("Claude-User", "reader", verification), "compact", "prebuilt", format)], `${name} ${verification}`);
+          }
+        }
+      });
+    });
+
+    test("interactive agents and crawlers: the untouched original and one observation with core's reason", async () => {
+      await withObserved(async (name, open) => {
+        const plain = await open({ analytics: undefined, observeAgents: false });
+        for (const [flags, reasonFor] of [
+          [BOTH_ON, (reason) => reason], [{ markdown: true }, () => "not_optimized"], [{}, () => "not_optimized"],
+        ]) {
+          const { handle, take } = await open(flags);
+          for (const [ua, headers, family, kind, reason] of AGENTS) {
+            const label = `${name} ${JSON.stringify(flags)} ${family}`;
+            const response = await snapshot(await handle(get(ua, headers)));
+            assert.deepEqual(response, await snapshot(await plain.handle(get(ua, headers))), label);
+            assert.equal(response.body, PRICING_HTML, label);
+            assert.deepEqual(take(), [observation(agent(family, kind, "claimed"), "original", reasonFor(reason))], label);
+          }
+        }
+      });
+    });
+
+    test("an unnamed client that prefers Markdown: Markdown, or the original and variant_unavailable without it", async () => {
+      await withObserved(async (name, open, dist) => {
+        const { handle, take } = await open(BOTH_ON);
+        const isDir = name === "createDirHandler";
+        assertVariantHeaders(await handle(get(UNNAMED_UA)), { type: "text/markdown", vary: NEGOTIATED });
+        assert.deepEqual(take(), [observation(UNNAMED, "compact", "prebuilt", "markdown")], name);
+
+        const lost = async (serve, events, label) => {
+          await assertOriginal(serve, get(UNNAMED_UA), label);
+          assert.deepEqual(events(), [observation(UNNAMED, "original", "variant_unavailable")], label);
+        };
+        if (isDir) {
+          await put(file(dist, "index.md.json"), "{");
+          await lost(handle, take, "corrupt index.md.json");
+          await rm(file(dist, "index.md.json"));
+          const markdown = await readFile(file(dist, "index.md"), "utf8");
+          await rm(file(dist, "index.md"));
+          await lost(handle, take, "missing index.md");
+          await put(file(dist, "index.md"), markdown);
+        } else {
+          handle.markdownVariants.delete("/pricing");
+          await lost(handle, take, "missing Markdown");
+          const skipped = await open({ ...BOTH_ON, htmlToMarkdown: () => null });
+          await lost(skipped.handle, skipped.take, "skipped by the build");
+        }
+
+        // This adapter's own rules, and core's.
+        for (const [headers, reason] of [
+          [{ "cache-control": "max-age=0" }, "request_bypass"], [{ "if-none-match": "*" }, "request_bypass"], [{ cookie: "a=b" }, "unsafe_request_header"],
+          [{ "sec-fetch-mode": "navigate" }, "navigation_request"],
+        ]) {
+          await assertOriginal(handle, get(UNNAMED_UA, { ...MD, ...headers }), `${name} ${reason}`);
+          assert.deepEqual(take(), [observation(UNNAMED, "original", reason)], `${name} ${JSON.stringify(headers)}`);
+        }
+      });
+    });
+
+    test("a reader event with an agent has `format` itself, and keeps `metrics` only when they are on", async () => {
+      await withObserved(async (name, open) => {
+        for (const metrics of [true, false]) {
+          for (const [flags, accept, format] of [
+            [{}, {}, "html"], [{ markdown: true }, {}, "html"], [{ markdown: true }, MD, "markdown"], [BOTH_ON, MD, "markdown"],
+          ]) {
+            const label = `${name} metrics ${metrics} ${JSON.stringify(flags)} ${format}`;
+            const { handle, take } = await open({ ...flags, metrics });
+            await handle(get(READER_UA, accept));
+            const [event] = take();
+            assert.deepEqual([event.schema, event.format], ["marque.response.v1", format], label);
+            assert.deepEqual(event.agent, agent("Claude-User", "reader", "claimed", accept === MD), label);
+            assert.equal("metrics" in event, metrics, label);
+            if (metrics) assert.deepEqual([event.metrics.format, event.metrics.processingUs > 0], [format, true], label);
+
+            // Without observeAgents nothing about the event is new.
+            const legacy = await open({ ...flags, metrics, observeAgents: false });
+            await legacy.handle(get(READER_UA, accept));
+            const [old] = legacy.take();
+            assert.ok(!("agent" in old) && !("format" in old), label);
+            assert.equal(old.metrics?.format, metrics || flags.markdown ? format : undefined, label);
+          }
+        }
+      });
+    });
+
+    test("`metrics` appears on an observation only when it is on", async () => {
+      await withObserved(async (name, open) => {
+        const { handle, take } = await open({ ...BOTH_ON, metrics: true });
+        await handle(get(UNNAMED_UA));
+        const [{ metrics, ...event }] = take();
+        assert.deepEqual(event, observation(UNNAMED, "compact", "prebuilt", "markdown"), name);
+        assert.deepEqual([metrics.format, metrics.processingUs > 0], ["markdown", true], name);
+      });
+    });
+
+    test("an ordinary browser gets the original and is not recorded", async () => {
+      await withObserved(async (name, open) => {
+        const { handle, take } = await open(BOTH_ON);
+        for (const headers of [{ accept: "text/html" }, {}, { accept: "text/html", "sec-fetch-mode": "navigate" }]) {
+          await assertOriginal(handle, get(BROWSER_UA, headers), name);
+        }
+        assert.deepEqual(take(), [], name);
+      });
+    });
+
+    test("a named reader with conflicting signals gets the original, as request_bypass", async () => {
+      await withObserved(async (name, open) => {
+        for (const flags of [{}, { markdown: true }, { markdownByAccept: true }, BOTH_ON]) {
+          for (const family of ["GPTBot", "ChatGPT-Agent"]) {
+            const label = `${name} ${JSON.stringify(flags)} ${family}`;
+            const byHook = await open({ ...flags, getAgentEvidence: () => ({ host: { verified: true, family } }) });
+            for (const headers of [MD, {}]) {
+              await assertOriginal(byHook.handle, get(READER_UA, headers), label);
+              const who = agent(null, "unknown", "unknown", headers === MD);
+              assert.deepEqual(byHook.take(), [visit(who, "original", "request_bypass")], label);
+            }
+            // The evidence keeps the page whether or not agents are observed, or anything is recorded.
+            await assertOriginal((await open({ ...flags, observeAgents: false, analytics: undefined, getAgentEvidence: () => ({ host: { verified: true, family } }) })).handle, get(READER_UA), label);
+          }
+        }
+        // The request's own signature headers conflict too, whatever the options.
+        for (const [flags, who] of [[{}, UNNAMED], [{ observeAgents: false }, null]]) {
+          const { handle, take } = await open(flags);
+          await assertOriginal(handle, get(READER_UA, { ...MD, ...SIGNED }), `${name} signature`);
+          assert.deepEqual(withoutMetrics(take()), [visit(who, "original", "request_bypass")], `${name} signature`);
+        }
+      });
+    });
+
+    test("verifySignature runs at most once per request, for serving and events together", async () => {
+      await withObserved(async (name, open) => {
+        for (const flags of [{}, BOTH_ON]) {
+          for (const ua of [READER_UA, UNNAMED_UA]) {
+            const label = `${name} ${JSON.stringify(flags)} ${ua}`;
+            // Replay protected: the same signature is good once.
+            const seen = new Map();
+            const evidence = {
+              marker: "this",
+              verifySignature(request) {
+                assert.equal(this.marker, "this");
+                seen.set(request, (seen.get(request) ?? 0) + 1);
+                return seen.get(request) === 1 ? { verified: true, family: "ChatGPT-Agent" } : { verified: false };
+              },
+            };
+            const { handle, take } = await open({ ...flags, getAgentEvidence: () => evidence });
+            const requests = [get(ua), get(ua)];
+            for (const request of requests) {
+              await assertOriginal(handle, request, label);
+              const [event] = take();
+              if (ua === UNNAMED_UA) assert.deepEqual(event.agent, agent("ChatGPT-Agent", "browser", "verified"), label);
+              else assert.equal(event.reason, "request_bypass", label);
+            }
+            assert.deepEqual([...seen.values()], [1, 1], label);
+
+            let calls = 0;
+            const failing = await open({ ...flags, getAgentEvidence: () => ({ verifySignature() { calls++; throw new Error("leak"); } }) });
+            await failing.handle(get(ua));
+            assert.deepEqual([calls, failing.take().length], [1, 1], `${label}: a failed check is not repeated`);
+          }
+        }
+        // Nothing to decide and nothing to record: the check never runs.
+        let idleCalls = 0;
+        const idle = await open({ observeAgents: false, getAgentEvidence: () => ({ verifySignature() { idleCalls++; return null; } }) });
+        await assertOriginal(idle.handle, get(BROWSER_UA, {}), name);
+        assert.equal(idleCalls, 0, name);
+      });
+    });
+
+    test("without observeAgents only named readers are counted, even when markdownByAccept serves others", async () => {
+      await withObserved(async (name, open) => {
+        const { handle, take } = await open({ ...BOTH_ON, observeAgents: false });
+        assertVariantHeaders(await handle(get(UNNAMED_UA)), { type: "text/markdown", vary: NEGOTIATED });
+        for (const [ua, headers] of AGENTS) await assertOriginal(handle, get(ua, headers), name);
+        assert.deepEqual(take(), [], name);
+        await handle(get(READER_UA));
+        const events = take();
+        assert.deepEqual(withoutMetrics(events), [visit(null, "compact", "prebuilt")], name);
+        assert.deepEqual(Object.keys(events[0]), [...EVENT_EXTENDED_KEYS], name);
+      });
+    });
+  });
+
+  test("nginx and Caddy have neither option, and the README says why", async () => {
+    for (const name of ["nginx.conf", "nginx-analytics.conf", "Caddyfile", "Caddyfile.analytics"]) {
+      const text = await readFile(path.join(HERE, name), "utf8");
+      assert.match(text, /named readers only/i, name);
+      const code = text.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
+      assert.doesNotMatch(code, /http_accept\b|header(?:_regexp)? (?:\w+ )?Accept\b|verified|markdown/i, name);
+    }
+    const readme = await readFile(path.join(HERE, "README.md"), "utf8");
+    for (const text of ["markdownByAccept", "observeAgents", "getAgentEvidence", "RFC 9110", "work only with the Node handlers", "never compact HTML"]) {
+      assert.ok(readme.includes(text), text);
+    }
+  });
 });

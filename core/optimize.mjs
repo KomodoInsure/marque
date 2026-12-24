@@ -1,4 +1,6 @@
-import { CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, inspectResponseEligibility, requestEligibility } from "./policy.mjs";
+import {
+  CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, defensiveAgentOptions, inspectRequestDelivery, inspectResponseEligibility,
+} from "./policy.mjs";
 import { commentEnd, inspectHtml, parseTag } from "./html.mjs";
 import { inspectMarkdown } from "./markdown.mjs";
 import { prefersMarkdown } from "./negotiation.mjs";
@@ -279,7 +281,8 @@ function setHeadHeaders(headers, md) {
 }
 
 /**
- * Rewrite an approved public HTML response for a user-initiated AI reader.
+ * Rewrite an approved public HTML response for a user-initiated AI reader, or
+ * for any client that asks for Markdown when `options.markdownByAccept` is on.
  * Returns the original `response` object, unread, whenever anything is
  * ineligible, unsupported or fails.
  *
@@ -294,6 +297,12 @@ function setHeadHeaders(headers, md) {
  * request's Accept header prefers it and the Markdown is smaller. Eligibility
  * is unchanged. Every rewrite then varies on Accept as well, and the snapshot
  * gains `format`: "markdown", "html" or, when nothing was rewritten, null.
+ *
+ * `options.markdownByAccept === true`, together with `markdown: true`, extends
+ * Markdown to clients that are not readers but prefer it in Accept. They get
+ * Markdown or the original page, never compact HTML. See
+ * inspectRequestDelivery() for who is excluded, and for the optional evidence
+ * `host`, `verifiedSignature` and `verifySignature`.
  *
  * `options.url` is the page's public URL, used only for Markdown: it is named
  * as the source and resolves relative links. It defaults to `request.url`. An
@@ -312,7 +321,7 @@ function setHeadHeaders(headers, md) {
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
@@ -336,12 +345,15 @@ export async function optimize(request, response, paths, options = {}) {
     onDecision = typeof options?.onDecision === "function" ? options.onDecision : null;
     const onProcessingStart = typeof options?.onProcessingStart === "function" ? options.onProcessingStart : null;
     markdownEnabled = options?.markdown === true;
+    const markdownByAccept = markdownEnabled && options?.markdownByAccept === true;
     const maxBytes =
       Number.isSafeInteger(options?.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_BYTES;
 
-    const requestCheck = requestEligibility(request, paths);
-    if (!requestCheck.ok) {
-      report("bypass", requestCheck.reason);
+    const delivery = inspectRequestDelivery(request, paths, {
+      ...defensiveAgentOptions(options), markdown: markdownEnabled, markdownByAccept,
+    });
+    if (!delivery.ok) {
+      report("bypass", delivery.reason);
       return response;
     }
     const type = inspectResponseEligibility(response, maxBytes);
@@ -391,8 +403,9 @@ export async function optimize(request, response, paths, options = {}) {
     // onToken observer (or any other option) through to the tokenizer.
     const inspected = inspectHtml(html, { maxBytes, minTextLength: options?.minTextLength });
     if (inspected.html === null) return fallback(inspected.reason);
-    const compactBytes =
-      inspected.changed && inspected.html !== html ? new TextEncoder().encode(inspected.html) : null;
+    // null when there is nothing to remove, or when this client may not have it.
+    const compactBytes = delivery.allowCompactHtml && inspected.changed && inspected.html !== html
+      ? new TextEncoder().encode(inspected.html) : null;
 
     // Build the rewrite first, so that anything that throws leaves the original
     // unread, then release the original's buffered tee branch.
@@ -413,19 +426,22 @@ export async function optimize(request, response, paths, options = {}) {
       return result;
     };
 
-    if (markdownEnabled && prefersMarkdown(request.headers.get("accept"))) {
+    if (markdownEnabled && delivery.allowMarkdown && prefersMarkdown(request.headers.get("accept"))) {
       const pageUrl = options?.url;
       const url = pageUrl === undefined ? request.url : (pageUrl ?? undefined);
       const md = inspectMarkdown(inspected.html, { url, maxBytes, minTextLength: options?.minTextLength, originalHtml: html });
       if (md.markdown !== null) {
         const mdBytes = new TextEncoder().encode(md.markdown);
-        // Markdown is served only when it is the smallest version of the page.
+        // Markdown is served only when it is the smallest version that this
+        // client may have.
         const limit = compactBytes !== null ? Math.min(size, compactBytes.byteLength) : size;
         if (mdBytes.byteLength < limit) return rewrite(mdBytes, "markdown", md);
+      } else if (!delivery.allowCompactHtml) {
+        return fallback("markdown_unavailable");
       }
     }
 
-    if (compactBytes === null) {
+    if (!delivery.allowCompactHtml || compactBytes === null) {
       report("unchanged", "no_change", size, size);
       return response;
     }

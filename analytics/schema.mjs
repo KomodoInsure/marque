@@ -1,11 +1,17 @@
-// The marque.response.v1 event contract: closed enums, validation and the
-// Cloudflare Workers Analytics Engine mapping. Pure functions on standard Web
-// APIs. Every string an event can carry is a constant from this file, a page ID
+// The marque.response.v1 and marque.agent_observation.v1 event contracts: closed
+// enums, validation and the Cloudflare Workers Analytics Engine mapping. Pure
+// functions on standard Web APIs. Every string an event can carry is a constant from this file, a page ID
 // the site owner configured or a region code from the host's own runtime
 // metadata; request, response and error text never is.
+import {
+  AGENT_FAMILIES,
+  AGENT_KINDS,
+  AGENT_VERIFICATIONS,
+  isValidAgentClassification,
+} from "../core/agents.mjs";
 import { READER_FAMILIES } from "../core/reader.mjs";
 
-export { READER_FAMILIES };
+export { AGENT_FAMILIES, AGENT_KINDS, AGENT_VERIFICATIONS, READER_FAMILIES };
 
 export const EVENT_SCHEMA = "marque.response.v1";
 
@@ -23,8 +29,8 @@ export const EVENT_KEYS = Object.freeze([
 ]);
 
 /**
- * The optional, closed `metrics` extension. An event has either exactly
- * EVENT_KEYS or exactly EVENT_EXTENDED_KEYS. Inside `metrics`, null means not
+ * The optional, closed `metrics` extension. An event has exactly EVENT_KEYS or
+ * EVENT_EXTENDED_KEYS, and either can also have `agent` with `format`. Inside `metrics`, null means not
  * measured; it is never written as 0.
  */
 export const EVENT_METRICS_SCHEMA = "marque.metrics.v1";
@@ -40,6 +46,25 @@ export const EVENT_METRICS_KEYS = Object.freeze([
 ]);
 
 export const EVENT_EXTENDED_KEYS = Object.freeze([...EVENT_KEYS, "metrics"]);
+
+/**
+ * The optional, closed `agent` extension: core's classifyAgent() result. It
+ * holds closed enums and a boolean, never text from the request.
+ */
+export const EVENT_AGENT_SCHEMA = "marque.agent.v1";
+
+export const EVENT_AGENT_KEYS = Object.freeze(["schema", "family", "kind", "verification", "prefersMarkdown"]);
+
+/**
+ * Every set of own keys a marque.response.v1 event can have. An event with an
+ * agent carries the format served itself, so that it needs no `metrics` for it.
+ */
+const RESPONSE_KEY_SETS = [
+  EVENT_KEYS,
+  EVENT_EXTENDED_KEYS,
+  [...EVENT_KEYS, "agent", "format"],
+  [...EVENT_EXTENDED_KEYS, "agent", "format"],
+];
 
 /** The representation served. */
 export const EVENT_FORMATS = Object.freeze(["html", "markdown"]);
@@ -157,6 +182,58 @@ export const EVENT_REASONS_BY_RESULT = Object.freeze({
   ]),
 });
 
+/**
+ * One response to an agent that is not one of READER_FAMILIES by User-Agent. It
+ * is a separate schema, so that everything that counts marque.response.v1
+ * events keeps counting reader visits only.
+ */
+export const AGENT_OBSERVATION_SCHEMA = "marque.agent_observation.v1";
+
+export const AGENT_OBSERVATION_KEYS = Object.freeze([
+  "schema",
+  "ts",
+  "environment",
+  "adapter",
+  "page",
+  "agent",
+  "result",
+  "reason",
+  "format",
+  "htmlBytesBefore",
+  "htmlBytesAfter",
+]);
+
+export const AGENT_OBSERVATION_EXTENDED_KEYS = Object.freeze([...AGENT_OBSERVATION_KEYS, "metrics"]);
+
+/** Why core left the page as it is for an agent. A marque.response.v1 event never carries these. */
+export const AGENT_OBSERVATION_EXTRA_REASONS = Object.freeze([
+  "markdown_unavailable",
+  "markdown_not_preferred",
+  "ambiguous_agent",
+  "interactive_agent",
+  "signed_browser_hint",
+  "navigation_request",
+  "crawler_not_eligible",
+]);
+
+export const AGENT_OBSERVATION_REASONS = Object.freeze([...EVENT_REASONS, ...AGENT_OBSERVATION_EXTRA_REASONS]);
+
+export const AGENT_OBSERVATION_REASONS_BY_RESULT = Object.freeze({
+  compact: EVENT_REASONS_BY_RESULT.compact,
+  original: Object.freeze([...EVENT_REASONS_BY_RESULT.original, ...AGENT_OBSERVATION_EXTRA_REASONS]),
+  error: EVENT_REASONS_BY_RESULT.error,
+});
+
+/** The extra reasons for which core turned the request itself down. */
+const AGENT_REQUEST_VETO_REASONS = new Set([
+  "markdown_not_preferred",
+  "ambiguous_agent",
+  "interactive_agent",
+  "signed_browser_hint",
+  "navigation_request",
+  "crawler_not_eligible",
+]);
+
 const DEFAULT_REASONS = new Map([
   ["compact", "optimized"],
   ["original", "not_optimized"],
@@ -179,6 +256,8 @@ const REGION = /^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){1,31}$/;
 const REGION_INPUT = /^[ \t]*([A-Za-z0-9-]{2,32})[ \t]*$/;
 /** What createEvent() reads for `metrics`, flat on its input or nested. */
 const METRICS_FIELDS = EVENT_METRICS_KEYS.filter(key => key !== "schema");
+/** The core classification inside `agent`. */
+const CLASSIFICATION_FIELDS = EVENT_AGENT_KEYS.filter(key => key !== "schema");
 
 const hasUnsafeSegments = value => value.includes("//") || value.split("/").some(s => s === "." || s === "..");
 const isByteCount = value => Number.isSafeInteger(value) && value >= 0;
@@ -294,12 +373,36 @@ export function isReasonForResult(reason, result) {
 
 /**
  * The reason itself when `result` can carry it, else the default for `result`.
+ * Core's newer reasons for turning a request down, which only an agent
+ * observation can carry, become the neutral "request_bypass" on an original.
  * @param {unknown} value
  * @param {string} result one of EVENT_RESULTS
  * @returns {string} one of EVENT_REASONS
  */
 export function normalizeReason(value, result) {
-  return isReasonForResult(value, result) ? value : (DEFAULT_REASONS.get(result) ?? "adapter_error");
+  if (isReasonForResult(value, result)) return value;
+  if (result === "original" && AGENT_REQUEST_VETO_REASONS.has(value)) return "request_bypass";
+  return DEFAULT_REASONS.get(result) ?? "adapter_error";
+}
+
+/**
+ * Whether an agent observation with this result can carry this reason.
+ * @param {unknown} reason
+ * @param {unknown} result
+ * @returns {boolean}
+ */
+export function isReasonForAgentObservationResult(reason, result) {
+  return EVENT_RESULTS.includes(result) && AGENT_OBSERVATION_REASONS_BY_RESULT[result].includes(reason);
+}
+
+/**
+ * normalizeReason() for agent observations, with the same defaults.
+ * @param {unknown} value
+ * @param {string} result one of EVENT_RESULTS
+ * @returns {string} one of AGENT_OBSERVATION_REASONS
+ */
+export function normalizeAgentObservationReason(value, result) {
+  return isReasonForAgentObservationResult(value, result) ? value : normalizeReason(value, result);
 }
 
 /**
@@ -361,6 +464,39 @@ function createMetrics(input, result) {
   };
 }
 
+/** The `agent` object for a classification, or null when it is not a valid one. Other keys are ignored. */
+function createAgent(source) {
+  const classification = Object.fromEntries(CLASSIFICATION_FIELDS.map(key => [key, readQuietly(source, key)]));
+  return isValidAgentClassification(classification) ? { schema: EVENT_AGENT_SCHEMA, ...classification } : null;
+}
+
+/** Whether a classification says anything: a known agent, or a client that asks for Markdown. */
+const hasAgentSignal = agent => agent.family !== null || agent.prefersMarkdown === true;
+
+/** The one observation that needs no signal: its agents contradict each other, so it names none. */
+const isAmbiguousOriginal = (reason, result) => result === "original" && reason === "ambiguous_agent";
+
+/** Whether a reader event's agent is its reader, or says nothing about who it is. */
+const isAgentOfReader = (agent, reader) => agent.family === null || agent.family === reader;
+
+/** Decoded byte count for an event. Nothing was delivered on an error. */
+const eventBytes = (value, result) => (result !== "error" && isByteCount(value) ? value : null);
+
+/**
+ * The format for an event that carries one itself, and its `metrics`, which then
+ * repeat it. A format alone asks for no metrics: they are null unless the input
+ * sets `metrics` or another of its fields.
+ */
+function createServed(input, result) {
+  const nested = readQuietly(input, "metrics");
+  const direct = readQuietly(input, "format");
+  const requested = direct === undefined ? readQuietly(nested, "format") : direct;
+  const format = isFormatForResult(requested, result) ? requested : null;
+  const measured = nested != null || METRICS_FIELDS.some(key => key !== "format" && readQuietly(input, key) !== undefined);
+  const metrics = measured ? createMetrics(input, result) : null;
+  return { format, metrics: metrics && { ...metrics, format } };
+}
+
 /**
  * Build a plain event in EVENT_KEYS order. `page` must already be a trusted
  * page ID: this checks its shape, not that the site owner configured it.
@@ -374,16 +510,22 @@ function createMetrics(input, result) {
  * `compression`, `compressedBytesBefore`, `compressedBytesAfter`) directly. A
  * direct field wins over the same one in `metrics`. `metrics: null` is the same
  * as leaving it out, while a direct field set to null still counts as set.
+ *
+ * It gains `agent`, in EVENT_AGENT_KEYS order, and then `format` only when the
+ * input sets an agent. That must be a valid core classification that names no
+ * family other than the reader. `format` alone then adds no `metrics`.
  * @param {object} input
- * @returns {object | null} null when reader, result or page is not valid
+ * @returns {object | null} null when reader, result, page or a given agent is not valid
  */
 export function createEvent(input) {
   if (input === null || typeof input !== "object") return null;
   const { ts, environment, adapter, page, reader, result, reason, htmlBytesBefore, htmlBytesAfter } = input;
   if (!READER_FAMILIES.includes(reader) || !EVENT_RESULTS.includes(result)) return null;
   if (!isSafeRoutePath(page) && !isSafePageAlias(page)) return null;
-  const bytes = value => (result !== "error" && isByteCount(value) ? value : null);
-  const metrics = createMetrics(input, result);
+  const givenAgent = readQuietly(input, "agent") ?? null;
+  const agent = givenAgent === null ? null : createAgent(givenAgent);
+  if (givenAgent !== null && (agent === null || !isAgentOfReader(agent, reader))) return null;
+  const { format, metrics } = agent ? createServed(input, result) : { metrics: createMetrics(input, result) };
   return {
     schema: EVENT_SCHEMA,
     ts: formatTimestamp(ts),
@@ -393,8 +535,45 @@ export function createEvent(input) {
     reader,
     result,
     reason: normalizeReason(reason, result),
-    htmlBytesBefore: bytes(htmlBytesBefore),
-    htmlBytesAfter: bytes(htmlBytesAfter),
+    htmlBytesBefore: eventBytes(htmlBytesBefore, result),
+    htmlBytesAfter: eventBytes(htmlBytesAfter, result),
+    ...(metrics && { metrics }),
+    ...(agent && { agent, format }),
+  };
+}
+
+/**
+ * Build a plain agent observation in AGENT_OBSERVATION_KEYS order. `page` and
+ * the byte counts are as in createEvent().
+ *
+ * `format` is always part of the event, so setting it alone adds no `metrics`.
+ * Setting `metrics` or another of its fields does, and `metrics.format` then
+ * repeats the event's own.
+ * @param {object} input
+ * @returns {object | null} null when result, page or agent is not valid, or when
+ *   the agent is neither a known family nor a client that asks for Markdown and
+ *   the event is not an original with the reason "ambiguous_agent"
+ */
+export function createAgentObservationEvent(input) {
+  if (input === null || typeof input !== "object") return null;
+  const { ts, environment, adapter, page, result, reason, htmlBytesBefore, htmlBytesAfter } = input;
+  if (!EVENT_RESULTS.includes(result)) return null;
+  if (!isSafeRoutePath(page) && !isSafePageAlias(page)) return null;
+  const agent = createAgent(readQuietly(input, "agent"));
+  if (agent === null || !(hasAgentSignal(agent) || isAmbiguousOriginal(reason, result))) return null;
+  const { format, metrics } = createServed(input, result);
+  return {
+    schema: AGENT_OBSERVATION_SCHEMA,
+    ts: formatTimestamp(ts),
+    environment: normalizeEnvironment(environment),
+    adapter: normalizeAdapter(adapter),
+    page,
+    agent,
+    result,
+    reason: normalizeAgentObservationReason(reason, result),
+    format,
+    htmlBytesBefore: eventBytes(htmlBytesBefore, result),
+    htmlBytesAfter: eventBytes(htmlBytesAfter, result),
     ...(metrics && { metrics }),
   };
 }
@@ -427,30 +606,112 @@ function metricsProblem(metrics, result) {
   return after === null ? "invalid_compressed_bytes_after" : null;
 }
 
+/** The fixed code for what is wrong with an event's `agent`, or null. A given `reader` must not contradict it. */
+function agentProblem(agent, { requireSignal, reader }) {
+  if (!isPlainObject(agent)) return "invalid_agent";
+  if (!hasExactKeys(agent, EVENT_AGENT_KEYS)) return "invalid_agent_keys";
+  // Read once, so that a getter cannot give each check a different answer.
+  const { schema, family, kind, verification, prefersMarkdown } = agent;
+  if (schema !== EVENT_AGENT_SCHEMA) return "invalid_agent_schema";
+  if (family !== null && !AGENT_FAMILIES.includes(family)) return "invalid_agent_family";
+  if (!AGENT_KINDS.includes(kind)) return "invalid_agent_kind";
+  if (!AGENT_VERIFICATIONS.includes(verification)) return "invalid_agent_verification";
+  if (typeof prefersMarkdown !== "boolean") return "invalid_agent_prefers_markdown";
+  // Each value is known, but together they can still contradict each other.
+  if (!isValidAgentClassification({ family, kind, verification, prefersMarkdown })) return "invalid_agent";
+  if (reader !== undefined && !isAgentOfReader({ family }, reader)) return "invalid_agent";
+  return requireSignal && !hasAgentSignal({ family, prefersMarkdown }) ? "agent_no_signal" : null;
+}
+
+/** The fixed code for what is wrong with the fields both schemas start with, or null. */
+function originProblem(value) {
+  if (!isTimestamp(value.ts)) return "invalid_ts";
+  if (!EVENT_ENVIRONMENTS.includes(value.environment)) return "invalid_environment";
+  if (!EVENT_ADAPTERS.includes(value.adapter)) return "invalid_adapter";
+  return isSafeRoutePath(value.page) || isSafePageAlias(value.page) ? null : "invalid_page";
+}
+
+/** The fixed code for what is wrong with an event's own `format`, which any `metrics` must repeat, or null. */
+function formatProblem({ format, result, metrics }) {
+  if (format !== null && !isFormatForResult(format, result)) return "invalid_format";
+  return metrics !== undefined && metrics.format !== format ? "invalid_format" : null;
+}
+
+/** The fixed code for what is wrong with an event's byte counts, or null. */
+function bytesProblem(value) {
+  for (const [key, code] of [["htmlBytesBefore", "invalid_html_bytes_before"], ["htmlBytesAfter", "invalid_html_bytes_after"]]) {
+    if (value[key] !== null && (value.result === "error" || !isByteCount(value[key]))) return code;
+  }
+  return null;
+}
+
 /**
- * Strict contract check. Never throws; the reason is a fixed code that never
- * carries the offending value.
+ * Strict contract check for marque.response.v1. Never throws; the reason is a
+ * fixed code that never carries the offending value.
+ *
+ * `agent` may say nothing here: core reports conflicting signals as unknown,
+ * while `reader` still names the reader.
  * @param {unknown} value
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
 export function validateEvent(value) {
   try {
     if (!isPlainObject(value)) return invalid("not_plain_object");
-    const extended = hasExactKeys(value, EVENT_EXTENDED_KEYS);
-    if (!extended && !hasExactKeys(value, EVENT_KEYS)) return invalid("invalid_keys");
+    const keys = RESPONSE_KEY_SETS.find(set => hasExactKeys(value, set));
+    if (keys === undefined) return invalid("invalid_keys");
     if (value.schema !== EVENT_SCHEMA) return invalid("invalid_schema");
-    if (!isTimestamp(value.ts)) return invalid("invalid_ts");
-    if (!EVENT_ENVIRONMENTS.includes(value.environment)) return invalid("invalid_environment");
-    if (!EVENT_ADAPTERS.includes(value.adapter)) return invalid("invalid_adapter");
-    if (!isSafeRoutePath(value.page) && !isSafePageAlias(value.page)) return invalid("invalid_page");
+    const origin = originProblem(value);
+    if (origin !== null) return invalid(origin);
     if (!READER_FAMILIES.includes(value.reader)) return invalid("invalid_reader");
     if (!EVENT_RESULTS.includes(value.result)) return invalid("invalid_result");
     if (!isReasonForResult(value.reason, value.result)) return invalid("invalid_reason");
-    for (const [key, code] of [["htmlBytesBefore", "invalid_html_bytes_before"], ["htmlBytesAfter", "invalid_html_bytes_after"]]) {
-      if (value[key] !== null && (value.result === "error" || !isByteCount(value[key]))) return invalid(code);
-    }
-    const problem = extended ? metricsProblem(value.metrics, value.result) : null;
+    const problem =
+      bytesProblem(value) ??
+      (keys.includes("metrics") ? metricsProblem(value.metrics, value.result) : null) ??
+      (keys.includes("agent")
+        ? agentProblem(value.agent, { requireSignal: false, reader: value.reader }) ?? formatProblem(value)
+        : null);
     return problem === null ? { ok: true } : invalid(problem);
+  } catch {
+    return invalid("not_plain_object");
+  }
+}
+
+/**
+ * Strict contract check for marque.agent_observation.v1, with the same
+ * guarantees as validateEvent().
+ * @param {unknown} value
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function validateAgentObservationEvent(value) {
+  try {
+    if (!isPlainObject(value)) return invalid("not_plain_object");
+    const extended = hasExactKeys(value, AGENT_OBSERVATION_EXTENDED_KEYS);
+    if (!extended && !hasExactKeys(value, AGENT_OBSERVATION_KEYS)) return invalid("invalid_keys");
+    if (value.schema !== AGENT_OBSERVATION_SCHEMA) return invalid("invalid_schema");
+    const requireSignal = !isAmbiguousOriginal(value.reason, value.result);
+    const identity = originProblem(value) ?? agentProblem(value.agent, { requireSignal });
+    if (identity !== null) return invalid(identity);
+    if (!EVENT_RESULTS.includes(value.result)) return invalid("invalid_result");
+    if (!isReasonForAgentObservationResult(value.reason, value.result)) return invalid("invalid_reason");
+    const problem = bytesProblem(value) ?? (extended ? metricsProblem(value.metrics, value.result) : null) ?? formatProblem(value);
+    return problem === null ? { ok: true } : invalid(problem);
+  } catch {
+    return invalid("not_plain_object");
+  }
+}
+
+const isAgentObservation = value => isPlainObject(value) && value.schema === AGENT_OBSERVATION_SCHEMA;
+
+/**
+ * validateEvent() or validateAgentObservationEvent(), whichever the event's
+ * schema asks for. For code that carries events of both schemas.
+ * @param {unknown} value
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function validateAnalyticsEvent(value) {
+  try {
+    return isAgentObservation(value) ? validateAgentObservationEvent(value) : validateEvent(value);
   } catch {
     return invalid("not_plain_object");
   }
@@ -459,8 +720,8 @@ export function validateEvent(value) {
 const pickInOrder = (source, keys) => Object.fromEntries(keys.map(key => [key, source[key]]));
 
 /**
- * A fresh plain copy in EVENT_KEYS order, with any `metrics` copied in
- * EVENT_METRICS_KEYS order. The copy is what was checked, whatever a getter on
+ * A fresh plain copy in EVENT_KEYS order, then any `metrics`, then any `agent`
+ * with its `format`, each object in the order of its own keys. The copy is what was checked, whatever a getter on
  * the original returns next.
  * @param {unknown} event
  * @returns {object | null} null for an invalid event
@@ -470,7 +731,41 @@ export function canonicalizeEvent(event) {
   try {
     const copy = pickInOrder(event, EVENT_KEYS);
     if (Object.hasOwn(event, "metrics")) copy.metrics = pickInOrder(event.metrics, EVENT_METRICS_KEYS);
+    if (Object.hasOwn(event, "agent")) {
+      copy.agent = pickInOrder(event.agent, EVENT_AGENT_KEYS);
+      copy.format = event.format;
+    }
     return validateEvent(copy).ok ? copy : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * canonicalizeEvent() for agent observations, in AGENT_OBSERVATION_KEYS order.
+ * @param {unknown} event
+ * @returns {object | null} null for an invalid event
+ */
+export function canonicalizeAgentObservationEvent(event) {
+  if (!validateAgentObservationEvent(event).ok) return null;
+  try {
+    const copy = pickInOrder(event, AGENT_OBSERVATION_KEYS);
+    copy.agent = pickInOrder(copy.agent, EVENT_AGENT_KEYS);
+    if (Object.hasOwn(event, "metrics")) copy.metrics = pickInOrder(event.metrics, EVENT_METRICS_KEYS);
+    return validateAgentObservationEvent(copy).ok ? copy : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * canonicalizeEvent() for events of both schemas.
+ * @param {unknown} event
+ * @returns {object | null} null for an invalid event
+ */
+export function canonicalizeAnalyticsEvent(event) {
+  try {
+    return isAgentObservation(event) ? canonicalizeAgentObservationEvent(event) : canonicalizeEvent(event);
   } catch {
     return null;
   }
@@ -488,11 +783,16 @@ export function serializeEvent(event) {
 }
 
 /**
- * Parse and validate one JSON line.
- * @param {unknown} line
- * @returns {object | null}
+ * serializeEvent() for events of both schemas.
+ * @param {unknown} event
+ * @returns {string | null}
  */
-export function parseEventLine(line) {
+export function serializeAnalyticsEvent(event) {
+  const canonical = canonicalizeAnalyticsEvent(event);
+  return canonical === null ? null : JSON.stringify(canonical);
+}
+
+function parseLine(line, validate) {
   if (typeof line !== "string") return null;
   let value;
   try {
@@ -500,7 +800,25 @@ export function parseEventLine(line) {
   } catch {
     return null;
   }
-  return validateEvent(value).ok ? value : null;
+  return validate(value).ok ? value : null;
+}
+
+/**
+ * Parse and validate one JSON line that holds a marque.response.v1 event.
+ * @param {unknown} line
+ * @returns {object | null}
+ */
+export function parseEventLine(line) {
+  return parseLine(line, validateEvent);
+}
+
+/**
+ * Parse and validate one JSON line that holds an event of either schema.
+ * @param {unknown} line
+ * @returns {object | null}
+ */
+export function parseAnalyticsEventLine(line) {
+  return parseLine(line, validateAnalyticsEvent);
 }
 
 // --- Cloudflare Workers Analytics Engine -------------------------------------
@@ -531,10 +849,11 @@ export const ANALYTICS_ENGINE_DOUBLES = Object.freeze([
 ]);
 
 /**
- * The data point for one event. Analytics Engine samples, so queries weight
+ * The data point for one marque.response.v1 event; an agent observation has none,
+ * so it cannot inflate stored reader counts. Analytics Engine samples, so queries weight
  * every double: SUM(_sample_interval * double1). Byte doubles are 0 unless both
  * counts were measured; htmlBytesMeasured counts the events where they were.
- * An event's `metrics` are checked but have no column here.
+ * An event's `metrics` and `agent` are checked but have no column here.
  * htmlBytesSaved (double8) is signed: before - after when both counts were
  * measured, negative if the page grew, and 0 when unmeasured. Its weighted sum
  * therefore equals SUM(_sample_interval * double6) - SUM(_sample_interval * double7)
@@ -555,6 +874,71 @@ export function toAnalyticsEngineDataPoint(event) {
       result === "compact" ? 1 : 0,
       result === "original" ? 1 : 0,
       result === "error" ? 1 : 0,
+      measured ? 1 : 0,
+      measured ? before : 0,
+      measured ? after : 0,
+      measured ? before - after : 0,
+    ],
+  };
+}
+
+/**
+ * Meaning of blob1, blob2, ... for agent observations, in order. Append only.
+ * This is a layout of its own, so write it to a dataset of its own: stored
+ * reader queries read other columns at the same positions.
+ */
+export const ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS = Object.freeze([
+  "page",
+  "agentFamily",
+  "agentKind",
+  "agentVerification",
+  "format",
+  "result",
+  "reason",
+  "environment",
+  "adapter",
+  "schema",
+]);
+
+/** Meaning of double1, double2, ... for agent observations, in order. Append only. */
+export const ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES = Object.freeze([
+  "count",
+  "compact",
+  "original",
+  "error",
+  "prefersMarkdown",
+  "htmlBytesMeasured",
+  "htmlBytesBefore",
+  "htmlBytesAfter",
+  "htmlBytesSaved",
+]);
+
+/**
+ * The data point for one marque.agent_observation.v1 event. The index is the
+ * agent's family, or "unknown" when the event names none. A null family or
+ * format is an empty blob. Byte doubles are as in
+ * toAnalyticsEngineDataPoint().
+ * @param {unknown} event
+ * @returns {{ indexes: string[], blobs: string[], doubles: number[] } | null}
+ *   null for an invalid event or one of another schema
+ */
+export function toAgentObservationAnalyticsEngineDataPoint(event) {
+  const canonical = canonicalizeAgentObservationEvent(event);
+  if (canonical === null) return null;
+  const { page, agent, format, result, reason, environment, adapter, schema } = canonical;
+  const index = agent.family ?? "unknown";
+  if (new TextEncoder().encode(index).byteLength > ANALYTICS_ENGINE_MAX_INDEX_BYTES) return null;
+  const { htmlBytesBefore: before, htmlBytesAfter: after } = canonical;
+  const measured = before !== null && after !== null;
+  return {
+    indexes: [index],
+    blobs: [page, agent.family ?? "", agent.kind, agent.verification, format ?? "", result, reason, environment, adapter, schema],
+    doubles: [
+      1,
+      result === "compact" ? 1 : 0,
+      result === "original" ? 1 : 0,
+      result === "error" ? 1 : 0,
+      agent.prefersMarkdown ? 1 : 0,
       measured ? 1 : 0,
       measured ? before : 0,
       measured ? after : 0,

@@ -3,6 +3,7 @@
 //
 //   cd adapters/aws && npm run build          # or: npm run package (same thing)
 //   npm run build -- --public-paths '["/pricing"]' [--out /some/dir]
+//   npm run build -- --markdown-by-accept --observe-agents   # opt-ins, both off by default
 //
 // Writes (default adapters/aws/dist/):
 //   cloudfront-viewer-request.js   generated cloudfront-js-2.0 code (<= 10,240 bytes)
@@ -15,7 +16,8 @@
 //   marque-analytics-consumer.zip  the same files at the zip root (Handler: consumer.handler)
 //   template.yaml                  self-contained template rendered from ONE public-path list:
 //                                  PublicPaths parameter, one exact-path CacheBehavior per
-//                                  path, and the generated function code in FunctionCode
+//                                  path, and the generated function code in FunctionCode. The
+//                                  two opt-ins above are pinned parameters too
 //
 // Also exports buildAwsPackage(options) for tests.
 
@@ -44,6 +46,8 @@ export const DEFAULT_OUT_DIR = join(ADAPTER_DIR, "dist");
 export const FUNCTION_CODE_PLACEHOLDER = "__MARQUE_CLOUDFRONT_FUNCTION_CODE__";
 export const PUBLIC_PATHS_PLACEHOLDER = "__MARQUE_PUBLIC_PATHS_JSON__";
 export const PUBLIC_PATH_PLACEHOLDER = "__MARQUE_PUBLIC_PATH__";
+export const MARKDOWN_BY_ACCEPT_PLACEHOLDER = "__MARQUE_MARKDOWN_BY_ACCEPT__";
+export const OBSERVE_AGENTS_PLACEHOLDER = "__MARQUE_OBSERVE_AGENTS__";
 export const BEHAVIOR_BEGIN_MARKER = "# @marque-enrolled-behavior";
 export const BEHAVIOR_END_MARKER = "# @end-marque-enrolled-behavior";
 export const ZIP_NAME = "marque-lambda.zip";
@@ -343,10 +347,10 @@ export function templatePathPatterns(templateText) {
     .map((m) => (m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2]));
 }
 
-/** PublicPaths parameter Default and AllowedValues from the template. */
-export function templatePublicPathsParameter(templateText) {
-  const m = templateText.match(/^  PublicPaths:\n((?:    .*\n|      .*\n)+)/m);
-  if (!m) throw new Error("Parameters.PublicPaths not found in template");
+/** Default and AllowedValues of one template parameter that the build pins. */
+export function templatePinnedParameter(templateText, name) {
+  const m = templateText.match(new RegExp(`^  ${name}:\\n((?:    .*\\n|      .*\\n)+)`, "m"));
+  if (!m) throw new Error(`Parameters.${name} not found in template`);
   const block = m[1];
   const unq = (s) => s.trim().replace(/^'(.*)'$/, "$1").replace(/''/g, "'");
   const def = block.match(/^    Default:\s*(.+)$/m);
@@ -354,20 +358,39 @@ export function templatePublicPathsParameter(templateText) {
   return { default: def ? unq(def[1]) : null, allowedValues: allowed };
 }
 
+/** PublicPaths parameter Default and AllowedValues from the template. */
+export function templatePublicPathsParameter(templateText) {
+  return templatePinnedParameter(templateText, "PublicPaths");
+}
+
+function assertBuildFlags(flags) {
+  for (const [name, value] of Object.entries(flags)) {
+    if (typeof value !== "boolean") throw new TypeError(`${name} must be a boolean`);
+  }
+}
+
 /**
  * Render the source template for one list of public paths (pure; no I/O).
- * Replaces the PublicPaths placeholders, repeats the marked enrolled-behavior entry once
+ * Replaces the PublicPaths, MarkdownByAccept and ObserveAgents placeholders, repeats the marked enrolled-behavior entry once
  * per path, and inlines the function code as a YAML literal block. Throws on any leftover
  * placeholder or a FunctionCode that does not round-trip byte-for-byte.
  */
-export function renderTemplate(sourceTemplate, { publicPaths, code }) {
+export function renderTemplate(sourceTemplate, { publicPaths, code, markdownByAccept = false, observeAgents = false }) {
   const paths = validateBuildPublicPaths(publicPaths);
+  assertBuildFlags({ markdownByAccept, observeAgents });
   let text = sourceTemplate;
 
-  // PublicPaths: Default + the single AllowedValues entry, as YAML single-quoted JSON.
-  const quotedJson = `'${PUBLIC_PATHS_PLACEHOLDER}'`;
-  if (text.split(quotedJson).length - 1 !== 2) throw new Error(`expected ${quotedJson} exactly twice (PublicPaths Default and AllowedValues)`);
-  text = text.split(quotedJson).join(yamlSingleQuoted(JSON.stringify(paths)));
+  // Pinned parameters: Default + the single AllowedValues entry, as YAML single-quoted strings.
+  const pinned = [
+    ["PublicPaths", PUBLIC_PATHS_PLACEHOLDER, JSON.stringify(paths)],
+    ["MarkdownByAccept", MARKDOWN_BY_ACCEPT_PLACEHOLDER, String(markdownByAccept)],
+    ["ObserveAgents", OBSERVE_AGENTS_PLACEHOLDER, String(observeAgents)],
+  ];
+  for (const [name, placeholder, value] of pinned) {
+    const quoted = `'${placeholder}'`;
+    if (text.split(quoted).length - 1 !== 2) throw new Error(`expected ${quoted} exactly twice (${name} Default and AllowedValues)`);
+    text = text.split(quoted).join(yamlSingleQuoted(value));
+  }
 
   // CacheBehaviors: repeat the marked prototype entry once per path.
   const lines = text.split("\n");
@@ -398,9 +421,11 @@ export function renderTemplate(sourceTemplate, { publicPaths, code }) {
   if (extractFunctionCode(text) !== code) throw new Error("rendered FunctionCode does not round-trip byte-for-byte");
   const patterns = templatePathPatterns(text);
   if (JSON.stringify(patterns) !== JSON.stringify(paths)) throw new Error(`rendered PathPatterns ${JSON.stringify(patterns)} != ${JSON.stringify(paths)}`);
-  const param = templatePublicPathsParameter(text);
-  if (param.default !== JSON.stringify(paths) || param.allowedValues.length !== 1 || param.allowedValues[0] !== JSON.stringify(paths)) {
-    throw new Error("rendered PublicPaths parameter does not match the public paths");
+  for (const [name, , value] of pinned) {
+    const param = templatePinnedParameter(text, name);
+    if (param.default !== value || param.allowedValues.length !== 1 || param.allowedValues[0] !== value) {
+      throw new Error(`rendered ${name} parameter does not match the build's value`);
+    }
   }
   return text;
 }
@@ -451,6 +476,8 @@ function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, co
  * @param {object} [options]
  * @param {string[]} [options.publicPaths] default DEFAULT_PUBLIC_PATHS
  * @param {string} [options.lambdaOriginId] default "marque-reader-lambda"
+ * @param {boolean} [options.markdownByAccept] default false
+ * @param {boolean} [options.observeAgents] default false. Needs a core that exports its agent regex
  * @param {string} [options.outDir] default adapters/aws/dist
  * @param {string} [options.zipBin] default /usr/bin/zip
  * @param {boolean} [options.quiet]
@@ -459,6 +486,8 @@ function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, co
 export async function buildAwsPackage({
   publicPaths = DEFAULT_PUBLIC_PATHS,
   lambdaOriginId = DEFAULT_LAMBDA_ORIGIN_ID,
+  markdownByAccept = false,
+  observeAgents = false,
   outDir = DEFAULT_OUT_DIR,
   zipBin = ZIP_BIN,
   quiet = false,
@@ -481,13 +510,13 @@ export async function buildAwsPackage({
     throw new Error(`template.yaml has no origin with Id: ${lambdaOriginId}`);
   }
 
-  // 0. Generate and render everything that depends on the paths BEFORE touching outDir,
-  //    so invalid paths never leave a half-cleaned dist/.
-  const code = generateCloudFrontViewerRequestCode({ publicPaths: paths, lambdaOriginId });
+  // 0. Generate and render everything that depends on the options BEFORE touching outDir,
+  //    so invalid ones never leave a half-cleaned dist/.
+  const code = generateCloudFrontViewerRequestCode({ publicPaths: paths, lambdaOriginId, markdownByAccept, observeAgents });
   const cfBytes = Buffer.byteLength(code, "utf8");
   if (cfBytes > MAX_CLOUDFRONT_FUNCTION_BYTES) throw new Error(`CloudFront Function is ${cfBytes} bytes (> ${MAX_CLOUDFRONT_FUNCTION_BYTES})`);
   compileCloudFrontViewerRequest(code); // syntax + cloudfront-js-2.0 subset check
-  const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code });
+  const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code, markdownByAccept, observeAgents });
   const readerAnalytics = analyticsRuntimeClosure(ANALYTICS_DIR, { entries: READER_ANALYTICS_ENTRIES, runtimePackages: READER_RUNTIME_PACKAGES });
   const readerCore = coreRuntimeClosure(CORE_DIR, readerAnalytics.coreFiles);
   // The consumer handles events only, never HTML: just the core files its analytics modules import.
@@ -526,6 +555,8 @@ export async function buildAwsPackage({
     outDir,
     publicPaths: paths,
     lambdaOriginId,
+    markdownByAccept,
+    observeAgents,
     cloudFrontFunction: { path: cfPath, bytes: cfBytes, limit: MAX_CLOUDFRONT_FUNCTION_BYTES, sha256: sha256(code) },
     lambdaDir,
     stagedFiles: reader.files,
@@ -550,6 +581,8 @@ export async function buildAwsPackage({
     console.log([
       "Marque AWS package built (no AWS credentials used)",
       `  public paths           ${JSON.stringify(paths)}`,
+      `  opt-ins                markdown by Accept ${markdownByAccept ? "on" : "off"}, observe agents ${observeAgents ? "on" : "off"}`,
+      ...(observeAgents ? OBSERVE_AGENTS_NOTICE : []),
       `  CloudFront Function    ${rel(cfPath)}  ${cfBytes} / ${MAX_CLOUDFRONT_FUNCTION_BYTES} bytes (${(100 * cfBytes / MAX_CLOUDFRONT_FUNCTION_BYTES).toFixed(1)}%)`,
       `  Lambda zip             ${rel(reader.zip.path)}  ${reader.zip.bytes} bytes  sha256 ${reader.zip.sha256.slice(0, 16)}`,
       `  consumer zip           ${rel(consumer.zip.path)}  ${consumer.zip.bytes} bytes  sha256 ${consumer.zip.sha256.slice(0, 16)}`,
@@ -565,12 +598,28 @@ export async function buildAwsPackage({
   return summary;
 }
 
+/** Printed for a build with observeAgents: what serving agents through the Lambda changes for them. */
+const OBSERVE_AGENTS_NOTICE = [
+  "  NOTE: --observe-agents serves known agents' anonymous GETs through the Lambda, so for them:",
+  "    - a page over MaxResponseBytes, or a 6 MB response envelope, becomes 502 response-too-large",
+  "    - an origin slower than OriginTimeoutMs becomes 504 upstream-timeout",
+  "    - responses are Cache-Control: private, no-store, without your CDN cache headers",
+  "    - your origin sees User-Agent: Marque-Origin-Fetch/1. Requests with cookies, credentials, a query",
+  "      or conditional headers, and other methods, still go to the site and are not observed",
+  "    CloudFront logs or AWS WAF Bot Control logs observe agents without a proxy. See README.md.",
+];
+
+/** Build flags: `--name`, `--name=true` or `--name=false`. */
+const FLAG_OPTIONS = { "--markdown-by-accept": "markdownByAccept", "--observe-agents": "observeAgents" };
+
 function parseArgs(argv) {
   const opts = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
-    if (a === "--public-paths") opts.publicPaths = parsePublicPaths(next());
+    const flag = /^(--markdown-by-accept|--observe-agents)(?:=(true|false))?$/.exec(a);
+    if (flag) opts[FLAG_OPTIONS[flag[1]]] = flag[2] !== "false";
+    else if (a === "--public-paths") opts.publicPaths = parsePublicPaths(next());
     else if (a.startsWith("--public-paths=")) opts.publicPaths = parsePublicPaths(a.slice(15));
     else if (a === "--out") opts.outDir = next();
     else if (a.startsWith("--out=")) opts.outDir = a.slice(6);

@@ -6,9 +6,9 @@
 // (analytics/; request time only, never during a build). Node 22+, no dependencies, no network.
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createAnalyticsCollector } from "../../analytics/index.mjs";
+import { createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
 import { inspectHtml } from "../../core/html.mjs";
-import { isReader, optimize, shouldOptimize } from "../../core/index.mjs";
+import { inspectRequestDelivery, isReader, optimize } from "../../core/index.mjs";
 import { htmlToMarkdown as coreHtmlToMarkdown, inspectMarkdown } from "../../core/markdown.mjs";
 import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
 import { formatCanonicalLink, mergeRobotsTag } from "../../core/optimize.mjs";
@@ -93,41 +93,124 @@ function wantsMarkdown(request, options) {
   }
 }
 
-/** The enrolled path and preferred format of a request a variant may answer, or null. Never throws. */
+/** The `verifySignature` callback, asked at most once: a replay-protected check refuses the second time. */
+function verifyOnce(evidence, verifySignature) {
+  let asked = false;
+  let identity;
+  return request => {
+    if (!asked) {
+      asked = true; // also when it throws, which core counts as no answer
+      identity = Reflect.apply(verifySignature, evidence, [request]);
+    }
+    return identity;
+  };
+}
+
+// The trusted evidence core's classifyAgent() takes, and all that is kept of a hook's answer.
+const EVIDENCE_KEYS = Object.freeze(["host", "verifiedSignature", "verifySignature", "clientIp", "ipRanges"]);
+
+/**
+ * The `getAgentEvidence` option as a function that never throws and asks the
+ * operator's hook once per request, so selection and analytics see one answer:
+ * an object of EVIDENCE_KEYS, or null when the hook threw or returned a promise.
+ * A `verifySignature` in it runs when first needed, and once per request too.
+ * Undefined without a hook: Node knows nothing about a client beyond headers
+ * anyone can send, so there is no default and no header is ever used instead.
+ */
+function evidenceSource(getAgentEvidence) {
+  if (typeof getAgentEvidence !== "function") return undefined;
+  const answers = new WeakMap();
+  const ask = request => {
+    try {
+      const evidence = getAgentEvidence(request);
+      if (typeof evidence?.then === "function") {
+        Promise.resolve(evidence).catch(() => {});
+        return null;
+      }
+      const kept = Object.fromEntries(EVIDENCE_KEYS.map(key => [key, evidence?.[key]]).filter(([, value]) => value !== undefined));
+      if (typeof kept.verifySignature === "function") kept.verifySignature = verifyOnce(evidence, kept.verifySignature);
+      return kept;
+    } catch {
+      return null;
+    }
+  };
+  return request => {
+    if (!answers.has(request)) answers.set(request, ask(request));
+    return answers.get(request);
+  };
+}
+
+/**
+ * Core's delivery decision. `markdownByAccept` reaches core only when `markdown`
+ * is on too. The operator's evidence always does: core uses it only to turn a
+ * request down, such as a crawler that calls itself a reader.
+ *
+ * Without either, core is asked exactly as it was before these options existed.
+ * The same goes for a failed evidence hook: nobody knows who is asking, so only
+ * the named readers qualify.
+ */
+function inspectWith(request, paths, options) {
+  const byAccept = options?.markdown === true && options.markdownByAccept === true;
+  if (!byAccept) {
+    const decision = inspectRequestDelivery(request, paths);
+    // Evidence cannot change a refusal, so other traffic never reaches the hook.
+    if (!decision.ok || !options?.evidenceFor) return decision;
+  }
+  const evidence = options.evidenceFor ? options.evidenceFor(request) : {};
+  if (evidence === null) return inspectRequestDelivery(request, paths);
+  return inspectRequestDelivery(request, paths, { ...evidence, markdown: options.markdown === true, markdownByAccept: byAccept });
+}
+
+const original = reason => ({ pathname: null, formats: [], reason });
+
+/**
+ * The formats this request may get, best first, and its enrolled path. No formats
+ * means the original page, for the reason given. Never throws.
+ *
+ * A named reader that asks for Markdown takes compact HTML when there is none. A
+ * "markdown_only" client asked for Markdown and nothing else, so its only other
+ * answer is the original page.
+ */
 function negotiate(request, paths, options) {
   try {
-    if (!shouldOptimize(request, paths)) return null;
+    const { mode, reason } = inspectWith(request, paths, options);
+    if (mode !== "reader" && mode !== "markdown_only") return original(reason);
     const headers = request.headers;
-    if (COARSE_HEADERS.some(h => headers.has(h))) return null;
-    if (CONDITIONAL_HEADERS.some(h => headers.has(h))) return null;
+    if ([...COARSE_HEADERS, ...CONDITIONAL_HEADERS].some(h => headers.has(h))) return original("request_bypass");
     const { pathname } = new URL(request.url);
-    if (!isEnrollablePath(pathname)) return null;
-    return { pathname, format: wantsMarkdown(request, options) ? "markdown" : "html" };
+    if (!isEnrollablePath(pathname)) return original("request_bypass");
+    const markdown = wantsMarkdown(request, options) ? ["markdown"] : [];
+    const formats = mode === "reader" ? [...markdown, "html"] : markdown;
+    return formats.length > 0 ? { pathname, formats } : original("request_bypass");
   } catch {
-    return null;
+    return original("request_bypass");
   }
 }
 
 /**
  * Which prebuilt file to serve for this request, or null for the original page.
- * core.shouldOptimize owns method, exact path, query, unsafe headers (including
- * the framework/RSC headers), no-transform and the reader user-agent; this adds
+ * core owns method, exact path, query, unsafe headers (including the
+ * framework/RSC headers), no-transform and which clients qualify; this adds
  * the coarse Cache-Control and conditional-request rules the server snippets
  * use. Never throws.
  *
  * With `markdown: true`, a request that prefers Markdown gets the index.md path.
- * That file may not exist, because not every page converts: serve variantPath()
- * instead when it is missing.
+ * That file may not exist, because not every page converts. When it is missing,
+ * serve variantPath() to a named reader (isReader) and the original page to anyone else.
+ *
+ * With `markdownByAccept: true` as well, a client that is not a named reader gets
+ * the index.md path when it prefers Markdown and core does not take it for an
+ * interactive agent or a crawler. It never gets an index.html path.
  * @param {Request} request
  * @param {string[]} paths
- * @param {{ markdown?: boolean, prefersMarkdown?: (accept: string | null) => boolean }} [options]
- *   prefersMarkdown defaults to core's
+ * @param {{ markdown?: boolean, markdownByAccept?: boolean, prefersMarkdown?: (accept: string | null) => boolean, getAgentEvidence?: (request: Request) => object | null }} [options]
+ *   prefersMarkdown defaults to core's. getAgentEvidence is as in createDirHandler
  * @returns {string | null}
  */
 export function selectVariant(request, paths, options = {}) {
-  const selected = negotiate(request, paths, options);
-  if (selected === null) return null;
-  return selected.format === "markdown" ? markdownVariantPath(selected.pathname) : variantPath(selected.pathname);
+  const selected = negotiate(request, paths, { ...options, evidenceFor: evidenceSource(options?.getAgentEvidence) });
+  if (selected.formats.length === 0) return null;
+  return selected.formats[0] === "markdown" ? markdownVariantPath(selected.pathname) : variantPath(selected.pathname);
 }
 
 /** MARKDOWN_HEADERS with one page's own robots rules and canonical link. Every variant stays noindex. */
@@ -655,12 +738,17 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
  * default: pass a function to receive each event, or createAnalyticsCollector()
  * options. A configured path that can never have a variant (isEnrollablePath) is
  * not an enrolled page, so it is not counted.
+ *
+ * `observeAgents` and the evidence hook can also come from the `analytics` object.
+ * A hook given only there informs events and never selects a page.
  */
-function createCollector(analytics, paths) {
+function createCollector(analytics, paths, { observeAgents, evidenceFor }) {
   const options = typeof analytics === "function" ? { onEvent: analytics } : analytics;
   if (options === null || typeof options !== "object") return null;
   const enrollable = Array.isArray(paths) ? paths.filter(isEnrollablePath) : [];
-  return createAnalyticsCollector({ ...options, paths: enrollable, adapter: "static" });
+  const agents = { observeAgents: observeAgents === true || options.observeAgents === true };
+  if (evidenceFor) agents.getAgentEvidence = request => evidenceFor(request) ?? {};
+  return createAnalyticsCollector({ ...options, ...agents, paths: enrollable, adapter: "static" });
 }
 
 // What a static server cannot know. Every key is set, so an event with metrics
@@ -678,13 +766,17 @@ const originalMetrics = metrics => (metrics === true ? UNMEASURED : {});
 
 /**
  * Record an original page. When selectVariant accepted the request, only the
- * variant itself was missing or unreadable. Otherwise core names the reason, and
- * the fallback covers COARSE_HEADERS and CONDITIONAL_HEADERS.
+ * variant itself was missing or unreadable. Otherwise the decision that kept the
+ * original names the reason.
+ *
+ * A marque.response.v1 event has no reasons for what core makes of an agent, so a
+ * named reader that core turned away over conflicting signals is a "request_bypass".
  */
-function recordOriginal(tracker, response, request, paths, selected, metrics) {
-  const measured = originalMetrics(metrics);
-  if (selected) tracker?.recordResponse(response, { rewritten: false, reason: "variant_unavailable", ...measured });
-  else tracker?.recordBypassResponse(response, request, paths, { fallbackReason: "request_bypass", ...measured });
+function recordOriginal(tracker, response, selected, metrics) {
+  if (!tracker) return;
+  let reason = selected.formats.length > 0 ? "variant_unavailable" : selected.reason;
+  if (tracker.reader !== null && !isReasonForResult(reason, "original")) reason = "request_bypass";
+  tracker.recordResponse(response, { rewritten: false, reason, ...originalMetrics(metrics) });
 }
 
 /** The monotonic start of Marque's own work, or null when nothing will report it. */
@@ -710,9 +802,6 @@ function serveVariant(tracker, request, body, { format, headers, markdown, metri
   return response;
 }
 
-/** Formats to look for, best first. Most pages without Markdown still have compact HTML. */
-const formatsFor = selected => (selected?.format === "markdown" ? ["markdown", "html"] : selected ? ["html"] : []);
-
 function buildRequest(origin, p) {
   return new Request(origin + p, {
     method: "GET",
@@ -733,11 +822,21 @@ function buildRequest(origin, p) {
  * `siteOrigin` is as in buildVariants.
  * `metrics: true` adds the format and Marque's processing time to each analytics
  * event, and does nothing without `analytics`. Both are off by default.
- * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, metrics?: boolean, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string }) => string | null }} options
+ *
+ * `markdownByAccept: true` needs `markdown: true` and offers the same Markdown to
+ * clients that are not named readers, as in selectVariant. Without a Markdown
+ * variant they get the original page, never compact HTML.
+ * `observeAgents: true` has `analytics` also count agents beyond the named readers.
+ * It changes no response. The two are independent, and both are off by default.
+ * `getAgentEvidence(request)` is a synchronous hook for operators whose own edge
+ * verifies clients. It returns `{ host: { verified: true, family } }` or other evidence
+ * core's classifyAgent() takes, or null when it has nothing to say. Without it every client is only what it claims to be.
+ * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string }) => string | null }} options
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
 export async function createHandleRequest({
   paths, upstream, origin, siteOrigin = null, analytics, markdown = false, metrics = false, prefersMarkdown, htmlToMarkdown,
+  markdownByAccept = false, observeAgents = false, getAgentEvidence,
 }) {
   if (typeof upstream !== "function") throw new TypeError("createHandleRequest: upstream is required");
   const publicOrigin = assertSiteOrigin(siteOrigin, "createHandleRequest");
@@ -752,13 +851,14 @@ export async function createHandleRequest({
   // Every configured path, not only the built ones: a page whose build failed is still counted.
   // Created after the build, so nothing above can emit an event.
   const configured = [...paths];
-  const collector = createCollector(analytics, configured);
+  const evidenceFor = evidenceSource(getAgentEvidence);
+  const collector = createCollector(analytics, configured, { observeAgents, evidenceFor });
 
   async function handleRequest(request) {
     const tracker = collector ? collector.startRequest(request) : null;
     const startedNs = startClock(tracker, metrics);
-    const selected = negotiate(request, configured, { markdown, prefersMarkdown });
-    for (const format of formatsFor(selected)) {
+    const selected = negotiate(request, configured, { markdown, markdownByAccept, prefersMarkdown, evidenceFor });
+    for (const format of selected.formats) {
       const body = (format === "markdown" ? markdownVariants : variants).get(selected.pathname);
       if (typeof body !== "string") continue;
       const headers = markdownHeaders.get(selected.pathname);
@@ -771,7 +871,7 @@ export async function createHandleRequest({
       tracker?.recordError(error, originalMetrics(metrics));
       throw error;
     }
-    recordOriginal(tracker, response, request, configured, selected, metrics);
+    recordOriginal(tracker, response, selected, metrics);
     return response;
   }
   handleRequest.errors = errors;
@@ -789,17 +889,20 @@ const CONTENT_TYPE = "text/html; charset=utf-8";
  * when selectVariant matches and the file exists, otherwise the original page.
  * A reference for node:http servers and for tests. HTML pages only.
  *
- * `markdown` and `metrics` are as in createHandleRequest. Markdown needs a folder
+ * `markdown`, `markdownByAccept`, `metrics`, `observeAgents` and `getAgentEvidence`
+ * are as in createHandleRequest. Markdown needs a folder
  * built with `markdown: true`, and the server snippets do not offer it.
- * @param {{ distDir: string, outDir?: string, paths: string[], analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, metrics?: boolean, prefersMarkdown?: (accept: string | null) => boolean }} options
+ * @param {{ distDir: string, outDir?: string, paths: string[], analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createDirHandler({
   distDir, outDir = DEFAULT_OUT_DIR, paths, analytics, markdown = false, metrics = false, prefersMarkdown,
+  markdownByAccept = false, observeAgents = false, getAgentEvidence,
 }) {
   const dist = path.resolve(distDir);
   const outRoot = path.join(dist, outDir);
-  const collector = createCollector(analytics, paths);
+  const evidenceFor = evidenceSource(getAgentEvidence);
+  const collector = createCollector(analytics, paths, { observeAgents, evidenceFor });
   return async function handleRequest(request) {
     const { pathname } = new URL(request.url);
     // Case-insensitive, like the snippets: on macOS/Windows filesystems
@@ -811,8 +914,8 @@ export function createDirHandler({
     }
     const tracker = collector ? collector.startRequest(request) : null;
     const startedNs = startClock(tracker, metrics);
-    const selected = negotiate(request, paths, { markdown, prefersMarkdown });
-    for (const format of formatsFor(selected)) {
+    const selected = negotiate(request, paths, { markdown, markdownByAccept, prefersMarkdown, evidenceFor });
+    for (const format of selected.formats) {
       const file = variantFile(dist, outDir, pathname, format);
       if (!inside(outRoot, file) || !(await isFile(file))) continue;
       let body;
@@ -821,8 +924,8 @@ export function createDirHandler({
         body = await readFile(file, "utf8");
         if (format === "markdown") headers = await readPageHeaders(file);
       } catch {
-        // The next format, then the original page. That includes a bad index.md.json: the compact
-        // HTML still carries the page's own robots rules, so they are never dropped.
+        // The next format, if any, then the original page. That includes a bad index.md.json: both
+        // of those still carry the page's own robots rules, so they are never dropped.
         continue;
       }
       return serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
@@ -844,7 +947,7 @@ export function createDirHandler({
       status: 200,
       headers: { "content-type": CONTENT_TYPE, "cache-control": "public, max-age=300" },
     });
-    recordOriginal(tracker, response, request, paths, selected, metrics);
+    recordOriginal(tracker, response, selected, metrics);
     return response;
   };
 }

@@ -31,10 +31,10 @@ Platform routing rules mirror the exact path list.
 
 ## Shared adapter invariants
 
-1. **Browsers and crawlers stay untouched.** Any request outside the three reader product tokens (including ordinary browsers, hosted interactive browsers such as Anthropic's `Claude-Agent`, search and indexing crawlers such as `OAI-SearchBot`, `Claude-SearchBot`, and `PerplexityBot`, and model training crawlers such as `GPTBot` and `ClaudeBot`) receives your origin's bytes and headers with no added `Vary` or altered `Cache-Control`. Note that the AWS adapter disables CloudFront edge caching on enrolled paths via `Managed-CachingDisabled` (see section 4).
-2. **Ambiguous requests fail toward the original.** Query strings, non-`GET` methods (`HEAD`, `POST`), credentials (`Cookie`, `Authorization`, `Proxy-Authorization`, `Cf-Access-*`), `Poppy-Session`, preview/draft/bypass headers, `Range`/`If-Range`, Next.js/RSC framework headers (`FRAMEWORK_REQUEST_HEADERS`), `Cache-Control: no-transform`, malformed `Cache-Control`, non-`200`, non-HTML (`text/x-component`), non-`public`, `Set-Cookie`, and `Signature` all return the original response unchanged. A bare trailing `?` counts as an empty query string.
+1. **Browsers and crawlers stay untouched.** By default, any request outside the three reader product tokens (including ordinary browsers, hosted interactive browsers such as Anthropic's `Claude-Agent`, search and indexing crawlers such as `OAI-SearchBot`, `Claude-SearchBot`, and `PerplexityBot`, and model training crawlers such as `GPTBot` and `ClaudeBot`) receives your origin's bytes and headers with no added `Vary` or altered `Cache-Control`. [`markdownByAccept`](#markdown-by-accept-markdownbyaccept-true) can also give Markdown to other clients, but never to a page navigation, a browser agent, or a [listed crawler](#listed-crawlers). Note that the AWS adapter disables CloudFront edge caching on enrolled paths via `Managed-CachingDisabled` (see section 4).
+2. **Ambiguous requests fail toward the original.** Query strings, non-`GET` methods (`HEAD`, `POST`), credentials (`Cookie`, `Authorization`, `Proxy-Authorization`, `Cf-Access-*`), `Poppy-Session`, preview/draft/bypass headers, `Range`/`If-Range`, Next.js/RSC framework headers (`FRAMEWORK_REQUEST_HEADERS`), `Cache-Control: no-transform`, malformed `Cache-Control`, non-`200`, non-HTML (`text/x-component`), non-`public`, `Set-Cookie`, and `Signature` all return the original response unchanged. [Navigation headers and conflicting agent evidence](#navigation-and-conflicting-evidence) do the same, even on a request that names a reader. A bare trailing `?` counts as an empty query string.
 3. **Shared caches store only the browser version.** Rewritten responses send `Cache-Control: private, no-store` and append `User-Agent` to `Vary` (and `Accept` when Markdown is on), stripping every header in `STALE_HEADERS`. Adapters never rely on `Vary: User-Agent` alone because CDNs including Cloudflare ignore it.
-4. **User-Agent is an unverified format hint.** Any client can send `Claude-User` or `ChatGPT-User`, so keep access control at your site and enroll public pages only (see [`core/README.md`](../core/README.md#user-agents)).
+4. **User-Agent is an unverified format hint.** Any client can send `Claude-User` or `ChatGPT-User`, so keep access control at your site and enroll public pages only (see [`core/README.md`](../core/README.md#user-agents)). The same goes for every other header that names an agent (see [Agent identity and evidence](#agent-identity-and-evidence)).
 
 ## Markdown (`markdown: true`)
 
@@ -56,6 +56,50 @@ The same rules hold wherever it is on.
 - **Fallback.** A page that cannot be converted safely, or whose Markdown is not smaller than both the original and the compact HTML, is served as compact HTML. If that is not possible either, the reader gets the original.
 - **Indexing.** Turning Markdown on does not change what search engines may index, and crawlers still get the original. Markdown has no `<head>`, so its response headers say what the page's `<head>` did. `core.optimize` (for `cloudflare`, `aws`, and custom handlers), `vercel`, and `static` on Node all do this. Restrictive `<meta name="robots">` directives, such as `noindex`, `noai`, `noimageai`, `max-snippet:*`, and `unavailable_after:*`, go in `X-Robots-Tag`. The page's canonical URL goes in `Link: <...>; rel="canonical"`, unless the page names several different ones. `core.optimize` and `vercel` add these to any `X-Robots-Tag` and `Link` your site already sends. `static` always sends `X-Robots-Tag: noindex` on both formats and adds the page's directives to it on Markdown.
 - **Compact-page cache.** `marque/cache` holds HTML only. Created with `markdown: true`, it is bypassed by requests that prefer Markdown, and the pages it replays have `Accept` in `Vary`, including pages stored before you turned the option on. See [the cache guide](../cache/README.md#with-markdown).
+
+### Markdown by `Accept` (`markdownByAccept: true`)
+
+Off by default on every adapter. With `markdown: true` alone, only the three named readers can get Markdown. `markdownByAccept: true` extends it to any other client, known fetchers and unknown clients alike, whose `Accept` strictly prefers `text/markdown`.
+
+| Client | Prefers Markdown | Gets |
+| --- | --- | --- |
+| A named reader | Yes | Markdown, else compact HTML, else the original |
+| A named reader | No | Compact HTML, else the original |
+| Any other client not listed below | Yes | Markdown, else the original, **never compact HTML** |
+| Any other client | No | The original |
+| Browser page loads, interactive agents (`Claude-Agent`, `Google-Agent`, `ChatGPT-Agent`), [listed crawlers](#listed-crawlers) | Either | The original |
+
+[`core/policy.mjs`](../core/policy.mjs) decides who is who.
+
+**A browser-like `User-Agent` alone is not refused.** Some real agents send one with `Accept: text/markdown`, and they can get Markdown. Browsers are protected because they send navigation headers and do not prefer Markdown.
+
+#### Listed crawlers
+
+Crawlers are excluded by name, from `AGENT_FAMILIES` in [`core/agents.mjs`](../core/agents.mjs):
+
+- **Search:** `OAI-SearchBot`, `Claude-SearchBot`, `PerplexityBot`, `Googlebot`, `Bingbot`, `DuckDuckBot`, `Applebot`, `ExaSearchBot`, `ShapBot`
+- **Training:** `GPTBot`, `ClaudeBot`, `CCBot`, `Bytespider`, `Meta-ExternalAgent`
+
+**A crawler that is not on this list is an unknown client.** If it sends an `Accept` that prefers `text/markdown` and no navigation headers, it can get Markdown.
+
+#### Navigation and conflicting evidence
+
+Core serves the original page when a request has either of these signs. This covers the three named readers too, with every option off.
+
+- **Navigation headers.** Any `Sec-Fetch-User`, `Upgrade-Insecure-Requests`, `Sec-Purpose`, or `Purpose`, or a Fetch Metadata value that a programmatic `fetch()` would not send, malformed values included. Examples are `Sec-Fetch-Mode: navigate` or `nested-navigate`, `Sec-Fetch-Dest: document`, `iframe`, `frame`, `fencedframe`, `embed`, or `object`, and `Sec-Fetch-Site: none`.
+- **Malformed or conflicting agent evidence.** Examples are a reader name beside a crawler or browser agent name, a malformed `Signature-Agent`, or trusted evidence that contradicts the claim. Signature headers count as a conflict on a named reader. On any other client they do unless `Signature-Agent` names a known fetcher.
+
+One combination stays eligible, as in `0.3.0`: a `User-Agent` with two reader names. nginx and Caddy cannot run core, so [`nginx.conf`](../adapters/static/nginx.conf) and [`Caddyfile`](../adapters/static/Caddyfile) repeat these checks in their own rules. If you copied an earlier version, copy it again.
+
+The response is `text/markdown; charset=utf-8` with `Cache-Control: private, no-store`, and `Vary` includes `User-Agent` and `Accept`. All the usual request rules still apply, such as exact paths, no query string, and no cookies.
+
+| Adapter | How to turn it on | What it needs |
+| --- | --- | --- |
+| `cloudflare` | `MARQUE_MARKDOWN_BY_ACCEPT = "true"`, or `markdownByAccept: true` in code | `MARQUE_MARKDOWN` and a valid `MARQUE_SITE_ORIGIN`. Without them it does nothing and raises no error |
+| `aws` | Build with `--markdown-by-accept`. The template pins `MarkdownByAccept` (`MARQUE_MARKDOWN_BY_ACCEPT`), so a deploy cannot override it | `Markdown=true` and `PublicSiteOrigin`. Without them no page changes and there is no error, but matching requests still go through the Lambda |
+| `static`, Node | `markdownByAccept: true` on `createDirHandler` or `createHandleRequest`, or in the options of `selectVariant` | A build with `--markdown`, and `markdown: true`. Without `markdown: true` it does nothing |
+| `static`, nginx and Caddy | Not available | |
+| `vercel` | `--markdown-by-accept` on `prebuilt.mjs` or `overlay.mjs`, or `markdownByAccept: true` on the Route Handler or custom middleware. With `marqueRewrites` and `marqueHeaders`, pass it there too, or these requests never reach the handler | `markdown: true`. Without it the option is off, with no error. A value that is not a boolean throws a `TypeError` |
 
 ## Test harnesses
 
@@ -116,13 +160,13 @@ Full guide in [`adapters/vercel/README.md`](../adapters/vercel/README.md).
 adapters/vercel/
   index.mjs         re-exports plus createHandleRequest test hook
   rewrites.mjs      marqueRewrites, marqueHeaders, matchRewrite, compileHasValue
-  handler.mjs       createHandler({ paths, prefix, upstream?, loadPage?, analytics?, waitUntil?, cache?, markdown?, metrics?, siteOrigin? })
+  handler.mjs       createHandler({ paths, prefix, upstream?, loadPage?, analytics?, waitUntil?, cache?, markdown?, markdownByAccept?, metrics?, observeAgents?, trustVercelVerifiedBot?, siteOrigin? })
   cache.mjs         re-exports the portable cache (cache/index.mjs) that createHandler({ cache }) uses
   contracts.mjs     path check and header names shared by every entry point
   vercel.json       identical rules for non-Next deployments
   prebuilt.mjs      CLI that optimizes enrolled pages and builds .vercel/output (Build Output API v3)
   prebuilt-runtime.mjs   createPrebuiltMiddleware, the Edge runtime that serves those compact pages
-  middleware.mjs    createMiddleware({ paths, loadPage, analytics?, responseHeaders?, markdown?, metrics?, siteOrigin? }) for custom Edge middleware
+  middleware.mjs    createMiddleware({ paths, loadPage, analytics?, responseHeaders?, markdown?, markdownByAccept?, metrics?, observeAgents?, trustVercelVerifiedBot?, siteOrigin? }) for custom Edge middleware
   verify-pilot.mjs  preview verifier for one enrolled path and one control path, with an offline rehearsal
   vercel.test.mjs, cache.test.mjs, prebuilt.test.mjs, verify-pilot.test.mjs   offline test suites
   CACHE.md, README.md
@@ -188,6 +232,21 @@ Conditional requests (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmo
 - **Effect on serving.** The reader Lambda waits up to `AnalyticsEnqueueTimeoutMs` (default `1000` ms) for SQS or SNS to confirm the event. If that fails or times out, it serves the page unchanged and the event may be lost.
 - **Not verified live.** Offline tests run the SQS code with stand-in clients. Check IAM, SQS, SNS, and Secrets Manager permissions on a real AWS deployment.
 
+### Agent routing
+
+`npm run build -- --markdown-by-accept --observe-agents` lets the CloudFront Function send more requests to the Lambda. Both options are off by default and independent.
+
+- **Fixed at build time.** The function and the Lambda must agree, so the template allows only the values it was built with. To change one, build and deploy again.
+- **Still never sent to the Lambda, or counted:** requests with cookies or credentials, a query string, a conditional header, or any method but `GET`. CloudFront sends them straight to your site origin, so agent counts are a lower bound.
+- **These requests go through the Lambda instead of straight to your origin.** An observed agent still gets the original page body, within these limits:
+  - **Size.** A page over `MaxResponseBytes` (4 MiB by default, 4,500,000 bytes at most) returns `502`. So does a response over the 6 MB cap on a buffered Function URL envelope.
+  - **Errors.** If your origin is slow or fails, the client gets the Lambda's own error response.
+  - **Origin view.** Your origin sees `User-Agent: Marque-Origin-Fetch/1`, not the agent's, so its logs and bot rules no longer recognize the agent.
+  - **Caching.** The response carries `Cache-Control: private, no-store`, and your origin's cache headers are removed.
+  - **Cost.** Each request is a Lambda invocation. Crawlers can send many.
+
+See the [AWS guide](../adapters/aws/README.md#opt-in-agent-routing) for the exact routing rules.
+
 ### AWS host limits
 
 - Add Marque to an existing distribution (`ExistingDistributionId`, recommended) or deploy a standalone `*.cloudfront.net` test stack.
@@ -198,7 +257,7 @@ Conditional requests (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmo
 
 Every adapter can record which version of an enrolled page a reader got. It is off by default and never changes a response. All adapters use the contract in [`analytics/schema.mjs`](../analytics/schema.mjs), so one [`marque report`](../cli/README.md#marque-report) reads them all. The result is `compact`, `original`, or `error`, and compact share is `compact / (compact + original)`.
 
-Only `GET`s from the three reader tokens on enrolled paths are counted. The page is your configured path or alias. Events never hold a URL, query string, IP address, header, raw user agent, or HTML.
+Only `GET`s from the three reader tokens on enrolled paths are counted, unless you turn on [`observeAgents`](#agent-observation-observeagents-true). The page is your configured path or alias. Events never hold a URL, query string, IP address, header, raw user agent, or HTML.
 
 | Adapter | Where the event is written | How to turn it on | Reader requests it does not see |
 | --- | --- | --- | --- |
@@ -229,9 +288,59 @@ Only `GET`s from the three reader tokens on enrolled paths are counted. The page
 - **Page IDs.** A path with characters that are not safe in a page ID, such as `%` or non-ASCII letters, is still optimized but not counted.
 - **Staging.** Set the environment to `test` wherever smoke tests run. `marque report` counts only `production` by default.
 
+### Agent observation (`observeAgents: true`)
+
+Off by default, and it does nothing unless analytics is on. It counts agents beyond the three readers and never changes the page's content. It does not depend on `markdownByAccept`: with that option alone, Markdown served to another client is not counted.
+
+Each `GET` on an enrolled path that reaches Marque gives at most one event.
+
+| Client | Event | PostHog event |
+| --- | --- | --- |
+| A named reader | `marque.response.v1`, now with an `agent` object (`marque.agent.v1`) and `format` | `marque_reader_response` |
+| Another known agent, an unknown client that prefers Markdown, or a client whose agent signals conflict | `marque.agent_observation.v1`, with `agent` in place of `reader` | `marque_agent_observation`, personless and with its own `distinct_id` |
+| An ordinary browser | None | None |
+
+`agent` holds `family`, `kind`, `verification`, and `prefersMarkdown`, never a header. Reader totals, compact share, and the existing PostHog panels do not include observations, and `marque report` lists them separately.
+
+- **Reasons on reader events.** `marque.response.v1` keeps the closed reason list of `0.3.0`. When core turns a named reader down for `navigation_request`, `interactive_agent`, `crawler_not_eligible`, `ambiguous_agent`, or `signed_browser_hint`, the event says `request_bypass`. `marque.agent_observation.v1` carries those five as they are, plus `markdown_not_preferred` and `markdown_unavailable`.
+- **Conflicting agents are recorded, without a name.** A request that names no reader and has conflicting agent signals, such as two crawler names or a named agent contradicted by host or other trusted evidence, has `family: null` and `kind` and `verification` of `unknown`. Even without Markdown preference it emits one `original` observation with the reason `ambiguous_agent`. A genuinely unidentified client that does not prefer Markdown gives no event.
+- **Every event has its own `format`,** `html`, `markdown`, or `null` for an error or an original of unknown type. `observeAgents` alone adds no `metrics` object. If [`metrics: true`](#serving-metrics-marquemetricsv1) is on too, `metrics.format` repeats the same value.
+
+| Adapter | How to turn it on | Limits |
+| --- | --- | --- |
+| `cloudflare` | `MARQUE_OBSERVE_AGENTS = "true"`, or `observeAgents: true` in code | JSON lines, a callback, or the `MARQUE_AGENT_ANALYTICS` Analytics Engine binding, [a dataset of its own](../adapters/cloudflare/README.md#store-observed-agents-in-analytics-engine). **`MARQUE_ANALYTICS` stores `marque.response.v1` alone**, without `agent` or `format` |
+| `aws` | Build with `--observe-agents`. The template pins `ObserveAgents` (`MARQUE_OBSERVE_AGENTS`) | Needs `AnalyticsJson=true` or `AnalyticsDurable=true`. See [Agent routing](#agent-routing) |
+| `static`, Node | `observeAgents: true` beside `analytics` | Anything a CDN in front answers from cache is not seen |
+| `static`, nginx and Caddy | Not available | `access-log.mjs` writes `marque.response.v1` only and drops lines that name any other agent |
+| `vercel` | `--observe-agents` on `prebuilt.mjs` or `overlay.mjs`, or `observeAgents: true` on the Route Handler or custom middleware. With `marqueRewrites` and `marqueHeaders`, pass it there too | Prebuilt and overlay builds add routes for observation only when an analytics destination is on |
+
+### Agent identity and evidence
+
+`classifyAgent(request, options)` in [`core/agents.mjs`](../core/agents.mjs) names the agent. It is separate from delivery: what it returns never makes a client a reader.
+
+- **`kind`** is `reader`, `fetcher`, `browser`, `search`, `training`, or `unknown`.
+- **`verification`** is `verified`, `claimed`, or `unknown`. Headers alone, including `User-Agent`, `Signature`, `Signature-Agent`, and `X-Verified-Bot`, never give `verified`.
+- **Conflicts identify nobody.** If two sources disagree, `family` is `null`, and `kind` and `verification` are `unknown`. Serving [falls back to the original](#navigation-and-conflicting-evidence).
+
+No adapter verifies anyone by default. If your platform or edge does, pass a synchronous `getAgentEvidence(request)` in code. It returns one or more of:
+
+- `{ host: { verified: true, family } }`, from a platform signal that names one exact agent
+- `{ clientIp, ipRanges }`, with ranges the provider publishes. This only confirms a family the request already names
+- `{ verifiedSignature }` or `{ verifySignature }`, from a real Web Bot Auth check
+
+Never take the family from a header the client could have sent. If the function throws or returns a promise, there is no evidence, and only named readers are served.
+
+| Adapter | Evidence |
+| --- | --- |
+| `cloudflare` | `getAgentEvidence` on `createWorker` or `createHandleRequest`. `request.cf` can say that a bot was verified but not which one, so the adapter ignores it. If your zone has a signal for one exact agent, such as an Enterprise Bot Management detection ID, [map it yourself](../adapters/cloudflare/README.md#verification-on-cloudflare) |
+| `aws` | `getAgentEvidence` in a [custom handler](../adapters/aws/lambda-url-v2.contract.md#agent-evidence). The CloudFront signature proves only that CloudFront made the call |
+| `static`, Node | `getAgentEvidence` on either handler or in the options of `selectVariant` |
+| `static`, nginx and Caddy | Not available |
+| `vercel` | `trustVercelVerifiedBot: true` on the Route Handler or custom middleware, or `--trust-vercel-verified-bot` on a build, takes Vercel's word for bots it verified. It works only with `observeAgents`, and only when Vercel marks the bot as verified and its name matches an agent Marque knows. Use it only where Vercel itself serves the site, because elsewhere a client could send those headers. For analytics-only custom evidence on a handler or middleware, pass `getAgentEvidence` inside `analytics` |
+
 ### Serving metrics (`marque.metrics.v1`)
 
-`metrics: true` adds a `metrics` object to each event. It is off by default and does nothing unless analytics is on. `null` means not measured. `format` is `html` or `markdown` on a compact response, and appears whenever Markdown is on, even without `metrics: true`.
+`metrics: true` adds a `metrics` object to each event. It is off by default and does nothing unless analytics is on. `null` means not measured. `format` is `html` or `markdown` on a compact response, and appears whenever Markdown is on, even without `metrics: true`. With [`observeAgents`](#agent-observation-observeagents-true), the event carries `format` itself, so Markdown alone adds no `metrics`.
 
 | Adapter | How to turn it on | What `processingUs` covers | `region` | Compression fields |
 | --- | --- | --- | --- | --- |

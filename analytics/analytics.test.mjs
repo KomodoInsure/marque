@@ -1,12 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { classifyAgent } from "../core/agents.mjs";
 import { optimize, shouldOptimize } from "../core/index.mjs";
+import { requestEligibility } from "../core/policy.mjs";
 import * as analytics from "./index.mjs";
 import * as schema from "./schema.mjs";
 import * as sinks from "./sinks.mjs";
 
 const {
+  AGENT_FAMILIES, AGENT_OBSERVATION_EXTENDED_KEYS, AGENT_OBSERVATION_EXTRA_REASONS, AGENT_OBSERVATION_KEYS,
+  AGENT_OBSERVATION_REASONS, AGENT_OBSERVATION_REASONS_BY_RESULT, canonicalizeAgentObservationEvent, canonicalizeAnalyticsEvent,
+  ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS, ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES, createAgentObservationAnalyticsEngineSink,
+  toAgentObservationAnalyticsEngineDataPoint, createAgentObservationEvent, EVENT_AGENT_KEYS, isReasonForAgentObservationResult, normalizeAgentObservationReason,
+  parseAnalyticsEventLine, serializeAnalyticsEvent, validateAgentObservationEvent, validateAnalyticsEvent,
   buildPageTable, canonicalizeEvent, classifyErrorReason, createAnalyticsCollector, createAnalyticsEngineSink, createCallbackSink,
   createCompositeSink, createEvent, createJsonLineSink, dispatchToSink, EVENT_EXTENDED_KEYS, EVENT_KEYS,
   EVENT_METRICS_KEYS, EVENT_REASONS, EVENT_REASONS_BY_RESULT,
@@ -108,10 +115,11 @@ function runtimeGraph(url = new URL("./index.mjs", import.meta.url), seen = new 
 }
 
 // Only the runtime closure has to be portable: Node tools may share this directory.
-test("the runtime closure is analytics plus core's reader and policy, on Web APIs only", () => {
+test("the runtime closure is analytics plus core's agents, negotiation, reader and policy, on Web APIs only", () => {
   const graph = runtimeGraph();
   assert.deepEqual([...graph.keys()].sort(), [
-    "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "core/policy.mjs", "core/reader.mjs",
+    "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
+    "core/agents.mjs", "core/negotiation.mjs", "core/policy.mjs", "core/reader.mjs",
   ]);
   for (const [name, source] of graph) {
     assert.doesNotMatch(source, /\bimport\s*\(/, `${name} uses dynamic import()`);
@@ -1291,6 +1299,1066 @@ test("bad metrics from an adapter never throw, leak or lose the event", () => {
       const { collector, events } = setup();
       record(collector.startRequest(request()), Object.assign(throwing(key), key === "processingUs" ? { region: "iad1" } : { processingUs: 5 }));
       assert.deepEqual(events.map(e => e.metrics), [metrics(key === "processingUs" ? { region: "iad1" } : { processingUs: 5 })], `${name} ${key}`);
+    }
+  }
+});
+
+// --- Agent schemas -------------------------------------------------------------
+
+const UNKNOWN_AGENT = Object.freeze({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+const ASKS_MARKDOWN = Object.freeze({ ...UNKNOWN_AGENT, prefersMarkdown: true });
+const CLAUDE = Object.freeze({ family: "Claude-User", kind: "reader", verification: "claimed", prefersMarkdown: false });
+const GPTBOT = Object.freeze({ family: "GPTBot", kind: "training", verification: "claimed", prefersMarkdown: false });
+
+/** The agent object in an event; overrides are applied verbatim, valid or not. */
+const agentIn = (classification = CLAUDE, overrides = {}) => ({ schema: "marque.agent.v1", ...classification, ...overrides });
+
+/** A valid agent observation; overrides are applied verbatim, valid or not. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: TS, environment: "production", adapter: "cloudflare", page: "/pricing", agent: agentIn(GPTBOT),
+  result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
+});
+const OBSERVED = {
+  compact: observation(),
+  original: observation({ result: "original", reason: "crawler_not_eligible", format: null, htmlBytesBefore: null, htmlBytesAfter: null }),
+  error: observation({ result: "error", reason: "upstream_5xx", format: null, htmlBytesBefore: null, htmlBytesAfter: null }),
+};
+const reversed = value => Object.fromEntries(Object.entries(value).reverse()
+  .map(([key, v]) => [key, v !== null && typeof v === "object" ? reversed(v) : v]));
+
+/** Every way an agent object can break its contract, with the code for it. */
+const BAD_AGENTS = [
+  ...[null, undefined, "GPTBot", 7, [], new Map(), Object.create(null), Object.assign(Object.create({}), agentIn(GPTBOT))].map(v => [v, "invalid_agent"]),
+  [{}, "invalid_agent_keys"],
+  [GPTBOT, "invalid_agent_keys"],
+  [agentIn(GPTBOT, { userAgent: "GPTBot/1.1" }), "invalid_agent_keys"],
+  [{ ...agentIn(GPTBOT), [Symbol("x")]: 1 }, "invalid_agent_keys"],
+  [Object.defineProperty(agentIn(GPTBOT), "kind", { enumerable: false }), "invalid_agent_keys"],
+  ...["marque.agent.v2", "marque.metrics.v1", null].map(schema => [agentIn(GPTBOT, { schema }), "invalid_agent_schema"]),
+  ...["EvilBot", "gptbot", "Google-NotebookLM", "", undefined, 1, ["GPTBot"]].map(family => [agentIn(GPTBOT, { family }), "invalid_agent_family"]),
+  ...["crawler", "Training", null, undefined].map(kind => [agentIn(GPTBOT, { kind }), "invalid_agent_kind"]),
+  ...["trusted", true, null, undefined].map(verification => [agentIn(GPTBOT, { verification }), "invalid_agent_verification"]),
+  ...["true", 1, null, undefined].map(prefersMarkdown => [agentIn(GPTBOT, { prefersMarkdown }), "invalid_agent_prefers_markdown"]),
+  // Known values that contradict each other.
+  [agentIn(GPTBOT, { kind: "search" }), "invalid_agent"],
+  [agentIn(GPTBOT, { kind: "unknown" }), "invalid_agent"],
+  [agentIn(GPTBOT, { verification: "unknown" }), "invalid_agent"],
+  [agentIn(GPTBOT, { family: null }), "invalid_agent"],
+  [agentIn(ASKS_MARKDOWN, { verification: "verified" }), "invalid_agent"],
+  [agentIn(ASKS_MARKDOWN, { kind: "reader" }), "invalid_agent"],
+];
+
+test("the agent contracts are frozen, bounded and leave the legacy ones alone", () => {
+  assert.equal(schema.EVENT_AGENT_SCHEMA, "marque.agent.v1");
+  assert.deepEqual(EVENT_AGENT_KEYS, ["schema", "family", "kind", "verification", "prefersMarkdown"]);
+  assert.equal(schema.AGENT_OBSERVATION_SCHEMA, "marque.agent_observation.v1");
+  assert.deepEqual(AGENT_OBSERVATION_KEYS, [
+    "schema", "ts", "environment", "adapter", "page", "agent", "result", "reason", "format", "htmlBytesBefore", "htmlBytesAfter",
+  ]);
+  assert.deepEqual(AGENT_OBSERVATION_EXTENDED_KEYS, [...AGENT_OBSERVATION_KEYS, "metrics"]);
+  assert.deepEqual(AGENT_OBSERVATION_EXTRA_REASONS, [
+    "markdown_unavailable", "markdown_not_preferred", "ambiguous_agent", "interactive_agent", "signed_browser_hint", "navigation_request",
+    "crawler_not_eligible",
+  ]);
+  assert.deepEqual(AGENT_OBSERVATION_REASONS, [...EVENT_REASONS, ...AGENT_OBSERVATION_EXTRA_REASONS]);
+  assert.ok(Object.isFrozen(AGENT_OBSERVATION_REASONS_BY_RESULT));
+  for (const list of Object.values(AGENT_OBSERVATION_REASONS_BY_RESULT)) assert.ok(Object.isFrozen(list));
+  assert.equal(AGENT_OBSERVATION_REASONS_BY_RESULT.compact, EVENT_REASONS_BY_RESULT.compact);
+  assert.equal(AGENT_OBSERVATION_REASONS_BY_RESULT.error, EVENT_REASONS_BY_RESULT.error);
+  assert.deepEqual(AGENT_OBSERVATION_REASONS_BY_RESULT.original, [...EVENT_REASONS_BY_RESULT.original, ...AGENT_OBSERVATION_EXTRA_REASONS]);
+  for (const reason of AGENT_OBSERVATION_EXTRA_REASONS) {
+    assert.match(reason, /^[a-z_]+$/);
+    assert.deepEqual(schema.EVENT_RESULTS.filter(result => isReasonForAgentObservationResult(reason, result)), ["original"]);
+    assert.deepEqual(schema.EVENT_RESULTS.filter(result => isReasonForResult(reason, result)), [], "never a legacy reason");
+  }
+});
+
+test("observation reasons normalize like legacy ones, plus core's own on an original", () => {
+  for (const [result, fallback] of [["compact", "optimized"], ["original", "not_optimized"], ["error", "adapter_error"], ["?", "adapter_error"]]) {
+    const allowed = AGENT_OBSERVATION_REASONS_BY_RESULT[result] ?? [];
+    for (const v of AGENT_OBSERVATION_REASONS) {
+      assert.equal(normalizeAgentObservationReason(v, result), allowed.includes(v) ? v : fallback, `${result}/${v}`);
+    }
+    for (const v of [undefined, null, "not_reader", "Error: s3cr3t", {}, "toString"]) assert.equal(normalizeAgentObservationReason(v, result), fallback);
+  }
+  for (const result of [undefined, null, "toString", "__proto__", ["original"]]) {
+    assert.equal(isReasonForAgentObservationResult("not_optimized", result), false, String(result));
+  }
+});
+
+test("a legacy event can carry a closed agent, alone or after metrics", () => {
+  for (const base of Object.values(BASES)) {
+    for (const agent of [CLAUDE, { ...CLAUDE, verification: "verified", prefersMarkdown: true }, ASKS_MARKDOWN, UNKNOWN_AGENT]) {
+      for (const [extra, keys] of [
+        [{}, [...EVENT_KEYS, "agent", "format"]], [{ metrics: metrics({ region: "iad1" }) }, [...EVENT_KEYS, "metrics", "agent", "format"]],
+      ]) {
+        const want = { ...base, ...extra, agent: agentIn(agent), format: null };
+        // A classification from core, or a finished agent object, in any key order.
+        for (const given of [agent, agentIn(agent), reversed(agentIn(agent)), { ...agent, userAgent: "dropped" }]) {
+          const made = createEvent({ ...base, ...extra, agent: given });
+          assert.equal(JSON.stringify(made), JSON.stringify(want));
+          assert.deepEqual(Object.keys(made), keys);
+          assert.deepEqual(Object.keys(made.agent), EVENT_AGENT_KEYS);
+          assert.notEqual(made.agent, given);
+        }
+        assert.deepEqual(validateEvent(want), { ok: true });
+        assert.deepEqual(validateAnalyticsEvent(want), { ok: true });
+        const shuffled = reversed(want);
+        assert.deepEqual(validateEvent(shuffled), { ok: true });
+        for (const [serialize, parse] of [[serializeEvent, parseEventLine], [serializeAnalyticsEvent, parseAnalyticsEventLine]]) {
+          assert.equal(serialize(shuffled), JSON.stringify(want));
+          assert.deepEqual(parse(JSON.stringify(shuffled)), want);
+        }
+        assert.notEqual(canonicalizeEvent(want).agent, want.agent);
+        assert.deepEqual(toAnalyticsEngineDataPoint(want), toAnalyticsEngineDataPoint(base), "no column for the agent");
+      }
+    }
+  }
+});
+
+test("createEvent never adds an agent by itself and refuses an invalid one", () => {
+  for (const agent of [null, undefined]) assert.deepEqual(Object.keys(createEvent(event({ agent }))), EVENT_KEYS);
+  for (const agent of [
+    {}, "GPTBot", 7, [], true, { ...GPTBOT, family: "EvilBot" }, { ...GPTBOT, kind: "search" }, { ...GPTBOT, verification: "unknown" },
+    { ...GPTBOT, prefersMarkdown: "yes" }, { ...GPTBOT, prefersMarkdown: undefined }, { ...UNKNOWN_AGENT, verification: "verified" },
+    Object.assign(throwing("family"), { kind: "training", verification: "claimed", prefersMarkdown: false }),
+  ]) {
+    assert.equal(createEvent(event({ agent })), null, JSON.stringify(typeof agent));
+    assert.equal(createAgentObservationEvent(observation({ agent })), null);
+  }
+});
+
+test("every other agent value is rejected with a fixed reason, by both schemas", () => {
+  for (const [agent, reason] of BAD_AGENTS) {
+    for (const [bad, validate, canonicalize] of [
+      [event({ agent, format: null }), validateEvent, canonicalizeEvent],
+      [event({ metrics: metrics(), agent, format: null }), validateEvent, canonicalizeEvent],
+      [observation({ agent }), validateAgentObservationEvent, canonicalizeAgentObservationEvent],
+    ]) {
+      assert.deepEqual(validate(bad), { ok: false, reason }, `${reason} ${JSON.stringify(agent)}`);
+      assert.deepEqual(validateAnalyticsEvent(bad), { ok: false, reason });
+      for (const serialize of [canonicalize, canonicalizeAnalyticsEvent, serializeAnalyticsEvent]) assert.equal(serialize(bad), null);
+    }
+  }
+  const { reader: _, ...unread } = event({ agent: agentIn(), format: null });
+  for (const bad of [
+    event({ agent: agentIn(), format: null, extra: 1 }), event({ metrics: metrics(), agent: agentIn(), format: null, extra: 1 }), unread,
+    // An agent and the format come together or not at all.
+    event({ agent: agentIn() }), event({ metrics: metrics(), agent: agentIn() }), event({ format: "html" }), event({ metrics: metrics(), format: null }),
+  ]) {
+    assert.deepEqual(validateEvent(bad), { ok: false, reason: "invalid_keys" });
+  }
+});
+
+test("observations round-trip, with and without metrics, for every reason a result can carry", () => {
+  const valid = [
+    ...Object.values(OBSERVED),
+    observation({ agent: agentIn(ASKS_MARKDOWN), format: "html", page: "pricing-page" }),
+    observation({ agent: agentIn({ family: "ChatGPT-Agent", kind: "browser", verification: "verified", prefersMarkdown: false }), format: null }),
+    observation({ metrics: metrics(MEASURED) }),
+    observation({ format: null, metrics: metrics() }),
+    { ...OBSERVED.original, metrics: metrics({ processingUs: 4 }) },
+    { ...OBSERVED.original, format: "html", metrics: metrics({ format: "html" }) },
+    { ...OBSERVED.error, metrics: metrics({ region: "iad1" }) },
+    ...schema.EVENT_RESULTS.flatMap(result => AGENT_OBSERVATION_REASONS_BY_RESULT[result].map(reason => ({ ...OBSERVED[result], reason }))),
+  ];
+  for (const e of valid) {
+    const line = JSON.stringify(e);
+    assert.deepEqual(validateAgentObservationEvent(e), { ok: true }, line);
+    assert.deepEqual(validateAnalyticsEvent(e), { ok: true });
+    for (const given of [e, Object.freeze(reversed(e))]) {
+      for (const canonicalize of [canonicalizeAgentObservationEvent, canonicalizeAnalyticsEvent]) {
+        const copy = canonicalize(given);
+        assert.equal(JSON.stringify(copy), line);
+        assert.notEqual(copy.agent, given.agent);
+      }
+      assert.equal(serializeAnalyticsEvent(given), line);
+      assert.deepEqual(parseAnalyticsEventLine(JSON.stringify(given)), e);
+    }
+    assert.equal(JSON.stringify(createAgentObservationEvent(e)), line, "a finished event is rebuilt as it is");
+    // Nothing that counts reader visits takes it.
+    assert.equal(validateEvent(e).ok, false);
+    for (const legacy of [canonicalizeEvent, serializeEvent, toAnalyticsEngineDataPoint]) assert.equal(legacy(e), null);
+    assert.equal(parseEventLine(line), null);
+  }
+});
+
+test("validateAgentObservationEvent rejects everything else with a fixed reason", () => {
+  const { format: _, ...missing } = observation();
+  const { compact, original, error } = OBSERVED;
+  for (const [bad, reason] of [
+    [missing, "invalid_keys"], [observation({ extra: 1 }), "invalid_keys"], [observation({ reader: null }), "invalid_keys"],
+    [observation({ metrics: metrics({ format: "markdown" }), extra: 1 }), "invalid_keys"], [event(), "invalid_keys"],
+    [event({ schema: "marque.agent_observation.v1" }), "invalid_keys"],
+    [observation({ schema: "marque.agent_observation.v2" }), "invalid_schema"], [observation({ schema: "marque.response.v1" }), "invalid_schema"],
+    [observation({ ts: "2026-02-30T00:00:00Z" }), "invalid_ts"], [observation({ environment: "prod" }), "invalid_environment"],
+    [observation({ adapter: "fly" }), "invalid_adapter"], [observation({ page: "/a?token=s3cr3t" }), "invalid_page"],
+    [observation({ agent: agentIn(UNKNOWN_AGENT) }), "agent_no_signal"],
+    ...["not_optimized", "query_string", "request_bypass", "interactive_agent", "s3cr3t"].map(reason =>
+      [{ ...original, agent: agentIn(UNKNOWN_AGENT), reason }, "agent_no_signal"]),
+    ...[compact, error].flatMap(e => [e, { ...e, reason: "ambiguous_agent" }]).map(e => [{ ...e, agent: agentIn(UNKNOWN_AGENT) }, "agent_no_signal"]),
+    [observation({ result: "ok" }), "invalid_result"], [observation({ reason: "s3cr3t" }), "invalid_reason"],
+    [{ ...original, reason: "not_reader" }, "invalid_reason"], [{ ...compact, reason: "markdown_unavailable" }, "invalid_reason"],
+    [{ ...error, reason: "ambiguous_agent" }, "invalid_reason"],
+    ...["HTML", "", undefined, 1].map(format => [observation({ format }), "invalid_format"]),
+    [{ ...original, format: "markdown" }, "invalid_format"], [{ ...error, format: "html" }, "invalid_format"],
+    [observation({ htmlBytesBefore: -1 }), "invalid_html_bytes_before"], [{ ...error, htmlBytesAfter: 1 }, "invalid_html_bytes_after"],
+    [observation({ metrics: null }), "invalid_metrics"], [observation({ metrics: {} }), "invalid_metrics_keys"],
+    [observation({ metrics: metrics({ format: "markdown", region: "IAD1" }) }), "invalid_region"],
+    // The two formats must agree, whichever is missing.
+    [observation({ metrics: metrics({ format: "html" }) }), "invalid_format"],
+    [observation({ metrics: metrics() }), "invalid_format"],
+    [observation({ format: null, metrics: metrics({ format: "markdown" }) }), "invalid_format"],
+    ...[[], null, undefined, "x", Object.assign(Object.create(null), observation())].map(v => [v, "not_plain_object"]),
+    [Object.defineProperty(observation(), "page", { get() { throw new Error("x"); } }), "not_plain_object"],
+  ]) {
+    assert.deepEqual(validateAgentObservationEvent(bad), { ok: false, reason });
+    assert.equal(validateAnalyticsEvent(bad).ok, validateEvent(bad).ok, "only the legacy event is valid under its own schema");
+    assert.equal(canonicalizeAgentObservationEvent(bad), null);
+  }
+  const hostile = [
+    Object.defineProperty(observation(), "schema", { enumerable: true, get() { throw new Error("s3cr3t"); } }),
+    new Proxy({}, { getPrototypeOf() { throw new Error("s3cr3t"); } }),
+  ];
+  for (const bad of hostile) {
+    assert.deepEqual(validateAnalyticsEvent(bad), { ok: false, reason: "not_plain_object" });
+    assert.equal(canonicalizeAnalyticsEvent(bad), null);
+    assert.equal(serializeAnalyticsEvent(bad), null);
+  }
+  for (const line of ["", "{", "null", undefined, 7, observation(), '{"__proto__":{}}']) assert.equal(parseAnalyticsEventLine(line), null);
+});
+
+test("createAgentObservationEvent needs a page, a result and an agent with a signal", () => {
+  for (const bad of [
+    { result: "ok" }, { page: "/a?b" }, { page: null }, { agent: undefined }, { agent: null }, { agent: UNKNOWN_AGENT },
+  ]) assert.equal(createAgentObservationEvent(observation(bad)), null, JSON.stringify(bad));
+  for (const input of [null, undefined, "x", 1]) assert.equal(createAgentObservationEvent(input), null);
+  const made = createAgentObservationEvent({ page: "/pricing", result: "original", agent: GPTBOT, reader: "Claude-User", userAgent: "s3cr3t", url: "s3cr3t" });
+  assert.deepEqual(Object.keys(made), AGENT_OBSERVATION_KEYS);
+  assert.deepEqual({ ...made, ts: TS }, {
+    ...OBSERVED.original, ts: TS, adapter: "custom", reason: "not_optimized",
+  });
+  const failed = createAgentObservationEvent({ ...OBSERVED.error, format: "html", htmlBytesBefore: 9, htmlBytesAfter: 3 });
+  assert.deepEqual(failed, OBSERVED.error);
+});
+
+test("an observation's format is its own, and metrics only repeat it", () => {
+  const make = overrides => createAgentObservationEvent(observation({ format: undefined, ...overrides }));
+  for (const [result, allowed] of [["compact", ["html", "markdown"]], ["original", ["html"]], ["error", []]]) {
+    for (const format of ["html", "markdown", null, undefined, "HTML", 1]) {
+      const bare = createAgentObservationEvent({ ...OBSERVED[result], format });
+      assert.equal(bare.format, allowed.includes(format) ? format : null, `${result}/${format}`);
+      assert.equal("metrics" in bare, false, "a format alone adds no metrics");
+      const measured = createAgentObservationEvent({ ...OBSERVED[result], format, processingUs: 5 });
+      assert.deepEqual([measured.format, measured.metrics], [bare.format, metrics({ format: bare.format, processingUs: 5 })]);
+      assert.deepEqual(Object.keys(measured.metrics), EVENT_METRICS_KEYS);
+      assert.deepEqual(validateAgentObservationEvent(measured), { ok: true });
+    }
+  }
+  for (const key of Object.keys(MEASURED).filter(k => k !== "format")) {
+    assert.deepEqual(make({ [key]: null }).metrics, metrics(), key);
+    assert.equal("metrics" in make({ [key]: undefined, metrics: null }), false);
+  }
+  assert.deepEqual([make({ metrics: MEASURED }).format, make({ metrics: MEASURED }).metrics], ["markdown", metrics(MEASURED)], "taken from metrics");
+  const direct = make({ format: "html", metrics: MEASURED });
+  assert.deepEqual([direct.format, direct.metrics.format], ["html", "html"], "a direct format wins");
+  assert.deepEqual(make({ metrics: {} }).metrics, metrics());
+  const hostile = make({ metrics: throwing("format") });
+  assert.deepEqual([hostile.format, hostile.metrics], [null, metrics()]);
+});
+
+test("a getter that changes or throws after validation never reaches a copy with an agent", () => {
+  const shifting = (target, key, first, then, reads) => {
+    let count = 0;
+    return Object.defineProperty(target, key, { enumerable: true, get: () => (count++ < reads ? first : then()) });
+  };
+  let caught = 0;
+  let copied = 0;
+  for (const then of [() => "https://s3cr3t.example", () => { throw new Error("s3cr3t"); }]) {
+    for (let reads = 0; reads < 10; reads += 1) {
+      for (const make of [
+        () => event({ agent: shifting(agentIn(), "family", "Claude-User", then, reads), format: null }),
+        () => shifting(event({ agent: null, format: null }), "agent", agentIn(), then, reads),
+        () => shifting(event({ agent: agentIn(), format: null }), "format", "html", then, reads),
+        () => event({ metrics: shifting(metrics(), "format", "html", then, reads), agent: agentIn(), format: "html" }),
+        () => observation({ agent: shifting(agentIn(GPTBOT), "family", "GPTBot", then, reads) }),
+        () => observation({ agent: shifting(agentIn(GPTBOT), "verification", "claimed", then, reads) }),
+        () => shifting(observation({ agent: null }), "agent", agentIn(GPTBOT), then, reads),
+        () => shifting(observation(), "schema", "marque.agent_observation.v1", then, reads),
+        () => shifting(observation(), "format", "markdown", then, reads),
+        () => observation({ metrics: shifting(metrics(), "format", "markdown", then, reads) }),
+      ]) {
+        const copy = canonicalizeAnalyticsEvent(make());
+        const line = serializeAnalyticsEvent(make());
+        if (copy === null) caught += 1;
+        else {
+          copied += 1;
+          assert.deepEqual(validateAnalyticsEvent(copy), { ok: true });
+        }
+        assert.ok(line === null || (parseAnalyticsEventLine(line) && !line.includes("s3cr3t")));
+      }
+    }
+  }
+  assert.ok(caught > 0 && copied > 0);
+});
+
+// --- Agent events in sinks -----------------------------------------------------
+
+test("the JSON sink writes both schemas, and Analytics Engine takes reader events only", () => {
+  const lines = [];
+  const points = [];
+  const both = createCompositeSink([
+    createJsonLineSink(line => { lines.push(line); }), createAnalyticsEngineSink({ writeDataPoint: p => { points.push(p); } }),
+  ]);
+  const legacy = [event(), event({ agent: agentIn(), format: "html" }), event({ metrics: metrics(MEASURED), agent: agentIn(), format: "markdown" })];
+  const observed = [observation(), observation({ metrics: metrics(MEASURED) })];
+  for (const e of [...legacy, ...observed, event({ agent: null, format: null }), observation({ agent: agentIn(UNKNOWN_AGENT) })]) both(e);
+  assert.deepEqual(lines, [...legacy, ...observed].map(e => JSON.stringify(e)));
+  assert.deepEqual(points, legacy.map(() => toAnalyticsEngineDataPoint(event())));
+});
+
+test("no sink can change the agent the caller or a sibling sees", async () => {
+  for (const make of [() => event({ metrics: metrics(MEASURED), agent: agentIn(), format: "markdown" }), () => observation({ metrics: metrics(MEASURED) })]) {
+    const seen = [];
+    const mutate = e => { seen.push(structuredClone(e)); e.agent.family = "hacked"; e.agent.extra = 1; e.metrics.region = "hacked"; };
+    const nested = createCompositeSink([mutate, createCallbackSink(mutate)]);
+    for (const [sink, calls] of [
+      [createCallbackSink(mutate), 1], [createCompositeSink([mutate]), 1], [createCompositeSink([mutate, createCallbackSink(mutate), nested]), 4],
+    ]) {
+      seen.length = 0;
+      const original = make();
+      await sink(original);
+      assert.deepEqual(seen, Array(calls).fill(make()));
+      assert.deepEqual(original, make());
+    }
+  }
+});
+
+// --- Agent observation in the collector ----------------------------------------
+
+const CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+const WANTS_MARKDOWN = { Accept: "text/markdown" };
+const observing = (options = {}) => setup({ observeAgents: true, ...options });
+const markdownPage = () => page({ body: "# Pricing", headers: { "Content-Type": "text/markdown; charset=utf-8" } });
+
+test("agents are not observed unless observeAgents is exactly true", () => {
+  for (const options of [{}, ...[false, undefined, null, "true", 1, {}, [], () => true].map(observeAgents => ({ observeAgents }))]) {
+    const label = String(options.observeAgents);
+    const { collector, events } = setup({ ...options, getAgentEvidence: () => assert.fail("asked for evidence") });
+    assert.equal(collector.observeAgents, false, label);
+    for (const agent of [null, CHROME, "GPTBot/1.1", "OAI-SearchBot/1.0", "FirecrawlAgent/1.0", "Claude-Agent/1.0", "curl/8.7.1"]) {
+      for (const headers of [{}, WANTS_MARKDOWN]) assert.equal(collector.startRequest(request({ agent, headers })), null, `${label} ${agent}`);
+    }
+    const evidence = { get host() { return assert.fail("evidence was read"); } };
+    for (const reader of READER_FAMILIES) {
+      const tracker = collector.startRequest(request({ agent: `${reader}/1.0`, headers: WANTS_MARKDOWN }), { agentEvidence: evidence });
+      assert.deepEqual([tracker.reader, tracker.agent, tracker.page], [reader, null, "/pricing"]);
+      tracker.recordResponse(markdownPage(), { rewritten: true });
+      collector.startRequest(request({ agent: `${reader}/1.0` })).recordResponse(page(), { rewritten: true, format: "markdown" });
+      collector.startRequest(request({ agent: `${reader}/1.0` })).recordError(new Error("x"));
+    }
+    assert.deepEqual(events.map(e => Object.keys(e)), READER_FAMILIES.flatMap(() => [EVENT_KEYS, EVENT_EXTENDED_KEYS, EVENT_KEYS]), label);
+  }
+  // The option is not even read when it has no use.
+  const options = { paths: PATHS, onEvent() {}, get getAgentEvidence() { return assert.fail("option was read"); } };
+  assert.ok(createAnalyticsCollector(options).startRequest(request()));
+  assert.equal(observing().collector.observeAgents, true);
+  assert.equal(createAnalyticsCollector({ observeAgents: true }).startRequest(request({ agent: "GPTBot/1.1" })), null, "still off without a sink");
+});
+
+test("a named reader gives one legacy event with its agent and the format served", async () => {
+  for (const reader of READER_FAMILIES) {
+    for (const markdown of [false, true]) {
+      const { collector, events } = observing();
+      const req = request({ agent: `Mozilla/5.0 (compatible; ${reader.toLowerCase()}/1.0)`, headers: markdown ? WANTS_MARKDOWN : {} });
+      const tracker = collector.startRequest(req);
+      const agent = { family: reader, kind: "reader", verification: "claimed", prefersMarkdown: markdown };
+      assert.deepEqual([tracker.reader, tracker.agent], [reader, agent]);
+      assert.ok(Object.isFrozen(tracker.agent));
+      const res = await optimize(req, page(), PATHS, { markdown, onDecision: tracker.observeDecision });
+      const emitted = tracker.recordResponse(res);
+      assert.equal(tracker.recordError(new Error("x")), null);
+      assert.deepEqual(events, [emitted]);
+      assert.equal(JSON.stringify(emitted), JSON.stringify(event({
+        adapter: "custom", reader, htmlBytesBefore: utf8(html), htmlBytesAfter: utf8(await res.text()),
+        agent: agentIn(agent), format: markdown ? "markdown" : "html",
+      })));
+      assert.deepEqual(validateEvent(emitted), { ok: true });
+    }
+  }
+});
+
+test("every other known agent gives one observation and never a legacy event", () => {
+  const { collector, events } = observing();
+  const others = AGENT_FAMILIES.filter(family => !READER_FAMILIES.includes(family));
+  assert.ok(others.length > 15);
+  for (const [token, family] of [...others.map(name => [name, name]), ["Google-NotebookLM", "Google-GeminiNotebook"]]) {
+    const req = request({ agent: `Mozilla/5.0 (compatible; ${token}/1.0; +https://bot.example)` });
+    const tracker = collector.startRequest(req);
+    const { kind } = classifyAgent(req);
+    assert.deepEqual([tracker.reader, tracker.agent, tracker.page, tracker.emitted],
+      [null, { family, kind, verification: "claimed", prefersMarkdown: false }, "/pricing", false], token);
+    const emitted = tracker.recordBypassResponse(page(), req, PATHS, { reason: "crawler_not_eligible" });
+    assert.equal(tracker.recordResponse(page()), null);
+    assert.deepEqual(events.splice(0), [emitted]);
+    assert.equal(JSON.stringify(emitted), JSON.stringify({ ...OBSERVED.original, adapter: "custom", agent: agentIn(tracker.agent) }));
+  }
+});
+
+test("a client that asks for Markdown is observed without a name", () => {
+  for (const agent of [null, CHROME, "curl/8.7.1", "axios/1.7"]) {
+    const { collector, events } = observing();
+    const tracker = collector.startRequest(request({ agent, headers: { Accept: "text/markdown, text/html;q=0.8" } }));
+    assert.deepEqual([tracker.reader, tracker.agent], [null, ASKS_MARKDOWN]);
+    tracker.recordResponse(markdownPage(), { rewritten: true, htmlBytesBefore: 900, htmlBytesAfter: 300 });
+    assert.equal(JSON.stringify(events), JSON.stringify([
+      observation({ adapter: "custom", agent: agentIn(ASKS_MARKDOWN), htmlBytesBefore: 900, htmlBytesAfter: 300 }),
+    ]));
+  }
+});
+
+test("traffic that is not an observed agent gives nothing, and only visits to enrolled pages are classified", () => {
+  let asked = 0;
+  const { collector, events } = observing({
+    internalHeaders: ["x-internal"], isInternalSubrequest: r => r.headers.has("x-probe"), getAgentEvidence: () => { asked += 1; return {}; },
+  });
+  const browsing = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+  for (const spec of [
+    { agent: CHROME, headers: { Accept: browsing } }, { agent: CHROME }, { agent: "curl/8.7.1", headers: { Accept: "*/*" } }, { agent: null }, { agent: "" },
+    { agent: "NotGPTBot/1.0" }, { agent: "GPTBotPreview" }, { agent: CHROME, headers: { Accept: "text/markdown;q=0.5, text/html" } },
+    // Malformed, but it names no agent.
+    { agent: "caf\u00e9 \u00ff;;((" }, { agent: "x".repeat(5000) }, { agent: CHROME, headers: { "Signature-Agent": "not a signature agent" } },
+  ]) assert.equal(collector.startRequest(request(spec)), null, JSON.stringify(spec));
+  assert.equal(asked, 11);
+
+  const evidence = { get host() { return assert.fail("evidence was read"); } };
+  for (const agent of ["GPTBot/1.1", "Claude-User/1.0", CHROME]) {
+    for (const spec of [
+      ...["HEAD", "POST", "OPTIONS"].map(method => ({ method })),
+      ...["/", "/careers", "/pricing/", "/constructor"].map(path => ({ path })),
+      ...["x-marque-bypass", "x-marque-origin-fetch", "x-middleware-subrequest", "x-internal", "x-probe"].map(name => ({ headers: { [name]: "1" } })),
+    ]) {
+      const req = request({ agent, ...spec, headers: { ...WANTS_MARKDOWN, ...spec.headers } });
+      for (const reqOptions of [undefined, { agentEvidence: evidence }]) assert.equal(collector.startRequest(req, reqOptions), null, JSON.stringify(spec));
+    }
+  }
+  for (const bad of [null, undefined, {}, { method: "GET" }, { method: "GET", headers: {} }, "x"]) assert.equal(collector.startRequest(bad), null);
+  assert.equal(asked, 11, "evidence is asked for enrolled GET requests only");
+  assert.deepEqual(events, []);
+  assert.equal(collector.startRequest(request({ agent: "GPTBot/1.1", path: "/api/x" }), { path: "/pricing" }).page, "/pricing");
+});
+
+const SIGNED = {
+  "Signature-Agent": '"https://chatgpt.com"', "Signature-Input": 'sig1=("@authority");tag="web-bot-auth"', Signature: "sig1=:dGVzdA==:",
+};
+
+test("trusted evidence, from the hook or per request, verifies an agent", () => {
+  const range = { GPTBot: { prefixes: [{ ipv4Prefix: "203.0.113.0/24" }] } };
+  for (const [spec, evidence, family] of [
+    [{ agent: "GPTBot/1.1" }, { host: { verified: true, family: "GPTBot" } }, "GPTBot"],
+    [{ agent: CHROME }, { host: { verified: true, family: "Google-Agent" } }, "Google-Agent"],
+    [{ agent: "GPTBot/1.1" }, { clientIp: "203.0.113.9", ipRanges: range }, "GPTBot"],
+    [{ agent: CHROME, headers: SIGNED }, { verifiedSignature: { verified: true, family: "ChatGPT-Agent" } }, "ChatGPT-Agent"],
+    [{ agent: CHROME, headers: SIGNED }, { verifySignature: () => ({ verified: true, signatureAgent: "https://chatgpt.com" }) }, "ChatGPT-Agent"],
+    [{ agent: "Claude-User/1.0" }, { host: { verified: true, family: "Claude-User" } }, "Claude-User"],
+  ]) {
+    const req = request(spec);
+    const seen = [];
+    const hooked = observing({ getAgentEvidence: r => { seen.push(r); return evidence; } });
+    const perRequest = observing({ getAgentEvidence: () => assert.fail("the request's own evidence comes first") });
+    for (const [{ collector, events }, reqOptions] of [[hooked, undefined], [perRequest, { agentEvidence: evidence }]]) {
+      const tracker = collector.startRequest(req, reqOptions);
+      assert.deepEqual([tracker.agent.family, tracker.agent.verification], [family, "verified"]);
+      tracker.recordResponse(page());
+      assert.equal(events.length, 1);
+      assert.deepEqual(events[0].agent, agentIn(tracker.agent));
+      assert.equal(events[0].schema, READER_FAMILIES.includes(family) ? "marque.response.v1" : "marque.agent_observation.v1");
+      assert.deepEqual(validateAnalyticsEvent(events[0]), { ok: true });
+    }
+    assert.deepEqual(seen, [req], "asked once, with the request itself");
+  }
+  // null is an answer: no evidence.
+  const { collector } = observing({ getAgentEvidence: () => assert.fail("asked anyway") });
+  assert.equal(collector.startRequest(request(), { agentEvidence: null }).agent.verification, "claimed");
+});
+
+test("bad evidence never throws, leaks, verifies or loses an event", () => withoutUnhandledRejections(async () => {
+  const CANARY = "c4n4ry";
+  const verified = { host: { verified: true, family: "GPTBot" } };
+  const hostileProxy = new Proxy({}, new Proxy({}, { get() { throw new Error(CANARY); } }));
+  const bad = [
+    () => ({ host: { verified: true } }),
+    () => ({ host: { verified: true, family: "EvilBot" } }),
+    () => ({ host: { verified: "true", family: "GPTBot" } }),
+    () => ({ host: { verified: true, family: CANARY, kind: CANARY, verification: CANARY }, kind: CANARY, verification: "verified" }),
+    () => ({ family: "GPTBot", kind: "admin", verification: "verified" }),
+    () => ({ clientIp: `10.0.0.1 ${CANARY}`, ipRanges: { GPTBot: [CANARY, "0.0.0.0/0"] } }),
+    () => ({ userAgent: CANARY, headers: { "x-forwarded-for": CANARY }, url: CANARY }),
+    () => ({ verifiedSignature: { verified: true, signatureAgent: `https://${CANARY}.example` } }),
+    () => ({ verifySignature() { throw new Error(CANARY); } }),
+    () => ({ verifySignature: async () => { throw new Error(CANARY); } }),
+    () => { throw new Error(CANARY); },
+    () => throwing("host"), () => ({ host: throwing("verified") }), () => ({ host: throwing("family") }), () => hostileProxy,
+    () => throwing("then"),
+    async () => verified,
+    () => Promise.reject(new Error(CANARY)),
+    // An async helper inside the answer.
+    ...["host", "clientIp", "ipRanges", "verifiedSignature", "verifySignature", "other"].map(key => () => ({ [key]: Promise.reject(new Error(CANARY)) })),
+    () => ({ host: Promise.resolve(verified.host) }),
+    () => ({ host: { then() { throw new Error(CANARY); } }, clientIp: { then(_, no) { no(new Error(CANARY)); } } }),
+    () => Object.assign(throwing("clientIp"), { host: Promise.reject(new Error(CANARY)) }),
+    () => new Proxy({}, { ownKeys() { throw new Error(CANARY); } }),
+    () => ({ ...verified, then() { throw new Error(CANARY); } }),
+    () => ({ ...verified, then(_, no) { no(new Error(CANARY)); } }),
+    ...[null, undefined, true, 7, CANARY, [], [verified], Symbol(CANARY), () => verified].map(value => () => value),
+  ];
+  for (const [i, getAgentEvidence] of bad.entries()) {
+    const ways = [
+      () => [observing({ getAgentEvidence })],
+      () => [observing(), { get agentEvidence() { return getAgentEvidence(); } }],
+    ];
+    for (const way of ways) {
+      const [{ collector, events }, reqOptions] = way();
+      for (const agent of ["GPTBot/1.1", "Claude-User/1.0"]) collector.startRequest(request({ agent }), reqOptions).recordResponse(page());
+      assert.deepEqual(events.map(e => e.agent), [agentIn(GPTBOT), agentIn(CLAUDE)], `${i} ${getAgentEvidence}`);
+      for (const e of events) assert.deepEqual(validateAnalyticsEvent(e), { ok: true });
+      assert.equal(collector.startRequest(request({ agent: CHROME }), reqOptions), null, "nothing makes a browser an agent");
+      assert.ok(!JSON.stringify(events).includes(CANARY));
+    }
+  }
+  for (const getAgentEvidence of [null, "x", {}, verified]) {
+    assert.equal(observing({ getAgentEvidence }).collector.startRequest(request({ agent: "GPTBot/1.1" })).agent.verification, "claimed");
+  }
+}));
+
+test("conflicting signals keep a named reader's visit and name nobody", () => {
+  const { collector, events } = observing({ getAgentEvidence: () => ({ host: { verified: true, family: "GPTBot" } }) });
+  const tracker = collector.startRequest(request());
+  assert.deepEqual([tracker.reader, tracker.agent], ["Claude-User", UNKNOWN_AGENT]);
+  tracker.recordResponse(page(), { rewritten: true });
+  assert.deepEqual(events, [event({
+    adapter: "custom", htmlBytesBefore: null, htmlBytesAfter: null, agent: agentIn(UNKNOWN_AGENT), format: "html",
+  })]);
+  assert.deepEqual(validateEvent(events[0]), { ok: true });
+  assert.deepEqual(collector.startRequest(request({ agent: "ClaudeBot/1.0" })).agent, UNKNOWN_AGENT);
+  assert.deepEqual(collector.startRequest(request({ agent: "ClaudeBot/1.0", headers: WANTS_MARKDOWN })).agent, ASKS_MARKDOWN);
+});
+
+test("the recorded format is what was served, from the adapter, core or the media type", () => {
+  const optimized = format => ({ outcome: "optimized", reason: "optimized", bytesBefore: 10, bytesAfter: 4, format });
+  const typed = type => page({ headers: { "Content-Type": type } });
+  for (const [response, meta, decision, result, format] of [
+    // Rewritten: the media type decides when nobody else does.
+    [page(), { rewritten: true }, null, "compact", "html"],
+    [markdownPage(), { rewritten: true }, null, "compact", "markdown"],
+    [typed("Text/Markdown"), { rewritten: true }, null, "compact", "markdown"],
+    [typed("text/markdown ; charset=utf-8"), { rewritten: true }, null, "compact", "markdown"],
+    [typed("text/markdown-x"), { rewritten: true }, null, "compact", "html"],
+    [typed("text/plain; x=text/markdown"), { rewritten: true }, null, "compact", "html"],
+    [{ status: 200 }, { rewritten: true }, null, "compact", "html"],
+    [page(), {}, optimized("markdown"), "compact", "markdown"],
+    [markdownPage(), {}, optimized("html"), "compact", "html"],
+    [markdownPage(), {}, optimized(undefined), "compact", "markdown"],
+    [page(), { format: "markdown" }, optimized("html"), "compact", "markdown"],
+    [markdownPage(), { rewritten: true, format: null }, null, "compact", null],
+    [markdownPage(), { rewritten: true, format: "text/markdown" }, null, "compact", null],
+    // Served as it was: unknown unless someone says that it was HTML.
+    [page(), {}, null, "original", null],
+    [markdownPage(), {}, null, "original", null],
+    [page(), { format: "html" }, null, "original", "html"],
+    [page(), { format: "markdown" }, null, "original", null],
+    [page(), {}, { outcome: "unchanged", reason: "no_change", bytesBefore: 9, bytesAfter: 9, format: "html" }, "original", "html"],
+    [page(), { rewritten: false }, optimized("markdown"), "original", null],
+    // Nothing was delivered.
+    [page({ status: 500 }), { rewritten: true, format: "html" }, optimized("html"), "error", null],
+    [null, {}, optimized("markdown"), "error", null],
+  ]) {
+    const label = JSON.stringify([meta, decision, result, format]);
+    for (const agent of ["Claude-User/1.0", "GPTBot/1.1"]) {
+      const { collector } = observing();
+      const [bare, measured] = [meta, { ...meta, processingUs: 5 }].map(m => {
+        const tracker = collector.startRequest(request({ agent }));
+        if (decision) tracker.observeDecision(decision);
+        return tracker.recordResponse(response, m);
+      });
+      assert.equal(bare.result, result, label);
+      for (const e of [bare, measured]) assert.deepEqual(validateAnalyticsEvent(e), { ok: true }, label);
+      assert.deepEqual([bare.format, measured.format], [format, format], label);
+      assert.equal("metrics" in bare, false, label);
+      assert.deepEqual(measured.metrics, metrics({ format, processingUs: 5 }), label);
+    }
+  }
+});
+
+test("every record method works for both kinds of tracker, once", () => {
+  for (const [name, record] of Object.entries(RECORDERS)) {
+    for (const agent of ["Claude-User/1.0", "GPTBot/1.1"]) {
+      const { collector, events } = observing();
+      const trackers = [undefined, { metrics: MEASURED }, { ...MEASURED, format: "html" }].map(meta => {
+        const tracker = collector.startRequest(request({ agent }));
+        record(tracker, meta);
+        assert.equal(record(tracker, meta), null);
+        return tracker;
+      });
+      assert.ok(trackers.every(t => t.emitted));
+      assert.equal(events.length, 3, name);
+      const measured = name === "error" ? { processingUs: 1840, region: "iad1" } : { ...MEASURED, format: null };
+      assert.deepEqual(events[1].metrics, metrics(measured), "nested metrics count too");
+      assert.deepEqual(events[2].metrics, metrics(name === "error" ? measured : { ...MEASURED, format: "html" }), name);
+      for (const e of events) assert.deepEqual(validateAnalyticsEvent(e), { ok: true });
+    }
+  }
+});
+
+test("bypasses keep core's reasons on an observation and only legacy ones on a reader event", () => {
+  const { collector } = observing();
+  const bypass = (agent, meta, req = request({ agent })) => collector.startRequest(request({ agent })).recordBypassResponse(page(), req, PATHS, meta).reason;
+  for (const reason of AGENT_OBSERVATION_EXTRA_REASONS) {
+    assert.equal(bypass("GPTBot/1.1", { reason }), reason);
+    const legacy = reason === "markdown_unavailable" ? "not_optimized" : "request_bypass";
+    assert.equal(bypass("Claude-User/1.0", { reason }), legacy, reason);
+    assert.equal(bypass("GPTBot/1.1", { reason }, null), reason, "an explicit reason needs no request");
+    // Core's reason reaches the event through its decision as well.
+    for (const [agent, want] of [["GPTBot/1.1", reason], ["Claude-User/1.0", legacy]]) {
+      const tracker = collector.startRequest(request({ agent }));
+      tracker.observeDecision({ outcome: "bypass", reason, bytesBefore: null, bytesAfter: null, format: null });
+      assert.deepEqual(pick(tracker.recordResponse(page())), ["original", want, null, null]);
+    }
+  }
+  for (const agent of ["GPTBot/1.1", "Claude-User/1.0"]) {
+    for (const [reason, want] of [["not_reader", "not_optimized"], ["s3cr3t", "not_optimized"], ["optimized", "not_optimized"], ["query_string", "query_string"]]) {
+      assert.equal(bypass(agent, { reason }), want);
+    }
+    assert.equal(collector.startRequest(request({ agent })).recordBypassResponse(page({ status: 503 }), request(), PATHS, { reason: "interactive_agent" }).reason, "upstream_5xx");
+  }
+});
+
+test("a bypass without a reason asks core, with the adapter's eligibility options when it gives them", () => {
+  const { collector } = observing();
+  const reasonFor = (req, meta) => collector.startRequest(req).recordBypassResponse(page(), req, PATHS, meta).reason;
+  const requests = [
+    request(), request({ agent: "GPTBot/1.1" }), request({ agent: CHROME, headers: WANTS_MARKDOWN }), request({ agent: "Claude-Agent/1.0", headers: WANTS_MARKDOWN }),
+    request({ agent: "GPTBot/1.1", path: "/pricing?a=1" }), request({ agent: "GPTBot/1.1", headers: { Cookie: "a=b" } }),
+  ];
+  // What core says is core's to decide; the event has to repeat it.
+  const expected = (req, fallback, ...options) => {
+    const check = requestEligibility(req, PATHS, ...options);
+    const normalize = analytics.readerFamily(req.headers.get("user-agent")) === null ? normalizeAgentObservationReason : normalizeReason;
+    return normalize(check.ok ? fallback : check.reason, "original");
+  };
+  const options = Object.freeze({ markdown: true, markdownByAccept: true });
+  for (const req of requests) {
+    assert.equal(reasonFor(req), expected(req, "request_bypass"));
+    assert.equal(reasonFor(req, { eligibilityOptions: options }), expected(req, "request_bypass", options));
+    assert.equal(reasonFor(req, { eligibilityOptions: options, fallbackReason: "markdown_unavailable" }), expected(req, "markdown_unavailable", options));
+    assert.equal(reasonFor(req, { eligibilityOptions: options, reason: "request_bypass" }), "request_bypass");
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    for (const junk of [null, "x", 7, [options], new Map(), Promise.resolve(options), revoked.proxy]) {
+      assert.equal(reasonFor(req, { eligibilityOptions: junk }), expected(req, "request_bypass"));
+    }
+    assert.equal(reasonFor(req, throwing("eligibilityOptions")), expected(req, "request_bypass"));
+  }
+  assert.deepEqual(requests.map(req => reasonFor(req, { eligibilityOptions: options })), [
+    "request_bypass", "markdown_not_preferred", "request_bypass", "interactive_agent", "query_string", "unsafe_request_header",
+  ]);
+  assert.deepEqual(requests.map(req => reasonFor(req)), [
+    "request_bypass", "not_optimized", "not_optimized", "not_optimized", "query_string", "unsafe_request_header",
+  ]);
+});
+
+test("an observed page left alone says that its Markdown was unavailable", () => {
+  const { collector, events } = observing();
+  const tracker = collector.startRequest(request({ agent: CHROME, headers: WANTS_MARKDOWN }));
+  tracker.observeDecision({ outcome: "fallback", reason: "markdown_unavailable", bytesBefore: 900, bytesAfter: 900, format: null });
+  tracker.recordResponse(page());
+  assert.deepEqual(events, [observation({
+    adapter: "custom", agent: agentIn(ASKS_MARKDOWN), result: "original", reason: "markdown_unavailable", format: null, htmlBytesBefore: 900, htmlBytesAfter: 900,
+  })]);
+});
+
+test("an observing collector sends each sink what it can hold", () => {
+  const lines = [];
+  const points = [];
+  const { collector, events } = observing({
+    sink: e => { e.agent.family = "hacked"; }, jsonLog: l => { lines.push(l); }, analyticsEngine: { writeDataPoint: p => { points.push(p); } },
+  });
+  const [reader, crawler] = ["Claude-User/1.0", "GPTBot/1.1"].map(agent => collector.startRequest(request({ agent })).recordResponse(page()));
+  assert.deepEqual([reader.agent.family, crawler.agent.family], ["Claude-User", "GPTBot"]);
+  assert.deepEqual(events, [reader, crawler]);
+  assert.deepEqual(lines.map(parseAnalyticsEventLine), [reader, crawler]);
+  assert.deepEqual(points, [toAnalyticsEngineDataPoint(reader)]);
+});
+
+test("no request, response, evidence or error text reaches any sink while agents are observed", async () => {
+  const CANARY = "c4n4ry";
+  const out = { events: [], lines: [], points: [] };
+  const { collector } = observing({
+    adapter: CANARY, environment: CANARY, pageAliases: { "/pricing": `https://${CANARY}.example/` },
+    getAgentEvidence: r => ({
+      host: { verified: true, family: CANARY, name: CANARY }, clientIp: "203.0.113.77", ipRanges: { GPTBot: [CANARY] },
+      verifySignature: () => ({ verified: true, signatureAgent: `https://${CANARY}.example` }), userAgent: r.headers.get("user-agent"),
+    }),
+    onEvent: e => { out.events.push(e); }, jsonLog: l => { out.lines.push(l); }, analyticsEngine: { writeDataPoint: p => { out.points.push(p); } },
+  });
+  const origin = `https://${CANARY}.example`;
+  const error = Object.assign(new Error(CANARY, { cause: new Error(CANARY) }), { name: CANARY, code: CANARY });
+  const agents = ["Claude-User/1.0", "GPTBot/1.1", "Google-NotebookLM", CHROME].map(name => `${name} (${CANARY})`);
+  for (const agent of agents) {
+    const headers = { ...WANTS_MARKDOWN, "X-Forwarded-For": "203.0.113.77", "X-Trace": CANARY };
+    const plain = request({ agent, origin, headers });
+    const query = request({ agent, origin, headers, path: `/pricing?q=${CANARY}` });
+    const secret = request({ agent, origin, headers: { ...headers, Cookie: CANARY, Authorization: CANARY } });
+    const start = req => collector.startRequest(req);
+    const tracker = start(plain);
+    tracker.observeDecision({ outcome: CANARY, reason: CANARY, format: CANARY, bytesBefore: CANARY });
+    tracker.recordResponse(page({ body: CANARY, headers: { "X-Trace": CANARY } }));
+    start(plain).recordResponse(page({ headers: { "Content-Type": `text/markdown; x=${CANARY}` } }), { rewritten: true });
+    start(plain).recordResponse(page(), { rewritten: true, reason: CANARY, htmlBytesBefore: CANARY, ...Object.fromEntries(Object.keys(MEASURED).map(k => [k, origin])) });
+    start(plain).recordResponse(page({ status: 500 }), { reason: CANARY, metrics: { region: origin, format: CANARY } });
+    start(query).recordBypassResponse(page(), query, PATHS);
+    start(secret).recordBypassResponse(page(), secret, PATHS, { eligibilityOptions: { markdown: true, url: CANARY } });
+    start(plain).recordBypassResponse(page(), plain, PATHS, { reason: CANARY });
+    start(plain).recordError(error);
+    start(plain).recordError(error, { reason: CANARY });
+  }
+  assert.deepEqual([out.events.length, out.lines.length, out.points.length], [36, 36, 9]);
+  const text = JSON.stringify(out);
+  for (const leak of [CANARY, "203.0.113", "Mozilla", "Chrome", "NotebookLM", '"verified"']) assert.ok(!text.includes(leak), leak);
+  for (const e of out.events) assert.deepEqual(validateAnalyticsEvent(e), { ok: true });
+  for (const line of out.lines) assert.ok(parseAnalyticsEventLine(line));
+});
+
+// --- Agent observations in Workers Analytics Engine ----------------------------
+
+test("agent observations have a data point layout of their own", () => {
+  assert.deepEqual(ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS, [
+    "page", "agentFamily", "agentKind", "agentVerification", "format", "result", "reason", "environment", "adapter", "schema",
+  ]);
+  assert.deepEqual(ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES, [
+    "count", "compact", "original", "error", "prefersMarkdown", "htmlBytesMeasured", "htmlBytesBefore", "htmlBytesAfter", "htmlBytesSaved",
+  ]);
+  for (const list of [ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS, ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES]) {
+    assert.ok(Object.isFrozen(list) && list.length <= 20);
+  }
+  const tail = ["production", "cloudflare", "marque.agent_observation.v1"];
+  for (const [e, index, blobs, doubles] of [
+    [OBSERVED.compact, "GPTBot", ["GPTBot", "training", "claimed", "markdown", "compact", "optimized"], [1, 1, 0, 0, 0, 1, 6412, 2345, 4067]],
+    [OBSERVED.original, "GPTBot", ["GPTBot", "training", "claimed", "", "original", "crawler_not_eligible"], [1, 0, 1, 0, 0, 0, 0, 0, 0]],
+    [OBSERVED.error, "GPTBot", ["GPTBot", "training", "claimed", "", "error", "upstream_5xx"], [1, 0, 0, 1, 0, 0, 0, 0, 0]],
+    [observation({ agent: agentIn(ASKS_MARKDOWN), htmlBytesBefore: 10, htmlBytesAfter: 12 }),
+      "unknown", ["", "unknown", "unknown", "markdown", "compact", "optimized"], [1, 1, 0, 0, 1, 1, 10, 12, -2]],
+    [observation({ htmlBytesAfter: null }), "GPTBot", ["GPTBot", "training", "claimed", "markdown", "compact", "optimized"], [1, 1, 0, 0, 0, 0, 0, 0, 0]],
+  ]) {
+    const point = toAgentObservationAnalyticsEngineDataPoint(e);
+    assert.deepEqual(point, { indexes: [index], blobs: ["/pricing", ...blobs, ...tail], doubles });
+    assert.deepEqual([point.blobs.length, point.doubles.length],
+      [ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS.length, ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES.length]);
+    const measured = createAgentObservationEvent({ ...e, region: "iad1" });
+    assert.deepEqual(toAgentObservationAnalyticsEngineDataPoint(measured), point, "no column for metrics");
+  }
+  for (const family of AGENT_FAMILIES) {
+    const agent = agentIn({ family, kind: classifyAgent(request({ agent: family })).kind, verification: "verified", prefersMarkdown: true });
+    const point = toAgentObservationAnalyticsEngineDataPoint(observation({ agent }));
+    assert.deepEqual([point.indexes, point.blobs[3], point.doubles[4]], [[family], "verified", 1]);
+    assert.ok(utf8(family) <= schema.ANALYTICS_ENGINE_MAX_INDEX_BYTES);
+  }
+  for (const bad of [
+    ...Object.values(BASES), event({ metrics: metrics(MEASURED), agent: agentIn() }), observation({ agent: agentIn(UNKNOWN_AGENT) }),
+    observation({ extra: 1 }), event({ agent: agentIn(), format: null }), throwing("schema"), null, undefined, "x", {},
+  ]) assert.equal(toAgentObservationAnalyticsEngineDataPoint(bad), null);
+});
+
+test("the agent observation Analytics Engine sink takes valid observations only", () => withoutUnhandledRejections(async () => {
+  for (const bad of [undefined, null, "x", {}, { writeDataPoint: 1 }, () => {}]) assert.equal(createAgentObservationAnalyticsEngineSink(bad), null);
+  const dataset = { points: [], writeDataPoint(p) { this.points.push(p); } };
+  const sink = createAgentObservationAnalyticsEngineSink(dataset);
+  assert.equal(createCompositeSink([sink]), sink, "isolated already");
+  for (const e of [observation(), event(), event({ agent: agentIn() }), observation({ extra: 1 }), null]) sink(e);
+  assert.deepEqual(dataset.points, [toAgentObservationAnalyticsEngineDataPoint(observation())]);
+  const waited = [];
+  for (const writeDataPoint of [boom, reject]) {
+    await createAgentObservationAnalyticsEngineSink({ writeDataPoint })(observation(), { waitUntil: p => { waited.push(p); } });
+  }
+  assert.equal(waited.length, 1);
+}));
+
+test("a request is tracked only if a configured sink can hold its event", () => {
+  const dataset = points => ({ writeDataPoint: p => { points.push(p); } });
+  const [reader, crawler] = ["Claude-User/1.0", "GPTBot/1.1"];
+  const cases = [
+    // [sinks, observeAgents, reader tracked, crawler tracked]
+    [["analyticsEngine"], false, true, false],
+    [["analyticsEngine"], true, true, false],
+    [["agentAnalyticsEngine"], false, false, false],
+    [["agentAnalyticsEngine"], "true", false, false],
+    [["agentAnalyticsEngine"], true, false, true],
+    [["analyticsEngine", "agentAnalyticsEngine"], false, true, false],
+    [["analyticsEngine", "agentAnalyticsEngine"], true, true, true],
+    [["onEvent"], false, true, false],
+    ...["sink", "onEvent", "jsonLog"].map(name => [[name], true, true, true]),
+    [["onEvent", "analyticsEngine"], true, true, true],
+    [["onEvent", "agentAnalyticsEngine"], true, true, true],
+    [["onEvent", "analyticsEngine", "agentAnalyticsEngine"], true, true, true],
+  ];
+  for (const [names, observeAgents, readers, crawlers] of cases) {
+    const label = `${names} ${observeAgents}`;
+    const got = Object.fromEntries(names.map(name => [name, []]));
+    const collector = createAnalyticsCollector({
+      paths: PATHS, now: () => TS, observeAgents,
+      ...Object.fromEntries(names.map(name => [name, name.endsWith("Engine") ? dataset(got[name]) : e => { got[name].push(e); }])),
+    });
+    assert.equal(collector.enabled, readers || crawlers, label);
+    const emitted = [reader, crawler].map(agent => collector.startRequest(request({ agent }))?.recordResponse(page()) ?? null);
+    assert.deepEqual(emitted.map(e => e !== null), [readers, crawlers], label);
+    // Whatever was emitted reached every sink that can hold it, and at least one can.
+    const [legacy, observed] = emitted;
+    for (const name of names) {
+      const want = name === "analyticsEngine" ? [legacy && toAnalyticsEngineDataPoint(legacy)]
+        : name === "agentAnalyticsEngine" ? [observed && toAgentObservationAnalyticsEngineDataPoint(observed)]
+        : name === "jsonLog" ? emitted.map(e => e && JSON.stringify(e)) : emitted;
+      assert.deepEqual(got[name], want.filter(Boolean), `${label} ${name}`);
+    }
+  }
+  for (const agentAnalyticsEngine of [null, "x", {}, { writeDataPoint: 1 }]) {
+    assert.equal(createAnalyticsCollector({ paths: PATHS, observeAgents: true, agentAnalyticsEngine }).enabled, false);
+  }
+  // No sink can hold the event, so nobody is asked about the agent either.
+  const getAgentEvidence = () => assert.fail("asked for evidence");
+  assert.equal(createAnalyticsCollector({ paths: PATHS, observeAgents: true, getAgentEvidence, analyticsEngine: dataset([]) }).startRequest(request({ agent: crawler })), null);
+  assert.equal(createAnalyticsCollector({ paths: PATHS, observeAgents: true, getAgentEvidence, agentAnalyticsEngine: dataset([]) }).startRequest(request()), null);
+  const unread = { paths: PATHS, onEvent() {}, get agentAnalyticsEngine() { return assert.fail("option was read"); } };
+  assert.equal(createAnalyticsCollector(unread).enabled, true);
+});
+
+test("a format nested in metrics is the adapter's word, like a direct one", () => {
+  const optimized = { outcome: "optimized", reason: "optimized", bytesBefore: 10, bytesAfter: 4, format: "html" };
+  for (const [i, [meta, decision, format]] of [
+    [{ rewritten: true, metrics: { format: "markdown" } }, null, "markdown"],
+    [{ rewritten: true, metrics: { format: "markdown" } }, optimized, "markdown"],
+    [{ rewritten: true, metrics: { format: null } }, optimized, null],
+    [{ rewritten: true, metrics: { format: "s3cr3t" } }, optimized, null],
+    [{ metrics: { format: "html" } }, null, "html"],
+    [{ metrics: { format: "markdown" } }, null, null],
+    [{ rewritten: true, format: "html", metrics: { format: "markdown" } }, null, "html"],
+    // Nothing nested says anything about the format, so it is found as usual.
+    [{ rewritten: true, metrics: {} }, null, "html"],
+    [{ rewritten: true, metrics: { format: undefined } }, optimized, "html"],
+    [{ rewritten: true, metrics: throwing("format") }, null, "html"],
+    [{ rewritten: true, metrics: "x" }, null, "html"],
+  ].entries()) {
+    for (const agent of ["Claude-User/1.0", "GPTBot/1.1"]) {
+      const { collector } = observing();
+      const start = () => {
+        const tracker = collector.startRequest(request({ agent }));
+        if (decision) tracker.observeDecision(decision);
+        return tracker;
+      };
+      const emitted = start().recordResponse(page(), meta);
+      assert.deepEqual(validateAnalyticsEvent(emitted), { ok: true });
+      assert.deepEqual(emitted.metrics, metrics({ format }), `case ${i}`);
+      assert.equal(emitted.format, format);
+      assert.equal(start().recordResponse(page({ status: 500 }), meta).metrics.format, null, "nothing was delivered");
+    }
+  }
+  const bypassed = observing().collector.startRequest(request()).recordBypassResponse(page(), request(), PATHS, { metrics: { format: "html" } });
+  assert.equal(bypassed.metrics.format, "html");
+});
+
+// --- Reader and agent, vetoes, conflicts and the event's own format -------------
+
+test("a reader event never names another agent", () => {
+  const named = family => ({ family, kind: classifyAgent(request({ agent: family })).kind, verification: "verified", prefersMarkdown: false });
+  for (const reader of READER_FAMILIES) {
+    for (const family of AGENT_FAMILIES) {
+      const agrees = family === reader;
+      for (const extra of [{}, { metrics: metrics({ region: "iad1" }) }]) {
+        const e = event({ reader, ...extra, agent: agentIn(named(family)), format: null });
+        assert.deepEqual(validateEvent(e), agrees ? { ok: true } : { ok: false, reason: "invalid_agent" }, `${reader} ${family}`);
+        assert.deepEqual(createEvent(e), agrees ? e : null);
+        assert.equal(serializeAnalyticsEvent(e) !== null, agrees);
+        assert.equal(toAnalyticsEngineDataPoint(e) !== null, agrees);
+      }
+    }
+    for (const agent of [UNKNOWN_AGENT, ASKS_MARKDOWN]) assert.ok(createEvent(event({ reader, agent })), "an agent without a name is no contradiction");
+  }
+  // An observation has no reader, so it can name any agent, a reader's name that only the host knows included.
+  const { collector, events } = observing();
+  const tracker = collector.startRequest(request({ agent: CHROME }), { agentEvidence: { host: { verified: true, family: "Claude-User" } } });
+  assert.deepEqual([tracker.reader, tracker.agent.family], [null, "Claude-User"]);
+  tracker.recordResponse(page());
+  assert.deepEqual(events.map(validateAgentObservationEvent), [{ ok: true }]);
+  // Two readers in one User-Agent: the event keeps the first and vouches for neither.
+  const both = collector.startRequest(request({ agent: "Claude-User/1.0 ChatGPT-User/1.0" }));
+  assert.deepEqual([both.reader, both.agent], ["Claude-User", UNKNOWN_AGENT]);
+  assert.deepEqual(validateEvent(both.recordResponse(page())), { ok: true });
+});
+
+test("a request that core turned down is a neutral bypass on a legacy event", () => {
+  const vetoes = AGENT_OBSERVATION_EXTRA_REASONS.filter(reason => reason !== "markdown_unavailable");
+  assert.equal(vetoes.length, 6);
+  for (const reason of vetoes) {
+    assert.deepEqual(["original", "compact", "error", "?"].map(result => normalizeReason(reason, result)),
+      ["request_bypass", "optimized", "adapter_error", "adapter_error"], reason);
+    assert.equal(normalizeAgentObservationReason(reason, "original"), reason);
+    assert.equal(createEvent({ ...BASES.original, reason }).reason, "request_bypass");
+    assert.deepEqual(validateEvent({ ...BASES.original, reason }), { ok: false, reason: "invalid_reason" });
+    assert.equal(createEvent({ ...BASES.original, reason, agent: CLAUDE }).reason, "request_bypass");
+  }
+  for (const reason of ["markdown_unavailable", "not_reader", "path_not_enrolled", "s3cr3t", {}]) {
+    assert.equal(normalizeReason(reason, "original"), "not_optimized");
+  }
+  // End to end, with and without agents observed: core refuses a reader that navigates like a browser.
+  const req = request({ headers: { "Sec-Fetch-Mode": "navigate" } });
+  assert.deepEqual(requestEligibility(req, PATHS), { ok: false, reason: "navigation_request" });
+  for (const { collector } of [setup(), observing()]) {
+    assert.equal(collector.startRequest(req).recordBypassResponse(page(), req, PATHS).reason, "request_bypass");
+  }
+});
+
+test("agents that contradict each other are one ambiguous observation, without a name", () => {
+  for (const [spec, reqOptions] of [
+    [{ agent: "ExaUser/1.0 MistralAI-User/1.0" }],
+    [{ agent: "GPTBot/1.1 ClaudeBot/1.0" }],
+    [{ agent: "GPTBot/1.1", headers: SIGNED }],
+    [{ agent: "GPTBot/1.0" }, { agentEvidence: { host: { verified: true, family: "OAI-SearchBot" } } }],
+  ]) {
+    const label = JSON.stringify([spec, reqOptions]);
+    const want = { ...OBSERVED.original, adapter: "custom", agent: agentIn(UNKNOWN_AGENT), reason: "ambiguous_agent" };
+    const req = request(spec);
+    for (const record of [
+      t => t.recordBypassResponse(page(), req, PATHS),
+      t => t.recordBypassResponse(page(), req, PATHS, { reason: "not_reader" }),
+      t => t.recordBypassResponse(page(), req, PATHS, { eligibilityOptions: { markdown: true, markdownByAccept: true } }),
+      t => t.recordBypassResponse(page(), request({ path: "/pricing?a=1" }), PATHS),
+      t => t.recordResponse(page()),
+      t => t.recordResponse(page(), { rewritten: false, reason: "variant_unavailable" }),
+    ]) {
+      const { collector, events } = observing();
+      const tracker = collector.startRequest(req, reqOptions);
+      assert.deepEqual([tracker.reader, tracker.agent, Object.isFrozen(tracker.agent)], [null, UNKNOWN_AGENT, true], label);
+      assert.equal(JSON.stringify(record(tracker)), JSON.stringify(want), label);
+      assert.deepEqual(events, [want]);
+      assert.deepEqual(validateAnalyticsEvent(events[0]), { ok: true });
+    }
+    // An error or a rewrite is not that observation, and nothing is made up instead.
+    for (const record of [
+      t => t.recordError(new Error("x")), t => t.recordResponse(page({ status: 500 })), t => t.recordResponse(page(), { rewritten: true }),
+    ]) {
+      const { collector, events } = observing();
+      assert.equal(record(collector.startRequest(req, reqOptions)), null);
+      assert.deepEqual(events, []);
+    }
+    assert.equal(setup().collector.startRequest(req, reqOptions), null, "not without observeAgents");
+  }
+  const ambiguous = { ...OBSERVED.original, agent: agentIn(UNKNOWN_AGENT), reason: "ambiguous_agent" };
+  for (const e of [ambiguous, { ...ambiguous, metrics: metrics({ region: "iad1" }) }]) {
+    assert.deepEqual(validateAgentObservationEvent(e), { ok: true });
+    assert.deepEqual(createAgentObservationEvent(e), e);
+    assert.equal(serializeAnalyticsEvent(reversed(e)), JSON.stringify(e));
+  }
+  assert.deepEqual(toAgentObservationAnalyticsEngineDataPoint(ambiguous).indexes, ["unknown"]);
+  for (const forged of [
+    { reason: "not_optimized" }, { reason: "query_string" }, { reason: undefined }, { result: "compact" }, { result: "error" },
+  ]) assert.equal(createAgentObservationEvent({ ...ambiguous, ...forged }), null, JSON.stringify(forged));
+});
+
+test("an observed reader event says what was served without claiming any metrics", () => {
+  const { collector, events } = observing();
+  const start = () => collector.startRequest(request());
+  start().recordResponse(page(), { rewritten: true });
+  start().recordResponse(markdownPage(), { rewritten: true });
+  start().recordResponse(page(), { rewritten: false, format: "html" });
+  start().recordResponse(page());
+  start().recordError(new Error("x"));
+  assert.deepEqual(events.map(e => e.format), ["html", "markdown", "html", null, null]);
+  for (const e of events) assert.deepEqual(Object.keys(e), [...EVENT_KEYS, "agent", "format"]);
+  const measured = start().recordResponse(page(), { rewritten: true, processingUs: 7 });
+  assert.deepEqual(Object.keys(measured), [...EVENT_KEYS, "metrics", "agent", "format"]);
+  assert.deepEqual([measured.format, measured.metrics], ["html", metrics({ format: "html", processingUs: 7 })]);
+  // Without agents a format still is a metric, as before.
+  const legacy = setup().collector.startRequest(request()).recordResponse(page(), { rewritten: true, format: "html" });
+  assert.deepEqual([Object.keys(legacy), legacy.metrics], [EVENT_EXTENDED_KEYS, metrics({ format: "html" })]);
+});
+
+test("a reader event's own format is valid for its result and repeated by its metrics", () => {
+  for (const [result, allowed] of [["compact", ["html", "markdown"]], ["original", ["html"]], ["error", []]]) {
+    for (const format of ["html", "markdown", null, undefined, "HTML", 1]) {
+      const kept = allowed.includes(format) ? format : null;
+      const base = { ...BASES[result], agent: agentIn(), format };
+      assert.equal(JSON.stringify(createEvent(base)), JSON.stringify({ ...base, format: kept }), `${result}/${format}`);
+      assert.deepEqual(createEvent({ ...base, region: "iad1" }).metrics, metrics({ format: kept, region: "iad1" }));
+      assert.deepEqual(validateEvent(base), kept === format ? { ok: true } : { ok: false, reason: "invalid_format" });
+    }
+  }
+  const nested = createEvent(event({ agent: CLAUDE, metrics: MEASURED }));
+  assert.deepEqual([nested.format, nested.metrics], ["markdown", metrics(MEASURED)]);
+  assert.equal(createEvent(event({ agent: CLAUDE, format: "html", metrics: MEASURED })).metrics.format, "html");
+  for (const [own, repeated] of [["html", "markdown"], ["html", null], [null, "html"]]) {
+    const bad = event({ metrics: metrics({ format: repeated }), agent: agentIn(), format: own });
+    assert.deepEqual(validateEvent(bad), { ok: false, reason: "invalid_format" });
+    for (const reads of [canonicalizeEvent, serializeEvent, serializeAnalyticsEvent, toAnalyticsEngineDataPoint]) assert.equal(reads(bad), null);
+  }
+});
+
+test("one claim that is disproved or unreadable is nobody, not a conflict", () => {
+  const disproved = { agentEvidence: { host: { verified: false, family: "GPTBot" } } };
+  const rejected = { agentEvidence: { verifiedSignature: { verified: false } } };
+  for (const [headers, reqOptions] of [
+    [{}, disproved], [{ Signature: "sig1=:dGVzdA==:" }, rejected], [{ "Signature-Agent": "malformed" }, undefined],
+  ]) {
+    const label = JSON.stringify([headers, reqOptions]);
+    const { collector, events } = observing();
+    const start = Accept => collector.startRequest(request({ agent: "GPTBot/1.2", headers: { ...headers, Accept } }), reqOptions);
+    assert.equal(start("text/html"), null, label);
+    assert.equal(start("*/*"), null, label);
+    assert.deepEqual(events, [], label);
+    // It still asks for Markdown, whoever it is.
+    const tracker = start("text/markdown");
+    assert.deepEqual([tracker.reader, tracker.agent], [null, ASKS_MARKDOWN], label);
+    tracker.recordResponse(page());
+    assert.deepEqual(events, [{ ...OBSERVED.original, adapter: "custom", agent: agentIn(ASKS_MARKDOWN), reason: "not_optimized" }], label);
+  }
+});
+
+test("an observed reader event keeps the metrics an adapter reports, measured or not, and gains none for a format", () => {
+  const { format: _, ...measured } = MEASURED;
+  const { format: __, ...unmeasured } = UNMEASURED;
+  const { collector } = observing();
+  const recordError = (tracker, meta) => tracker.recordError(new Error("x"), meta);
+  const failed = (tracker, meta) => tracker.recordResponse(page({ status: 503 }), meta);
+  const respond = (response, rewritten) => (tracker, meta) => tracker.recordResponse(response(), { ...meta, rewritten });
+  const bypass = (tracker, meta) => tracker.recordBypassResponse(page(), request({ path: "/pricing?a=1" }), PATHS, meta);
+  for (const [name, record, meta, result, format] of [
+    ["compact HTML, inferred", respond(page, true), {}, "compact", "html"],
+    ["compact HTML", respond(page, true), { format: "html" }, "compact", "html"],
+    ["compact Markdown, inferred", respond(markdownPage, true), {}, "compact", "markdown"],
+    ["compact Markdown", respond(page, true), { format: "markdown" }, "compact", "markdown"],
+    ["passthrough", respond(page, false), {}, "original", null],
+    ["HTML passthrough", respond(page, false), { format: "html" }, "original", "html"],
+    ["bypass", bypass, {}, "original", null],
+    ["HTML bypass", bypass, { format: "html" }, "original", "html"],
+    ["upstream error", failed, { format: "html" }, "error", null],
+    ["thrown error", recordError, {}, "error", null],
+  ]) {
+    const emit = fields => {
+      const e = record(collector.startRequest(request()), { ...meta, ...fields });
+      assert.deepEqual([e.schema, e.reader, e.result, e.format], ["marque.response.v1", "Claude-User", result, format], name);
+      assert.deepEqual(validateEvent(e), { ok: true }, name);
+      assert.equal(serializeEvent(e), JSON.stringify(e), name);
+      return e;
+    };
+    assert.deepEqual(Object.keys(emit({})), [...EVENT_KEYS, "agent", "format"], name);
+    const sent = result === "error" ? { processingUs: measured.processingUs, region: measured.region } : measured;
+    for (const [fields, want] of [
+      [measured, sent],
+      [unmeasured, {}], // an adapter that measures, but could not this time
+      ...Object.keys(unmeasured).map(key => [{ [key]: null }, {}]),
+      [{ processingUs: 5 }, { processingUs: 5 }],
+    ]) {
+      const e = emit(fields);
+      assert.deepEqual(Object.keys(e), [...EVENT_KEYS, "metrics", "agent", "format"], name);
+      assert.deepEqual(e.metrics, metrics({ ...want, format }), name);
     }
   }
 });

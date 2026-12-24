@@ -2,13 +2,16 @@
 // own Markdown version. Pure data plus a tiny offline matcher; no node:* imports,
 // no dependencies beyond core (Web-standard only).
 //
-// One exact `beforeFiles` rewrite per enrolled path. Browsers never match the
-// user-agent clause, so they never reach Marque code. The rule is only a
-// prefilter: core's shouldOptimize/optimize make the final decision.
+// One exact `beforeFiles` rewrite per enrolled path, and up to three more when agent
+// observation or Markdown by Accept is on. Browsers never match any of them, so
+// they never reach Marque code. The rules are only a prefilter: core's
+// shouldOptimize/optimize make the final decision.
+import { AGENT_FAMILIES, AGENT_PATTERN_SOURCE } from "../../core/agents.mjs";
 import { inspectHtml } from "../../core/html.mjs";
 import { UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import {
-  CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath, assertSiteOrigin, formatCanonicalLink, hasCanonicalLinkHeader, mergeRobotsTag,
+  CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath, assertObservationOptions, assertSiteOrigin, formatCanonicalLink, hasCanonicalLinkHeader,
+  mergeRobotsTag,
 } from "./contracts.mjs";
 
 export { CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath };
@@ -94,7 +97,107 @@ function caseless(token) {
 // a JavaScript SyntaxError thrown on EVERY request to the enrolled path: browsers
 // get a 500 too (seen live on Next 16.5.3). Case-insensitivity is therefore
 // spelled with character classes, which every regex engine accepts.
-export const READER_UA_VALUE = `.*(?:^|[\\s(;])(${READER_TOKENS.map(caseless).join("|")})(?:[/\\s;)]|$).*`;
+const UA_VALUE_START = ".*(?:^|[\\s(;])(";
+const UA_VALUE_END = ")(?:[/\\s;)]|$).*";
+
+/**
+ * A user-agent `has` value that matches any of these product tokens, in any letter case.
+ * @param {readonly string[]} tokens
+ * @returns {string}
+ */
+export function buildUaValue(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0 || !tokens.every((token) => typeof token === "string" && /^[A-Za-z0-9._-]+$/.test(token))) {
+    throw new TypeError("marque: user-agent tokens must be a non-empty array of plain product tokens");
+  }
+  return UA_VALUE_START + tokens.map((token) => caseless(token).replaceAll(".", "\\.")).join("|") + UA_VALUE_END;
+}
+
+export const READER_UA_VALUE = buildUaValue(READER_TOKENS);
+
+/** Every product token core knows an agent by: its families, and the retired names some of them still send. */
+export const OBSERVABLE_AGENT_TOKENS = Object.freeze(/\(\?:([A-Za-z0-9._|-]+)\)/.exec(AGENT_PATTERN_SOURCE)?.[1].split("|") ?? []);
+for (const token of [...AGENT_FAMILIES, "Google-NotebookLM"]) {
+  if (!OBSERVABLE_AGENT_TOKENS.includes(token)) throw new Error(`marque: core's AGENT_PATTERN_SOURCE does not have ${token} where it is read`);
+}
+
+/** The user-agent value for every agent core knows, the readers included. */
+export const OBSERVABLE_UA_VALUE = buildUaValue(OBSERVABLE_AGENT_TOKENS);
+
+/**
+ * An Accept value that may name text/markdown as a media range. A prefilter: it does not weigh q values, and a
+ * list inside a quoted parameter can still match. core/negotiation.mjs reads the header properly.
+ */
+export const ACCEPT_MARKDOWN_VALUE = `.*(?:^|[ \\t,])${caseless("text")}/${caseless("markdown")}(?:[ \\t;,]|$).*`;
+
+/** Where an agent that signs its requests names itself. Anyone can send it, so it only brings a request to Marque. */
+export const SIGNATURE_AGENT_HEADER = "signature-agent";
+/** The authorities core/agents.mjs knows as exactly one agent's. An authority that agents share is not one of them. */
+export const SIGNATURE_AGENT_AUTHORITIES = Object.freeze([
+  "https://chatgpt.com", "https://agent.bot.goog", "https://api.firecrawl.dev", "https://shap-user.parallel.ai", "https://shapbot.parallel.ai",
+]);
+/**
+ * A Signature-Agent value that names one of them, alone or as a dictionary member (`sig1="https://..."`). Some of
+ * these agents send a plain browser's User-Agent. A prefilter: core parses the header properly.
+ */
+export const SIGNATURE_AGENT_VALUE = `.*(?:^|[ \\t,=])"${caseless("https")}://(?:${
+  SIGNATURE_AGENT_AUTHORITIES.map((authority) => caseless(authority.slice("https://".length)).replaceAll(".", "\\.")).join("|")
+})(?::443)?/?"(?:[ \\t;,]|$).*`;
+
+/** What Vercel sets on a request from a bot it has verified. */
+export const VERIFIED_BOT_HEADER = "x-vercel-verified-bot";
+export const VERIFIED_BOT_VALUE = "true";
+
+/**
+ * The conditions that bring a request to Marque, one for each branch of its routes. Any one is enough.
+ * @param {{ observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, observableUaValue?: string }} [options]
+ *   as marqueRewrites() takes them
+ * @returns {Array<{ type: "header", key: string, value: string }>} one to four, the user-agent first
+ * @throws {TypeError}
+ */
+export function marqueSignalConditions({
+  observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false, observableUaValue,
+} = {}) {
+  // Routes have no `markdown` option of their own. The builders and the handler work that one out.
+  const isActive = assertObservationOptions({ markdown: true, markdownByAccept, observeAgents, trustVercelVerifiedBot });
+  if (observableUaValue !== undefined) assertObservableUaValue(observableUaValue);
+  return [
+    { type: "header", key: "user-agent", value: observeAgents ? observableUaValue ?? OBSERVABLE_UA_VALUE : READER_UA_VALUE },
+    ...(observeAgents || markdownByAccept ? [{ type: "header", key: "accept", value: ACCEPT_MARKDOWN_VALUE }] : []),
+    ...(observeAgents ? [{ type: "header", key: SIGNATURE_AGENT_HEADER, value: SIGNATURE_AGENT_VALUE }] : []),
+    ...(isActive.trustVercelVerifiedBot ? [{ type: "header", key: VERIFIED_BOT_HEADER, value: VERIFIED_BOT_VALUE }] : []),
+  ];
+}
+
+/** Throws unless a caller's own user-agent value still brings every reader to Marque. */
+function assertObservableUaValue(value) {
+  if (typeof value !== "string" || value === "") throw new TypeError("marque: observableUaValue must be a non-empty string");
+  let pattern;
+  try {
+    pattern = compileHasValue(value);
+  } catch {
+    throw new TypeError("marque: observableUaValue must be a regular expression without inline flags");
+  }
+  const missed = READER_TOKENS.find((token) => !pattern.test(token) || !pattern.test(`Mozilla/5.0 (compatible; ${token}/1.0)`));
+  if (missed !== undefined) throw new TypeError(`marque: observableUaValue must be a regular expression that also matches the readers: it misses ${missed}`);
+}
+
+/**
+ * Whether a `has` condition is one that marqueSignalConditions() gives, with any options. A user-agent value
+ * counts when buildUaValue() could have made it, whatever its tokens.
+ * @param {unknown} condition
+ * @returns {boolean}
+ */
+export function isMarqueSignalCondition(condition) {
+  if (condition === null || typeof condition !== "object" || condition.type !== "header" || typeof condition.value !== "string") return false;
+  const { value } = condition;
+  switch (String(condition.key).toLowerCase()) {
+    case "user-agent": return value.startsWith(UA_VALUE_START) && value.endsWith(UA_VALUE_END);
+    case "accept": return value === ACCEPT_MARKDOWN_VALUE;
+    case SIGNATURE_AGENT_HEADER: return value === SIGNATURE_AGENT_VALUE;
+    case VERIFIED_BOT_HEADER: return value === VERIFIED_BOT_VALUE;
+    default: return false;
+  }
+}
 
 function assertPrefix(prefix) {
   if (typeof prefix !== "string" || !/^\/[A-Za-z0-9._~\-/]*[A-Za-z0-9._~-]$/.test(prefix) || prefix.includes("//")) {
@@ -103,26 +206,34 @@ function assertPrefix(prefix) {
 }
 
 /**
- * One `beforeFiles` rewrite per enrolled path. No wildcards.
+ * One `beforeFiles` rewrite per enrolled path, or with the options below up to four. No wildcards.
  * @param {string[]} paths exact URL paths, e.g. ["/pricing"]
- * @param {{ prefix?: string }} [options]
+ * @param {object} [options]
+ * @param {string} [options.prefix]
+ * @param {boolean} [options.observeAgents] also rewrite requests from other known agents, by
+ *   User-Agent or Signature-Agent, and any that ask for Markdown
+ * @param {boolean} [options.markdownByAccept] also rewrite requests whose Accept header names text/markdown
+ * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, also rewrite requests from a bot Vercel verified
+ * @param {string} [options.observableUaValue] with `observeAgents`, the user-agent value to match, as buildUaValue()
+ *   gives it, instead of OBSERVABLE_UA_VALUE. It must match the readers too
  */
-export function marqueRewrites(paths, { prefix = "/api/marque" } = {}) {
+export function marqueRewrites(paths, { prefix = "/api/marque", ...signalOptions } = {}) {
+  const signals = marqueSignalConditions(signalOptions);
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: paths must be a non-empty array");
   assertPrefix(prefix);
   const seen = new Set();
-  return paths.map((path) => {
+  return paths.flatMap((path) => {
     assertExactPath(path);
     if (seen.has(path)) throw new TypeError(`marque: duplicate enrolled path ${path}`);
     seen.add(path);
-    return {
+    return signals.map((signal) => ({
       source: path,
       // "/" -> "/api/marque/__root": "/api/marque/" would not reach a required
       // catch-all route and is folded by trailing-slash handling.
       destination: prefix + (path === "/" ? ROOT_SEGMENT : path),
-      has: [{ type: "header", key: "user-agent", value: READER_UA_VALUE }],
+      has: [{ ...signal }],
       missing: MISSING_HEADERS.map((key) => ({ type: "header", key })),
-    };
+    }));
   });
 }
 
@@ -133,9 +244,10 @@ export function marqueRewrites(paths, { prefix = "/api/marque" } = {}) {
  * Next applies `headers()` by *source* path after the rewrite, on top of what
  * the Marque handler returned (seen live on Next 16.5.3: a plain rule replaced
  * the handler's `private, no-store` on the optimized body). These rules match
- * exactly the requests the rewrite does NOT match: one rule with the reader
- * user-agent `missing`, plus one rule per MISSING_HEADERS entry (1 + 16 = 17
- * rules per path, each counting toward Vercel's route limit).
+ * exactly the requests the rewrites do NOT match: one rule with the reader
+ * user-agent `missing`, and every other signal the options add, plus one rule
+ * per MISSING_HEADERS entry (1 + 16 = 17 rules per path whatever the options,
+ * each counting toward Vercel's route limit).
  *
  * Never use `headers()` to force `Cache-Control: public` onto an enrolled path:
  * the rule applies to every method and response, so it also turns a dynamic,
@@ -143,14 +255,16 @@ export function marqueRewrites(paths, { prefix = "/api/marque" } = {}) {
  * createHandler's `loadPage` for static pages instead.
  * @param {string[]} paths the same enrolled paths given to marqueRewrites
  * @param {Array<{key: string, value: string}>} headers
+ * @param {object} [options] the same options given to marqueRewrites
  */
-export function marqueHeaders(paths, headers) {
+export function marqueHeaders(paths, headers, options = {}) {
   if (!Array.isArray(headers) || headers.length === 0 ||
     !headers.every((h) => h && typeof h.key === "string" && typeof h.value === "string")) {
     throw new TypeError("marque: headers must be a non-empty array of { key, value }");
   }
-  return marqueRewrites(paths).flatMap(({ source, has }) => [
-    { source, missing: has, headers },
+  marqueRewrites(paths, options); // for its checks
+  return paths.flatMap((source) => [
+    { source, missing: marqueSignalConditions(options), headers },
     ...MISSING_HEADERS.map((key) => ({ source, has: [{ type: "header", key }], headers })),
   ]);
 }

@@ -1,16 +1,23 @@
-// An opt-in event sink that sends each marque.response.v1 event to a PostHog
-// project, plus an optional heartbeat for the worker that delivers them. Standard
-// Web APIs only, and no PostHog SDK. Like ./http.mjs it is best effort, with
-// bounded retries and no durable local queue; put ./queue.mjs in front for that.
+// An opt-in event sink that sends each marque.response.v1 and
+// marque.agent_observation.v1 event to a PostHog project, plus an optional
+// heartbeat for the worker that delivers them. Standard Web APIs only, and no
+// PostHog SDK. Like ./http.mjs it is best effort, with bounded retries and no
+// durable local queue; put ./queue.mjs in front for that.
 // Every event is personless and carries only schema fields and a site ID you chose.
 // The sink never throws and its promise never rejects. No host, token, header,
 // body or error text reaches an error or diagnostic.
 import { isValidBearerToken, isValidIdempotencyKey, parseRetryAfter } from "./http.mjs";
-import { EVENT_ENVIRONMENTS, canonicalizeEvent, formatTimestamp, normalizeEnvironment } from "./schema.mjs";
+import {
+  AGENT_OBSERVATION_SCHEMA, EVENT_ENVIRONMENTS, canonicalizeAnalyticsEvent, formatTimestamp, normalizeEnvironment,
+} from "./schema.mjs";
 
 export const POSTHOG_HOSTS = Object.freeze({ us: "https://us.i.posthog.com", eu: "https://eu.i.posthog.com" });
 
-export const POSTHOG_EVENTS = Object.freeze({ response: "marque_reader_response", workerHealth: "marque_worker_heartbeat" });
+export const POSTHOG_EVENTS = Object.freeze({
+  response: "marque_reader_response",
+  agentObservation: "marque_agent_observation",
+  workerHealth: "marque_worker_heartbeat",
+});
 
 export const WORKER_HEALTH_SCHEMA = "marque.worker_health.v1";
 export const WORKER_HEALTH_STATUSES = Object.freeze(["ok", "degraded", "error"]);
@@ -245,9 +252,65 @@ function metricsProperties({ schema, format, processingUs, region, compression, 
   };
 }
 
+/** The properties an event's `agent` adds. An unidentified agent has no family, so that one is left out. */
+function agentProperties({ schema, family, kind, verification, prefersMarkdown }) {
+  return {
+    marque_agent_schema: schema,
+    ...(family === null ? {} : { marque_agent_family: family }),
+    marque_agent_kind: kind,
+    marque_agent_verification: verification,
+    marque_prefers_markdown: prefersMarkdown,
+  };
+}
+
+/** The format of its own that an event with an `agent` has. Its `metrics`, if any, repeat it. */
+const formatProperty = format => (isUnset(format) ? {} : { marque_format: format });
+
+/** What was served and why, the same for both kinds of event. */
+function resultProperties({ result, reason, htmlBytesBefore: before, htmlBytesAfter: after }) {
+  const measured = before !== null && after !== null;
+  return {
+    marque_result: result,
+    marque_reason: reason,
+    marque_is_compact: result === "compact",
+    marque_is_original: result === "original",
+    marque_is_error: result === "error",
+    marque_bytes_measured: measured,
+    ...(measured
+      ? { marque_html_bytes_before: before, marque_html_bytes_after: after, marque_html_bytes_saved: before - after }
+      : {}),
+  };
+}
+
+/** How each schema is sent: the event name, the end of the distinct_id, and the properties of its own. */
+const describeResponse = ({ reader, agent, format, metrics, ...event }) => ({
+  event: POSTHOG_EVENTS.response,
+  source: reader,
+  properties: {
+    marque_reader: reader,
+    ...resultProperties(event),
+    ...(metrics === undefined ? {} : metricsProperties(metrics)),
+    ...(agent === undefined ? {} : { ...agentProperties(agent), ...formatProperty(format) }),
+  },
+});
+const describeAgentObservation = ({ agent, format, metrics, ...event }) => ({
+  event: POSTHOG_EVENTS.agentObservation,
+  source: `agent:${agent.family ?? "unknown"}`,
+  properties: {
+    ...agentProperties(agent),
+    ...resultProperties(event),
+    ...formatProperty(format),
+    ...(metrics === undefined ? {} : metricsProperties(metrics)),
+  },
+});
+
 /**
- * The PostHog event for one marque.response.v1 event, without `api_key`. Its
- * distinct_id names a site, environment and assistant, never a person.
+ * The PostHog event for one marque.response.v1 or marque.agent_observation.v1
+ * event, without `api_key`. Its distinct_id names a site, environment and
+ * assistant or agent, never a person.
+ *
+ * An agent observation is an event of another name without `marque_reader`, so it
+ * never counts as a reader response.
  *
  * The `marque_html_bytes_*` properties keep their first names, and count decoded
  * UTF-8 bytes. `marque_html_bytes_before` is the original HTML.
@@ -255,7 +318,7 @@ function metricsProperties({ schema, format, processingUs, region, compression, 
  * `marque_format` says so. They are left out unless both counts were measured;
  * `marque_html_bytes_saved` is negative when the served one is larger.
  *
- * An event without `metrics` gets none of the properties metrics add.
+ * An event without `metrics` or `agent` gets none of the properties they add.
  * @param {unknown} event
  * @param {object} options
  * @param {string} options.siteId
@@ -264,38 +327,24 @@ function metricsProperties({ schema, format, processingUs, region, compression, 
  * @returns {Promise<object | null>} null when any part is not valid
  */
 export async function toPostHogEvent(event, options) {
-  const clone = canonicalizeEvent(event);
+  const clone = canonicalizeAnalyticsEvent(event);
   const site = read(options, "siteId");
   const testRunId = read(options, "testRunId");
   if (clone === null || !isValidSiteId(site) || !isUsableTestRunId(testRunId, clone.environment)) return null;
   const uuid = await derivePostHogEventUuid(read(options, "idempotencyKey"));
   if (uuid === null) return null;
-  const { schema, ts, environment, adapter, page, reader, result, reason, htmlBytesBefore: before, htmlBytesAfter: after, metrics } = clone;
-  const measured = before !== null && after !== null;
+  const { schema, ts, environment, adapter, page } = clone;
+  const { event: name, source, properties } = schema === AGENT_OBSERVATION_SCHEMA ? describeAgentObservation(clone) : describeResponse(clone);
   return buildCapture({
-    event: POSTHOG_EVENTS.response,
-    source: reader,
+    event: name,
+    source,
     timestamp: ts,
     uuid,
     schema,
     site,
     environment,
     testRunId,
-    properties: {
-      marque_adapter: adapter,
-      marque_page: page,
-      marque_reader: reader,
-      marque_result: result,
-      marque_reason: reason,
-      marque_is_compact: result === "compact",
-      marque_is_original: result === "original",
-      marque_is_error: result === "error",
-      marque_bytes_measured: measured,
-      ...(measured
-        ? { marque_html_bytes_before: before, marque_html_bytes_after: after, marque_html_bytes_saved: before - after }
-        : {}),
-      ...(metrics === undefined ? {} : metricsProperties(metrics)),
-    },
+    properties: { marque_adapter: adapter, marque_page: page, ...properties },
   });
 }
 
@@ -590,7 +639,7 @@ function readSetting(getter, parse, missingReason, invalidReason) {
 }
 
 /**
- * A sink that sends each valid event to PostHog's capture endpoint. Pass it to
+ * A sink that sends each valid event of either schema to PostHog's capture endpoint. Pass it to
  * createAnalyticsCollector() as `onEvent`, or to a queue worker as `sink`.
  *
  * It throws on a bad configuration, with a fixed message that never quotes the
@@ -877,7 +926,7 @@ export function createPostHogSink(options) {
 
   async function deliver(event, callOptions) {
     const startedAt = safeNow();
-    const clone = canonicalizeEvent(event);
+    const clone = canonicalizeAnalyticsEvent(event);
     const site = clone === null ? {} : resolveSite(read(callOptions, "siteId"));
     const prepared = await prepare(callOptions, clone?.environment ?? null, site, details => toPostHogEvent(clone, details));
     return send(prepared, callOptions, startedAt);

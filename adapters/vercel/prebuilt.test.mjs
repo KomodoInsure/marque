@@ -2030,7 +2030,7 @@ describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
             assert.deepEqual([summary.markdown, summary.metrics, summary.siteOrigin], [markdown, isMeasured, null], label);
             const files = readFunction({ dir });
             assert.doesNotThrow(() => assertPortableBundle(files, { ...analytics, markdown, metrics, profile }), label);
-            assert.deepEqual([...files.keys()].filter((rel) => rel.startsWith("core/")), [...(markdown ? ["core/negotiation.js"] : []), "core/policy.js", "core/reader.js"], label);
+            assert.deepEqual([...files.keys()].filter((rel) => rel.startsWith("core/")).sort(), ["core/agents.js", "core/negotiation.js", "core/policy.js", "core/reader.js"], label);
 
             const index = files.get("index.js");
             assert.equal(index.includes("prefersMarkdown"), markdown, label);
@@ -2124,10 +2124,15 @@ describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
     }
   });
 
-  test("the bundle check allows core/negotiation.js with markdown only, and core/markdown.js never", async () => {
+  test("the bundle check lets index.js import core/negotiation.js with markdown only, and core/markdown.js never", async () => {
     const files = readFunction(await build({ ...ON, analytics: false, markdown: true }));
     assert.doesNotThrow(() => assertPortableBundle(files, { markdown: true }));
     for (const markdown of [undefined, false]) assert.throws(() => assertPortableBundle(files, { markdown }), /core\/negotiation\.js must not be in the function bundle/);
+    // Core's policy needs both modules itself. Without it neither belongs there.
+    const alone = (rel, ...rest) => new Map([[rel, ""], ...rest]);
+    const policy = ["core/policy.js", 'import { inspectAgent } from "./agents.js";'];
+    for (const rel of ["core/negotiation.js", "core/agents.js"]) assert.throws(() => assertPortableBundle(alone(rel)), /must not be in the function bundle/, rel);
+    assert.doesNotThrow(() => assertPortableBundle(alone("core/negotiation.js", policy, ["core/agents.js", ""])));
     for (const markdown of [true, false]) {
       for (const metrics of [true, false]) {
         for (const profile of [true, false]) {
@@ -2621,12 +2626,12 @@ describe("vercel prebuilt: output files", () => {
 
   test("the function holds only the modules a prebuilt page needs", () => {
     const quiet = [
-      ".vc-config.json", "adapters/vercel/contracts.js", "adapters/vercel/prebuilt-runtime.js", "core/policy.js", "core/reader.js",
+      ".vc-config.json", "adapters/vercel/contracts.js", "adapters/vercel/prebuilt-runtime.js", "core/agents.js", "core/negotiation.js", "core/policy.js", "core/reader.js",
       "index.js", "package.json", "pages.js",
     ];
     const on = [...quiet, ...ANALYTICS_MODULES].sort();
     const http = [...on, "analytics/http.js"].sort();
-    assert.deepEqual([quiet.length, on.length, http.length], [8, 11, 12]);
+    assert.deepEqual([quiet.length, on.length, http.length], [10, 13, 14]);
     for (const [name, expected] of Object.entries({ quiet, on, http, both: http })) assert.deepEqual(tree(path.join(built[name].dir, FUNC)), expected, name);
   });
 

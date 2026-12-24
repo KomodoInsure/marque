@@ -24,11 +24,19 @@ Use this adapter for prebuilt static pages served by nginx, Caddy, or a Node ser
 
 3. **Add one server snippet.**
 
-   For **nginx**, copy [`nginx.conf`](./nginx.conf). Place the three `map` blocks inside `http {}` and list your enrolled paths in `$marque_variant`. Write each one as `"~^1:/pricing\z"`, because plain nginx `map` keys ignore case and would also match `/PRICING`. Escape regex characters, such as the dot in `/v1\.0`. Inside the `server {}` whose `root` points at `dist`, put the `set`/`if` lines at server level (above your own server-level rewrites) and include the three `location` blocks (keeping the `~*` block above your own regex locations). Avoid adding per-path `location` blocks, so every request that skips Marque stays in your existing locations with your existing headers. Inside `location ^~ /_marque/`, `add_header` replaces server-level `add_header` directives for variants, so repeat headers such as HSTS there if your site sends them.
+   For **nginx**, copy [`nginx.conf`](./nginx.conf). Place the four `map` blocks inside `http {}` and list your enrolled paths in `$marque_variant`. Write each one as `"~^1:/pricing\z"`, because plain nginx `map` keys ignore case and would also match `/PRICING`. Escape regex characters, such as the dot in `/v1\.0`. Inside the `server {}` whose `root` points at `dist`, put the `set`/`if` lines at server level (above your own server-level rewrites) and include the three `location` blocks (keeping the `~*` block above your own regex locations). Avoid adding per-path `location` blocks, so every request that skips Marque stays in your existing locations with your existing headers. Inside `location ^~ /_marque/`, `add_header` replaces server-level `add_header` directives for variants, so repeat headers such as HSTS there if your site sends them.
 
    For **Caddy**, copy `@marque` and the `route` block from [`Caddyfile`](./Caddyfile) into your site block before `file_server`, and list your enrolled paths in the `expression` line. To enroll the homepage, include `/` in `--paths` and add `{http.request.orig_uri.path} == "/"` to the `@marque` expression (Caddy normalizes `/_marque//index.html` to `/_marque/index.html` in both `file` and `rewrite`).
 
    Both snippets serve the variant only for `GET`, an exact enrolled path, an empty query string, and a reader `User-Agent` token. They fall back to the original page when the request carries `Cookie`, `Authorization`, `Proxy-Authorization`, `Range`, `If-Range`, a conditional validator header (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, because variants carry no validators), `Poppy-Session`, preview, draft, or protection-bypass headers, Cloudflare Access headers, Next.js or RSC framework headers (`RSC`, `Next-Router-State-Tree`, `Next-Router-Prefetch`, `Next-Router-Segment-Prefetch`, `Next-Action`, `X-Nextjs-Data`, `X-Middleware-Subrequest`), or any request `Cache-Control`.
+
+   They also keep the original page for a request that names a reader but looks like something else, by the same rules as `core/`:
+
+   - It has a `Signature`, `Signature-Input` or `Signature-Agent` header, which signed browser agents send.
+   - It looks like a browser loading a page: it has `Sec-Fetch-User`, `Upgrade-Insecure-Requests`, `Sec-Purpose` or `Purpose`, or a `Sec-Fetch-Mode`, `Sec-Fetch-Dest` or `Sec-Fetch-Site` value that a programmatic `fetch()` does not send. `cors`, `empty` and `cross-site`, for example, are fine.
+   - Its `User-Agent` also names another agent that `core/agents.mjs` knows, such as `ChatGPT-User/1.0 Claude-Agent/1.0`.
+
+   nginx cannot tell an empty header from a missing one, so it ignores empty headers.
 
    Direct requests to `/_marque/...` return `404` (including `/_MARQUE/...`, `//_marque/...`, and `/x/../_marque/...`). Variants are served with `Cache-Control: private, no-store`, `Vary: User-Agent`, `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, and no `ETag`, `Last-Modified`, or `Accept-Ranges`. Inherited shared-cache headers are kept off variants too (`Caddyfile` strips `CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`, `Vercel-CDN-Cache-Control`, `Surrogate-Control`, `Edge-Control`, `Expires`, and `Pragma`, while `nginx.conf` sets `expires off` and replaces server-level `add_header`). When a variant file is missing or deleted mid-request during a rebuild, both servers fall back to the original page.
 
@@ -58,9 +66,29 @@ A reader can ask for Markdown with an `Accept` header, such as `Accept: text/mar
    const handle = createDirHandler({ distDir: "dist", paths: ["/pricing"], markdown: true });
    ```
 
-Only a request that already qualifies for the compact page can get Markdown, and `core/` alone decides whether its `Accept` header prefers it. If the `.md` file is missing or unreadable, or its `index.md.json` is there but invalid, the reader gets the compact HTML, and if that is missing too, the original page. With `markdown: true`, both compact formats send `Vary: Accept-Encoding, User-Agent, Accept`. Direct requests to `/_marque/.../index.md` and `index.md.json` return `404`.
+Unless you turn on [`markdownByAccept`](#clients-without-a-known-name), only a request that already qualifies for the compact page can get Markdown, and `core/` alone decides whether its `Accept` header prefers it. If the `.md` file is missing or unreadable, or its `index.md.json` is there but invalid, the reader gets the compact HTML, and if that is missing too, the original page. With `markdown: true`, both compact formats send `Vary: Accept-Encoding, User-Agent, Accept`. Direct requests to `/_marque/.../index.md` and `index.md.json` return `404`.
 
 **`nginx.conf` and `Caddyfile` serve compact HTML only.** They ignore `Accept` on purpose. Choosing a format correctly means parsing quality values, wildcards and quoted parameters (RFC 9110), which their maps and matchers cannot do reliably. With those snippets a reader that asks for Markdown still gets compact HTML, any `index.md` files stay unused, and `/_marque/` stays blocked. Skip `--markdown` there, or send enrolled paths to a Node server that uses `createDirHandler`.
+
+### Clients without a known name
+
+`markdown: true` alone answers only the three named readers. Add `markdownByAccept: true` to also serve Markdown to a client Marque has no name for, when its `Accept` header prefers it.
+
+```js
+const handle = createDirHandler({ distDir: "dist", paths: ["/pricing"], markdown: true, markdownByAccept: true });
+```
+
+It is off by default and does nothing without `markdown: true`.
+
+| Client | Prefers Markdown | Gets |
+| --- | --- | --- |
+| One of the three named readers | Yes | Markdown, else compact HTML, else the original |
+| One of the three named readers | No | Compact HTML, else the original |
+| A client without a known name | Yes | Markdown, else the original, never compact HTML |
+| A client without a known name | No | The original |
+| Interactive browser agents, such as `Claude-Agent`, page navigations and crawlers | Either | The original |
+
+An unnamed client asked for Markdown and nothing else, so a page whose `index.md` is missing or unreadable, or whose `index.md.json` is invalid, falls straight back to the original. `core/` decides who counts as which client. Every other rule, such as exact paths and bypass headers, still applies.
 
 ## Verify
 
@@ -87,7 +115,7 @@ Analytics answers one question: when an assistant fetched an enrolled page for a
 | `original` | `request_bypass` | A query string, cookie, or other bypass header kept the original. The Node handler gives finer reasons, such as `query_string`. |
 | `error` | `upstream_4xx`, `upstream_5xx` | The response was `4xx` or `5xx`. |
 
-Only `GET`s from the three readers on enrolled paths are counted. Browsers, crawlers, `HEAD`, other paths, and internal subrequests are not. Events never hold a URL, query string, IP address, header, or raw user agent. Byte counts are always `null` here, because a server log only knows bytes on the wire, not HTML size.
+Only `GET`s from the three readers on enrolled paths are counted, unless a Node handler has [`observeAgents`](#observe-more-agents) on. Browsers, crawlers, `HEAD`, other paths, and internal subrequests are not. Events never hold a URL, query string, IP address, header, or raw user agent. Byte counts are always `null` here, because a server log only knows bytes on the wire, not HTML size.
 
 ### Node
 
@@ -99,9 +127,35 @@ const handle = createDirHandler({ distDir: "dist", paths: ["/pricing"], analytic
 
 `jsonLog: true` prints one JSON line per event with `console.log`. If your server prints other lines to stdout too, use `analytics: (event) => ...` to send events elsewhere.
 
-Add `metrics: true` next to `analytics` to give each event a `metrics` object. For a compact page it holds the `format` served (`html` or `markdown`) and `processingUs`, the time Marque spent finding and reading the variant and building the response. That is wall time in whole microseconds, without network time. `region` and the compression fields are always `null`, because this adapter knows neither, and it never guesses them from request headers. Every metric is `null` for an original page. With `markdown: true` and no `metrics`, compact events carry only the `format`.
+Add `metrics: true` next to `analytics` to give each event a `metrics` object. For a compact page it holds the `format` served (`html` or `markdown`) and `processingUs`, the time Marque spent finding and reading the variant and building the response. That is wall time in whole microseconds, without network time. `region` and the compression fields are always `null`, because this adapter knows neither, and it never guesses them from request headers. Every metric is `null` for an original page. With `markdown: true` and no `metrics`, compact events carry only the `format`. With [`observeAgents`](#observe-more-agents) on, the event has `format` itself, and `metrics` only when you turn them on.
 
 nginx and Caddy log lines have no `metrics`, and `access-log.mjs` drops a line that does.
+
+#### Observe more agents
+
+Add `observeAgents: true` next to `analytics` to also count agents beyond the three named readers. It is off by default, never changes a response and is independent of `markdownByAccept`: with `markdownByAccept` alone, unnamed clients get Markdown and are not counted.
+
+```js
+const handle = createDirHandler({ distDir: "dist", paths: ["/pricing"], analytics: { jsonLog: true }, observeAgents: true });
+```
+
+A visit from a named reader is still a `marque.response.v1` event, now with an `agent` object and the `format` served. Any other known agent, and any client that prefers Markdown, gives one `marque.agent_observation.v1` event instead, so reader counts stay the same. An ordinary browser gives none. With `markdownByAccept` on, an original page has core's reason, such as `interactive_agent` or `crawler_not_eligible`. Without it the reason is `not_optimized`.
+
+A Node server cannot verify who sent a request, so an agent is only what it claims to be, or unknown. Marque does not treat headers such as `X-Verified-Bot` as proof, because any client can send them.
+
+If a CDN or firewall you control verifies bots before requests reach Node, pass its answer in with `getAgentEvidence`:
+
+```js
+const getAgentEvidence = (request) => {
+  const family = verifiedByMyEdge(request); // your code: a known family, such as "ChatGPT-Agent", or null
+  return family ? { host: { verified: true, family } } : null;
+};
+```
+
+- `core/` also takes the other evidence described for `classifyAgent()`, such as `clientIp` with `ipRanges`. Any other key is ignored.
+- Return a result only when the request provably came through that edge. If the edge passes it in a header, it must remove any copy the client sent, and Node must not be reachable directly.
+- It must be synchronous. If it throws or returns a promise, there is no evidence: unnamed clients get the original page, and named readers are served as they are without a hook.
+- It is asked at most once per request. As an option of the handler it informs both events and which page is served, with or without `markdownByAccept`. Evidence only ever keeps the original page, such as for a verified `GPTBot` that calls itself `Claude-User`. A `verifySignature` callback in it also runs at most once per request. Inside `analytics` it informs events only.
 
 ### nginx
 
@@ -152,6 +206,17 @@ On a staging server, set the environment to `test` in the config so its traffic 
 
 Only requests that reach this server are counted. If a CDN in front answers from its cache, that visit is missing from the log, so counts are a lower bound. With nginx, a request answered by a server-level `return` above Marque's lines is missing too. A user agent can be faked, so treat counts as an estimate.
 
+## What needs Node
+
+`markdownByAccept`, `observeAgents` and `getAgentEvidence` work only with the Node handlers in `index.mjs`. `nginx.conf`, `nginx-analytics.conf`, `Caddyfile`, `Caddyfile.analytics` and `access-log.mjs` handle the three named readers and nothing else.
+
+- **`markdownByAccept`** needs strict RFC 9110 parsing of `Accept`, a way to tell interactive browsers and crawlers from other clients, and a fallback that skips compact HTML. A regular expression on `Accept` gets quality values, wildcards and quoted parameters wrong.
+- **`observeAgents`** records whether a client prefers Markdown, which needs the same parsing, and whether it is verified. Stock nginx and Caddy have no bot verification, and a header that says a client is verified proves nothing.
+
+`access-log.mjs` drops log lines that name any other agent.
+
+The snippets do refuse a named reader whose own headers contradict it, as described in [Setup](#setup). They only check that signature headers are present, and never verify one.
+
 ## Rollback
 
 Remove the server snippet and reload nginx or Caddy, then delete `dist/_marque` (`rm -rf dist/_marque`) and drop the build step. Either step works independently. Without the snippet nothing serves `_marque`, and without `dist/_marque` both snippets fall back to the original files.
@@ -169,13 +234,13 @@ Remove the server snippet and reload nginx or Caddy, then delete `dist/_marque` 
 | --- | --- |
 | `buildVariants({ read, write, remove, listExisting, paths })` | Storage-agnostic build that generates, validates, and prunes variants. For Markdown, add `markdown`, `siteOrigin`, `htmlToMarkdown`, `writeMarkdown`, `removeMarkdown`, and `listExistingMarkdown`, plus `writeMarkdownHeaders`, `removeMarkdownHeaders`, and `listExistingMarkdownHeaders` for the headers in the returned `markdownHeaders` map |
 | `generateStaticDir({ distDir, outDir = "_marque", paths, markdown, siteOrigin })` | Filesystem build used by `build.mjs` |
-| `selectVariant(request, paths, { markdown })` | Returns `"/_marque/<path>/index.html"` (or `"/_marque/index.html"` for `"/"`) or `null`. With `markdown: true` it returns the `index.md` path when the request prefers Markdown, whether or not that file exists |
+| `selectVariant(request, paths, { markdown, markdownByAccept, getAgentEvidence })` | Returns `"/_marque/<path>/index.html"` (or `"/_marque/index.html"` for `"/"`) or `null`. With `markdown: true` it returns the `index.md` path when the request prefers Markdown, whether or not that file exists. If it does not, serve the compact HTML to a named reader (`isReader`) and the original to anyone else |
 | `variantPath(path)`, `markdownVariantPath(path)` | The two file paths for an enrolled path |
 | `variantResponse(body, method, { format, markdown, headers })` | The response for a variant. For Markdown, pass the page's entry from `markdownHeaders` as `headers` |
-| `createHandleRequest({ paths, upstream, origin, siteOrigin, analytics, markdown, metrics })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them. `origin` is only where pages are fetched from, and it never appears in Markdown |
+| `createHandleRequest({ paths, upstream, origin, siteOrigin, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them. `origin` is only where pages are fetched from, and it never appears in Markdown |
 | `isSiteOrigin(value)` | Whether `value` is an exact public origin that `siteOrigin` accepts |
-| `createDirHandler({ distDir, paths, analytics, markdown, metrics })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets, plus opt-in Markdown |
+| `createDirHandler({ distDir, paths, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets, plus opt-in Markdown |
 
-`markdown` and `metrics` default to `false`. `siteOrigin` is the public origin used in Markdown, as for `--site-origin`, and an invalid one throws a `TypeError`. The handlers and builders use core's `prefersMarkdown` and `htmlToMarkdown` unless you pass your own under the same names.
+`markdown`, `markdownByAccept`, `metrics` and `observeAgents` default to `false`, and only `true` turns them on. `siteOrigin` is the public origin used in Markdown, as for `--site-origin`, and an invalid one throws a `TypeError`. The handlers and builders use core's `prefersMarkdown` and `htmlToMarkdown` unless you pass your own under the same names.
 
 Run adapter tests with `node --test adapters/static/*.test.mjs`.

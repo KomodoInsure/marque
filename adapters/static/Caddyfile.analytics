@@ -6,6 +6,9 @@
 # or Perplexity-User to an enrolled page. Read the log with:
 #   node adapters/static/access-log.mjs marque.jsonl | node cli/check.mjs report
 #
+# Counts those three named readers only. Observing other agents needs the Node
+# handlers: see README.md.
+#
 # Know these Caddy limits before you turn it on:
 #   - `format filter` removes named fields; it cannot keep only named fields. If
 #     your site has its own `log_append`, that field is ALSO written to
@@ -43,6 +46,8 @@
 	method GET
 	# Same token boundaries as core isReader().
 	header_regexp User-Agent `(?i)(?:^|[\s(;])(?:ChatGPT-User|Claude-User|Perplexity-User)(?:[/\s;)]|$)`
+	# A User-Agent that also names another agent from core/agents.mjs is not a reader.
+	not header_regexp User-Agent `(?i)(?:^|[\s(;])(?:Google-GeminiNotebook|MistralAI-User|ExaUser|Shap-User|FirecrawlAgent|DuckAssistBot|Meta-ExternalFetcher|Claude-Agent|Google-Agent|ChatGPT-Agent|OAI-SearchBot|Claude-SearchBot|PerplexityBot|Googlebot|Bingbot|DuckDuckBot|Applebot|ExaSearchBot|ShapBot|GPTBot|ClaudeBot|CCBot|Bytespider|Meta-ExternalAgent|Google-NotebookLM)(?:[/\s;)]|$)`
 	not header Cookie *
 	not header Authorization *
 	not header Proxy-Authorization *
@@ -71,6 +76,24 @@
 	not header X-Nextjs-Data *
 	not header X-Middleware-Subrequest *
 	not header Cache-Control *
+	# HTTP message signatures, and headers that only a browser loading a page sends.
+	not header Signature *
+	not header Signature-Input *
+	not header Signature-Agent *
+	not header Sec-Fetch-User *
+	not header Upgrade-Insecure-Requests *
+	not header Sec-Purpose *
+	not header Purpose *
+	# Sec-Fetch-* must be absent or have a value that a programmatic fetch() sends,
+	# the same as core isNavigationRequest(). The placeholder joins repeated headers.
+	# Keep the double negative: Caddy requires every `not` line to hold, but uses only
+	# the last of several `expression` lines.
+	not header Sec-Fetch-Mode ""
+	not expression `!{http.request.header.Sec-Fetch-Mode}.matches("(?i)^(?:cors|no-cors|same-origin|websocket)?$")`
+	not header Sec-Fetch-Dest ""
+	not expression `!{http.request.header.Sec-Fetch-Dest}.matches("(?i)^(?:empty)?$")`
+	not header Sec-Fetch-Site ""
+	not expression `!{http.request.header.Sec-Fetch-Site}.matches("(?i)^(?:same-origin|same-site|cross-site)?$")`
 }
 
 example.com {

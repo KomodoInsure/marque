@@ -304,6 +304,38 @@ describe("--markdown: assertions", () => {
     assert.doesNotMatch(finding(dupIdCli.report, "markdown_omits_forms")?.message ?? "", /missing or changed/);
   });
 
+  test("a client that only gets Markdown can rely on --expect-action, but not on --expect-form or --expect-tool", async () => {
+    const run = (body, args) => runFile(page({ body }), ["--json", "--markdown-by-accept", "--user-agent", "curl/8.7.1", ...args]);
+    const post = FORM.replace('"get"', '"post"').replace("/quote", "/order");
+    const actions = ["--expect-action", "GET:/quote", "--expect-action", "get_quote"];
+
+    const kept = await run(FORM + post, actions);
+    assert.equal(kept.code, EXIT_CODES.pass);
+    assert.deepEqual([kept.report.agent.deliveryMode, kept.report.decision.format], ["markdown_only", "markdown"]);
+    assert.deepEqual(results(kept.report), {
+      "expect-action GET:/quote": [true, "action_contract_kept_in_markdown"],
+      "expect-action get_quote": [true, "action_contract_kept_in_markdown"],
+    });
+    const { severity, message } = finding(kept.report, "markdown_omits_forms");
+    assert.equal(severity, "info");
+    assert.match(message, /markdown_only clients never receive compact HTML\. It offers no action for 1 visible form that /);
+    assertPrivate(kept.out);
+
+    const mixed = await run(FORM, [...actions, "--expect-form", "GET:/quote", "--expect-tool", "get_quote", "--verified-equivalent", "get_quote"]);
+    assert.equal(mixed.code, EXIT_CODES.blocked);
+    assert.deepEqual(mixed.report.assertions.map(a => [a.kind, a.ok, a.reason]), [
+      ["expect-form", false, "form_not_in_markdown"],
+      ["expect-tool", false, "equivalent_not_present"],
+      ["expect-action", true, "action_contract_kept_in_markdown"],
+      ["expect-action", true, "action_contract_kept_in_markdown"],
+    ]);
+
+    const unsafe = await run(post, ["--expect-action", "/order"]);
+    assert.equal(unsafe.code, EXIT_CODES.blocked);
+    assert.deepEqual(results(unsafe.report), { "expect-action /order": [false, "action_unsupported_method"] });
+    assert.equal(finding(await run("", []).then(r => r.report), "markdown_omits_forms"), undefined);
+  });
+
   test("a contract that changes on the way to Markdown is blocked", () => {
     const html = page({
       body: `<form action="/quote" toolname="get_quote"><input name="seats" required><select name="plan"><option value="a">A</option><option value="unknown">Unknown</option></select>
@@ -652,7 +684,7 @@ describe("marque measure dispatcher", () => {
     await mkdir(join(copy, "core"));
     await writeFile(join(copy, "package.json"), '{"type":"module"}');
     for (const f of ["check", "analyze", "format", "headers", "transport"]) await copyFile(join(ROOT, `cli/${f}.mjs`), join(copy, `cli/${f}.mjs`));
-    for (const f of ["index", "reader", "policy", "optimize", "html", "actions", "markdown", "negotiation"]) {
+    for (const f of ["index", "reader", "agents", "policy", "optimize", "html", "actions", "markdown", "negotiation"]) {
       await copyFile(join(ROOT, `core/${f}.mjs`), join(copy, `core/${f}.mjs`));
     }
     const html = join(copy, "page.html");

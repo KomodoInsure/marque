@@ -140,7 +140,7 @@ describe("cache modules", () => {
     await visit(new URL("index.mjs", import.meta.url));
     const root = new URL("../", import.meta.url).href;
     assert.deepEqual([...seen].map(href => href.slice(root.length)).filter(file => !file.startsWith("cache/")).sort(),
-      ["core/negotiation.mjs", "core/policy.mjs", "core/reader.mjs"]);
+      ["core/agents.mjs", "core/negotiation.mjs", "core/policy.mjs", "core/reader.mjs"]);
   });
 
   test("index.mjs exports the public names", () => {

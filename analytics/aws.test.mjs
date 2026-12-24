@@ -840,3 +840,81 @@ describe("extended events", () => {
     assert.doesNotMatch(inspect([response, decisions], { depth: 9 }), /CANARY/);
   });
 });
+
+// --- Agents ----------------------------------------------------------------------------------------
+
+/** Who made a request, as `observeAgents` records it. */
+const agent = (overrides = {}) => ({
+  schema: "marque.agent.v1", family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true, ...overrides,
+});
+const readerAgent = (overrides = {}) => agent({ family: "Claude-User", kind: "reader", ...overrides });
+/** Neither a known family nor a preference for Markdown. An observation needs one, unless its reason is "ambiguous_agent". */
+const NO_SIGNAL = agent({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+/** A request from an agent that is no reader. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "aws", page: "/pricing",
+  agent: agent(), result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
+});
+/** The one observation without a signal: the request names agents that contradict each other. */
+const ambiguous = () => observation({ agent: NO_SIGNAL, result: "original", reason: "ambiguous_agent", format: null });
+/** A request from a reader. With an agent, an event carries its format itself. */
+const readerEvent = ({ metrics: measured, ...overrides } = {}) => event({
+  ...(measured !== undefined && { metrics: measured }), agent: readerAgent(), format: "markdown", ...overrides,
+});
+
+describe("agent events", () => {
+  const EVENTS = [
+    readerEvent(), readerEvent({ metrics: metrics() }), observation(), observation({ metrics: metrics() }), ambiguous(),
+  ];
+
+  for (const [name, target] of [["sqs", { queueUrl: FIFO_URL }], ["sns", { topicArn: FIFO_ARN }]]) {
+    test(`${name}: both schemas arrive under their stored keys, before and after a failed batch`, async () => {
+      const sent = [];
+      const accept = async input => {
+        sent.push([input.MessageDeduplicationId, input.MessageBody ?? input.Message]);
+        return { MessageId: `stored-${sent.length}` };
+      };
+      const produce = createQueueSink({ queue: createAwsQueue({ transport: name, ...target, sendMessage: accept, publish: accept }) });
+      for (const each of EVENTS) assert.equal((await produce(reversed(each))).ok, true);
+      assert.equal((await produce(observation({ agent: NO_SIGNAL }))).reason, "invalid_event");
+      assert.equal(sent.length, EVENTS.length, "an invalid observation is never sent");
+      const want = EVENTS.map((each, i) => [sent[i][0], JSON.stringify(each)]);
+
+      const isWrapped = name === "sns";
+      const delivered = [];
+      let isDown = true;
+      const sink = async (given, { idempotencyKey }) => {
+        delivered.push([idempotencyKey, JSON.stringify(given)]);
+        return isDown ? unavailable(null) : ack(idempotencyKey);
+      };
+      const handler = createSqsBatchHandler({ sink, concurrency: 1, unwrapSnsEnvelope: isWrapped, expectedTopicArn: isWrapped ? FIFO_ARN : undefined });
+      const batch = receives => batchOf(...sent.map(([, body], i) => record(`m${i}`, {
+        body: isWrapped ? JSON.stringify({ Type: "Notification", TopicArn: FIFO_ARN, Message: body }) : body,
+        attributes: { ApproximateReceiveCount: String(receives) },
+      })));
+      assert.deepEqual(failedIds(await handler(batch(1))), ["m0", "m1", "m2", "m3", "m4"]);
+      isDown = false;
+      assert.deepEqual(failedIds(await handler(batch(2))), []);
+      assert.deepEqual(delivered, [...want, ...want]);
+    });
+  }
+
+  test("an invalid agent event fails only its own record, without a request or a leak", async () => {
+    const envelopeOf = (id, given) => JSON.stringify({ ...JSON.parse(bodyOf(id)), event: given });
+    const { sink, calls } = scriptedSink();
+    const decisions = [];
+    const handler = createSqsBatchHandler({ sink, onDelivery: decision => decisions.push(decision) });
+    const response = await handler(batchOf(...Object.entries({
+      observed: observation(),
+      nosignal: observation({ agent: NO_SIGNAL }),
+      family: observation({ agent: agent({ family: "CANARY" }) }),
+      other: readerEvent({ agent: readerAgent({ family: "Perplexity-User" }) }),
+      reader: readerEvent(),
+      extra: readerEvent({ agent: readerAgent({ email: "CANARY" }) }),
+    }).map(([id, given]) => record(id, { body: envelopeOf(id, given) }))));
+    assert.deepEqual(failedIds(response), ["nosignal", "family", "other", "extra"]);
+    assert.deepEqual(calls.map(call => call.event), [observation(), readerEvent()]);
+    assert.deepEqual(decisions.filter(d => !d.ok).map(({ action, reason }) => [action, reason]), Array(4).fill(["dead_letter", "invalid_event"]));
+    assert.doesNotMatch(inspect([response, decisions], { depth: 9 }), /CANARY/);
+  });
+});

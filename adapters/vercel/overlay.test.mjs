@@ -463,6 +463,7 @@ describe("vercel overlay: adding Marque to a full Vercel build", () => {
       outputDir: base.on.out, stateFile: base.on.stateFile, enabled: true, changed: true, staleState: false,
       middlewarePath: DEFAULT_MIDDLEWARE_PATH, paths: ["/coverage/"],
       analytics: false, analyticsHttp: false, analyticsPostHog: false, analyticsEnv: "production", previewOidcSelfAccess: false, profile: false,
+      observeAgents: false, markdownByAccept: false, trustVercelVerifiedBot: false, agentIpRanges: false,
       markdown: false, metrics: false, siteOrigin: null, routesBefore: 14, routesAfter: 16, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
       enrolledSummary: [{
         path: "/coverage/", source: "coverage/index.html", rawBytes: Buffer.byteLength(COVERAGE), compactBytes: Buffer.byteLength(COVERAGE_COMPACT),
@@ -895,6 +896,7 @@ describe("vercel overlay: running it again", () => {
       assert.deepEqual(result, {
         outputDir: site.out, stateFile: site.stateFile, enabled: false, changed: true, staleState: false, middlewarePath, paths: [],
         analytics: false, analyticsHttp: false, analyticsPostHog: false, analyticsEnv: "production", previewOidcSelfAccess: false, profile: false,
+        observeAgents: false, markdownByAccept: false, trustVercelVerifiedBot: false, agentIpRanges: false,
         markdown: false, metrics: false, siteOrigin: null, routesBefore: 17, routesAfter: 14, funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
       });
       assert.deepEqual(readFileSync(site.configFile), readFileSync(base.site.configFile));
@@ -2188,7 +2190,7 @@ describe("vercel overlay: --markdown and --metrics", () => {
             const files = bundleOf(site);
             assert.equal(files.get("pages.js").includes('"compressed":'), isMeasured, label);
             assert.doesNotThrow(() => assertPortableBundle(files, options), label);
-            assert.deepEqual([files.has("core/negotiation.js"), files.has("core/markdown.js")], [markdown, false], label);
+            assert.deepEqual([/["']\.\/core\/negotiation\.js["']/.test(files.get("index.js")), files.has("core/markdown.js")], [markdown, false], label);
             assert.equal(files.get("index.js").includes("process.env.VERCEL_REGION"), profile || isMeasured, label);
             assert.equal(/Server-Timing|X-Marque-Region/i.test(files.get("index.js")), profile, label);
 
@@ -2286,7 +2288,7 @@ describe("vercel overlay: --markdown and --metrics", () => {
       for (const value of ["true", 1, 0, null, {}]) assert.throws(() => createFunctionBundle({ ...options, [name]: value }), { name: "TypeError", message: `marque: ${name} must be true or false` });
     }
     const { files } = createFunctionBundle({ ...options, markdown: true, metrics: true, analyticsHttp: true });
-    assert.deepEqual([...files.keys()].filter((rel) => rel.startsWith("core/")).sort(), ["core/negotiation.js", "core/policy.js", "core/reader.js"]);
+    assert.deepEqual([...files.keys()].filter((rel) => rel.startsWith("core/")).sort(), ["core/agents.js", "core/negotiation.js", "core/policy.js", "core/reader.js"]);
     assert.throws(() => assertPortableBundle(files, { analyticsHttp: true, metrics: true }), /core\/negotiation\.js must not be in/);
     assert.throws(() => assertPortableBundle(files, { analyticsHttp: true, markdown: true }), /index\.js uses process\./);
     assert.throws(() => assertPortableBundle(new Map([...files, ["core/markdown.js", ""]]), { analyticsHttp: true, markdown: true, metrics: true }), /core\/markdown\.js must not be in/);
@@ -2542,6 +2544,7 @@ describe("vercel overlay: buildNativeStaticOutput", () => {
     assert.deepEqual(rest, {
       outputDir: site.out, markerFile: site.markerFile, emitted: true, cleaned: false, changed: true, enabled: true,
       middlewarePath: DEFAULT_MIDDLEWARE_PATH, paths: ["/coverage/"], analytics: false, analyticsHttp: false, analyticsPostHog: false, analyticsEnv: "production",
+      observeAgents: false, markdownByAccept: false, trustVercelVerifiedBot: false, agentIpRanges: false,
       previewOidcSelfAccess: false, profile: false, markdown: false, metrics: false, siteOrigin: null, overrideCount: 6, routesCount: 4, crons: CRONS, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
       enrolledSummary: [{
         path: "/coverage/", source: "coverage/index.html", rawBytes: Buffer.byteLength(COVERAGE), compactBytes: Buffer.byteLength(COVERAGE_COMPACT), responseHeaders: SECURITY_LOWER,

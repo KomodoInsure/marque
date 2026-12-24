@@ -70,6 +70,8 @@ every assertion holds and nothing needs review.
 | `--timeout-ms <ms>` | URL fetch timeout, `100..60000`, default `10000` |
 | `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (1 MiB) |
 | `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
+| `--accept <value>` | File mode only. Simulates the client's `Accept` header, in place of the one `--markdown` implies. Never sent anywhere, and never echoed in the report (see [Other agents](#other-agents)) |
+| `--markdown-by-accept` | Turns on core's `markdownByAccept`. Needs `--markdown` to serve Markdown to a client that is not a named reader (see [Other agents](#other-agents)) |
 | `--expect-text <text>` | Text that must survive the rewrite. Matches any substring of the visible text after the rewrite, with whitespace normalized |
 | `--forbid-text <text>` | Text that must not appear after the rewrite. Matches any substring of the visible text, with whitespace normalized. Best for unambiguous retired copy, because a short value can match inside another number or phrase |
 | `--expect-link <href>` | Link that must survive |
@@ -84,7 +86,7 @@ every assertion holds and nothing needs review.
 | `--preview-out <path>` | Writes the rewritten page to a new file. Refuses to overwrite unless you pass `--force`, writes nothing on bypass or error, and never opens a browser |
 | `--force` | Lets `--preview-out` replace an existing file |
 
-`--public`, `--header`, `--status` and `--url` are rejected in URL mode. A
+`--public`, `--header`, `--status`, `--url` and `--accept` are rejected in URL mode. A
 live check never fakes `public`.
 
 ## File-mode simulation
@@ -128,8 +130,10 @@ see what a live page serves, use [`marque measure`](#marque-measure).
   `## Actions` section. It leaves out every other form, such as `POST` and
   script-only ones, and the info finding `markdown_omits_forms` says how many
   and why.
-  `--expect-form` and `--expect-tool` still check the compact HTML, so use
-  `--expect-action` to check that the Markdown offers an action.
+  `--expect-form` and `--expect-tool` still check the compact HTML, which a named
+  reader can also get, so use `--expect-action` to check that the Markdown offers
+  an action. For any other client, form and tool checks
+  [follow the Markdown](#forms-and-tools-for-markdown-only-clients).
 - **Findings.** The usual findings, such as revealed CSS-hidden text and counter
   placeholders, come from the compact HTML, which the Markdown is made from.
 - **Fallback.** Core serves Markdown only when the page converts safely and the
@@ -178,6 +182,103 @@ Any difference blocks the check (exit 1) with a `reason`:
 When Markdown falls back to compact HTML, only the HTML is compared. The check
 never submits the form.
 
+## Other agents
+
+Two flags show what a client other than the three named readers would get. Try
+them on a local file:
+
+```sh
+marque check --file ./pricing.html --public --user-agent "MyAgent/1.0" \
+  --accept "text/markdown" --markdown --markdown-by-accept
+```
+
+- **`--accept`** sets the `Accept` header of the simulated request, in place of the
+  `text/markdown` that `--markdown` implies. It works in file mode only.
+- **`--markdown-by-accept`** turns on the same option as `markdownByAccept: true`
+  on an adapter. Without `--markdown`, it serves no Markdown.
+
+URL mode still sends its single `GET` with only a `User-Agent`. Neither flag
+shows how your adapter is configured.
+
+A client that is not a named reader gets Markdown or the original page, never
+compact HTML. Browser page loads, interactive agents and the crawlers Marque lists
+get the original.
+
+### What the local request leaves out
+
+The request that core checks has a `User-Agent` and at most one other header,
+`Accept`: the value of `--accept`, or the `text/markdown` that `--markdown`
+implies. The check **never simulates browser navigation or signature headers**:
+`Sec-Fetch-*`, `Upgrade-Insecure-Requests`, `Sec-Purpose`, `Purpose` or
+`Signature-*`. That limits what a result means:
+
+- **A browser-like `User-Agent` is not rejected on its own.** Real agent clients
+  such as OpenCode and OpenClaw send one with `Accept: text/markdown`. With
+  `--markdown --markdown-by-accept`, a browser's `User-Agent` therefore checks an
+  anonymous Markdown request that isn't a navigation. It doesn't show what a
+  person's browser gets. A real page load sends navigation headers, and core
+  gives it the original.
+- **Only listed crawlers are excluded by name.** Core knows the
+  [search and training crawlers](../integration/ADAPTER_ROUTES.md#listed-crawlers)
+  in `AGENT_FAMILIES`. Any other crawler's `User-Agent` is treated as an unknown
+  client, here and on a live site, and can get Markdown.
+
+### Forms and tools for Markdown-only clients
+
+When `deliveryMode` is `markdown_only`, the client never gets compact HTML, so a
+form or tool that survives only there doesn't count. Once Markdown is served:
+
+- **`--expect-action`** works as it does for a reader. It passes when the
+  [Markdown lists the action](#actions) with its contract unchanged, so use it to
+  check a `GET` form for these clients.
+- **`--expect-form`** always fails with `form_not_in_markdown`, even for a form that
+  the Markdown lists as an action.
+- **`--expect-tool`** fails with `tool_not_in_markdown`. It passes only with
+  `--verified-equivalent <name>` and an `--expect-link` that passes in the
+  Markdown. A form in the compact HTML or an action in the Markdown is not enough,
+  and without a passing link the reason is `equivalent_not_present`.
+- **`markdown_omits_forms`** appears whenever the page has a visible form, because
+  the Markdown never has one. If some forms aren't listed as actions either, it also
+  says how many and why.
+
+Each failed assertion makes the result `blocked` (exit 1). If the client gets the original
+page instead, the result is `bypass` (exit 3) and no assertion is evaluated.
+
+### The `agent` report
+
+With either flag, `--json` adds an `agent` object. Every value comes from a fixed
+list or is `true`, `false` or `null`, so it never repeats a header's value:
+
+| Field | Value |
+|---|---|
+| `family` | A known agent name such as `Claude-User`, or `null` |
+| `kind` | `reader`, `fetcher`, `browser`, `search`, `training` or `unknown` |
+| `verification` | `claimed` or `unknown` here, because the CLI has only headers to go on |
+| `prefersMarkdown` | Whether `Accept` strictly prefers `text/markdown` |
+| `deliveryMode` | `reader` (compact HTML or Markdown), `markdown_only` (Markdown or the original) or `none` (the original) |
+| `allowCompactHtml`, `allowMarkdown` | What core may serve this client |
+| `deliveryReason` | Why the request alone rules out a rewrite, or `null` |
+| `simulatedRequestHeaders` | Names of the headers on the local request: `user-agent`, and `accept` if it has one |
+| `acceptSource` | `explicit` (from `--accept`), `implied_markdown` (from `--markdown`) or `none` |
+| `browserSignalsSimulated` | Always `false`: navigation and signature headers are never simulated |
+
+These reasons in `decision.reason` (exit 3) mean the client gets the original page:
+
+| Reason | Meaning |
+|---|---|
+| `markdown_not_preferred` | `Accept` doesn't strictly prefer Markdown |
+| `interactive_agent` | An agent that drives a browser, such as `Claude-Agent` |
+| `crawler_not_eligible` | A listed search or training crawler |
+| `navigation_request` | The headers look like a browser loading a page. `marque check` never reports it, because it never simulates them |
+| `signed_browser_hint` | Signature headers that don't name a known fetcher. `marque check` never reports it either |
+| `ambiguous_agent` | The identity headers are malformed or contradict each other |
+| `markdown_unavailable` | The page can't be converted, and this client may not have compact HTML |
+
+Every reason from `interactive_agent` to `ambiguous_agent` can also stop a named
+reader, with or without these flags. That happens when its headers look like a
+page navigation, carry a signature, also name another kind of agent, or are
+malformed. In a local check, only the `User-Agent` can cause it.
+
 ## Privacy
 
 The human summary and `--json` report never include:
@@ -185,7 +286,7 @@ The human summary and `--json` report never include:
 - the raw HTML or Markdown body, or excerpts of it
 - the full URL. Only the target type (`url` or `file`) and the pathname appear,
   with no origin, query or credentials
-- request headers, or the values of sensitive headers (`Cookie`,
+- the values of request headers, or of sensitive headers (`Cookie`,
   `Authorization`, `Proxy-Authorization`, `Set-Cookie`). A `Set-Cookie`
   response header is reported only as `present`
 - raw upstream error text. Errors use stable codes such as `timeout`,
@@ -398,8 +499,8 @@ For options, exit codes, header checks and privacy, see
 
 ## marque report
 
-Summarizes recorded `marque.response.v1` events, one JSON object per line, from
-one local file or stdin: how often each assistant got the compact page.
+Summarizes recorded events, one JSON object per line, from one local file or
+stdin: how often each assistant got the compact page.
 
 ```sh
 marque report [file] [--json] [--environment production|test|all]
@@ -416,6 +517,28 @@ node integration/analytics-demo.mjs --jsonl | node cli/check.mjs report
 | 0 | Report printed, even if some lines were invalid |
 | 4 | Input missing, unreadable or not a regular file |
 | 5 | Bad arguments |
+
+It reads both kinds of event, mixed in any order:
+
+- `marque.response.v1`, one of the three named readers, with or without `metrics`
+  and `agent`. Reader totals and `compactShare` come from these alone.
+- `marque.agent_observation.v1`, any other agent an adapter recorded with
+  `observeAgents` on. These get their own summary, `agentObservations` in `--json`.
+  They never count toward reader totals or `compactShare`, and are not reported as
+  invalid lines.
+
+Two things to know when you read a report:
+
+- **`observeAgents` doesn't measure anything.** Without `metrics`, its events have a
+  `format` but no time, region or compressed sizes. The text summary then leaves out
+  the latency, region and compression figures instead of filling them with `n/a`. In
+  `--json`, `input.metricsCoverage` counts how many reader events have each
+  measurement: `eventsWithMetrics`, `formatReported`, `latencyMeasured`,
+  `regionReported` and `compressedEstimated`.
+- **Reason counts are bounded.** Up to 64 different reasons are listed for each
+  result, and any beyond that are added up as `(other reasons)`. The limit fits all
+  37 reasons an `original` result can have in `marque.agent_observation.v1`, so
+  none are cut off.
 
 For recording events, what the numbers mean, limits and privacy, see the
 [analytics guide](../analytics/README.md).

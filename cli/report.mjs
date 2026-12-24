@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// `marque report`: summarize one local marque.response.v1 JSONL log (stdin or a
-// file). The event contract and its validation live in analytics/schema.mjs.
+// `marque report`: summarize one local JSONL log (stdin or a file) of
+// marque.response.v1 and marque.agent_observation.v1 events, which are never
+// added together. The event contract and its validation live in
+// analytics/schema.mjs.
 //
 // Bounded by construction: input is streamed, each line, the total input, the
 // number of pages, regions and reason codes are capped, and every cap that is
@@ -10,8 +12,8 @@ import { constants, realpathSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import {
-  EVENT_COMPRESSIONS, EVENT_ENVIRONMENTS, EVENT_FORMATS, EVENT_METRICS_SCHEMA, EVENT_SCHEMA, READER_FAMILIES,
-  canonicalizeEvent, parseEventLine,
+  AGENT_OBSERVATION_SCHEMA, AGENT_VERIFICATIONS, EVENT_AGENT_SCHEMA, EVENT_COMPRESSIONS, EVENT_ENVIRONMENTS,
+  EVENT_FORMATS, EVENT_METRICS_SCHEMA, EVENT_SCHEMA, READER_FAMILIES, canonicalizeAnalyticsEvent, parseAnalyticsEventLine,
 } from "../analytics/schema.mjs";
 import { formatJson, sanitize } from "./format.mjs";
 
@@ -20,7 +22,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxLines: 1_000_000,
   maxBytes: 256 * 1024 * 1024,
   maxPages: 200,
-  maxReasons: 32,
+  maxReasons: 64, // Fits every reason in the contract, so only a lower limit ever folds one.
   maxRegions: 64,
 });
 
@@ -54,15 +56,20 @@ Events with the optional ${EVENT_METRICS_SCHEMA} fields add format, region, hand
 processing time (exact p50 and p95) and estimated compressed sizes per codec.
 Missing values are counted apart, never guessed.
 
+${AGENT_OBSERVATION_SCHEMA} events (other agents and Markdown requests) are
+accepted too, and summarized separately: they never enter the reader totals above.
+Reader events with the optional ${EVENT_AGENT_SCHEMA} fields stay in those totals.
+
 Exit codes:
   0 ok   4 error   5 usage
 `;
 
 const TOOL = "marque report";
 const SCHEMA_VERSION = 1;
-// Row names that cannot collide: no valid page ID, format or region starts with "(".
+// Row names that cannot collide: no valid page ID, agent family, format or region starts with "(".
 const OVERFLOW = "(other)";
 const UNREPORTED = "(unreported)";
+const UNKNOWN_FAMILY = "(unknown)";
 const UNREPORTED_COUNT = "unreported"; // The key in `formats`, next to EVENT_FORMATS.
 // With maxLines this keeps every byte sum a safe integer.
 const MAX_EVENT_BYTES = 1_073_741_824;
@@ -193,6 +200,10 @@ class Samples {
     this.#data[this.#length++] = value;
   }
 
+  get length() {
+    return this.#length;
+  }
+
   /** A sorted copy, trimmed to the values stored. */
   sorted() {
     return this.#data.slice(0, this.#length).sort();
@@ -235,10 +246,19 @@ function newBucket() {
     compressed: Object.fromEntries(EVENT_COMPRESSIONS.map(codec => [codec, newByteSum()])),
     reasons: { original: new Map(), error: new Map() },
     overflowReasons: { original: 0, error: 0 },
+    metricsEvents: 0,
+    regionEvents: 0,
+    // Events with `agent` only: every observation, and enriched reader events.
+    prefersMarkdown: { requested: 0, notRequested: 0 },
+    verifications: Object.fromEntries(AGENT_VERIFICATIONS.map(name => [name, 0])),
   };
 }
 
-function addToBucket(bucket, { result, reason, htmlBytesBefore, htmlBytesAfter, metrics }, maxReasons) {
+/** The format served, or null. An event with `agent` has it as its own `format`, others only in `metrics`. */
+const formatOf = ({ format, metrics }) => format ?? metrics?.format ?? null;
+
+function addToBucket(bucket, event, maxReasons) {
+  const { result, reason, htmlBytesBefore, htmlBytesAfter, metrics, agent } = event;
   bucket[result]++;
   if (result !== "compact") {
     const reasons = bucket.reasons[result];
@@ -247,9 +267,15 @@ function addToBucket(bucket, { result, reason, htmlBytesBefore, htmlBytesAfter, 
   }
   // The contract already forces null byte counts on errors.
   if (htmlBytesBefore !== null && htmlBytesAfter !== null) addBytes(bucket.bytes, htmlBytesBefore, htmlBytesAfter);
-  bucket.formats[metrics?.format ?? UNREPORTED_COUNT]++;
+  bucket.formats[formatOf(event) ?? UNREPORTED_COUNT]++;
+  if (agent !== undefined) {
+    bucket.prefersMarkdown[agent.prefersMarkdown ? "requested" : "notRequested"]++;
+    bucket.verifications[agent.verification]++;
+  }
   if (metrics === undefined) return;
+  bucket.metricsEvents++;
   if (metrics.processingUs !== null) bucket.processingUs.push(metrics.processingUs);
+  if (metrics.region !== null) bucket.regionEvents++;
   // The contract has the codec and both sizes together, or none of them.
   if (metrics.compression !== null) {
     addBytes(bucket.compressed[metrics.compression], metrics.compressedBytesBefore, metrics.compressedBytesAfter);
@@ -302,7 +328,21 @@ function bucketMetrics(b) {
   };
 }
 
-const ROW_NAMES = ["page", "family", "adapter", "result", "format", "region"];
+/**
+ * How many events have each optional measurement. `formatReported` can exceed
+ * `eventsWithMetrics`: an event with `agent` reports its format without `metrics`.
+ */
+function metricsCoverage(b) {
+  return {
+    eventsWithMetrics: b.metricsEvents,
+    formatReported: EVENT_FORMATS.reduce((sum, format) => sum + b.formats[format], 0),
+    latencyMeasured: b.processingUs.length,
+    regionReported: b.regionEvents,
+    compressedEstimated: Object.values(b.compressed).reduce((sum, { measured }) => sum + measured, 0),
+  };
+}
+
+const ROW_NAMES = ["page", "family", "kind", "verification", "adapter", "result", "format", "region"];
 
 /** Overflow rows last, then most requests first, then by name. */
 function compareRows(a, b) {
@@ -310,17 +350,102 @@ function compareRows(a, b) {
   return ROW_NAMES.reduce((sofar, key) => sofar || compareText(a[key] ?? "", b[key] ?? ""), order);
 }
 
-/** The bucket for `key`, created on first use. */
-function bucketFor(map, key) {
-  if (!map.has(key)) map.set(key, newBucket());
-  return map.get(key);
+/** Gives the first `max` distinct names a row each. Later ones share an overflow row, and their names are dropped. */
+class RowSlots {
+  #names = new Set();
+  #max;
+  overflowEvents = 0;
+
+  constructor(max) {
+    this.#max = max;
+  }
+
+  /** The row name for one event. */
+  place(name) {
+    if (this.#names.has(name)) return name;
+    if (this.#names.size >= this.#max) {
+      this.overflowEvents++;
+      return OVERFLOW;
+    }
+    this.#names.add(name);
+    return name;
+  }
 }
 
 /**
- * Accumulates marque.response.v1 events from one environment, or from "all".
- * The first maxPages distinct pages (and maxRegions regions, maxReasons reasons)
- * seen get their own row; later ones are folded into an overflow count and their
- * names dropped.
+ * Totals and tables over one kind of event. Each instance has page and region
+ * slots of its own, so one kind of event cannot take up the rows of another.
+ */
+class Summary {
+  totals = newBucket();
+  pages;
+  regions;
+  #maxReasons;
+  #extraRows;
+  #tables = new Map(); // table name -> Map<key, { row, bucket }>
+
+  /**
+   * @param {{ maxPages: number, maxReasons: number, maxRegions: number }} limits
+   * @param {(event: object, shared: { page: object, format: string, region: object }) => Record<string, object>} extraRows
+   *   the row an event belongs to in each table besides byPage, byFormat and byRegion. Every
+   *   field must be a shared one or from a closed enum: that is what bounds the tables.
+   */
+  constructor({ maxPages, maxReasons, maxRegions }, extraRows) {
+    this.pages = new RowSlots(maxPages);
+    this.regions = new RowSlots(maxRegions);
+    this.#maxReasons = maxReasons;
+    this.#extraRows = extraRows;
+  }
+
+  add(event) {
+    const page = this.pages.place(event.page);
+    // An event without a region takes no region slot.
+    const region = event.metrics?.region ? this.regions.place(event.metrics.region) : UNREPORTED;
+    const shared = {
+      page: { page, overflow: page === OVERFLOW },
+      format: formatOf(event) ?? UNREPORTED,
+      region: { region, overflow: region === OVERFLOW },
+    };
+    const rows = { byPage: shared.page, byFormat: { format: shared.format }, byRegion: shared.region, ...this.#extraRows(event, shared) };
+    addToBucket(this.totals, event, this.#maxReasons);
+    for (const [table, row] of Object.entries(rows)) addToBucket(this.#bucket(table, row), event, this.#maxReasons);
+  }
+
+  /** The bucket for `row`, created on first use. */
+  #bucket(table, row) {
+    if (!this.#tables.has(table)) this.#tables.set(table, new Map());
+    const buckets = this.#tables.get(table);
+    const key = Object.values(row).join(" "); // Unambiguous: no field can contain a space.
+    if (!buckets.has(key)) buckets.set(key, { row, bucket: newBucket() });
+    return buckets.get(key).bucket;
+  }
+
+  /** The sorted rows of one table, with the fields `metrics` reads from each bucket. */
+  rows(table, metrics) {
+    return [...(this.#tables.get(table)?.values() ?? [])].map(({ row, bucket }) => ({ ...row, ...metrics(bucket) })).sort(compareRows);
+  }
+}
+
+const readerRows = ({ reader: family, adapter, result }, { page, format, region }) => ({
+  byFamily: { family },
+  byPageFamily: { ...page, family },
+  byScopeFormatRegion: { adapter, result, format, ...region },
+});
+
+function observationRows({ agent }, { page }) {
+  const { kind, verification } = agent;
+  const identity = { family: agent.family ?? UNKNOWN_FAMILY, kind, verification };
+  return { byAgent: identity, byKind: { kind }, byVerification: { verification }, byPageAgent: { ...page, ...identity } };
+}
+
+const observationMetrics = bucket => ({ prefersMarkdown: { ...bucket.prefersMarkdown }, ...bucketMetrics(bucket) });
+
+/**
+ * Accumulates events from one environment, or from "all". Reader events
+ * (marque.response.v1) and agent observations (marque.agent_observation.v1) are
+ * summarized apart. In each, the first maxPages distinct pages (and maxRegions
+ * regions, maxReasons reasons) seen get their own row; later ones are folded
+ * into an overflow count and their names dropped.
  */
 export function createReportAggregator({
   environment = DEFAULT_ENVIRONMENT,
@@ -329,40 +454,14 @@ export function createReportAggregator({
   maxRegions = DEFAULT_LIMITS.maxRegions,
 } = {}) {
   if (!REPORT_ENVIRONMENTS.includes(environment)) throw new TypeError("unknown environment");
-  const totals = newBucket();
-  const pages = new Map(); // page -> { bucket, families: Map<family, bucket> }
-  const familyBuckets = new Map();
-  const formatBuckets = new Map();
-  const regionBuckets = new Map();
-  const scopes = new Map(); // JSON key -> { row, bucket }. Bounded: all but the region are closed enums.
-  const regionNames = new Set(); // Regions with a row of their own.
-  const newPage = () => ({ bucket: newBucket(), families: new Map() });
-  const overflow = newPage();
+  const limits = { maxPages, maxReasons, maxRegions };
+  const readers = new Summary(limits, readerRows);
+  const observations = new Summary(limits, observationRows);
   const environments = Object.fromEntries(EVENT_ENVIRONMENTS.map(name => [name, 0]));
   let excludedByEnvironment = 0;
-  let overflowPageEvents = 0;
-  let overflowRegionEvents = 0;
-  let extendedV1Events = 0;
   // Counted events only. The contract fixes ts to YYYY-MM-DDTHH:MM:SSZ, so text order is time order.
   let firstTs = null;
   let lastTs = null;
-
-  /** The row for an event's region. An event without one takes no region slot. */
-  const regionRow = region => {
-    if (region === UNREPORTED || regionNames.has(region)) return region;
-    if (regionNames.size >= maxRegions) {
-      overflowRegionEvents++;
-      return OVERFLOW;
-    }
-    regionNames.add(region);
-    return region;
-  };
-
-  const scopeBucket = row => {
-    const key = JSON.stringify(Object.values(row));
-    if (!scopes.has(key)) scopes.set(key, { row, bucket: newBucket() });
-    return scopes.get(key).bucket;
-  };
 
   /** Count an event that already satisfies the contract. */
   const accept = event => {
@@ -374,50 +473,31 @@ export function createReportAggregator({
     }
     if (firstTs === null || event.ts < firstTs) firstTs = event.ts;
     if (lastTs === null || event.ts > lastTs) lastTs = event.ts;
-    let page = pages.get(event.page);
-    if (!page && pages.size < maxPages) {
-      page = newPage();
-      pages.set(event.page, page);
-    }
-    if (!page) {
-      page = overflow;
-      overflowPageEvents++;
-    }
-    if (event.metrics) extendedV1Events++;
-    const { adapter, result, reader } = event;
-    const format = event.metrics?.format ?? UNREPORTED;
-    const region = regionRow(event.metrics?.region ?? UNREPORTED);
-    const buckets = [
-      totals,
-      page.bucket,
-      bucketFor(page.families, reader),
-      bucketFor(familyBuckets, reader),
-      bucketFor(formatBuckets, format),
-      bucketFor(regionBuckets, region),
-      scopeBucket({ adapter, result, format, region }),
-    ];
-    for (const bucket of buckets) addToBucket(bucket, event, maxReasons);
+    (event.schema === AGENT_OBSERVATION_SCHEMA ? observations : readers).add(event);
     return true;
   };
 
   return {
     /** True if the event is valid, counted or excluded; false (and no state change) if not. */
     add(event) {
-      const copy = canonicalizeEvent(event); // Counts what was checked, whatever a getter returns next.
+      const copy = canonicalizeAnalyticsEvent(event); // Counts what was checked, whatever a getter returns next.
       return copy !== null && accept(copy);
     },
 
     /** add() for one line of JSON. */
     addLine(line) {
-      const event = parseEventLine(line);
+      const event = parseAnalyticsEventLine(line);
       return event !== null && accept(event);
     },
 
     finalize({ invalidLines = 0, ...inputStats } = {}) {
-      const pageRows = [...pages].map(([page, entry]) => ({ page, overflow: false, entry }));
-      if (overflowPageEvents > 0) pageRows.push({ page: OVERFLOW, overflow: true, entry: overflow });
       const validEvents = Object.values(environments).reduce((sum, n) => sum + n, 0);
-      const countedEvents = validEvents - excludedByEnvironment;
+      const totals = bucketMetrics(readers.totals);
+      const observed = observationMetrics(observations.totals);
+      const readerSignals = readers.totals.prefersMarkdown;
+      const agentEnrichedReaderEvents = readerSignals.requested + readerSignals.notRequested;
+      const readerTable = table => readers.rows(table, bucketMetrics);
+      const observationTable = table => observations.rows(table, observationMetrics);
       return {
         tool: TOOL,
         schemaVersion: SCHEMA_VERSION,
@@ -429,40 +509,62 @@ export function createReportAggregator({
         input: {
           ...inputStats,
           invalidLines,
+          // Both kinds of event.
           validEvents,
-          countedEvents,
-          // Counted events without and with `metrics`.
-          baseV1Events: countedEvents - extendedV1Events,
-          extendedV1Events,
+          countedEvents: validEvents - excludedByEnvironment,
+          // Counted events by kind.
+          readerEvents: totals.requests,
+          agentObservationEvents: observed.requests,
+          // Counted reader events with `agent`, then without and with `metrics`.
+          agentEnrichedReaderEvents,
+          baseV1Events: totals.requests - readers.totals.metricsEvents,
+          extendedV1Events: readers.totals.metricsEvents,
+          agentObservationMetricsEvents: observations.totals.metricsEvents,
+          // Which measurements those `metrics` have, for reader events and then for observations.
+          metricsCoverage: metricsCoverage(readers.totals),
+          agentObservationMetricsCoverage: metricsCoverage(observations.totals),
           excludedByEnvironment,
           environments: { ...environments },
-          pagesTruncated: overflowPageEvents > 0,
-          overflowPageEvents,
-          regionsTruncated: overflowRegionEvents > 0,
-          overflowRegionEvents,
+          pagesTruncated: readers.pages.overflowEvents > 0,
+          overflowPageEvents: readers.pages.overflowEvents,
+          regionsTruncated: readers.regions.overflowEvents > 0,
+          overflowRegionEvents: readers.regions.overflowEvents,
+          agentObservationPagesTruncated: observations.pages.overflowEvents > 0,
+          agentObservationOverflowPageEvents: observations.pages.overflowEvents,
+          agentObservationRegionsTruncated: observations.regions.overflowEvents > 0,
+          agentObservationOverflowRegionEvents: observations.regions.overflowEvents,
         },
         timeSpan: firstTs === null ? null : { first: firstTs, last: lastTs },
-        totals: bucketMetrics(totals),
-        byPage: pageRows.map(({ page, overflow, entry }) => ({ page, overflow, ...bucketMetrics(entry.bucket) })).sort(compareRows),
-        byFamily: [...familyBuckets].map(([family, b]) => ({ family, ...bucketMetrics(b) })).sort(compareRows),
-        byPageFamily: pageRows
-          .flatMap(({ page, overflow, entry }) =>
-            [...entry.families].map(([family, b]) => ({ page, overflow, family, ...bucketMetrics(b) })),
-          )
-          .sort(compareRows),
-        byFormat: [...formatBuckets].map(([format, b]) => ({ format, ...bucketMetrics(b) })).sort(compareRows),
-        byRegion: [...regionBuckets]
-          .map(([region, b]) => ({ region, overflow: region === OVERFLOW, ...bucketMetrics(b) }))
-          .sort(compareRows),
-        byScopeFormatRegion: [...scopes.values()]
-          .map(({ row, bucket }) => ({ ...row, overflow: row.region === OVERFLOW, ...bucketMetrics(bucket) }))
-          .sort(compareRows),
+        // Reader events only, here and in the tables up to readerAgentSignals.
+        totals,
+        byPage: readerTable("byPage"),
+        byFamily: readerTable("byFamily"),
+        byPageFamily: readerTable("byPageFamily"),
+        byFormat: readerTable("byFormat"),
+        byRegion: readerTable("byRegion"),
+        byScopeFormatRegion: readerTable("byScopeFormatRegion"),
+        readerAgentSignals: {
+          events: agentEnrichedReaderEvents,
+          prefersMarkdown: { ...readerSignals },
+          verifications: { ...readers.totals.verifications },
+        },
+        agentObservations: {
+          schema: AGENT_OBSERVATION_SCHEMA,
+          totals: { ...observed, verifications: { ...observations.totals.verifications } },
+          byAgent: observationTable("byAgent"),
+          byKind: observationTable("byKind"),
+          byVerification: observationTable("byVerification"),
+          byPage: observationTable("byPage"),
+          byPageAgent: observationTable("byPageAgent"),
+          byFormat: observationTable("byFormat"),
+          byRegion: observationTable("byRegion"),
+        },
       };
     },
   };
 }
 
-/** Stream marque.response.v1 JSONL into a finalized report. */
+/** Stream JSONL events into a finalized report. */
 export async function aggregateStream(readable, { environment, limits } = {}) {
   const { maxPages, maxReasons, maxRegions, ...bounds } = { ...DEFAULT_LIMITS, ...limits };
   const aggregator = createReportAggregator({ environment, maxPages, maxReasons, maxRegions });
@@ -501,6 +603,9 @@ function topReasons(row) {
 const COLUMNS = [
   { name: "page", get: r => r.page, left: true },
   { name: "family", get: r => r.family, left: true },
+  { name: "kind", get: r => r.kind, left: true },
+  { name: "verification", get: r => r.verification, left: true },
+  { name: "prefers md", get: r => fmtInt(r.prefersMarkdown.requested) },
   { name: "compact", get: r => fmtInt(r.compact) },
   { name: "original", get: r => fmtInt(r.original) },
   { name: "errors", get: r => fmtInt(r.errors) },
@@ -513,6 +618,12 @@ const pickColumns = (...names) => COLUMNS.filter(c => names.includes(c.name));
 
 const FAMILY_COLUMNS = pickColumns("family", "compact", "original", "errors", "share");
 
+const PAGE_FAMILY_COLUMNS = pickColumns("page", "family", "compact", "original", "errors", "share", "decoded bytes", "top reasons");
+
+const OBSERVED_AGENT_COLUMNS = pickColumns("family", "kind", "verification", "prefers md", "compact", "original", "errors");
+
+const OBSERVED_PAGE_COLUMNS = pickColumns("page", "compact", "original", "errors", "decoded bytes", "top reasons");
+
 const LATENCY_COLUMNS = [
   { name: "timed", get: r => fmtInt(r.latency.measured) },
   { name: "p50 ms", get: r => fmtMs(r.latency.p50Ms) },
@@ -520,11 +631,12 @@ const LATENCY_COLUMNS = [
 ];
 
 // No share per format: most originals report none, so it would look too high.
-const FORMAT_COLUMNS = [
+const FORMAT_ONLY_COLUMNS = [
   { name: "format", get: r => r.format, left: true },
   ...pickColumns("compact", "original", "errors", "decoded bytes"),
-  ...LATENCY_COLUMNS,
 ];
+
+const FORMAT_COLUMNS = [...FORMAT_ONLY_COLUMNS, ...LATENCY_COLUMNS];
 
 const REGION_COLUMNS = [
   { name: "region", get: r => r.region, left: true },
@@ -542,24 +654,127 @@ function table(title, rows, columns) {
 
 const summaryLine = (label, text) => `  ${label.padEnd(15)}  ${text}`;
 
-/** The summary lines for `metrics`, for a log that has any. */
-function servingMetricLines({ formats, latency, estimatedCompressedBytes: { unmeasured, ...codecs } }) {
+/** "name 1, other 2" for an object of counts. */
+const fmtCounts = counts => Object.entries(counts).map(([name, n]) => `${name} ${fmtInt(n)}`).join(", ");
+const fmtPrefersMarkdown = ({ requested, notRequested }) => `requested ${fmtInt(requested)}, not requested ${fmtInt(notRequested)}`;
+
+const formatsLine = ({ formats }) => summaryLine("formats", fmtCounts(formats));
+
+/** The summary lines for the timings and sizes in `metrics`, for a log that has any. */
+function servingMetricLines({ latency, estimatedCompressedBytes: { unmeasured, ...codecs } }) {
   const estimates = Object.entries(codecs)
     .filter(([, sum]) => sum.measured > 0)
     .map(([codec, sum]) => `${codec} ${fmtBytes(sum)}${fmtSaved(sum)}, ${fmtInt(sum.measured)} estimated`);
   return [
-    summaryLine("formats", Object.entries(formats).map(([format, n]) => `${format} ${fmtInt(n)}`).join(", ")),
     summaryLine("latency", `p50 ${fmtLatency(latency.p50Ms, latency.p50Us)}, p95 ${fmtLatency(latency.p95Ms, latency.p95Us)}, ` +
       `${fmtInt(latency.measured)} measured (${fmtInt(latency.zeroUsSamples)} at 0 us), ${fmtInt(latency.unmeasured)} unmeasured`),
     summaryLine("est. compressed", [...(estimates.length ? estimates : ["n/a"]), `${fmtInt(unmeasured)} unestimated`].join("; ")),
   ];
 }
 
+/** Whether any event has a measurement besides its format. */
+const hasServingMetrics = c => c.latencyMeasured > 0 || c.regionReported > 0 || c.compressedEstimated > 0;
+
+function coverageLine(coverage, events) {
+  const { eventsWithMetrics, formatReported, latencyMeasured, regionReported, compressedEstimated } = coverage;
+  const of = n => `${fmtInt(n)}/${fmtInt(events)}`;
+  return summaryLine("metrics coverage", hasServingMetrics(coverage)
+    ? `${of(eventsWithMetrics)} with metrics, ${of(latencyMeasured)} timed, ${of(regionReported)} with region, ${of(compressedEstimated)} compressed`
+    : `format only (${of(formatReported)} with format, 0 timed, 0 with region, 0 compressed)`);
+}
+
+const SERVING_METRIC_NOTES = [
+  "Latency: handler processing time of measured events, without TTFB or delivery. p50 and p95 are",
+  "exact order statistics, not interpolated: the median of an even count is the upper middle value.",
+  "Est. compressed: sizes modeled at build time, per codec, not observed wire bytes.",
+];
+
+function truncationLines(pageEvents, regionEvents) {
+  const lines = [];
+  if (pageEvents > 0) lines.push(summaryLine("pages", `truncated: ${fmtInt(pageEvents)} events on further pages are grouped as ${OVERFLOW}`));
+  if (regionEvents > 0) {
+    lines.push(summaryLine("regions", `truncated: ${fmtInt(regionEvents)} events in further regions are grouped as ${OVERFLOW}`));
+  }
+  return lines;
+}
+
+const resultLines = (totals, report) => [
+  summaryLine("compact", fmtInt(totals.compact)),
+  summaryLine("original", fmtInt(totals.original)),
+  summaryLine("errors", `${fmtInt(totals.errors)} (separate, not in share)`),
+  summaryLine("share", `${fmtShare(totals.compactShare)} = ${report.compactShareFormula}`),
+];
+
+const decodedBytesLine = ({ bytes }) =>
+  summaryLine("decoded bytes", `${fmtBytes(bytes)}${fmtSaved(bytes)}, ${fmtInt(bytes.measured)} measured, ${fmtInt(bytes.unmeasured)} unmeasured`);
+
+/** Every non-compact reason by result, or nothing when there are none. */
+function reasonSection(title, { reasons, overflowReasons }) {
+  const lines = Object.entries(reasons).flatMap(([result, counts]) => {
+    const parts = Object.entries(counts).map(([reason, n]) => `${reason} ${fmtInt(n)}`);
+    const more = overflowReasons[result];
+    if (more > 0) parts.push(`(other reasons) ${fmtInt(more)}`);
+    return parts.length ? [`  ${result.padEnd(10)}  ${parts.join(", ")}`] : [];
+  });
+  return lines.length ? ["", title, ...lines] : [];
+}
+
+/**
+ * How much of the reader metrics to print. `formats`: the formats line, `byFormat`:
+ * the format table, `serving`: timings, sizes and regions, `showCoverage`: their coverage.
+ */
+function readerMetricsView({ input: { metricsCoverage: coverage }, readerAgentSignals: signals }) {
+  const extended = coverage.eventsWithMetrics > 0;
+  // In a log with `agent`, `metrics` that hold a format at most say nothing the formats do not.
+  // Without `agent`, an adapter asked for serving metrics, so missing ones are shown as such.
+  const formatOnly = extended && signals.events > 0 && !hasServingMetrics(coverage);
+  // Events without `metrics`, and compact ones without sizes, already show in the "unmeasured"
+  // and "unestimated" counts. What those do not explain is `metrics` without a time or region.
+  const partial = signals.events > 0 && Math.min(coverage.latencyMeasured, coverage.regionReported) < coverage.eventsWithMetrics;
+  return {
+    formats: extended || signals.events > 0, // Events with `agent` report a format without `metrics`.
+    byFormat: extended,
+    serving: extended && !formatOnly,
+    showCoverage: formatOnly || partial,
+  };
+}
+
+/** The section for agent observations, for a log that has any. `notesPrinted`: the reader section has the metric notes. */
+function observationSection(report, notesPrinted) {
+  const { input, agentObservations: { totals, byAgent, byPage } } = report;
+  const coverage = input.agentObservationMetricsCoverage;
+  const measured = coverage.latencyMeasured > 0 || coverage.compressedEstimated > 0;
+  const partial = coverage.eventsWithMetrics > 0 &&
+    Math.min(coverage.latencyMeasured, coverage.regionReported, coverage.compressedEstimated) < totals.requests;
+  return [
+    "",
+    `Agent observations (${AGENT_OBSERVATION_SCHEMA}, separate from historical reader totals)`,
+    summaryLine("observed", fmtInt(totals.requests)),
+    ...truncationLines(input.agentObservationOverflowPageEvents, input.agentObservationOverflowRegionEvents),
+    ...resultLines(totals, report),
+    summaryLine("prefers md", fmtPrefersMarkdown(totals.prefersMarkdown)),
+    summaryLine("verification", fmtCounts(totals.verifications)),
+    formatsLine(totals),
+    decodedBytesLine(totals),
+    ...(partial ? [coverageLine(coverage, totals.requests)] : []),
+    ...(measured ? servingMetricLines(totals) : []),
+    ...table("Observed by agent", byAgent, OBSERVED_AGENT_COLUMNS),
+    ...table("Observed by page", byPage, OBSERVED_PAGE_COLUMNS),
+    ...reasonSection("Observed reasons", totals),
+    "",
+    "Agent observations are other agents and Markdown requests, never part of the historical reader totals.",
+    "Verification: verified is an identity confirmed by host, IP range or signature; claimed is only a",
+    "User-Agent or similar hint that anyone can send; unknown is a client that was not identified.",
+    "Prefers md: requests whose Accept header prefers Markdown, whatever was served.",
+    ...(measured && !notesPrinted ? SERVING_METRIC_NOTES : []),
+  ];
+}
+
 /** Human-readable plain-text summary. */
 export function formatReportHuman(report) {
-  const { input, timeSpan, totals } = report;
-  const { bytes } = totals;
-  const extended = input.extendedV1Events > 0;
+  const { input, timeSpan, totals, readerAgentSignals: signals } = report;
+  const { formats, byFormat, serving, showCoverage } = readerMetricsView(report);
+  const observed = input.agentObservationEvents > 0;
   const excluded = EVENT_ENVIRONMENTS.filter(name => name !== report.environment).join(", ");
   const lines = [
     `${TOOL} (environment: ${report.environment})`,
@@ -567,51 +782,40 @@ export function formatReportHuman(report) {
       (input.excludedByEnvironment > 0 ? `${fmtInt(input.excludedByEnvironment)} excluded (environment: ${excluded}), ` : "") +
       `${fmtInt(input.invalidLines)} invalid (${fmtInt(input.oversizedLines)} oversized)`),
   ];
+  if (observed) {
+    lines.push(summaryLine("counted", `${fmtInt(input.readerEvents)} reader events, ` +
+      `${fmtInt(input.agentObservationEvents)} agent observations (summarized separately below)`));
+  }
   if (timeSpan !== null) {
     const { first, last } = timeSpan;
     lines.push(summaryLine("timestamps", first === last ? first : `${first} .. ${last}`));
   }
   if (input.truncated) lines.push(summaryLine("truncated", `yes (${sanitize(input.truncatedReason)}): later input was not read`));
-  if (input.pagesTruncated) {
-    lines.push(summaryLine("pages", `truncated: ${fmtInt(input.overflowPageEvents)} events on further pages are grouped as ${OVERFLOW}`));
-  }
-  if (input.regionsTruncated) {
-    lines.push(summaryLine("regions", `truncated: ${fmtInt(input.overflowRegionEvents)} events in further regions are grouped as ${OVERFLOW}`));
-  }
   lines.push(
-    summaryLine("compact", fmtInt(totals.compact)),
-    summaryLine("original", fmtInt(totals.original)),
-    summaryLine("errors", `${fmtInt(totals.errors)} (separate, not in share)`),
-    summaryLine("share", `${fmtShare(totals.compactShare)} = ${report.compactShareFormula}`),
-    summaryLine("decoded bytes", `${fmtBytes(bytes)}${fmtSaved(bytes)}, ${fmtInt(bytes.measured)} measured, ${fmtInt(bytes.unmeasured)} unmeasured`),
-    ...(extended ? servingMetricLines(totals) : []),
-    ...table("By family", report.byFamily, FAMILY_COLUMNS), // One row per READER_FAMILIES entry at most.
-    ...(extended ? table("By format", report.byFormat, FORMAT_COLUMNS) : []),
-    ...(extended ? table("By region", report.byRegion, REGION_COLUMNS) : []),
-    ...table("By page and family", report.byPageFamily, COLUMNS),
+    ...truncationLines(input.overflowPageEvents, input.overflowRegionEvents),
+    ...resultLines(totals, report),
+    decodedBytesLine(totals),
+    ...(formats ? [formatsLine(totals)] : []),
+    ...(showCoverage ? [coverageLine(input.metricsCoverage, input.readerEvents)] : []),
+    ...(serving ? servingMetricLines(totals) : []),
   );
-
-  const reasonLines = Object.entries(totals.reasons).flatMap(([result, reasons]) => {
-    const parts = Object.entries(reasons).map(([reason, n]) => `${reason} ${fmtInt(n)}`);
-    const more = totals.overflowReasons[result];
-    if (more > 0) parts.push(`(other reasons) ${fmtInt(more)}`);
-    return parts.length ? [`  ${result.padEnd(10)}  ${parts.join(", ")}`] : [];
-  });
-  if (reasonLines.length) lines.push("", "Reasons", ...reasonLines);
-
+  if (signals.events > 0) {
+    lines.push(summaryLine("reader signals", `${fmtInt(signals.events)} events; prefers Markdown: ` +
+      `${fmtPrefersMarkdown(signals.prefersMarkdown)}; verification: ${fmtCounts(signals.verifications)}`));
+  }
   lines.push(
+    ...table("By family", report.byFamily, FAMILY_COLUMNS), // One row per READER_FAMILIES entry at most.
+    ...(byFormat ? table("By format", report.byFormat, serving ? FORMAT_COLUMNS : FORMAT_ONLY_COLUMNS) : []),
+    ...(serving ? table("By region", report.byRegion, REGION_COLUMNS) : []),
+    ...table("By page and family", report.byPageFamily, PAGE_FAMILY_COLUMNS),
+    ...reasonSection("Reasons", totals),
     "",
     "Scope: recognized assistant GETs on configured pages only, not site-wide analytics.",
     "The assistant family comes from the User-Agent, an unverified hint.",
     "Decoded bytes: UTF-8 size of the original HTML -> what was served (HTML or Markdown), not wire bytes.",
+    ...(serving ? SERVING_METRIC_NOTES : []),
+    ...(observed ? observationSection(report, serving) : []),
   );
-  if (extended) {
-    lines.push(
-      "Latency: handler processing time of measured events, without TTFB or delivery. p50 and p95 are",
-      "exact order statistics, not interpolated: the median of an even count is the upper middle value.",
-      "Est. compressed: sizes modeled at build time, per codec, not observed wire bytes.",
-    );
-  }
   return `${lines.join("\n")}\n`;
 }
 

@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  EVENT_REASONS_BY_RESULT, EVENT_SCHEMA, MAX_PROCESSING_US, READER_FAMILIES, createEvent, serializeEvent,
+  AGENT_OBSERVATION_EXTRA_REASONS, AGENT_OBSERVATION_REASONS_BY_RESULT, AGENT_OBSERVATION_SCHEMA, EVENT_AGENT_SCHEMA, EVENT_METRICS_SCHEMA,
+  EVENT_REASONS_BY_RESULT, EVENT_SCHEMA, MAX_PROCESSING_US, READER_FAMILIES, createEvent, serializeAnalyticsEvent, serializeEvent,
 } from "../analytics/schema.mjs";
 import { runCli } from "../cli/check.mjs";
 import {
@@ -806,6 +807,695 @@ test("output does not depend on input order", async () => {
     assert.equal(formatReportJson(r), formatReportJson(expected));
     assert.equal(formatReportHuman(r), formatReportHuman(expected));
   }
+});
+
+describe("agent observations and enriched reader events", () => {
+  const HEADING = "Agent observations (marque.agent_observation.v1, separate from historical reader totals)";
+  const agent = (family, kind, verification, prefersMarkdown) =>
+    ({ schema: EVENT_AGENT_SCHEMA, family, kind, verification, prefersMarkdown });
+  const GPTBOT = agent("GPTBot", "training", "claimed", false);
+  const GOOGLE = agent("Google-Agent", "browser", "verified", true);
+  const FIRECRAWL = agent("FirecrawlAgent", "fetcher", "claimed", true);
+  const ANONYMOUS = agent(null, "unknown", "unknown", true);
+  const metrics = over => ({
+    schema: EVENT_METRICS_SCHEMA,
+    format: null,
+    processingUs: null,
+    region: null,
+    compression: null,
+    compressedBytesBefore: null,
+    compressedBytesAfter: null,
+    ...over,
+  });
+  const observed = (over = {}) => ({
+    schema: AGENT_OBSERVATION_SCHEMA,
+    ts: "2026-12-01T09:00:00Z",
+    environment: "production",
+    adapter: "vercel",
+    page: "/pricing",
+    agent: FIRECRAWL,
+    result: "compact",
+    reason: "optimized",
+    format: "markdown",
+    htmlBytesBefore: 1000,
+    htmlBytesAfter: 100,
+    ...over,
+  });
+  const observedOriginal = (reason, over = {}) =>
+    observed({ result: "original", reason, format: "html", htmlBytesBefore: 700, htmlBytesAfter: 700, ...over });
+  const observedError = (reason, over = {}) =>
+    observed({ result: "error", reason, format: null, htmlBytesBefore: null, htmlBytesAfter: null, ...over });
+  /** A reader event with `agent` and the `format` it then needs, which any `metrics` must repeat. */
+  const enriched = (event, verification, prefersMarkdown, format = event.metrics ? event.metrics.format : event.result === "error" ? null : "html") =>
+    ({ ...event, agent: agent(event.reader, "reader", verification, prefersMarkdown), format });
+  /** The same reader event as a log without agents has it. */
+  const unenriched = ({ agent: _agent, format: _format, ...event }) => event;
+
+  /** line() for either schema. */
+  function anyLine(event) {
+    const text = serializeAnalyticsEvent(event);
+    assert.notEqual(text, null, "fixture is a valid event");
+    return text;
+  }
+  const aggregateAny = (events, options) => aggregate(events.map(anyLine), options);
+
+  const READER_TABLES = ["byPage", "byFamily", "byPageFamily", "byFormat", "byRegion", "byScopeFormatRegion"];
+  const OBSERVATION_TABLES = ["byAgent", "byKind", "byVerification", "byPage", "byPageAgent", "byFormat", "byRegion"];
+  const readerPart = r => Object.fromEntries(["totals", ...READER_TABLES].map(key => [key, r[key]]));
+  const marks = ({ requested, notRequested }) => [requested, notRequested];
+  const counts = x => [x.compact, x.original, x.errors];
+  /** The cells of one human table. */
+  const cells = (human, title) => {
+    const lines = human.split("\n");
+    const start = lines.indexOf(title);
+    assert.notEqual(start, -1, title);
+    return lines.slice(start + 1, lines.indexOf("", start)).map(l => l.trim().split(/ {2,}/));
+  };
+
+  // All four shapes of marque.response.v1. The /docs event has a format and no `metrics`.
+  const timing = { processingUs: 900, region: "iad1", format: "html" };
+  const readers = [
+    compact(),
+    original("no_change", { ...timing, reader: "ChatGPT-User" }),
+    enriched(compact({ page: "/docs" }), "claimed", false),
+    enriched(compact({ ...timing, processingUs: 1100, format: "markdown" }), "verified", true),
+    failure("upstream_5xx"),
+  ];
+  // Both shapes of marque.agent_observation.v1.
+  const observations = [
+    observed(),
+    observed({ agent: GOOGLE, metrics: metrics({ format: "markdown", processingUs: 200, region: "sfo1", compression: "br", compressedBytesBefore: 300, compressedBytesAfter: 60 }) }),
+    observedOriginal("crawler_not_eligible", { agent: GPTBOT }),
+    observedOriginal("crawler_not_eligible", { agent: GPTBOT, page: "/docs", format: null, htmlBytesBefore: null, htmlBytesAfter: null }),
+    observedOriginal("markdown_unavailable", { agent: ANONYMOUS, metrics: metrics({ format: "html", processingUs: 400 }) }),
+    observedError("upstream_timeout", { agent: GPTBOT }),
+  ];
+
+  test("a mixed log keeps every historical reader number", async () => {
+    const [plain, r] = [await aggregateAny(readers.map(unenriched)), await aggregateAny([...observations, ...readers])];
+    assert.equal(r.input.invalidLines, 0);
+    // Observations change nothing at all in the reader part.
+    assert.deepEqual(readerPart(r), readerPart(await aggregateAny(readers)));
+    // The `agent` fields change only which formats are known.
+    const withoutFormats = ({ byFormat: _byFormat, byScopeFormatRegion: _byScope, ...part }) =>
+      JSON.parse(JSON.stringify(part, (key, value) => (key === "formats" ? undefined : value)));
+    assert.deepEqual(withoutFormats(readerPart(r)), withoutFormats(readerPart(plain)));
+    assert.deepEqual(plain.totals.formats, { html: 1, markdown: 1, unreported: 3 });
+    assert.deepEqual(r.totals.formats, { html: 2, markdown: 1, unreported: 2 });
+    assert.deepEqual(plain.byFormat.map(x => [x.format, ...counts(x)]), [["(unreported)", 2, 0, 1], ["html", 0, 1, 0], ["markdown", 1, 0, 0]]);
+    assert.deepEqual(r.byFormat.map(x => [x.format, ...counts(x)]), [["(unreported)", 1, 0, 1], ["html", 1, 1, 0], ["markdown", 1, 0, 0]]);
+    assert.deepEqual([...counts(r.totals), r.totals.compactShare], [3, 1, 1, 0.75]);
+    assert.deepEqual(r.byPage.map(x => [x.page, x.requests]), [["/pricing", 4], ["/docs", 1]]);
+    assert.deepEqual(r.byFamily.map(x => [x.family, x.requests]), [["Claude-User", 4], ["ChatGPT-User", 1]]);
+    assert.equal(r.eventSchema, EVENT_SCHEMA);
+
+    const { input } = r;
+    assert.deepEqual([input.lines, input.validEvents, input.countedEvents], [11, 11, 11]);
+    assert.deepEqual([input.readerEvents, input.agentObservationEvents, input.agentEnrichedReaderEvents], [5, 6, 2]);
+    assert.deepEqual([input.baseV1Events, input.extendedV1Events, input.agentObservationMetricsEvents], [3, 2, 2]);
+    assert.deepEqual(r.readerAgentSignals, {
+      events: 2,
+      prefersMarkdown: { requested: 1, notRequested: 1 },
+      verifications: { verified: 1, claimed: 1, unknown: 0 },
+    });
+  });
+
+  test("a reader event with conflicting agent signals keeps its reader and counts as unknown", async () => {
+    const r = await aggregateAny([{ ...compact(), agent: agent(null, "unknown", "unknown", false), format: "html" }]);
+    assert.deepEqual([r.input.invalidLines, r.input.agentEnrichedReaderEvents, r.input.agentObservationEvents], [0, 1, 0]);
+    assert.deepEqual(r.byFamily.map(x => [x.family, x.requests]), [["Claude-User", 1]]);
+    assert.deepEqual(r.readerAgentSignals.verifications, { verified: 0, claimed: 0, unknown: 1 });
+  });
+
+  test("a reader event with a format and no metrics reports the format and claims no measurement", async () => {
+    const { schema: _schema, ...claude } = agent("Claude-User", "reader", "claimed", true);
+    // As createEvent() builds them: the format alone adds no `metrics`.
+    const events = [
+      compact({ agent: claude, format: "markdown" }),
+      compact({ agent: claude, format: "markdown" }),
+      original("no_change", { agent: claude, format: "html" }),
+      failure("upstream_5xx", { agent: claude, format: null }),
+    ];
+    for (const event of events) assert.deepEqual([Object.hasOwn(event, "metrics"), Object.hasOwn(event, "format")], [false, true]);
+    const r = await aggregateAny(events);
+    const { input } = r;
+    assert.deepEqual([input.validEvents, input.invalidLines, input.readerEvents, input.agentEnrichedReaderEvents], [4, 0, 4, 4]);
+    assert.deepEqual([input.baseV1Events, input.extendedV1Events], [4, 0]);
+    assert.deepEqual(input.metricsCoverage, { eventsWithMetrics: 0, formatReported: 3, latencyMeasured: 0, regionReported: 0, compressedEstimated: 0 });
+    assert.deepEqual(r.totals.formats, { html: 1, markdown: 2, unreported: 1 });
+    assert.deepEqual(r.byFormat.map(x => [x.format, ...counts(x)]), [["markdown", 2, 0, 0], ["(unreported)", 0, 0, 1], ["html", 0, 1, 0]]);
+    assert.deepEqual(r.byScopeFormatRegion.map(x => [x.adapter, x.result, x.format, x.region, x.requests]), [
+      ["cloudflare", "compact", "markdown", "(unreported)", 2],
+      ["cloudflare", "error", "(unreported)", "(unreported)", 1],
+      ["cloudflare", "original", "html", "(unreported)", 1],
+    ]);
+
+    // Next to the text without agents there are two more lines, and no empty measurements.
+    const human = formatReportHuman(r);
+    const added = "  formats          html 1, markdown 2, unreported 1\n" +
+      "  reader signals   4 events; prefers Markdown: requested 4, not requested 0; verification: verified 0, claimed 4, unknown 0\n";
+    assert.ok(human.includes(added));
+    assert.equal(human.replace(added, ""), formatReportHuman(await aggregateAny(events.map(unenriched))));
+    assert.doesNotMatch(human, /latency|est\. compressed|metrics coverage|^By region$|p50/im);
+  });
+
+  test("a reader event has a format exactly when it has an agent, and metrics repeat it", async () => {
+    const both = enriched({ ...compact(), metrics: metrics({ format: "markdown" }) }, "claimed", true);
+    const r = await aggregateAny([both]);
+    assert.deepEqual([r.input.validEvents, r.input.baseV1Events, r.input.extendedV1Events], [1, 0, 1]);
+    assert.deepEqual(r.totals.formats, { html: 0, markdown: 1, unreported: 0 }); // Counted once.
+
+    const { format: _format, ...noFormat } = both;
+    const { agent: _agent, ...noAgent } = both;
+    const noMetrics = enriched(compact(), "claimed", true);
+    const forged = {
+      "metrics with another format": { ...both, format: "html" },
+      "a format only in metrics": { ...both, format: null },
+      "a format missing in metrics": { ...both, metrics: metrics() },
+      "no format": noFormat,
+      "no format and no metrics": { ...compact(), agent: both.agent },
+      "no agent": noAgent,
+      "no agent and no metrics": { ...compact(), format: "html" },
+    };
+    assert.equal(createReportAggregator().add(noMetrics), true);
+    for (const [name, event] of Object.entries(forged)) {
+      const rejected = await aggregate([JSON.stringify(event)]);
+      assert.deepEqual([rejected.input.invalidLines, rejected.input.validEvents, rejected.totals.requests], [1, 0, 0], name);
+      assert.equal(createReportAggregator().add(event), false, name);
+    }
+  });
+
+  test("an observation with conflicting agents is counted as unknown", async () => {
+    const AMBIGUOUS = agent(null, "unknown", "unknown", false);
+    const r = await aggregateAny([observedOriginal("ambiguous_agent", { agent: AMBIGUOUS }), compact()]);
+    assert.deepEqual([r.input.invalidLines, r.input.agentObservationEvents, r.input.readerEvents, r.totals.requests], [0, 1, 1, 1]);
+    const { totals, byAgent } = r.agentObservations;
+    assert.deepEqual(counts(totals), [0, 1, 0]);
+    assert.deepEqual(marks(totals.prefersMarkdown), [0, 1]);
+    assert.deepEqual(totals.verifications, { verified: 0, claimed: 0, unknown: 1 });
+    assert.deepEqual(totals.reasons.original, { ambiguous_agent: 1 });
+    assert.deepEqual(byAgent.map(x => [x.family, x.kind, x.verification, x.requests]), [["(unknown)", "unknown", "unknown", 1]]);
+    assert.deepEqual(cells(formatReportHuman(r), "Observed reasons"), [["original", "ambiguous_agent 1"]]);
+    // Only that reason, on an original, needs no signal.
+    assert.equal(createReportAggregator().add(observedOriginal("crawler_not_eligible", { agent: AMBIGUOUS })), false);
+    assert.equal(createReportAggregator().add(observed({ agent: AMBIGUOUS, reason: "ambiguous_agent" })), false);
+  });
+
+  test("observation totals and tables are exact", async () => {
+    const { agentObservations } = await aggregateAny([...readers, ...observations]);
+    const { schema, totals, ...tables } = agentObservations;
+    assert.equal(schema, AGENT_OBSERVATION_SCHEMA);
+    assert.deepEqual(totals, {
+      prefersMarkdown: { requested: 3, notRequested: 3 },
+      requests: 6,
+      delivered: 5,
+      compact: 2,
+      original: 3,
+      compactShare: 0.4,
+      errors: 1,
+      bytes: { before: 3400, after: 1600, saved: 1800, percentSaved: 52.9, measured: 4, unmeasured: 1 },
+      formats: { html: 2, markdown: 2, unreported: 2 },
+      latency: { measured: 2, unmeasured: 4, zeroUsSamples: 0, p50Us: 400, p95Us: 400, p50Ms: 0.4, p95Ms: 0.4 },
+      estimatedCompressedBytes: {
+        br: { before: 300, after: 60, saved: 240, percentSaved: 80, measured: 1 },
+        gzip: { before: 0, after: 0, saved: 0, percentSaved: null, measured: 0 },
+        unmeasured: 4,
+      },
+      reasons: { original: { crawler_not_eligible: 2, markdown_unavailable: 1 }, error: { upstream_timeout: 1 } },
+      overflowReasons: { original: 0, error: 0 },
+      verifications: { verified: 1, claimed: 4, unknown: 1 },
+    });
+
+    const { byAgent, byKind, byVerification, byPage, byPageAgent, byFormat, byRegion } = tables;
+    assert.deepEqual(Object.keys(tables), OBSERVATION_TABLES);
+    assert.deepEqual(byAgent.map(x => [x.family, x.kind, x.verification, ...marks(x.prefersMarkdown), ...counts(x)]), [
+      ["GPTBot", "training", "claimed", 0, 3, 0, 2, 1],
+      ["(unknown)", "unknown", "unknown", 1, 0, 0, 1, 0],
+      ["FirecrawlAgent", "fetcher", "claimed", 1, 0, 1, 0, 0],
+      ["Google-Agent", "browser", "verified", 1, 0, 1, 0, 0],
+    ]);
+    assert.deepEqual(byKind.map(x => [x.kind, ...marks(x.prefersMarkdown), x.requests]), [
+      ["training", 0, 3, 3],
+      ["browser", 1, 0, 1],
+      ["fetcher", 1, 0, 1],
+      ["unknown", 1, 0, 1],
+    ]);
+    assert.deepEqual(byVerification.map(x => [x.verification, ...marks(x.prefersMarkdown), x.requests]), [
+      ["claimed", 1, 3, 4],
+      ["unknown", 1, 0, 1],
+      ["verified", 1, 0, 1],
+    ]);
+    assert.deepEqual(byPage.map(x => [x.page, x.overflow, x.requests]), [["/pricing", false, 5], ["/docs", false, 1]]);
+    assert.deepEqual(byPageAgent.map(x => [x.page, x.overflow, x.family, x.kind, x.verification, x.requests]), [
+      ["/pricing", false, "GPTBot", "training", "claimed", 2],
+      ["/docs", false, "GPTBot", "training", "claimed", 1],
+      ["/pricing", false, "(unknown)", "unknown", "unknown", 1],
+      ["/pricing", false, "FirecrawlAgent", "fetcher", "claimed", 1],
+      ["/pricing", false, "Google-Agent", "browser", "verified", 1],
+    ]);
+    assert.deepEqual(byFormat.map(x => [x.format, x.requests]), [["(unreported)", 2], ["html", 2], ["markdown", 2]]);
+    assert.deepEqual(byRegion.map(x => [x.region, x.overflow, x.requests]), [["(unreported)", false, 5], ["sfo1", false, 1]]);
+    for (const [name, rows] of Object.entries(tables)) {
+      assert.equal(rows.reduce((sum, x) => sum + x.requests, 0), totals.requests, name);
+    }
+  });
+
+  test("one family is split by verification", async () => {
+    const claimed = { ...GOOGLE, verification: "claimed", prefersMarkdown: false };
+    const { agentObservations } = await aggregateAny([observed({ agent: GOOGLE }), observed({ agent: claimed }), observed({ agent: { ...GOOGLE, prefersMarkdown: false } })]);
+    assert.deepEqual(agentObservations.byAgent.map(x => [x.family, x.verification, ...marks(x.prefersMarkdown)]), [
+      ["Google-Agent", "verified", 1, 1],
+      ["Google-Agent", "claimed", 0, 1],
+    ]);
+  });
+
+  test("a log of observations alone leaves the reader report empty", async () => {
+    const late = "2026-12-02T00:00:00Z";
+    const r = await aggregateAny([observed({ ts: late }), observed()]);
+    assert.deepEqual([r.totals.requests, r.totals.compactShare, r.input.readerEvents, r.input.baseV1Events], [0, null, 0, 0]);
+    for (const table of READER_TABLES) assert.deepEqual(r[table], [], table);
+    assert.deepEqual([r.agentObservations.totals.requests, r.agentObservations.totals.compactShare], [2, 1]);
+    assert.deepEqual(r.timeSpan, { first: "2026-12-01T09:00:00Z", last: late });
+    const human = formatReportHuman(r);
+    assert.match(human, /^ {2}timestamps +2026-12-01T09:00:00Z \.\. 2026-12-02T00:00:00Z$/m);
+    assert.match(human, /^ {2}share +n\/a = /m);
+    assert.doesNotMatch(human, /^By |^Observed reasons|latency|est\. compressed/m);
+    assert.ok(human.includes(`\n${HEADING}\n`));
+  });
+
+  test("a log of reader events alone has empty observations and signals", async () => {
+    const r = await aggregateAny([compact(), original("no_change", timing), failure("upstream_5xx")]);
+    assert.equal(r.agentObservations.totals.requests, 0);
+    for (const table of OBSERVATION_TABLES) assert.deepEqual(r.agentObservations[table], [], table);
+    assert.deepEqual(r.readerAgentSignals, {
+      events: 0,
+      prefersMarkdown: { requested: 0, notRequested: 0 },
+      verifications: { verified: 0, claimed: 0, unknown: 0 },
+    });
+    assert.deepEqual([r.input.readerEvents, r.input.baseV1Events, r.input.extendedV1Events], [3, 2, 1]);
+  });
+
+  test("the environment filter covers observations; excluded ones take no slot", async () => {
+    const probe = over => observed({ environment: "test", ts: "2020-01-01T00:00:00Z", ...over });
+    const events = [
+      probe({ page: "/probe", metrics: metrics({ format: "markdown", region: "test-1" }) }),
+      probe(),
+      compact(),
+      observed({ metrics: metrics({ format: "markdown", region: "iad1" }) }),
+    ];
+    const r = await aggregateAny(events, { limits: { maxPages: 1, maxRegions: 1 } });
+    assert.deepEqual(r.input.environments, { production: 2, test: 2 });
+    assert.deepEqual([r.input.validEvents, r.input.countedEvents, r.input.excludedByEnvironment], [4, 2, 2]);
+    assert.deepEqual([r.input.agentObservationEvents, r.input.agentObservationMetricsEvents], [1, 1]);
+    assert.deepEqual([r.input.agentObservationPagesTruncated, r.input.agentObservationRegionsTruncated], [false, false]);
+    assert.deepEqual(r.agentObservations.byPage.map(x => x.page), ["/pricing"]);
+    assert.deepEqual(r.agentObservations.byRegion.map(x => x.region), ["iad1"]);
+    assert.equal(r.timeSpan.first, "2026-12-01T09:00:00Z");
+
+    const only = await aggregateAny(events, { environment: "test" });
+    assert.deepEqual([only.totals.requests, only.agentObservations.totals.requests, only.input.excludedByEnvironment], [0, 2, 2]);
+    const all = await aggregateAny(events, { environment: "all" });
+    assert.deepEqual([all.totals.requests, all.agentObservations.totals.requests, all.input.excludedByEnvironment], [1, 3, 0]);
+
+    const none = await aggregateAny([compact(), probe()]);
+    assert.deepEqual([none.input.agentObservationEvents, none.input.excludedByEnvironment], [0, 1]);
+    assert.doesNotMatch(formatReportHuman(none), /observ/i);
+  });
+
+  test("observation pages, regions and reasons are bounded apart from reader ones", async () => {
+    const at = (name, over) => observed({ page: `/${name}`, metrics: metrics({ format: "markdown", region: name }), ...over });
+    const events = [at("a1"), at("b1")];
+    for (let i = 0; i < 50; i++) events.push(at(`dropped-${i}`));
+    events.push(at("a1"), compact({ page: "/r1", region: "r1" }), compact({ page: "/r2", region: "r2" }));
+    const r = await aggregateAny(events, { limits: { maxPages: 2, maxRegions: 2 } });
+    const { byPage, byPageAgent, byRegion } = r.agentObservations;
+    assert.deepEqual(byPage.map(x => [x.page, x.overflow, x.requests]), [["/a1", false, 2], ["/b1", false, 1], ["(other)", true, 50]]);
+    assert.deepEqual(byRegion.map(x => [x.region, x.overflow, x.requests]), [["a1", false, 2], ["b1", false, 1], ["(other)", true, 50]]);
+    assert.deepEqual([byPageAgent.length, byPageAgent.at(-1).page, byPageAgent.at(-1).overflow], [3, "(other)", true]);
+    const { input } = r;
+    assert.deepEqual([input.agentObservationPagesTruncated, input.agentObservationOverflowPageEvents], [true, 50]);
+    assert.deepEqual([input.agentObservationRegionsTruncated, input.agentObservationOverflowRegionEvents], [true, 50]);
+    assert.deepEqual([input.pagesTruncated, input.overflowPageEvents, input.regionsTruncated, input.overflowRegionEvents], [false, 0, false, 0]);
+    assert.deepEqual([r.byPage.map(x => x.page), r.byRegion.map(x => x.region)], [["/r1", "/r2"], ["r1", "r2"]]);
+    const human = formatReportHuman(r);
+    const [readerText, observationText] = human.split(HEADING);
+    assert.doesNotMatch(readerText, /truncated/);
+    assert.match(observationText, /50 events on further pages/);
+    assert.match(observationText, /50 events in further regions/);
+    assert.ok(!(human + formatReportJson(r)).includes("dropped-"));
+
+    // The other way round: a reader overflow does not touch the observation tables.
+    const reversed = await aggregateAny([compact({ page: "/r1" }), compact({ page: "/r2" }), observed({ page: "/a" })], { limits: { maxPages: 1 } });
+    assert.deepEqual([reversed.input.overflowPageEvents, reversed.input.agentObservationOverflowPageEvents], [1, 0]);
+
+    const reasons = await aggregateAny(AGENT_OBSERVATION_EXTRA_REASONS.map(reason => observedOriginal(reason)), { limits: { maxReasons: 3 } });
+    assert.equal(Object.keys(reasons.agentObservations.totals.reasons.original).length, 3);
+    assert.deepEqual(reasons.agentObservations.totals.overflowReasons, { original: AGENT_OBSERVATION_EXTRA_REASONS.length - 3, error: 0 });
+    assert.deepEqual(reasons.totals.overflowReasons, { original: 0, error: 0 });
+    assert.match(formatReportHuman(reasons), /^Observed reasons\n {2}original .*\(other reasons\) 4$/m);
+  });
+
+  test("every reason in the contract has its own count under the default limits", async () => {
+    const all = AGENT_OBSERVATION_REASONS_BY_RESULT.original;
+    assert.ok(all.includes("crawler_not_eligible") && AGENT_OBSERVATION_EXTRA_REASONS.every(reason => all.includes(reason)));
+    assert.equal(DEFAULT_LIMITS.maxReasons, 64);
+    for (const reasons of Object.values(AGENT_OBSERVATION_REASONS_BY_RESULT)) assert.ok(DEFAULT_LIMITS.maxReasons >= reasons.length);
+
+    const events = all.map(reason => observedOriginal(reason));
+    const { agentObservations: { totals } } = await aggregateAny(events);
+    assert.deepEqual(totals.reasons.original, Object.fromEntries(all.map(reason => [reason, 1])));
+    assert.equal(totals.overflowReasons.original, 0);
+
+    const { agentObservations: { totals: capped } } = await aggregateAny(events, { limits: { maxReasons: 5 } });
+    assert.deepEqual(Object.keys(capped.reasons.original).sort(), all.slice(0, 5).sort());
+    assert.equal(capped.overflowReasons.original, all.length - 5);
+  });
+
+  describe("metrics coverage", () => {
+    const coverage = (eventsWithMetrics, formatReported, latencyMeasured, regionReported, compressedEstimated) =>
+      ({ eventsWithMetrics, formatReported, latencyMeasured, regionReported, compressedEstimated });
+    // `metrics` with a format or null, and nothing measured.
+    const formatOnly = [
+      enriched({ ...compact(), metrics: metrics({ format: "html" }) }, "claimed", false),
+      enriched({ ...compact(), metrics: metrics({ format: "markdown" }) }, "claimed", true),
+      enriched({ ...original("no_change"), metrics: metrics() }, "claimed", false),
+    ];
+    const sizes = { compression: "br", compressedBytesBefore: 300, compressedBytesAfter: 60 };
+    const timed = observed({ metrics: metrics({ format: "markdown", processingUs: 200, region: "sfo1", ...sizes }) });
+    const NOISE = /latency|n\/a, p95|est\. compressed|p50 ms|timed +p50|^By region$|^Latency: |^Est\. compressed/m;
+    const split = r => formatReportHuman(r).split(`\n${HEADING}\n`);
+
+    test("format-only metrics print the formats and their coverage, not empty measurements", async () => {
+      const r = await aggregateAny([...formatOnly, observed(), observedOriginal("crawler_not_eligible")]);
+      assert.deepEqual(r.input.metricsCoverage, coverage(3, 2, 0, 0, 0));
+      assert.deepEqual(r.input.agentObservationMetricsCoverage, coverage(0, 2, 0, 0, 0));
+      assert.deepEqual(JSON.parse(formatReportJson(r)).input.metricsCoverage, r.input.metricsCoverage);
+      assert.deepEqual([r.input.baseV1Events, r.input.extendedV1Events], [0, 3]);
+      assert.deepEqual([r.totals.latency.unmeasured, r.byRegion.map(x => x.region)], [3, ["(unreported)"]]);
+
+      const human = formatReportHuman(r);
+      const [readerText, observationText] = split(r);
+      assert.match(readerText, /^ {2}formats +html 1, markdown 1, unreported 1$/m);
+      assert.match(readerText, /^ {2}metrics coverage +format only \(2\/3 with format, 0 timed, 0 with region, 0 compressed\)$/m);
+      assert.deepEqual(cells(human, "By format"), [
+        ["format", "compact", "original", "errors", "decoded bytes"],
+        ["(unreported)", "0", "1", "0", "500 -> 500"],
+        ["html", "1", "0", "0", "1,000 -> 400"],
+        ["markdown", "1", "0", "0", "1,000 -> 400"],
+      ]);
+      assert.doesNotMatch(human, NOISE);
+      assert.match(observationText, /^ {2}formats +html 1, markdown 1, unreported 0$/m);
+      assert.doesNotMatch(observationText, /metrics coverage/);
+    });
+
+    test("observations with format-only or region-only metrics print their coverage alone", async () => {
+      const plain = await aggregateAny([observed({ metrics: metrics({ format: "markdown" }) }), observed()]);
+      assert.deepEqual(plain.input.agentObservationMetricsCoverage, coverage(1, 2, 0, 0, 0));
+      assert.match(split(plain)[1], /^ {2}metrics coverage +format only \(2\/2 with format, 0 timed, 0 with region, 0 compressed\)$/m);
+      assert.doesNotMatch(formatReportHuman(plain), NOISE);
+
+      const regional = await aggregateAny([observed({ metrics: metrics({ format: "markdown", region: "iad1" }) }), observed()]);
+      assert.deepEqual(regional.input.agentObservationMetricsCoverage, coverage(1, 2, 0, 1, 0));
+      assert.match(split(regional)[1], /^ {2}metrics coverage +1\/2 with metrics, 0\/2 timed, 1\/2 with region, 0\/2 compressed$/m);
+      assert.doesNotMatch(formatReportHuman(regional), NOISE);
+    });
+
+    test("timed observations next to format-only readers print measurements and notes in their own section", async () => {
+      const r = await aggregateAny([...formatOnly, timed, observed()]);
+      assert.deepEqual(r.input.metricsCoverage, coverage(3, 2, 0, 0, 0));
+      assert.deepEqual(r.input.agentObservationMetricsCoverage, coverage(1, 2, 1, 1, 1));
+      const [readerText, observationText] = split(r);
+      assert.doesNotMatch(readerText, NOISE);
+      assert.match(observationText, /^ {2}metrics coverage +1\/2 with metrics, 1\/2 timed, 1\/2 with region, 1\/2 compressed$/m);
+      assert.match(observationText, /^ {2}latency +p50 0\.20 ms \(200 us\), .* 1 measured \(0 at 0 us\), 1 unmeasured$/m);
+      assert.match(observationText, /^ {2}est\. compressed +br 300 -> 60 \(80% saved\), 1 estimated; 1 unestimated$/m);
+      assert.equal(observationText.match(/^Latency: /gm).length, 1);
+
+      // Fully measured observations have nothing missing to report.
+      assert.doesNotMatch(split(await aggregateAny([timed]))[1], /metrics coverage/);
+    });
+
+    test("partly measured readers print real measurements and exact coverage", async () => {
+      const r = await aggregateAny([
+        ...formatOnly,
+        enriched({ ...compact(), metrics: metrics({ format: "markdown", processingUs: 900, region: "iad1", ...sizes }) }, "verified", true),
+        enriched({ ...original("no_change"), metrics: metrics({ format: "html", processingUs: 1100 }) }, "claimed", false),
+        compact(),
+        // Excluded events are not covered.
+        compact({ environment: "test", processingUs: 5, region: "iad1", format: "html" }),
+      ]);
+      assert.deepEqual(r.input.metricsCoverage, coverage(5, 4, 2, 1, 1));
+      assert.deepEqual(r.input.agentObservationMetricsCoverage, coverage(0, 0, 0, 0, 0));
+      const human = formatReportHuman(r);
+      assert.match(human, /^ {2}metrics coverage +5\/6 with metrics, 2\/6 timed, 1\/6 with region, 1\/6 compressed$/m);
+      assert.match(human, /^ {2}latency +p50 1\.10 ms \(1,100 us\), .* 2 measured \(0 at 0 us\), 4 unmeasured$/m);
+      assert.match(human, /^ {2}est\. compressed +br 300 -> 60 \(80% saved\), 1 estimated; 5 unestimated$/m);
+      assert.deepEqual(cells(human, "By format")[0].slice(-3), ["timed", "p50 ms", "p95 ms"]);
+      assert.deepEqual(cells(human, "By region").slice(1).map(row => row[0]), ["(unreported)", "iad1"]);
+      assert.equal(human.match(/^Latency: /gm).length, 1);
+    });
+
+    test("a log without agent fields keeps its empty measurements and gets no coverage line", async () => {
+      const r = await aggregateAny(formatOnly.map(unenriched));
+      assert.deepEqual(r.input.metricsCoverage, coverage(3, 2, 0, 0, 0));
+      const human = formatReportHuman(r);
+      assert.match(human, /^ {2}latency +p50 n\/a, p95 n\/a, 0 measured/m);
+      assert.doesNotMatch(human, /metrics coverage/);
+    });
+  });
+
+  const SECRET = "hunter2-secret";
+  const measured = observed({ metrics: metrics({ format: "markdown", processingUs: 5, region: "iad1", compression: "br", compressedBytesBefore: 10, compressedBytesAfter: 5 }) });
+  const { agent: _, ...withoutAgent } = observed();
+  const FORGED = {
+    "no agent signal": observed({ agent: agent(null, "unknown", "unknown", false) }),
+    "missing agent": withoutAgent,
+    "null agent": observed({ agent: null }),
+    "extra key": observed({ cookie: SECRET }),
+    "reader key": observed({ reader: "Claude-User" }),
+    "extra agent key": observed({ agent: { ...FIRECRAWL, userAgent: SECRET } }),
+    "wrong agent schema": observed({ agent: { ...FIRECRAWL, schema: SECRET } }),
+    "unknown family": observed({ agent: { ...FIRECRAWL, family: SECRET } }),
+    "prototype family": observed({ agent: { ...FIRECRAWL, family: "__proto__" } }),
+    "unknown kind": observed({ agent: { ...FIRECRAWL, kind: SECRET } }),
+    "unknown verification": observed({ agent: { ...FIRECRAWL, verification: SECRET } }),
+    "text preference": observed({ agent: { ...FIRECRAWL, prefersMarkdown: "true" } }),
+    "unknown format": observed({ format: SECRET }),
+    "Markdown original": observedOriginal("no_change", { format: "markdown" }),
+    "error with a format": observedError("upstream_5xx", { format: "html" }),
+    "formats that disagree": { ...measured, format: "html" },
+    "format only in metrics": { ...measured, format: null },
+    "extra reason on a compact event": observed({ reason: "markdown_unavailable" }),
+    "unknown reason": observedOriginal(SECRET),
+    "unsafe page": observed({ page: `/pricing?token=${SECRET}` }),
+    "too many bytes before": observed({ htmlBytesBefore: 1_073_741_825 }),
+    "too many bytes after": observed({ htmlBytesAfter: 1_073_741_825 }),
+    "too many compressed bytes": { ...measured, metrics: { ...measured.metrics, compressedBytesBefore: 1_073_741_825 } },
+    "reader event with an extra reason": { ...original("no_change"), reason: "crawler_not_eligible" },
+    "reader event with a bad agent": { ...compact(), agent: { ...FIRECRAWL, family: SECRET }, format: "html" },
+    "reader event with a null agent": { ...compact(), agent: null, format: "html" },
+    "reader event with another agent": { ...compact(), agent: FIRECRAWL, format: "html" },
+    "reader event with an unknown format": enriched(compact(), "claimed", true, SECRET),
+    "reader event with formats that disagree": enriched(compact({ format: "markdown" }), "claimed", true, "html"),
+    "reader event with an agent and no format": { ...compact(), agent: agent("Claude-User", "reader", "claimed", true) },
+    "reader event with a format and no agent": { ...compact(), format: "html" },
+    "Markdown original for a reader": enriched(original("no_change"), "claimed", true, "markdown"),
+    "reader error with a format": enriched(failure("upstream_5xx"), "claimed", true, "html"),
+  };
+
+  test("forged events are rejected without a trace", async () => {
+    const aggregator = createReportAggregator({ environment: "all" });
+    assert.equal(aggregator.add(measured), true);
+    const before = aggregator.finalize();
+    for (const [name, event] of Object.entries(FORGED)) {
+      assert.equal(aggregator.add(event), false, name);
+      assert.equal(aggregator.addLine(JSON.stringify(event)), false, name);
+      assert.deepEqual(aggregator.finalize(), before, name);
+    }
+    assert.equal(aggregator.add(observed({ htmlBytesBefore: 1_073_741_824, htmlBytesAfter: 1_073_741_824 })), true);
+
+    const lines = Object.values(FORGED).map(event => JSON.stringify(event));
+    const stdin = () => [...lines, anyLine(measured)].map(l => `${l}\n`);
+    const [json, human] = [await report(["--json"], { stdin: stdin() }), await report([], { stdin: stdin() })];
+    const { input } = JSON.parse(json.out);
+    assert.deepEqual([input.invalidLines, input.validEvents, input.agentObservationEvents], [lines.length, 1, 1]);
+    for (const text of [json.out, json.err, human.out, human.err]) assert.doesNotMatch(text, /hunter2|__proto__|[^\n\x20-\x7e]/);
+  });
+
+  test("a getter that changes its answer cannot change the counts", () => {
+    /** `source` with `key` read as `good` for the first `reads` times, then as `bad`. */
+    const shifting = (source, key, bad, reads) => {
+      const good = source[key];
+      return Object.defineProperty({ ...source }, key, { enumerable: true, get: () => (reads-- > 0 ? good : bad) });
+    };
+    const inside = (parent, key, bad) => reads => ({ ...measured, [parent]: shifting(measured[parent], key, bad, reads) });
+    const cases = {
+      agent: reads => shifting(measured, "agent", { ...FIRECRAWL, family: SECRET }, reads),
+      family: inside("agent", "family", SECRET),
+      kind: inside("agent", "kind", "__proto__"),
+      verification: inside("agent", "verification", "constructor"),
+      prefersMarkdown: inside("agent", "prefersMarkdown", SECRET),
+      format: reads => shifting(measured, "format", "__proto__", reads),
+      metrics: reads => shifting(measured, "metrics", { ...measured.metrics, region: `(${SECRET})` }, reads),
+      region: inside("metrics", "region", `(${SECRET})`),
+      schema: reads => shifting(measured, "schema", EVENT_SCHEMA, reads),
+      "reader agent": reads => shifting(enriched(compact(), "claimed", true), "agent", { ...FIRECRAWL, family: SECRET }, reads),
+      "reader format": reads => shifting(enriched(compact(), "claimed", true), "format", SECRET, reads),
+      "reader format with metrics": reads => shifting(enriched(compact(timing), "claimed", true), "format", "markdown", reads),
+    };
+    const empty = createReportAggregator().finalize();
+    for (const [name, build] of Object.entries(cases)) {
+      const reference = createReportAggregator();
+      assert.equal(reference.add(build(Infinity)), true, name);
+      const counted = reference.finalize();
+      const outcomes = new Set();
+      // Whenever the value turns bad, the event is either refused or counted with the good one.
+      for (let reads = 0; reads <= 40; reads++) {
+        const aggregator = createReportAggregator();
+        const added = aggregator.add(build(reads));
+        assert.deepEqual(aggregator.finalize(), added ? counted : empty, `${name}, ${reads} good reads`);
+        outcomes.add(added);
+      }
+      assert.ok(outcomes.has(false), `${name} is refused when it turns bad early`);
+    }
+    const hostile = Object.defineProperty({ ...measured }, "agent", { enumerable: true, get: () => { throw new Error(SECRET); } });
+    assert.equal(createReportAggregator().add(hostile), false);
+  });
+
+  test("a mixed log gives the same output in any order", async () => {
+    const agents = [GPTBOT, GOOGLE, FIRECRAWL, ANONYMOUS, { ...GOOGLE, verification: "claimed" }];
+    const lines = [];
+    for (let i = 0; i < 60; i++) {
+      const page = `/p${i % 7}`;
+      const ts = `2026-12-01T09:00:${String((i * 7) % 60).padStart(2, "0")}Z`;
+      const environment = i % 11 === 0 ? "test" : "production";
+      if (i % 3 === 0) {
+        const event = compact({ page, ts, environment, reader: READER_FAMILIES[i % 9 / 3], ...(i % 2 && { processingUs: i, region: "iad1" }) });
+        lines.push(anyLine(i % 4 ? enriched(event, i % 8 > 3 ? "claimed" : "verified", i % 5 > 2) : event));
+        continue;
+      }
+      const over = { page, ts, environment, agent: agents[i % agents.length] };
+      const event = i % 4 === 1 ? observedOriginal(AGENT_OBSERVATION_EXTRA_REASONS[i % 7], over)
+        : i % 4 === 3 ? observedError(EVENT_REASONS_BY_RESULT.error[i % 7], over)
+        : observed({ ...over, format: i % 8 > 3 ? "html" : "markdown" });
+      if (i % 5 > 1) event.metrics = metrics({ format: event.format, processingUs: (i * 37) % 23, region: ["iad1", "sfo1", null][i % 7 % 3] });
+      lines.push(anyLine(event));
+    }
+    lines.push("not json");
+    const expected = await aggregate(lines);
+    const { input, agentObservations } = expected;
+    // Guard the fixture: every kind of event is there.
+    assert.ok([input.baseV1Events, input.extendedV1Events, input.agentEnrichedReaderEvents, input.agentObservationMetricsEvents].every(n => n > 0));
+    assert.ok(counts(agentObservations.totals).every(n => n > 0));
+    assert.equal(agentObservations.byAgent.length, agents.length);
+    for (const shuffled of [[...lines].reverse(), lines.map((_line, i) => lines[(i * 17) % lines.length])]) {
+      const r = await aggregate(shuffled);
+      assert.equal(formatReportJson(r), formatReportJson(expected));
+      assert.equal(formatReportHuman(r), formatReportHuman(expected));
+    }
+  });
+
+  test("the text of a log with reader events alone is unchanged", async () => {
+    const human = formatReportHuman(await aggregateAny([compact(), original("no_change")]));
+    assert.equal(human, [
+      "marque report (environment: production)",
+      "  input            2 lines: 2 counted, 0 invalid (0 oversized)",
+      "  timestamps       2026-12-01T09:00:00Z",
+      "  compact          1",
+      "  original         1",
+      "  errors           0 (separate, not in share)",
+      "  share            50.00% = compact / (compact + original)",
+      "  decoded bytes    1,500 -> 900 (40% saved), 2 measured, 0 unmeasured",
+      "",
+      "By family",
+      "  family       compact  original  errors   share",
+      "  Claude-User        1         1       0  50.00%",
+      "",
+      "By page and family",
+      "  page      family       compact  original  errors   share  decoded bytes  top reasons",
+      "  /pricing  Claude-User        1         1       0  50.00%   1,500 -> 900  no_change 1",
+      "",
+      "Reasons",
+      "  original    no_change 1",
+      "",
+      "Scope: recognized assistant GETs on configured pages only, not site-wide analytics.",
+      "The assistant family comes from the User-Agent, an unverified hint.",
+      "Decoded bytes: UTF-8 size of the original HTML -> what was served (HTML or Markdown), not wire bytes.",
+      "",
+    ].join("\n"));
+  });
+
+  test("enriched reader events add one line to the text, and the formats they report", async () => {
+    const texts = async events => [formatReportHuman(await aggregateAny(events.map(unenriched))), formatReportHuman(await aggregateAny(events))];
+    // Formats that `metrics` already had: one more line and nothing else.
+    const [measuredPlain, measuredHuman] = await texts(readers.filter(event => !event.agent || event.metrics));
+    const one = "  reader signals   1 events; prefers Markdown: requested 1, not requested 0; verification: verified 1, claimed 0, unknown 0\n";
+    assert.ok(measuredHuman.includes(one));
+    assert.equal(measuredHuman.replace(one, ""), measuredPlain);
+
+    // A format without `metrics` also moves its event in the formats line and table.
+    const [plain, human] = await texts(readers);
+    const signals = "  reader signals   2 events; prefers Markdown: requested 1, not requested 1; verification: verified 1, claimed 1, unknown 0\n";
+    assert.ok(human.includes(signals));
+    assert.match(plain, /^ {2}formats +html 1, markdown 1, unreported 3$/m);
+    assert.match(human, /^ {2}formats +html 2, markdown 1, unreported 2$/m);
+    assert.deepEqual(cells(human, "By format").slice(1).map(row => row.slice(0, 4)), [
+      ["(unreported)", "1", "0", "1"],
+      ["html", "1", "1", "0"],
+      ["markdown", "1", "0", "0"],
+    ]);
+    const withoutFormats = text => text.replace(/^ {2}formats .*\n/m, "").replace(/^By format\n(?: {2}.*\n)+/m, "");
+    assert.equal(withoutFormats(human.replace(signals, "")), withoutFormats(plain));
+  });
+
+  test("observations get a section of their own after the reader report", async () => {
+    const human = formatReportHuman(await aggregateAny([...readers, ...observations]));
+    const [readerText, text] = human.split(`\n${HEADING}\n`);
+    assert.match(human, /11 lines: 11 counted, 0 invalid/);
+    assert.match(readerText, /^ {2}counted +5 reader events, 6 agent observations/m);
+    // Apart from the input lines, the reader part is what the reader events alone give.
+    const body = value => value.slice(value.indexOf("  compact  "));
+    assert.equal(body(readerText), body(formatReportHuman(await aggregateAny(readers))));
+
+    assert.match(text, /^ {2}observed +6$/m);
+    assert.match(text, /^ {2}compact +2$/m);
+    assert.match(text, /^ {2}original +3$/m);
+    assert.match(text, /^ {2}errors +1 \(separate, not in share\)$/m);
+    assert.match(text, /^ {2}share +40\.00% = /m);
+    assert.match(text, /^ {2}prefers md +requested 3, not requested 3$/m);
+    assert.match(text, /^ {2}verification +verified 1, claimed 4, unknown 1$/m);
+    assert.match(text, /^ {2}formats +html 2, markdown 2, unreported 2$/m);
+    assert.match(text, /^ {2}decoded bytes +3,400 -> 1,600 \(52\.9% saved\), 4 measured, 1 unmeasured$/m);
+    assert.match(text, /^ {2}latency +p50 0\.40 ms \(400 us\), .* 2 measured \(0 at 0 us\), 4 unmeasured$/m);
+    assert.match(text, /^ {2}est\. compressed +br 300 -> 60 \(80% saved\), 1 estimated; 4 unestimated$/m);
+    assert.deepEqual(cells(human, "Observed by agent"), [
+      ["family", "kind", "verification", "prefers md", "compact", "original", "errors"],
+      ["GPTBot", "training", "claimed", "0", "0", "2", "1"],
+      ["(unknown)", "unknown", "unknown", "1", "0", "1", "0"],
+      ["FirecrawlAgent", "fetcher", "claimed", "1", "1", "0", "0"],
+      ["Google-Agent", "browser", "verified", "1", "1", "0", "0"],
+    ]);
+    assert.deepEqual(cells(human, "Observed by page"), [
+      ["page", "compact", "original", "errors", "decoded bytes", "top reasons"],
+      ["/pricing", "2", "2", "1", "3,400 -> 1,600", "crawler_not_eligible 1, markdown_unavailable 1, +1 more"],
+      ["/docs", "0", "1", "0", "n/a", "crawler_not_eligible 1"],
+    ]);
+    assert.deepEqual(cells(human, "Observed reasons"), [
+      ["original", "crawler_not_eligible 2, markdown_unavailable 1"],
+      ["error", "upstream_timeout 1"],
+    ]);
+    assert.match(text, /never part of the historical reader totals/);
+    assert.match(text, /verified is an identity confirmed by host, IP range or signature; claimed is only/);
+    assert.equal(human.match(/^Latency: /gm).length, 1, "the metric notes are printed once");
+    const alone = formatReportHuman(await aggregateAny(observations));
+    assert.equal(alone.match(/^Latency: /gm).length, 1);
+  });
+
+  test("the help names the observation schema", async () => {
+    const { out } = await report(["--help"]);
+    assert.ok(out.includes(AGENT_OBSERVATION_SCHEMA) && out.includes(EVENT_AGENT_SCHEMA));
+    assert.match(out, /summarized separately/);
+  });
 });
 
 describe("CLI", () => {

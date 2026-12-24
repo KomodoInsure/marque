@@ -42,6 +42,8 @@ The Worker runs only on the exact paths you enroll. When a user-initiated AI ret
 
    It must be an `http` or `https` origin without a path, query, fragment, or credentials. While it is missing or invalid, readers keep getting compact HTML and no error is raised, so check for `Content-Type: text/markdown` after you deploy. In code, pass `markdown: true` and `siteOrigin` to `createWorker()`. The variable replaces `siteOrigin`, an invalid `siteOrigin` throws a `TypeError`, and an invalid variable never falls back to it.
 
+   Two more options are off by default. `MARQUE_MARKDOWN_BY_ACCEPT = "true"` also answers clients Marque has no name for when they prefer Markdown. `MARQUE_OBSERVE_AGENTS = "true"` counts more agents in analytics. See [Agents beyond the named readers](#agents-beyond-the-named-readers).
+
 4. **Deploy** from a checkout of the full repository because the Worker imports `../../core/index.mjs` and `../../analytics/index.mjs`.
 
    ```sh
@@ -87,6 +89,59 @@ curl -s -A "Claude-User/1.0" "$URL?x=1" | wc -c             # query string passe
 curl -s -A "Claude-User/1.0" -H "Cookie: a=b" "$URL" | wc -c # signed-in request passes through
 ```
 
+## Agents beyond the named readers
+
+Two independent options cover clients other than `ChatGPT-User`, `Claude-User`, and `Perplexity-User`. Turning one on never turns on the other, and with both off nothing changes.
+
+| Variable | In code | Effect | Needs |
+| --- | --- | --- | --- |
+| `MARQUE_OBSERVE_AGENTS` | `observeAgents: true`, or `analytics: { observeAgents: true }` | Lets analytics count agents beyond the three readers. Never changes a response. | [JSON lines, a callback, or the `MARQUE_AGENT_ANALYTICS` binding](#observed-agents-in-events). `MARQUE_ANALYTICS` does not store these agents. |
+| `MARQUE_MARKDOWN_BY_ACCEPT` | `markdownByAccept: true` | Answers other clients whose `Accept` prefers Markdown with Markdown. | `MARQUE_MARKDOWN` and a valid `MARQUE_SITE_ORIGIN` |
+
+Both variables are read per request. Exactly `"true"` turns an option on, exactly `"false"` turns it off even if the code turns it on, and anything else keeps the option set in code. If something an option needs is missing, the option does nothing and raises no error.
+
+```toml
+# in the same [vars] block
+MARQUE_MARKDOWN = "true"
+MARQUE_SITE_ORIGIN = "https://kestrel.example"
+MARQUE_MARKDOWN_BY_ACCEPT = "true"
+MARQUE_OBSERVE_AGENTS = "true"
+```
+
+- **Markdown or the original, never compact HTML.** `markdownByAccept` offers an unnamed client Markdown only. If the page cannot be converted, the client gets your origin's page.
+- **Interactive agents and crawlers keep their page.** Agents that drive a browser (`Claude-Agent`, `Google-Agent`, `ChatGPT-Agent`) and search or training crawlers get your origin's exact response, unbuffered and with its headers unchanged, whatever they send in `Accept` and whether or not they are observed. Core makes that decision.
+- **Same cache rules.** Markdown for an unnamed client is generated after the cache, like a reader copy, with `Cache-Control: private, no-store` and `Vary: User-Agent, Accept`. All the [bypasses](#how-the-cache-stays-clean) still apply.
+- **Counting stays separate.** With only `markdownByAccept` on, Markdown served to an unnamed client is not counted. Turn on `observeAgents` to count it.
+
+### Verification on Cloudflare
+
+An agent's name in a request header is a claim anyone can make. **By default this adapter verifies nobody**, even when Cloudflare has.
+
+The Workers runtime can report `request.cf.botManagement.verifiedBot`, `request.cf.botManagement.signedAgent`, and `request.cf.verifiedBotCategory`. Clients cannot forge these, but which ones you get depends on your Cloudflare plan and Bot Management, so check what your zone receives. None of them says *which* agent was verified. Core accepts verification only with the agent's exact family name. Taking that name from `User-Agent` or `Signature-Agent` would let any verified bot pass as another, so the adapter ignores these flags.
+
+If your deployment can map a platform signal to one agent, pass `getAgentEvidence`. For example, an Enterprise Bot Management zone could map a detection ID that you have confirmed belongs to one agent:
+
+```js
+// Fill this from your own zone's data. The ID below is made up.
+const FAMILY_BY_DETECTION_ID = new Map([[123456789, "ChatGPT-Agent"]]);
+
+export default createWorker({
+  observeAgents: true,
+  getAgentEvidence(request) {
+    const ids = request.cf?.botManagement?.detectionIds ?? [];
+    const family = ids.map((id) => FAMILY_BY_DETECTION_ID.get(id)).find(Boolean);
+    return family ? { host: { verified: true, family } } : undefined;
+  },
+});
+```
+
+- It can return `{ host: { verified: true, family } }`, `{ verifiedSignature }` or `{ verifySignature }` for a Web Bot Auth check, or `{ clientIp, ipRanges }` with ranges the provider publishes. `family` is one of core's `AGENT_FAMILIES`. Any other key is dropped.
+- It gets the original request, with `request.cf`, and is asked at most once per request, whatever is on. `verifySignature` gets that same request, runs only if core needs it, and also at most once per request. It must be synchronous too: if it throws or returns a promise, it proves nothing.
+- **It can only turn a request down.** Once you pass it, the Worker also uses it for the three named readers, even with both options off. A `Claude-User` request that your platform says is `GPTBot` gets your origin's page. No evidence makes a client a reader. `clientIp` and `ipRanges` only change `verification` in events, never a response.
+- `analytics: { getAgentEvidence }` labels events only. It never affects which response is served, and it is ignored when the Worker has its own `getAgentEvidence`.
+- Never take a family from a request header.
+- It must be synchronous. If it throws or returns a promise, there is no evidence, and unnamed clients get the original page. Named readers are not affected.
+
 ## How the cache stays clean
 
 - The Worker runs in front of Cloudflare's cache. This setup assumes output caching stays off for the Marque Worker, whatever the zone's own CDN settings are. Then only the Worker's `fetch()` subrequest to the origin uses Cloudflare's cache (keyed by URL), so browsers and readers share one cached origin copy. See [Workers cache](https://developers.cloudflare.com/workers/cache/) and [how Workers interact with the cache](https://developers.cloudflare.com/cache/interaction-cloudflare-products/workers/).
@@ -125,8 +180,9 @@ Each counted request produces one event with one result, for the response the Wo
 
 **Compact share = `compact / (compact + original)`.** Errors are reported separately and are not part of the share.
 
-- **Counted:** `GET` requests whose user agent names `ChatGPT-User`, `Claude-User`, or `Perplexity-User`, on an exact enrolled path. A user agent can be spoofed, so treat counts as an estimate of reader traffic.
-- **Ignored:** browsers, search crawlers, training bots, other methods, paths that are not enrolled, and internal subrequests (`X-Marque-Bypass`, `X-Marque-Origin-Fetch`, `X-Middleware-Subrequest`).
+- **Counted by default:** `GET` requests whose user agent names `ChatGPT-User`, `Claude-User`, or `Perplexity-User`, on an exact enrolled path. A user agent can be spoofed, so treat counts as an estimate of reader traffic.
+- **Counted with `MARQUE_OBSERVE_AGENTS`:** also other agents Marque knows by name, crawlers included, unknown clients that prefer Markdown, and clients whose known agents contradict each other. The same exact paths apply, with at most one event per request. See [Agents beyond the named readers](#agents-beyond-the-named-readers).
+- **Ignored by default:** browsers, search crawlers, training bots, other methods, paths that are not enrolled, and internal subrequests (`X-Marque-Bypass`, `X-Marque-Origin-Fetch`, `X-Middleware-Subrequest`).
 - **Not counted:** an enrolled path that contains `%`, `\`, `<`, `>`, `"`, a backtick, an empty or dot segment, or non-ASCII characters. It is still optimized, but it is not a safe page ID.
 - **Only requests that reach the Worker are counted.** In normal zone routing, an exact [Workers route](https://developers.cloudflare.com/workers/configuration/routing/routes/) without a `*` wildcard does not match a URL with a query string, so those requests bypass the Worker and go straight to your origin. `query_string` events appear only when such a request does reach the Worker, for example in local testing or with custom routing.
 - **Bytes** are decoded UTF-8 HTML bytes before and after, not compressed bytes on the wire. They are `null` when Marque did not read the page as HTML, such as a private response, a request with a query string, or an error.
@@ -139,7 +195,7 @@ Each counted request produces one event with one result, for the response the Wo
 
 `page` is a path or alias you configured, never the requested URL. Everything else is a timestamp, a byte count, or a value from a fixed list. Events never contain URLs, query strings, raw user agents, header values, cookies, IP addresses, request IDs, HTML, or error messages.
 
-With Markdown or metrics on, events can also carry a `metrics` object:
+With `MARQUE_MARKDOWN` or `MARQUE_METRICS` on, events can also carry a `metrics` object. With `MARQUE_OBSERVE_AGENTS = "true"`, every event has the `format` field [itself](#observed-agents-in-events), and gets `metrics` only with `MARQUE_METRICS`:
 
 ```json
 {"schema":"marque.metrics.v1","format":"markdown","processingUs":null,"region":null,"compression":null,"compressedBytesBefore":null,"compressedBytesAfter":null}
@@ -150,7 +206,25 @@ With Markdown or metrics on, events can also carry a `metrics` object:
 - **`region`** is always `null`. A Cloudflare location code says where a request arrived, not a region your Worker is set to run in, and Marque does not guess one from headers.
 - **The compression fields** are always `null`, because Cloudflare compresses after the Worker.
 
-Metrics reach JSON lines and callbacks only. The Analytics Engine columns below do not include them.
+Metrics reach JSON lines and callbacks only. The `MARQUE_ANALYTICS` columns below do not include them.
+
+#### Observed agents in events
+
+With `MARQUE_OBSERVE_AGENTS = "true"`:
+
+- The three named readers keep `marque.response.v1`, now with two more fields: `agent` and `format`. `agent` holds `schema` (`marque.agent.v1`), `family`, `kind`, `verification`, and `prefersMarkdown`.
+- Other known agents, and unknown clients that prefer Markdown, get a separate `marque.agent_observation.v1` event. It has `agent` and `format` too, but no `reader`.
+- A client whose known agents contradict each other is recorded as an unknown agent, with `family` set to `null`. If it names one of the three readers, it stays a `marque.response.v1` event, with the reason `request_bypass`.
+- `format` is `html` or `markdown` for a compact page, and `null` for an original or an error. When an event also has `metrics`, `metrics.format` repeats it.
+- `verification` is `claimed` or `unknown` unless you supply [evidence](#verification-on-cloudflare).
+
+| Destination | `marque.response.v1` (three named readers) | `marque.agent_observation.v1` (everyone else observed) |
+| --- | --- | --- |
+| `MARQUE_ANALYTICS_JSON`, `onEvent`, and `jsonLog` | Yes, with `agent` and `format` | Yes |
+| Analytics Engine: `MARQUE_ANALYTICS` | Yes, without `agent` and `format` | No |
+| Analytics Engine: `MARQUE_AGENT_ANALYTICS` | No | Yes |
+
+The simplest way to see everything is `MARQUE_ANALYTICS_JSON = "true"`, one stream with both kinds of event. To store both in Analytics Engine, use [two bindings](#store-observed-agents-in-analytics-engine). With `MARQUE_ANALYTICS` as the only destination, `MARQUE_OBSERVE_AGENTS` records nothing new.
 
 ### Turn it on with Workers Analytics Engine
 
@@ -168,13 +242,73 @@ These `[vars]` adjust it. Each is read per request from that deployment's own `e
 | --- | --- |
 | `MARQUE_ANALYTICS_ENV` | `"production"` (default when unset or empty) or `"test"`. Any other value is recorded as `"test"`, so a typo never inflates production numbers. |
 | `MARQUE_ANALYTICS_JSON` | Exactly `"true"` also writes each event as a JSON line. |
-| `MARQUE_ANALYTICS_ENABLED` | Exactly `"false"` turns off the binding and the JSON lines without removing them. It does not turn off an `analytics` option set in code. |
+| `MARQUE_ANALYTICS_ENABLED` | Exactly `"false"` turns off both bindings, `MARQUE_ANALYTICS` and `MARQUE_AGENT_ANALYTICS`, and the JSON lines without removing them. It does not turn off an `analytics` option set in code. |
 | `MARQUE_METRICS` | Exactly `"true"` adds [serving metrics](#what-an-event-contains) to each event. Off by default, and does nothing without analytics. In code: `metrics: true`. |
+| `MARQUE_OBSERVE_AGENTS` | Exactly `"true"` counts [agents beyond the named readers](#agents-beyond-the-named-readers). Off by default. The extra agents reach JSON lines, callbacks, and `MARQUE_AGENT_ANALYTICS`, never `MARQUE_ANALYTICS`. In code: `observeAgents: true`. |
 | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID, such as `'{"/pricing":"pricing"}'`. Aliases use ASCII letters, digits, and `_ . / -`. Invalid JSON and invalid aliases are ignored. |
 
 Keep staging and `verify.mjs` traffic separate from production, because the verifier sends real reader requests. Set `MARQUE_ANALYTICS_ENV = "test"` on the staging deployment, use a separate dataset, or do both as in the commented `[env.staging]` example in `wrangler.toml`.
 
 If you run `verify.mjs` offline, keep staging in a separate `wrangler.staging.toml` with its own Worker `name`, and deploy it with `wrangler deploy --config wrangler.staging.toml`. The offline checks require the live routes in `wrangler.toml` to equal `DEFAULT_PATHS`, so uncommenting staging routes there makes them fail.
+
+### Store observed agents in Analytics Engine
+
+`MARQUE_ANALYTICS` holds the three named readers only, so turning on `MARQUE_OBSERVE_AGENTS` never moves its counts or columns. Other observed agents go to a second, optional binding with **its own dataset**:
+
+```toml
+# in the [vars] block
+MARQUE_OBSERVE_AGENTS = "true"
+
+[[analytics_engine_datasets]]
+binding = "MARQUE_ANALYTICS"
+dataset = "marque_analytics"
+
+[[analytics_engine_datasets]]
+binding = "MARQUE_AGENT_ANALYTICS"
+dataset = "marque_agent_analytics"
+```
+
+- **Nothing is lost or counted twice.** With both bindings, each event goes to exactly one of them. With `MARQUE_AGENT_ANALYTICS` alone, the three named readers are not stored.
+- **Never point both bindings at one dataset.** Their columns mean different things, so queries over a shared dataset would mix them up. Marque cannot detect this, because a binding does not reveal its dataset's name.
+- **It needs `MARQUE_OBSERVE_AGENTS`.** While that is off, this binding receives nothing.
+- **In code**, pass `analytics: { agentAnalyticsEngine: dataset }`, with `observeAgents: true`. If the same binding is also in `env`, each event is still written once.
+
+The settings above, including labels, aliases, and the kill switch, apply to both bindings. For staging, use a separate dataset such as `marque_agent_analytics_test`.
+
+#### `MARQUE_AGENT_ANALYTICS` columns
+
+`index1` is the agent's family, or `unknown` for an event that names none. New columns are only ever added at the end.
+
+| Column | Field | Column | Field |
+| --- | --- | --- | --- |
+| `blob1` | `page` | `double1` | `count` (always 1) |
+| `blob2` | `agentFamily` (empty when unknown) | `double2` | `compact` (1 or 0) |
+| `blob3` | `agentKind` | `double3` | `original` (1 or 0) |
+| `blob4` | `agentVerification` | `double4` | `error` (1 or 0) |
+| `blob5` | `format` (empty when null) | `double5` | `prefersMarkdown` (1 or 0) |
+| `blob6` | `result` | `double6` | `htmlBytesMeasured` (1 or 0) |
+| `blob7` | `reason` | `double7` | `htmlBytesBefore` |
+| `blob8` | `environment` | `double8` | `htmlBytesAfter` |
+| `blob9` | `adapter` | `double9` | `htmlBytesSaved` |
+| `blob10` | `schema` | | |
+
+Visits by agent and page over the last 7 days, weighted for [sampling](#query-it):
+
+```sql
+SELECT
+  index1 AS agent,
+  blob4 AS verification,
+  blob1 AS page,
+  SUM(_sample_interval * double1) AS visits,
+  SUM(_sample_interval * double5) AS preferred_markdown,
+  SUM(_sample_interval * double2) AS got_markdown
+FROM marque_agent_analytics
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob8 = 'production'
+  AND blob10 = 'marque.agent_observation.v1'
+GROUP BY agent, verification, page
+ORDER BY visits DESC
+```
 
 ### Data point layout
 
@@ -194,6 +328,8 @@ Positions are fixed, so saved queries keep working. New fields are only ever add
 Each data point has a single index, the reader family. It is at most 15 bytes, well under the 96-byte limit. The byte columns are `0` when bytes were not measured, so divide byte totals by `htmlBytesMeasured`, not by `count`.
 
 `double8` (`htmlBytesSaved`) is signed: `htmlBytesBefore - htmlBytesAfter` when measured, and `0` when unmeasured. Net savings therefore always match `htmlBytesBefore - htmlBytesAfter`, even if a custom adapter emits larger HTML.
+
+This is the `MARQUE_ANALYTICS` layout. Only `marque.response.v1` events are written there. The columns of `MARQUE_AGENT_ANALYTICS` are different, so do not run the queries below on its dataset.
 
 ### Query it
 
@@ -276,6 +412,8 @@ The event is plain JSON, so nothing ties you to Cloudflare's storage.
 file=$(mktemp)
 npx wrangler tail --format json | jq --unbuffered -c '.logs[]?.message[]? | strings | fromjson? | objects | select(.schema == "marque.response.v1")' > "$file"
 ```
+
+The `jq` filter keeps `marque.response.v1` only. To see [observed agents](#observed-agents-in-events) as well, change it to `select(.schema == "marque.response.v1" or .schema == "marque.agent_observation.v1")`.
 
 Request an enrolled page as a reader, stop the tail with Ctrl+C, then summarize in the same shell:
 
@@ -452,7 +590,7 @@ When rolling back a staged verification, leave the test Configuration Rule and e
 node --test adapters/cloudflare/cloudflare.test.mjs
 ```
 
-Runs the shared Kestrel acceptance suite against real core, checks the default Worker export on `/pricing`, verifies that `wrangler.toml` routes match the enrolled paths with no wildcards, tests each bypass header, runs the opt-in analytics against fake sinks, and checks that the import graph uses Web APIs only. When `bun` is installed, the suite runs under Bun as well.
+Runs the shared Kestrel acceptance suite against real core, checks the default Worker export on `/pricing`, verifies that `wrangler.toml` routes match the enrolled paths with no wildcards, tests each bypass header, runs the opt-in analytics against fake sinks, checks agent observation and Markdown by `Accept`, and checks that the import graph uses Web APIs only. When `bun` is installed, the suite runs under Bun as well.
 
 ```sh
 node --test integration/edge-verify.test.mjs

@@ -23,10 +23,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createHttpSink } from "../../analytics/http.mjs";
 import { createAnalyticsIngressHandler } from "../../analytics/ingress.mjs";
 import {
-  classifyPostgresError, createPostgresForwarder, createPostgresGrantsSql, createPostgresQueue, createPostgresSchemaSql,
+  classifyPostgresError, createPostgresAgentObservationMigrationSql, createPostgresForwarder, createPostgresGrantsSql, createPostgresQueue, createPostgresSchemaSql,
 } from "../../analytics/postgres.mjs";
 import { createPostHogSink, derivePostHogEventUuid } from "../../analytics/posthog.mjs";
-import { createEvent, serializeEvent } from "../../analytics/schema.mjs";
+import { createAgentObservationEvent, createEvent, serializeAnalyticsEvent, serializeEvent } from "../../analytics/schema.mjs";
 import { REPORT_SQL } from "./maintenance.mjs";
 
 const TIMEOUT = { timeout: 60_000 };
@@ -943,15 +943,15 @@ async function installFromFiles() {
   }
 }
 
-/** The production table's columns, constraints, indexes and grants. */
-async function describeTable() {
+/** A table's columns, constraints, indexes and grants. */
+async function describeTable(table = EVENTS) {
   const { rows } = await admin.query(
     `SELECT 'column' AS kind, attname::text AS name, concat_ws(' ', format_type(atttypid, atttypmod), attnotnull, attacl) AS definition
        FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0
      UNION ALL SELECT 'constraint', conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = $1::regclass
      UNION ALL SELECT 'index', indexrelid::regclass::text, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = $1::regclass
      UNION ALL SELECT 'grants', relname, relacl::text FROM pg_class WHERE oid = $1::regclass
-     ORDER BY kind, name`, [EVENTS],
+     ORDER BY kind, name`, [table],
   );
   return rows;
 }
@@ -1215,5 +1215,243 @@ test("events with metrics need no change to the installed table or roles", TIMEO
   } finally {
     // roles.sql gave them timeouts and passwords. The other tests set their own.
     await admin.exec([INGRESS, WORKER, READER, TEST_INGRESS, TEST_WORKER].map(role => `ALTER ROLE ${role} RESET ALL;`).join("\n"));
+  }
+});
+
+// --- Agent observations ----------------------------------------------------------------
+
+const FETCHER = { family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true };
+const CHATGPT = { family: "ChatGPT-User", kind: "reader", verification: "verified", prefersMarkdown: false };
+const UNKNOWN = { family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false };
+
+const makeObservation = (fields = {}) => createAgentObservationEvent({
+  ts: "2026-12-23T10:00:00Z", environment: "production", adapter: "vercel", page: "/pricing", agent: FETCHER,
+  result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 120_000, htmlBytesAfter: 9_000, ...fields,
+});
+
+/** One of each kind, each on its own page. */
+const agentEvents = () => [
+  makeEvent({ page: "/base" }),
+  makeEvent({ page: "/reader", agent: CHATGPT, format: "html" }),
+  makeEvent({ page: "/reader-metrics", agent: CHATGPT, metrics: makeMetrics(), format: "markdown", htmlBytesAfter: 9_000 }),
+  makeObservation({ page: "/fetcher", metrics: makeMetrics() }),
+  makeObservation({ page: "/any-client", agent: { ...UNKNOWN, prefersMarkdown: true } }),
+  makeObservation({ page: "/ambiguous", agent: UNKNOWN, ...BYPASS, reason: "ambiguous_agent", format: null }),
+];
+
+const FIELDS_DEFINITION = "CHECK ((((schema_version = 'marque.response.v1'::text) AND " +
+  "(reader IS NOT NULL) AND (reader = ANY (ARRAY['ChatGPT-User'::text, 'Claude-User'::text, 'Perplexity-User'::text]))) OR " +
+  "((schema_version = 'marque.agent_observation.v1'::text) AND (reader IS NULL))))";
+
+/** What the migration makes of a table: two checks and one NOT NULL less, and one check more. Nothing else. */
+function afterMigration(description, table = "events") {
+  const replaced = ["schema_version", "reader"].map(column => `${table}_${column}_check`);
+  const kept = description.filter(({ kind, name }) => kind !== "constraint" || !replaced.includes(name));
+  assert.equal(kept.length, description.length - 2);
+  return sorted([
+    ...kept.map(row => (row.kind === "column" && row.name === "reader" ? { ...row, definition: row.definition.replace(/^text t/, "text f") } : row)),
+    { kind: "constraint", name: "marque_event_schema_fields", definition: FIELDS_DEFINITION },
+  ]);
+}
+const sorted = rows => rows.map(row => JSON.stringify(row)).sort();
+
+test("a table from before agent observations is migrated in place, and then carries both schemas", TIMEOUT, async t => {
+  await installFromFiles();
+  const ingress = productionQueue(INGRESS);
+  const migrate = options => admin.exec(createPostgresAgentObservationMigrationSql(options));
+  try {
+    await t.test("the migration replaces Marque's two checks, keeps everything else, and repeats", async () => {
+      const [legacy] = await commitAll(ingress, [makeEvent({ page: "/legacy" })]);
+      const row = await rowOf(legacy.key);
+      assertResult(await ingress.commit(makeKey(), null, makeObservation()), { status: "failed", reason: "queue_rejected", retryable: false }, "refused until then");
+      // One with a name and one that Postgres names, right next to Marque's own.
+      await admin.exec(`
+        ALTER TABLE ${EVENTS} ADD CONSTRAINT customer_schema_version CHECK (char_length(schema_version) > 0);
+        ALTER TABLE ${EVENTS} ADD CHECK (reader IS NULL OR char_length(reader) > 0);`);
+      const before = await describeTable();
+      assert.ok(before.some(({ name }) => name === "events_reader_check1"));
+
+      const worker = await openConnection({ user: WORKER });
+      await assert.rejects(worker.exec(createPostgresAgentObservationMigrationSql()), { code: "42501" }, "only for the owner");
+      await worker.close();
+      assert.deepEqual(await describeTable(), before);
+
+      await migrate();
+      const migrated = await describeTable();
+      assert.deepEqual(sorted(migrated), afterMigration(before));
+      for (const [name, definition] of [["customer_schema_version", "CHECK ((char_length(schema_version) > 0))"], ["events_reader_check1", "CHECK (((reader IS NULL) OR (char_length(reader) > 0)))"]]) {
+        assert.equal(migrated.find(constraint => constraint.name === name)?.definition, definition, "a constraint of your own stays");
+      }
+      await migrate();
+      assert.deepEqual(await describeTable(), migrated, "a repeat changes nothing");
+
+      // A constraint added since then can get the name that Marque's own had. It is not Marque's.
+      await admin.exec(`ALTER TABLE ${EVENTS} ADD CHECK (reader <> 'x')`);
+      const extended = await describeTable();
+      assert.ok(extended.some(({ name, definition }) => name === "events_reader_check" && definition === "CHECK ((reader <> 'x'::text))"));
+      await migrate();
+      assert.deepEqual(await describeTable(), extended);
+
+      assert.deepEqual(await rowOf(legacy.key), row, "the stored event did not change");
+      assertResult(await commit(ingress, legacy.key, legacy.event), { status: "duplicate", id: legacy.id });
+    });
+
+    await t.test("a table made for both schemas, and one with the longest name, are migrated too", async () => {
+      const schema = "marque_migration";
+      const long = "t".repeat(63);
+      await admin.exec(createPostgresSchemaSql({ schema, table: "both", includeAgentObservations: true }));
+      const both = await describeTable(`${schema}.both`);
+      assert.equal(both.find(({ name }) => name === "marque_event_schema_fields").definition, FIELDS_DEFINITION);
+      await migrate({ schema, table: "both" });
+      assert.deepEqual(await describeTable(`${schema}.both`), both, "nothing left to do");
+
+      await admin.exec(createPostgresSchemaSql({ schema, table: long }));
+      for (let i = 0; i < 2; i++) await migrate({ schema, table: long });
+      const checks = (await describeTable(`${schema}.${long}`)).filter(({ kind, definition }) => kind === "constraint" && /schema_version|reader/.test(definition));
+      assert.deepEqual(checks.map(({ name }) => name), ["marque_event_schema_fields"]);
+    });
+
+    await t.test("a table that is not as expected raises an exception and keeps every constraint", async () => {
+      const schema = "marque_migration";
+      await assert.rejects(migrate({ schema, table: "missing" }), { code: "P0001", message: 'marque: table "marque_migration"."missing" does not exist' });
+      await assert.rejects(migrate({ schema: "marque_nowhere" }), { code: "P0001", message: /does not exist$/ });
+      const cases = {
+        conflict: ["ADD CONSTRAINT marque_event_schema_fields CHECK (reader <> 'customer')", /has another constraint named "marque_event_schema_fields"/],
+        // It accepts a reader event without a reader, so it must not count as the migration's own.
+        loose: [`ADD ${createPostgresAgentObservationMigrationSql().match(/ADD (CONSTRAINT .+);/)[1].replace(" AND reader IS NOT NULL", "")}`, /has another constraint named "marque_event_schema_fields"/],
+        unvalidated: [`ADD ${createPostgresAgentObservationMigrationSql().match(/ADD (CONSTRAINT .+);/)[1]} NOT VALID`, /has another constraint named "marque_event_schema_fields"/],
+        changed: [
+          "DROP CONSTRAINT changed_schema_version_check, ADD CONSTRAINT changed_schema_version_check CHECK (schema_version IN ('marque.response.v1', 'customer'))",
+          /has no constraint "changed_schema_version_check" with the definition Marque gave it/,
+        ],
+        // The first check is Marque's own and would be dropped before the second is found to be missing.
+        renamed: ["RENAME CONSTRAINT renamed_reader_check TO customer_reader", /has no constraint "renamed_reader_check"/],
+        retyped: ["ALTER COLUMN reader TYPE varchar(64)", /must have the text columns schema_version and reader/],
+        dropped: ["DROP COLUMN reader", /must have the text columns schema_version and reader/],
+      };
+      for (const [table, [alteration, message]] of Object.entries(cases)) {
+        await admin.exec(createPostgresSchemaSql({ schema, table }));
+        await admin.exec(`ALTER TABLE ${schema}.${table} ADD CONSTRAINT customer CHECK (char_length(schema_version) > 0); ALTER TABLE ${schema}.${table} ${alteration};`);
+        const before = await describeTable(`${schema}.${table}`);
+        await assert.rejects(migrate({ schema, table }), { code: "P0001", message }, table);
+        assert.deepEqual(await describeTable(`${schema}.${table}`), before, `${table}: nothing changed`);
+      }
+    });
+
+    let stored;
+    await t.test("the ingress role stores both schemas over HTTP, and nothing that is not in the contract", async () => {
+      await admin.exec(`TRUNCATE ${EVENTS}`);
+      const token = "live-ingress-token-4f1d";
+      const events = agentEvents();
+      const handler = createAnalyticsIngressHandler({
+        store: ingress, token, allowedEnvironments: ["production"], allowedAdapters: ["vercel"], allowedPages: events.map(({ page }) => page),
+      });
+      const sink = createHttpSink({
+        url: "https://ingest.example.com/events", token, maxRetries: 0, fetch: async (url, init) => handler(new Request(url, init)),
+      });
+      const post = async (key, value) => {
+        const response = await handler(new Request("https://ingest.example.com/events", {
+          method: "POST", body: JSON.stringify(value), headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Idempotency-Key": key },
+        }));
+        return [response.status, (await response.json()).reason];
+      };
+
+      stored = [];
+      for (const event of events) {
+        const key = makeKey();
+        assertFields(await sink(event, { idempotencyKey: key }), { ok: true, status: 201 }, event.page);
+        const line = serializeAnalyticsEvent(event);
+        const row = await rowOf(key);
+        assertFields(row, {
+          schema_version: event.schema, reader: event.reader ?? null, page: event.page, result: event.result, reason: event.reason,
+          canonical_event: line, payload_sha256: createHash("sha256").update(line).digest("hex"), delivery_state: "pending",
+        });
+        stored.push({ key, id: row.id, event });
+      }
+      assert.deepEqual(stored.map(({ event }) => [event.schema, event.reader ?? null]), [
+        ...Array(3).fill(["marque.response.v1", "ChatGPT-User"]), ...Array(3).fill(["marque.agent_observation.v1", null]),
+      ]);
+      for (const { key, event } of stored) {
+        assert.deepEqual(await post(key, backwards({ ...event, ...(event.agent && { agent: backwards(event.agent) }) })), [200, undefined], "a repeat in another key order");
+        assert.deepEqual(await post(key, { ...event, page: events.find(({ page }) => page !== event.page).page }), [409, undefined]);
+      }
+
+      const [, reader, , fetcher, , ambiguous] = events;
+      for (const [value, reason] of [
+        [{ ...reader, agent: { ...reader.agent, family: "Claude-User" } }, /^[a-z_]+$/], // not the reader it says it is
+        [{ ...ambiguous, reason: "not_optimized" }, /^agent_no_signal$/],
+        [{ ...fetcher, reader: "ChatGPT-User" }, /^invalid_keys$/],
+      ]) {
+        const [status, given] = await post(makeKey(), value);
+        assert.equal(status, 400);
+        assert.match(given, reason);
+        assertResult(await ingress.commit(makeKey(), null, value), { status: "failed", reason: "invalid_event", retryable: false });
+      }
+      assert.equal(await countRows(), events.length);
+
+      // The table itself also keeps the two schemas apart, whoever writes to it.
+      await migrate();
+      const migrated = await describeTable();
+      await migrate();
+      assert.deepEqual(await describeTable(), migrated, "a repeat with both schemas stored changes nothing");
+      await admin.exec(createPostgresSchemaSql({ schema: "marque_migration", table: "direct", includeAgentObservations: true }));
+      const client = createPoolerClient({ user: INGRESS });
+      const insert = (by, table, schemaVersion, reader) => by.query(
+        `INSERT INTO ${table} (${INGRESS_COLUMNS.join(", ")}) VALUES (${INGRESS_COLUMNS.map((_, i) => `$${i + 1}`).join(", ")})`,
+        [makeKey(), "a".repeat(64), schemaVersion, "2026-12-23T10:00:00Z", "production", "vercel", "/x", reader, "compact", "optimized", 2, 1, "{}"],
+      );
+      // Migrated and written to by the ingress role, and made for both schemas from the start.
+      for (const [by, table] of [[client, EVENTS], [admin, "marque_migration.direct"]]) {
+        const before = await countRows(table);
+        for (const [schemaVersion, reader] of [
+          ["marque.response.v1", null], // `NULL IN (...)` alone would let this one through
+          ["marque.agent_observation.v1", "Claude-User"], ["marque.response.v1", "GPTBot"], ["marque.response.v2", null], ["marque.response.v2", "Claude-User"],
+        ]) {
+          await assert.rejects(insert(by, table, schemaVersion, reader), {
+            // An unknown schema can also fail the check that a new table has on that column alone.
+            code: "23514", message: schemaVersion === "marque.response.v2" ? /check constraint/ : /check constraint "marque_event_schema_fields"/,
+          }, `${table}: ${schemaVersion} from ${reader}`);
+        }
+        assert.equal(await countRows(table), before);
+      }
+      // The same statement is accepted when the two fields go together.
+      await insert(admin, "marque_migration.direct", "marque.response.v1", "Claude-User");
+      await insert(admin, "marque_migration.direct", "marque.agent_observation.v1", null);
+      assert.equal(await countRows("marque_migration.direct"), 2);
+    });
+
+    await t.test("the worker role leases, retries, sets aside, replays and forwards them unchanged", async () => {
+      const immutable = async () => (await admin.query(`SELECT id, ${IMMUTABLE_COLUMNS.join(", ")} FROM ${EVENTS} ORDER BY id`)).rows;
+      const before = await immutable();
+      const worker = productionQueue(WORKER, { consumer: "worker-a", leaseMs: 10_000 });
+      const intact = messages => {
+        assert.deepEqual(messages.map(({ idempotencyKey, event }) => [idempotencyKey, JSON.stringify(event)]).sort(),
+          stored.map(({ key, event }) => [key, serializeAnalyticsEvent(event)]).sort());
+        return messages;
+      };
+      for (const message of intact(await worker.receive())) assertResult(await worker.nack(message, { delayMs: 0, reason: "server_error", status: 503 }), { ok: true });
+      for (const message of intact(await worker.claimPending())) {
+        assert.equal((await worker.deadLetter(message, { reason: "server_error", status: 503, exhausted: true })).ok, true);
+      }
+      assertFields(await worker.inspect(), { deadLetterCount: stored.length, exhaustedDeadLetterCount: stored.length, pendingCount: 0 });
+      assert.equal((await worker.replayDeadLetters()).replayedCount, stored.length);
+
+      const delivered = [];
+      const forwarder = createPostgresForwarder({
+        queue: worker, environment: "production",
+        sink: async (event, { idempotencyKey }) => {
+          delivered.push({ idempotencyKey, event });
+          return { ok: true, outcome: "delivered", reason: "ack", status: 201, retryable: false, idempotencyKey };
+        },
+      });
+      assertFields(await forwarder.runOnce(), { ok: true, received: stored.length, delivered: stored.length, deadLettered: 0 });
+      intact(delivered);
+      assertFields(await worker.inspect(), { deliveredCount: stored.length, deadLetterCount: 0, pendingCount: 0 });
+      assert.deepEqual(await immutable(), before, "what was stored never changed");
+    });
+  } finally {
+    // The other tests set their own roles, and install the table as it is by default.
+    await admin.exec([INGRESS, WORKER, READER, TEST_INGRESS, TEST_WORKER].map(role => `ALTER ROLE ${role} RESET ALL;`).join("\n"));
+    await admin.exec(`DROP SCHEMA IF EXISTS ${PRODUCTION.schema}, marque_migration CASCADE`);
   }
 });

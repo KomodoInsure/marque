@@ -1,4 +1,4 @@
-// Release engineering contract for Marque 0.3.0: package metadata, the npm
+// Release engineering contract for Marque 0.4.0: package metadata, the npm
 // core + cache + analytics + CLI + Vercel overlay tarball (from npm pack and from the reproducible release:package),
 // the curated reproducible source archive and the CI workflow.
 //
@@ -53,7 +53,7 @@ import {
 import { createEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
 const PACKAGE = `marque-${VERSION}.tgz`;
@@ -95,10 +95,11 @@ const ANALYTICS_FILES = [
 ];
 /** Unexported dashboard blueprint: the source archive carries it, the npm tarball never does. */
 const ANALYTICS_DEV_FILES = ["analytics/posthog-dashboard.mjs"];
-/** The exact contents of the two example folders, in the order an archive lists them. */
+/** The exact contents of three example folders, in the order an archive lists them. */
+const AGENT_OBSERVATION_EXAMPLE_FILES = ["README.md", "handler.mjs", "observation.test.mjs", "schema.mjs", "server.mjs"].map((name) => `examples/agent-observation/${name}`);
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
-const CORE_FILES = ["index", "actions", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
+const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
 const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
@@ -108,6 +109,8 @@ const SHIPPED = [
   "CONTRIBUTING.md",
   ...HOST_ASSETS,
   "core/actions.mjs",
+  "core/agents.mjs",
+  "core/agents.test.mjs",
   "core/markdown.mjs",
   "core/negotiation.mjs",
   "core/actions.test.mjs",
@@ -138,6 +141,7 @@ const SHIPPED = [
   "adapters/static/nginx-analytics.conf",
   "adapters/static/Caddyfile.analytics",
   "adapters/vercel/CACHE.md",
+  "adapters/vercel/agent-observation.test.mjs",
   "adapters/vercel/cache.mjs",
   "adapters/vercel/cache.test.mjs",
   "adapters/vercel/contracts.mjs",
@@ -152,8 +156,10 @@ const SHIPPED = [
   "adapters/vercel/rewrites.mjs",
   "adapters/vercel/verify-pilot.mjs",
   "adapters/vercel/verify-pilot.test.mjs",
+  "integration/agent-observation.test.mjs",
   "integration/buyer-journey.test.mjs",
   "integration/check.test.mjs",
+  "integration/check-agents.test.mjs",
   "integration/check-content.test.mjs",
   "integration/check-headers.test.mjs",
   "integration/check-markdown.test.mjs",
@@ -171,6 +177,7 @@ const SHIPPED = [
   "integration/measure.test.mjs",
   "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
+  ...AGENT_OBSERVATION_EXAMPLE_FILES,
   "examples/analytics-collector/collector.mjs",
   "examples/analytics-collector/README.md",
   "examples/analytics-queue/ingress.mjs",
@@ -182,13 +189,26 @@ const SHIPPED = [
   ...SCRIPTS,
 ];
 const CORE_EXPORTS = [
+  "AGENT_FAMILIES",
+  "AGENT_KINDS",
+  "AGENT_PATTERN_FLAGS",
+  "AGENT_PATTERN_SOURCE",
+  "AGENT_VERIFICATIONS",
   "DEFAULT_MAX_BYTES",
+  "DELIVERY_MODES",
   "READER_PATTERN_FLAGS",
   "READER_PATTERN_SOURCE",
   "UNSAFE_REQUEST_HEADERS",
+  "agentKindForFamily",
+  "classifyAgent",
   "extractActions",
   "htmlToMarkdown",
+  "inspectRequestDelivery",
   "isReader",
+  "isValidAgentClassification",
+  "isValidAgentFamily",
+  "isValidAgentKind",
+  "isValidAgentVerification",
   "optimize",
   "optimizeHtml",
   "prefersMarkdown",
@@ -406,10 +426,16 @@ async function checkInstalledPackage(t, consumer) {
     const script = `${OFFLINE}
       const out = {};
       for (const spec of ["marque", "marque/core"]) out[spec] = Object.keys(await import(spec)).sort();
-      const { htmlToMarkdown, optimizeHtml, prefersMarkdown } = await import("marque");
+      const { classifyAgent, htmlToMarkdown, inspectRequestDelivery, optimizeHtml, prefersMarkdown } = await import("marque");
       out.html = optimizeHtml(${JSON.stringify(FIXTURE_HTML)});
       out.prefers = ["text/markdown", "text/html"].map(prefersMarkdown);
       out.markdown = htmlToMarkdown(out.html, { url: "https://site.example/pricing" });
+      out.agents = ["Claude-User/1.0", "ExampleAgent/1.0"].map((userAgent) => {
+        const request = new Request("https://site.example/pricing", { headers: { "user-agent": userAgent, accept: "text/markdown" } });
+        const { family, kind, verification } = classifyAgent(request);
+        const { mode, allowCompactHtml, allowMarkdown } = inspectRequestDelivery(request, ["/pricing"], { markdown: true, markdownByAccept: true });
+        return { family, kind, verification, mode, allowCompactHtml, allowMarkdown };
+      });
       console.log(JSON.stringify(out));`;
     const out = withHidden(["cli", "cache", "analytics", "adapters"], () => evaluate(script, "consumer import"));
     assert.deepEqual(out.marque, CORE_EXPORTS);
@@ -418,6 +444,10 @@ async function checkInstalledPackage(t, consumer) {
     assert.ok(out.html.includes("$15 per seat per month"), out.html);
     assert.deepEqual(out.prefers, [true, false], "prefersMarkdown picks Markdown only when Accept asks for it");
     for (const text of ["$15 per seat per month", "https://site.example/contact"]) assert.ok(out.markdown?.includes(text), `Markdown has ${text}:\n${out.markdown}`);
+    assert.deepEqual(out.agents, [
+      { family: "Claude-User", kind: "reader", verification: "claimed", mode: "reader", allowCompactHtml: true, allowMarkdown: true },
+      { family: null, kind: "unknown", verification: "unknown", mode: "markdown_only", allowCompactHtml: false, allowMarkdown: true },
+    ], "a User-Agent is only a claim, and an unknown client that prefers Markdown never gets compact HTML");
   });
 
   await t.test("marque/cache loads without cli/, analytics/, adapters/ or the Redis store and answers a second reader from memory", () => {
@@ -485,6 +515,7 @@ async function checkInstalledPackage(t, consumer) {
         schema: parsed?.schema,
         valid: validateEvent(parsed),
         forged: validateEvent({ ...parsed, extra: 1 }).ok,
+        observations: [typeof analytics.parseAnalyticsEventLine, analytics.AGENT_OBSERVATION_SCHEMA],
         transports: ["createHttpSink", "createQueueSink", "createRedisQueue", "createSqsQueue", "createPostgresQueue", "createPostgresForwarder", "createAnalyticsIngressHandler", "createPostHogSink"].filter((name) => name in analytics),
       }));`;
     assert.deepEqual(withHidden(without("http", "queue", "redis", "aws", "postgres", "ingress", "posthog"), () => evaluate(script, "import marque/analytics")), {
@@ -492,6 +523,7 @@ async function checkInstalledPackage(t, consumer) {
       schema: "marque.response.v1",
       valid: { ok: true },
       forged: false,
+      observations: ["function", "marque.agent_observation.v1"],
       transports: [],
     });
   });
@@ -833,7 +865,7 @@ test("package.json and package-lock.json release invariants", () => {
 
   assert.equal(pkg.name, "marque");
   assert.equal(pkg.version, VERSION);
-  assert.equal(pkg.private, true, "0.3.0 is a private self-hosted release: never publish to npm");
+  assert.equal(pkg.private, true, "0.4.0 is a private self-hosted release: never publish to npm");
   assert.equal(pkg.license, "AGPL-3.0-only");
   assert.equal(pkg.type, "module");
   assert.match(pkg.engines.node, /^>=\s*(\d+)/);
@@ -976,6 +1008,10 @@ test("source release fails closed on any missing shipped file and writes nothing
     for (const rel of [
       "CONTRIBUTING.md",
       "assets/hosts/cloudflare.svg",
+      "core/actions.mjs",
+      "core/actions.test.mjs",
+      "core/agents.mjs",
+      "core/agents.test.mjs",
       "cli/check.mjs",
       "cli/analyze.mjs",
       ...CACHE_FILES,
@@ -1001,6 +1037,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "adapters/aws/consumer.mjs",
       "adapters/cloudflare/verify.mjs",
       "adapters/vercel/CACHE.md",
+      "adapters/vercel/agent-observation.test.mjs",
       "adapters/vercel/cache.mjs",
       "adapters/vercel/cache.test.mjs",
       "adapters/vercel/contracts.mjs",
@@ -1011,6 +1048,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "adapters/vercel/prebuilt-runtime.mjs",
       "adapters/vercel/rewrites.mjs",
       "adapters/vercel/verify-pilot.mjs",
+      ...AGENT_OBSERVATION_EXAMPLE_FILES,
       "examples/analytics-collector/collector.mjs",
       "examples/analytics-collector/README.md",
       "examples/analytics-queue/ingress.mjs",
@@ -1019,6 +1057,8 @@ test("source release fails closed on any missing shipped file and writes nothing
       "examples/analytics-queue/README.md",
       ...POSTGRES_EXAMPLE_FILES,
       ...POSTHOG_EXAMPLE_FILES,
+      "integration/agent-observation.test.mjs",
+      "integration/check-agents.test.mjs",
       "integration/analytics-collector.test.mjs",
       "integration/analytics-queue.test.mjs",
       "integration/analytics-queue-redis.live.mjs",
@@ -1202,6 +1242,13 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       "examples/agent-discovery/results/2026-12-21/summarize.mjs",
       "examples/agent-discovery/scratch.json",
       "examples/agent-edge/worker.mjs",
+      "examples/agent-observation/results/run.json",
+      "examples/agent-observation/manifest.json",
+      "examples/agent-observation/trials.jsonl",
+      "examples/agent-observation/trial.log",
+      "examples/agent-observation/scratch.mjs",
+      "examples/agent-observation/data/output.json",
+      "examples/agent-observation/.env",
       "integration/node_modules/evil/index.mjs",
       "integration/results/leak.mjs",
       "integration/.env.production",
@@ -1293,7 +1340,7 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       ["README.md", "ingress.mjs", "redis-client.mjs", "worker.mjs"].map((name) => `examples/analytics-queue/${name}`),
       "examples/analytics-queue ships exactly four files",
     );
-    for (const [dir, expected, count] of [["examples/analytics-postgres/", POSTGRES_EXAMPLE_FILES, 7], ["examples/analytics-posthog/", POSTHOG_EXAMPLE_FILES, 4]]) {
+    for (const [dir, expected, count] of [["examples/agent-observation/", AGENT_OBSERVATION_EXAMPLE_FILES, 5], ["examples/analytics-postgres/", POSTGRES_EXAMPLE_FILES, 7], ["examples/analytics-posthog/", POSTHOG_EXAMPLE_FILES, 4]]) {
       assert.equal(expected.length, count);
       assert.deepEqual(released.filter((p) => p.startsWith(dir)).sort(), expected, `${dir} ships exactly ${count} files`);
     }
@@ -1862,6 +1909,7 @@ test("source archive extracts cleanly and runs offline", async (t) => {
     ok(run(process.execPath, ["--test", "examples/agent-discovery/discovery.test.mjs"], { cwd: tree }), "discovery.test.mjs (extracted)");
     const transform = ok(run(process.execPath, ["examples/agent-discovery/transform-check.mjs"], { cwd: tree }), "transform-check.mjs (extracted)");
     assert.match(transform.stdout, /"ok": true/);
+    ok(run(process.execPath, ["--test", "examples/agent-observation/observation.test.mjs"], { cwd: tree }), "observation.test.mjs (extracted)");
 
     // The checks below run the extracted modules in child processes. Their files stay in `work`, outside the tree.
     const evaluate = (script, what, extraEnv) =>
@@ -2091,6 +2139,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "node adapters/vercel/verify-pilot.mjs",
     "node --test examples/agent-discovery/discovery.test.mjs",
     "node examples/agent-discovery/transform-check.mjs",
+    "node --test examples/agent-observation/observation.test.mjs",
     "npm pack",
     "npm install --offline",
     "marque check --file",
@@ -2123,10 +2172,11 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   assert.doesNotMatch(code, /test:(?:cache|analytics):redis|redis-live\.mjs|\.live\.mjs/, "ci.yml runs no live-server tests");
   // The pilot rehearsal is its own step in the checkout, before the archive exists, and runs again in the extracted tree below.
   assert.match(code.slice(0, code.indexOf("tar -xzf")), /^\s*run: node adapters\/vercel\/verify-pilot\.mjs\s*$/m, "ci.yml runs verify-pilot.mjs in the checkout");
+  assert.match(code.slice(0, code.indexOf("tar -xzf")), /^\s*run: node --test examples\/agent-observation\/observation\.test\.mjs\s*$/m, "ci.yml runs observation.test.mjs in the checkout");
   // Inside the extracted source tree: offline install, then the full suite, demo, edge and pilot verification.
   const extracted = code.slice(code.indexOf("tar -xzf"));
   assert.ok(extracted.length > "tar -xzf".length, "ci.yml extracts the source archive");
-  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge", "node adapters/vercel/verify-pilot.mjs", "./examples/analytics-queue/ingress.mjs --help", "./examples/analytics-queue/worker.mjs --help", "./examples/analytics-posthog/provision-dashboard.mjs --help", "MARQUE_ANALYTICS_ENV=production node examples/analytics-postgres/maintenance.mjs schema-sql", `grep -qF 'CREATE TABLE IF NOT EXISTS "marque_analytics"."events"' "$RUNNER_TEMP/maintenance.sql"`, 'if grep . "$RUNNER_TEMP/provision.err" "$RUNNER_TEMP/maintenance.err"', 'npm run release:source -- --out "$RUNNER_TEMP/rebuilt"', 'cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name"', 'npm run release:package -- --out "$RUNNER_TEMP/rebuilt-pkg"', 'cmp -s "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/rebuilt-pkg/$pkg"']) {
+  for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge", "node adapters/vercel/verify-pilot.mjs", "node --test examples/agent-observation/observation.test.mjs", "./examples/analytics-queue/ingress.mjs --help", "./examples/analytics-queue/worker.mjs --help", "./examples/analytics-posthog/provision-dashboard.mjs --help", "MARQUE_ANALYTICS_ENV=production node examples/analytics-postgres/maintenance.mjs schema-sql", `grep -qF 'CREATE TABLE IF NOT EXISTS "marque_analytics"."events"' "$RUNNER_TEMP/maintenance.sql"`, 'if grep . "$RUNNER_TEMP/provision.err" "$RUNNER_TEMP/maintenance.err"', 'npm run release:source -- --out "$RUNNER_TEMP/rebuilt"', 'cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name"', 'npm run release:package -- --out "$RUNNER_TEMP/rebuilt-pkg"', 'cmp -s "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/rebuilt-pkg/$pkg"']) {
     assert.ok(extracted.includes(step), `ci.yml must run inside the extracted tree: ${step}`);
   }
   assert.ok(extracted.indexOf("npm ci --offline") < extracted.indexOf("npm test"), "npm ci before npm test in the extracted tree");
@@ -2144,7 +2194,8 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   assert.ok(pack.includes("HOST_ASSET_FILES"), "pack smoke test derives host assets from the manifest");
   assert.ok(pack.includes("package/CONTRIBUTING.md"), "pack smoke test checks CONTRIBUTING.md");
   assert.ok(pack.includes("package/assets/"), "pack smoke test checks package/assets/");
-  for (const f of ["core/actions.mjs", "core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
+  for (const f of ["core/actions.mjs", "core/agents.mjs", "core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
+  assert.ok(pack.includes(`const expected = [${CORE_EXPORTS.map((name) => `"${name}"`).join(", ")}];`), "pack smoke test expects exactly CORE_EXPORTS");
 
   // The reproducible package is built twice, holds what npm pack holds, and installs from a vendored, pinned copy.
   const vendored = code.slice(code.indexOf("Reproducible npm package release"), code.indexOf("Reproducible source release"));

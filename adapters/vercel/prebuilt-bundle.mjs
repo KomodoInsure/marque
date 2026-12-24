@@ -11,11 +11,12 @@ import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
 import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
+import { AGENT_FAMILIES } from "../../core/agents.mjs";
 import { optimize } from "../../core/index.mjs";
-import { assertSiteOrigin } from "./contracts.mjs";
+import { assertObservationOptions, assertSiteOrigin, normalizeAgentIpRanges } from "./contracts.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, compilePage } from "./prebuilt-runtime.mjs";
 import {
-  HANDLER_ONLY_HEADERS, MISSING_HEADERS, READER_UA_VALUE, assertExactPath, extractHtmlMarkdownMetadata,
+  HANDLER_ONLY_HEADERS, MISSING_HEADERS, READER_UA_VALUE, assertExactPath, extractHtmlMarkdownMetadata, marqueSignalConditions,
 } from "./rewrites.mjs";
 
 /** Vercel's Edge function limit on the Hobby plan, after gzip. Paid plans allow more. */
@@ -55,6 +56,8 @@ const ANALYTICS_ENTRY = "analytics/index.mjs";
 const HTTP_ANALYTICS_ENTRY = "analytics/http.mjs";
 const POSTHOG_ANALYTICS_ENTRY = "analytics/posthog.mjs";
 const NEGOTIATION_ENTRY = "core/negotiation.mjs";
+const AGENTS_ENTRY = "core/agents.mjs";
+const CONTRACTS_ENTRY = "adapters/vercel/contracts.mjs";
 const PAGES_FILE = "pages.js";
 const INDEX_FILE = "index.js";
 
@@ -175,6 +178,124 @@ export const createMiddlewareRoute = (enrolledPath, middlewarePath) => ({
   continue: true,
 });
 
+/** Most enrolled paths one route may name, and the longest `src` a route for more than one path may have. */
+export const MAX_GROUPED_PATHS = 16;
+export const MAX_GROUPED_SRC_LENGTH = 512;
+/** Up to this many paths each keep a route of their own when readers are all that Marque routes. */
+const MAX_UNGROUPED_PATHS = 32;
+
+const groupSrc = (group) => (group.length === 1 ? `^${escapeRegExp(group[0])}$` : `^(?:${group.map(escapeRegExp).join("|")})$`);
+
+/**
+ * Enrolled paths in the groups that share routes, in order. A path too long to share a route has one alone.
+ * @param {string[]} paths
+ * @returns {string[][]}
+ */
+export function groupEnrolledPaths(paths) {
+  const groups = [];
+  for (const enrolledPath of paths) {
+    const group = groups.at(-1);
+    if (group && group.length < MAX_GROUPED_PATHS && groupSrc([...group, enrolledPath]).length <= MAX_GROUPED_SRC_LENGTH) group.push(enrolledPath);
+    else groups.push([enrolledPath]);
+  }
+  return groups;
+}
+
+/**
+ * The routes that send one group's requests to the function, one for each signal.
+ *
+ * No request matches two of them. The routes have `continue`, so one that did would run the function twice, and
+ * count twice. Each route therefore needs the signals of the routes before it to be missing. Those take the place
+ * of its last MIDDLEWARE_MISSING_HEADERS: next-router-prefetch, then next-router-state-tree, then rsc, which
+ * core.shouldOptimize() rejects at runtime as it does MIDDLEWARE_RUNTIME_ONLY_HEADERS. The loop guard and every
+ * credential, session, protection and preview header stay in all of them.
+ */
+function createGroupRoutes(group, middlewarePath, signals) {
+  return signals.map((signal, index) => {
+    const missing = [
+      ...MIDDLEWARE_MISSING_HEADERS.slice(0, MIDDLEWARE_MAX_MISSING - index).map((key) => ({ type: "header", key })),
+      ...signals.slice(0, index).map((earlier) => ({ ...earlier })),
+    ];
+    if (missing.length > MIDDLEWARE_MAX_MISSING) {
+      throw new Error(`marque: a route for ${group[0]} has ${missing.length} missing conditions, over ${MIDDLEWARE_MAX_MISSING}`);
+    }
+    return { ...createMiddlewareRoute(group[0], middlewarePath), src: groupSrc(group), has: [{ ...signal }], missing, middlewareRawSrc: [...group] };
+  });
+}
+
+/**
+ * Every route that sends one enrolled path's requests to the function: createMiddlewareRoute()'s, and up to three
+ * more with the options, which are those of marqueRewrites(). No request matches two of them.
+ * @param {string} enrolledPath
+ * @param {string} middlewarePath
+ * @param {{ observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, observableUaValue?: string }} [options]
+ * @returns {object[]} one to four routes
+ */
+export const createMiddlewareRoutes = (enrolledPath, middlewarePath, options = {}) =>
+  createGroupRoutes([enrolledPath], middlewarePath, marqueSignalConditions(options));
+
+/**
+ * The same for all of a build's enrolled paths. Paths share routes when each would need several, or when there
+ * are many, so that a large site stays far from Vercel's limit on routes and on the size of config.json.
+ * Otherwise each path has the one route it always had. A route matches its own paths exactly, and nothing else.
+ * @param {string[]} paths
+ * @param {string} middlewarePath
+ * @param {{ observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, observableUaValue?: string }} [options]
+ * @returns {object[]}
+ */
+export function createMiddlewareRoutesForPaths(paths, middlewarePath, options = {}) {
+  const signals = marqueSignalConditions(options);
+  const groups = signals.length === 1 && paths.length <= MAX_UNGROUPED_PATHS ? paths.map((enrolledPath) => [enrolledPath]) : groupEnrolledPaths(paths);
+  return groups.flatMap((group) => createGroupRoutes(group, middlewarePath, signals));
+}
+
+// ---------------------------------------------------------------- agent observation
+
+/**
+ * Whether a build observes agents. Only analytics events say anything about them, so with every kind of analytics
+ * off there is nothing to observe: no more requests are routed to the function, and it reads no evidence.
+ * @param {{ observeAgents?: boolean, analytics?: boolean, analyticsHttp?: boolean, analyticsPostHog?: object | false | null }} options
+ * @returns {boolean}
+ */
+export const hasActiveObserveAgents = ({ observeAgents, analytics, analyticsHttp, analyticsPostHog }) =>
+  observeAgents === true && (analytics === true || analyticsHttp === true || Boolean(analyticsPostHog));
+
+/**
+ * What the agent options of a build come to, checked. Each one is checked even where it does nothing.
+ * @param {{ markdown?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, agentIpRanges?: unknown,
+ *   analytics?: boolean, analyticsHttp?: boolean, analyticsPostHog?: object | false | null }} options as the caller gave them
+ * @returns {{ options: { observeAgents: boolean, markdownByAccept: boolean, trustVercelVerifiedBot: boolean, agentIpRanges: object | null },
+ *   signals: { observeAgents: boolean, markdownByAccept: boolean, trustVercelVerifiedBot: boolean },
+ *   ipRanges: ReturnType<typeof normalizeAgentIpRanges> }} `options` for another builder, `signals` for the routes
+ * @throws {TypeError}
+ */
+export function resolveObservation({
+  markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog,
+}) {
+  const checked = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
+  const normalized = normalizeAgentIpRanges(agentIpRanges, AGENT_FAMILIES);
+  const isObserving = hasActiveObserveAgents({ observeAgents, analytics, analyticsHttp, analyticsPostHog });
+  const signals = {
+    observeAgents: isObserving, markdownByAccept: checked.markdownByAccept, trustVercelVerifiedBot: isObserving && checked.trustVercelVerifiedBot,
+  };
+  const ipRanges = isObserving ? normalized : null;
+  return { options: { ...signals, agentIpRanges: ipRanges && { expiresAt: ipRanges.expiresAt, families: ipRanges.families } }, signals, ipRanges };
+}
+
+/**
+ * The agent options in a build's summary: what is really on. Every one is false with Marque off.
+ * @param {ReturnType<typeof resolveObservation>} observation
+ * @param {boolean} enabled
+ */
+export function summarizeObservation({ signals, ipRanges }, enabled) {
+  return {
+    observeAgents: enabled && signals.observeAgents,
+    markdownByAccept: enabled && signals.markdownByAccept,
+    trustVercelVerifiedBot: enabled && signals.trustVercelVerifiedBot,
+    agentIpRanges: enabled && ipRanges ? { expiresAt: ipRanges.expiresAt, familyCount: ipRanges.familyCount, prefixCount: ipRanges.prefixCount } : false,
+  };
+}
+
 // ---------------------------------------------------------------- pages
 
 /** A prebuilt page as the public response core expects. Only core sees this cache-control. */
@@ -240,7 +361,7 @@ export const hasActiveMetrics = ({ metrics, analytics, analyticsHttp, analyticsP
  * @param {boolean} [options.metrics] estimate each version's compressed size. The builders ask for it only
  *   when hasActiveMetrics() says that something will report it
  * @param {string | null} [options.siteOrigin] the site's public origin, for the page's absolute URL
- * @param {(html: string, options: { url?: string }) => string | null} [options.htmlToMarkdown] instead of core's converter, for tests
+ * @param {(html: string, options: { url?: string, originalHtml?: string }) => string | null} [options.htmlToMarkdown] instead of core's converter, for tests
  * @returns {Promise<{ page: object, summary: object, markdownMetadata: object | null }>} the entry for
  *   pages.js, its line of the build summary, and with `markdown` what extractHtmlMarkdownMetadata() found
  */
@@ -313,18 +434,31 @@ export function describePages(enrolledSummary) {
 }
 
 /**
- * The lines about Markdown and metrics in a build's report.
- * @param {{ enabled: boolean, markdown: boolean, metrics: boolean, siteOrigin: string | null }} summary `metrics`
- *   as hasActiveMetrics() gives it
- * @param {{ metricsRequested?: boolean }} [options] whether metrics were asked for, to say when that did nothing
+ * The lines about Markdown, metrics and agents in a build's report.
+ * @param {{ enabled: boolean, markdown: boolean, metrics: boolean, siteOrigin: string | null, observeAgents: boolean, markdownByAccept: boolean,
+ *   trustVercelVerifiedBot: boolean, agentIpRanges: { expiresAt: string, familyCount: number, prefixCount: number } | false }} summary
+ *   `metrics` as hasActiveMetrics() gives it, and the last four as summarizeObservation() does
+ * @param {{ metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, agentIpRanges?: unknown }} [requested]
+ *   what was asked for, to say when that did nothing
  * @returns {string[]}
  */
-export function describeExtras({ enabled, markdown, metrics, siteOrigin }, { metricsRequested = false } = {}) {
-  const isIgnored = enabled && metricsRequested && !metrics;
+export function describeExtras(summary, requested = {}) {
+  const { enabled, markdown, metrics, siteOrigin, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges } = summary;
+  const isIgnored = enabled && requested.metrics && !metrics;
+  const hadNoEffect = (name) => enabled && Boolean(requested[name]) && !summary[name];
+  const whyNotObserved = requested.observeAgents ? "analytics is off" : "agents are not observed";
   return [
     ...(markdown ? [`  markdown      on, for readers whose Accept header prefers it. Site origin ${siteOrigin ?? "not given"}`] : []),
     ...(metrics ? ["  metrics       on, in analytics events only"] : []),
     ...(isIgnored ? ["  metrics       no effect: analytics is off, and only its events carry them"] : []),
+    ...(markdownByAccept ? ["  by Accept     on: requests whose Accept header names text/markdown are routed to the function too"] : []),
+    ...(hadNoEffect("markdownByAccept") ? ["  by Accept     no effect: Markdown is off"] : []),
+    ...(observeAgents ? ["  agents        observed, in analytics events only"] : []),
+    ...(hadNoEffect("observeAgents") ? ["  agents        no effect: analytics is off, and only its events say anything about them"] : []),
+    ...(trustVercelVerifiedBot ? ["  verified bots trusted, as Vercel's own request headers name them"] : []),
+    ...(hadNoEffect("trustVercelVerifiedBot") ? [`  verified bots no effect: ${whyNotObserved}`] : []),
+    ...(agentIpRanges ? [`  IP ranges     ${agentIpRanges.prefixCount} of ${agentIpRanges.familyCount} agent families, used until ${agentIpRanges.expiresAt}`] : []),
+    ...(hadNoEffect("agentIpRanges") ? [`  IP ranges     no effect: ${whyNotObserved}`] : []),
   ];
 }
 
@@ -480,7 +614,7 @@ const jsName = (name) => name.replace(/\.mjs$/, ".js");
 
 /** Never needed to serve a prebuilt page: the HTML optimizer, the Markdown converter, and the adapters that call them per request. */
 const BUILD_ONLY_FILES = [
-  "core/html.js", "core/optimize.js", "core/index.js", "core/markdown.js",
+  "core/html.js", "core/optimize.js", "core/index.js", "core/markdown.js", "core/actions.js",
   "adapters/vercel/rewrites.js", "adapters/vercel/handler.js", "adapters/vercel/middleware.js",
 ];
 
@@ -538,6 +672,16 @@ function foreignAnalyticsReference(posthog, isTest) {
 const PREVIEW_REFERENCE = /(?<!"\/[\w-]*)(?:\bVERCEL_(?:ENV|URL)\b|x-vercel-(?:trusted-oidc-idp|oidc)-token)/i;
 /** The response headers of a profiled build, which no other build may send. A function path is not one. */
 const PROFILE_HEADER = /(?<!"\/[\w-]*)\b(?:Server-Timing|X-Marque-Region)\b/i;
+/** Traces of trust in Vercel's bot headers, which only a build that opted in may hold. A function path is not one. */
+const VERIFIED_BOT_REFERENCE = /(?<!"\/[\w-]*)(?:x-vercel-(?:verified-bot|bot-[a-z-]+|claimed-bot-name)|\b(?:createVercelAgentEvidenceGetter|readVercelVerifiedBotMetadata)\b)/i;
+/** The same for the client's address and the agents' published ranges, which only a build with such ranges may hold. */
+const IP_RANGE_REFERENCE = /(?<!"\/[\w-]*)(?:x-vercel-forwarded-for|\b(?:readSingleVercelClientIp|AGENT_IP_RANGES(?:_EXPIRES_AT)?)\b)/i;
+/** The same for the evidence option itself, which needs one of the two. */
+const EVIDENCE_REFERENCE = /(?<!"\/[\w-]*)\bgetAgentEvidence\b/;
+/** The forwarding header a client can write itself. No build may read it. */
+const RAW_XFF_REFERENCE = /(?<!"\/[\w-]*)x-forwarded-for/i;
+/** The lines of pages.js that are code. Every line of a page or a header rule starts with its quoted name. */
+const codeOfPages = (source) => source.split("\n").filter((line) => !/^\s*"/.test(line)).join("\n");
 /** The setting that tags test events with the run that made them. */
 const TEST_RUN_ENV = "MARQUE_TEST_RUN_ID";
 /** `process` in code. A function path such as "/process" is a string the generated file may hold. */
@@ -548,22 +692,30 @@ const PROCESS_REFERENCE = /(?<!"\/[\w-]*)\bprocess\b/;
  * only, and no module is there that the function does not need. Exported for tests.
  * @param {Map<string, string>} files
  * @param {{ analytics?: boolean, analyticsHttp?: boolean, analyticsPostHog?: object | false | null, analyticsEnv?: string,
- *   profile?: boolean, previewOidcSelfAccess?: boolean, markdown?: boolean, metrics?: boolean }} [options] `analyticsEnv`
- *   matters only with `analyticsPostHog`, where only a "test" build may read the test run ID
+ *   profile?: boolean, previewOidcSelfAccess?: boolean, markdown?: boolean, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean,
+ *   trustVercelVerifiedBot?: boolean, agentIpRanges?: object | null }} [options] the same as createFunctionBundle() was given, so that an
+ *   option without effect allows nothing. `analyticsEnv` matters only with `analyticsPostHog`, where only a "test" build may read the test run ID
  */
 export function assertPortableBundle(files, {
   analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv, profile = false, previewOidcSelfAccess = false,
-  markdown = false, metrics = false,
+  markdown = false, metrics = false, observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null,
 } = {}) {
   // Without an environment the bundle is held to the production rules, which allow less.
   const posthog = resolvePostHog({ analyticsPostHog, analyticsHttp, analyticsEnv: analyticsEnv === undefined ? "production" : analyticsEnv });
   const isTest = analyticsEnv === "test";
   if (previewOidcSelfAccess === true && analyticsHttp !== true) throw new TypeError("marque: previewOidcSelfAccess needs analyticsHttp");
+  const { signals: { trustVercelVerifiedBot: trustsVerifiedBots }, ipRanges } = resolveObservation({
+    markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog: posthog,
+  });
+  // Core's policy or the analytics may need to know the agents themselves, and core/agents.js reads Accept.
+  const importsAgents = (name) => importsOf(files.get(name)).some((spec) => /\/agents\.js$/.test(spec) || (name === "core/policy.js" && /\/negotiation\.js$/.test(spec)));
+  const usesAgents = [...files.keys()].some((name) => /^(?:core|analytics)\/[\w-]+\.js$/.test(name) && importsAgents(name));
   const isUnwanted = (name) => BUILD_ONLY_FILES.includes(name) ||
     (!analytics && !analyticsHttp && !posthog && name.startsWith("analytics/")) ||
     (!analyticsHttp && !posthog && name === jsName(HTTP_ANALYTICS_ENTRY)) || // analytics/posthog.js uses its helpers
     (!posthog && name === jsName(POSTHOG_ANALYTICS_ENTRY)) ||
-    (!markdown && name === jsName(NEGOTIATION_ENTRY));
+    (!markdown && !usesAgents && name === jsName(NEGOTIATION_ENTRY)) ||
+    (!usesAgents && name === jsName(AGENTS_ENTRY));
   const readsRegion = profile === true || hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
   const foreignAnalytics = foreignAnalyticsReference(posthog, isTest);
   for (const [name, source] of files) {
@@ -571,12 +723,20 @@ export function assertPortableBundle(files, {
     if (name.endsWith(".json")) continue;
     if (!name.endsWith(".js") || name.endsWith(".test.js")) throw new Error(`marque: ${name} does not belong in an Edge function bundle`);
     for (const spec of importsOf(source)) {
-      if (!/^\.\.?\/.*\.js$/.test(spec) || !files.has(path.posix.join(path.posix.dirname(name), spec))) {
+      const target = path.posix.join(path.posix.dirname(name), spec);
+      if (!/^\.\.?\/.*\.js$/.test(spec) || !files.has(target)) {
         throw new Error(`marque: ${name} imports ${spec}, which is not in the function bundle`);
+      }
+      if (name === INDEX_FILE && !markdown && target === jsName(NEGOTIATION_ENTRY)) {
+        throw new Error(`marque: ${target} must not be in the function bundle's ${name}: only a markdown build may import it there`);
       }
     }
     // Page text is data and may well say "process." or "Buffer"; the generated file has no other code.
-    if (name === PAGES_FILE) continue;
+    if (name === PAGES_FILE) {
+      const ranges = ipRanges === null ? IP_RANGE_REFERENCE.exec(codeOfPages(source))?.[0] : undefined;
+      if (ranges) throw new Error(`marque: ${name} uses ${ranges}, which only an agentIpRanges build may`);
+      continue;
+    }
     let code = source;
     if (name === INDEX_FILE && analyticsHttp) code = code.replace(ANALYTICS_ENV_READ, "undefined");
     if (name === INDEX_FILE && readsRegion) code = code.replace(PROFILE_ENV_READ, "undefined");
@@ -595,6 +755,15 @@ export function assertPortableBundle(files, {
     if (foreign) throw new Error(`marque: ${name} uses ${foreign}, which this build's analytics options do not allow`);
     const profiled = name === INDEX_FILE && profile !== true ? PROFILE_HEADER.exec(code)?.[0] : undefined;
     if (profiled) throw new Error(`marque: ${name} uses ${profiled}, which only a profiled build may`);
+    if (name !== INDEX_FILE) continue;
+    const forwarded = RAW_XFF_REFERENCE.exec(code)?.[0];
+    if (forwarded) throw new Error(`marque: ${name} uses ${forwarded}, which no build may: a client can write it itself`);
+    const trusted = trustsVerifiedBots ? undefined : VERIFIED_BOT_REFERENCE.exec(code)?.[0];
+    if (trusted) throw new Error(`marque: ${name} uses ${trusted}, which only a trustVercelVerifiedBot build may`);
+    const ranges = ipRanges === null ? IP_RANGE_REFERENCE.exec(code)?.[0] : undefined;
+    if (ranges) throw new Error(`marque: ${name} uses ${ranges}, which only an agentIpRanges build may`);
+    const evidence = trustsVerifiedBots || ipRanges !== null ? undefined : EVIDENCE_REFERENCE.exec(code)?.[0];
+    if (evidence) throw new Error(`marque: ${name} uses ${evidence}, which only a trustVercelVerifiedBot or agentIpRanges build may`);
   }
 }
 
@@ -782,21 +951,52 @@ function analyticsOption({ analytics, analyticsHttp, posthog, analyticsEnv, prev
   return `analytics: ${analytics ? JSON.stringify({ jsonLog: true, environment: analyticsEnv }) : "false"}`;
 }
 
+// What a generated index.js gives the collector as trusted evidence about a request's agent: what Vercel says
+// about a verified bot, the client's address with the agents' published ranges until those expire, or both.
+// Neither source throws. Without evidence it is undefined, and the agent is what the request itself claims.
+const VERIFIED_BOT_SOURCE = `const verifiedBotEvidence = createVercelAgentEvidenceGetter();
+`;
+const CLIENT_IP_SOURCE = `const clientIpEvidence = (request) => {
+  if (!(Date.now() < AGENT_IP_RANGES_EXPIRES_AT)) return undefined;
+  const clientIp = readSingleVercelClientIp(request);
+  return clientIp === null ? undefined : { clientIp, ipRanges: AGENT_IP_RANGES };
+};
+`;
+
+function evidenceSource({ trustsVerifiedBots, hasIpRanges }) {
+  if (trustsVerifiedBots && hasIpRanges) {
+    return `${VERIFIED_BOT_SOURCE}${CLIENT_IP_SOURCE}const getAgentEvidence = (request) => {
+  const host = verifiedBotEvidence(request);
+  const address = clientIpEvidence(request);
+  return host && address ? { ...host, ...address } : host ?? address;
+};
+
+`;
+  }
+  if (trustsVerifiedBots) return `${VERIFIED_BOT_SOURCE}const getAgentEvidence = verifiedBotEvidence;\n\n`;
+  return hasIpRanges ? `${CLIENT_IP_SOURCE}const getAgentEvidence = clientIpEvidence;\n\n` : "";
+}
+
 function indexSource({
-  analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
+  analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, middlewarePath, generator,
 }) {
   const counted = analytics || analyticsHttp || posthog !== null;
+  const { observeAgents, markdownByAccept, trustVercelVerifiedBot: trustsVerifiedBots } = observation.signals;
+  const hasIpRanges = observation.ipRanges !== null;
+  const hasEvidence = trustsVerifiedBots || hasIpRanges;
+  const contracts = [...(trustsVerifiedBots ? ["createVercelAgentEvidenceGetter"] : []), ...(hasIpRanges ? ["readSingleVercelClientIp"] : [])];
   return `// Generated by ${generator}. Marque is free software: GNU AGPL, version 3 only.
 import { createPrebuiltMiddleware } from "./${jsName(RUNTIME_ENTRY)}";${markdown ? `
 import { prefersMarkdown } from "./${jsName(NEGOTIATION_ENTRY)}";` : ""}${counted ? `
 import { createAnalyticsCollector, isInternalSubrequest } from "./${jsName(ANALYTICS_ENTRY)}";` : ""}${analyticsHttp ? `
 import { createHttpSink } from "./${jsName(HTTP_ANALYTICS_ENTRY)}";` : ""}${posthog ? `
-import { createPostHogSink } from "./${jsName(POSTHOG_ANALYTICS_ENTRY)}";` : ""}
-import { ${markdown ? "MARKDOWN_HEADERS, " : ""}PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
+import { createPostHogSink } from "./${jsName(POSTHOG_ANALYTICS_ENTRY)}";` : ""}${hasEvidence ? `
+import { ${contracts.join(", ")} } from "./${jsName(CONTRACTS_ENTRY)}";` : ""}
+import { ${hasIpRanges ? "AGENT_IP_RANGES, AGENT_IP_RANGES_EXPIRES_AT, " : ""}${markdown ? "MARKDOWN_HEADERS, " : ""}PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
 
 ${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SINK_SOURCE}
 ` : ""}${posthog ? `${postHogSinkSource(posthog, analyticsEnv)}
-` : ""}${measured ? MEASURING_SOURCE : ""}const handle = createPrebuiltMiddleware({
+` : ""}${evidenceSource({ trustsVerifiedBots, hasIpRanges })}${measured ? MEASURING_SOURCE : ""}const handle = createPrebuiltMiddleware({
   paths: Object.keys(PAGES),
   pages: PAGES,
   responseHeaders: (path) => RESPONSE_HEADERS[path],
@@ -809,7 +1009,10 @@ ${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SIN
   markdownHeaders: (path) => MARKDOWN_HEADERS[path],` : ""}${measured ? `
   metrics: true,
   nowMs: now,
-  readRegion: functionRegion,` : ""}
+  readRegion: functionRegion,` : ""}${markdownByAccept ? `
+  markdownByAccept: true,` : ""}${observeAgents ? `
+  observeAgents: true,` : ""}${hasEvidence ? `
+  getAgentEvidence,` : ""}
 });
 
 ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOURCE : HANDLER_SOURCE}`;
@@ -834,13 +1037,20 @@ ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOUR
  * @param {boolean} [options.markdown] answer readers that prefer Markdown with it
  * @param {boolean} [options.metrics] add serving time, region and estimated compressed sizes to events. Without
  *   analytics it does nothing, and the pages' estimates are left out. It never changes a response
+ * @param {boolean} [options.observeAgents] let events say which agent made a request. Without analytics it does nothing
+ * @param {boolean} [options.markdownByAccept] tell the function that requests are also routed by their Accept header. Without
+ *   `markdown` it does nothing
+ * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, take Vercel's word for a verified bot
+ * @param {object | null} [options.agentIpRanges] with `observeAgents`, the agents' published IP ranges, as
+ *   normalizeAgentIpRanges() takes them. Always checked, and written to the bundle only when they are used
  * @param {string} options.middlewarePath
  * @param {string} [options.generator] named in the generated files
  * @returns {{ files: Map<string, string>, bytes: number, gzipBytes: number }}
  */
 export function createFunctionBundle({
   pages, responseHeaders, markdownHeaders = responseHeaders, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv, profile = false,
-  previewOidcSelfAccess = false, markdown = false, metrics = false, middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
+  previewOidcSelfAccess = false, markdown = false, metrics = false, observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
+  agentIpRanges = null, middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
 }) {
   for (const [name, value] of Object.entries({ markdown, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
@@ -850,6 +1060,9 @@ export function createFunctionBundle({
   if (previewOidcSelfAccess && !(analyticsHttp === true && analyticsEnv === "test")) {
     throw new TypeError('marque: previewOidcSelfAccess needs analyticsHttp and analyticsEnv "test"');
   }
+  const observation = resolveObservation({
+    markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog: posthog,
+  });
   const measured = hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
   const writtenPage = ({ compressed, ...page }) => (measured && compressed ? { ...page, compressed } : page);
   const entries = [
@@ -871,12 +1084,20 @@ ${Object.entries(pages).map(([enrolledPath, page]) => `  ${JSON.stringify(enroll
 export const RESPONSE_HEADERS = Object.freeze(${json(responseHeaders)});
 ${markdown ? `// The headers of each Markdown version, which also say what its page's <head> does.
 export const MARKDOWN_HEADERS = Object.freeze(${json(markdownHeaders)});
+` : ""}${observation.ipRanges ? `// The IP ranges that agents' operators publish, and when to stop using them, in milliseconds.
+export const AGENT_IP_RANGES = Object.freeze({
+${Object.entries(observation.ipRanges.families).map(([family, ranges]) => `  ${JSON.stringify(family)}: Object.freeze(${JSON.stringify(ranges)}),`).join("\n")}
+});
+export const AGENT_IP_RANGES_EXPIRES_AT = ${observation.ipRanges.expiresAtMs};
 ` : ""}`],
     [INDEX_FILE, indexSource({
-      analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
+      analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, middlewarePath, generator,
     })],
   ]);
-  assertPortableBundle(files, { analytics, analyticsHttp, analyticsPostHog: posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, metrics });
+  assertPortableBundle(files, {
+    analytics, analyticsHttp, analyticsPostHog: posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, metrics,
+    observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges,
+  });
   const bytes = Buffer.from([...files.values()].join(""));
   const gzipBytes = gzipSync(bytes).length;
   if (gzipBytes > EDGE_BUNDLE_LIMIT_BYTES) {

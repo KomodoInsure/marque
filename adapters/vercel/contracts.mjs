@@ -40,6 +40,357 @@ export const CONDITIONAL_REQUEST_HEADERS = Object.freeze(["if-match", "if-none-m
  */
 export const hasConditionalHeader = (request) => CONDITIONAL_REQUEST_HEADERS.some((name) => request.headers.has(name));
 
+// ---------------------------------------------------------------- agent observation
+
+/**
+ * The options that decide which requests reach Marque, checked, and what each one comes to. All are off by
+ * default. `markdownByAccept` without `markdown`, and `trustVercelVerifiedBot` without `observeAgents`, have
+ * nothing to act on: they are off in the result, and that is not an error.
+ * @param {object} [options]
+ * @param {boolean} [options.markdown]
+ * @param {boolean} [options.markdownByAccept]
+ * @param {boolean} [options.observeAgents]
+ * @param {boolean} [options.trustVercelVerifiedBot]
+ * @returns {Readonly<{ markdown: boolean, markdownByAccept: boolean, observeAgents: boolean, trustVercelVerifiedBot: boolean }>}
+ * @throws {TypeError} on anything but a boolean, whether or not the option would do something
+ */
+export function assertObservationOptions({
+  markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
+} = {}) {
+  for (const [name, value] of Object.entries({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot })) {
+    if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
+  }
+  return Object.freeze({
+    markdown, markdownByAccept: markdown && markdownByAccept, observeAgents, trustVercelVerifiedBot: observeAgents && trustVercelVerifiedBot,
+  });
+}
+
+/**
+ * Vercel's bot headers. Only the first three are ever read. A claimed name is what the client says of itself.
+ * None may go on to another request, where it would look like Vercel's word about that request.
+ */
+export const VERCEL_BOT_HEADERS = Object.freeze([
+  "x-vercel-verified-bot", "x-vercel-bot-status", "x-vercel-bot-name", "x-vercel-bot-category", "x-vercel-claimed-bot-name",
+]);
+
+const VERCEL_BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * The bot that Vercel says it verified for this request, or null. Never throws. Only for a deployment whose
+ * owner has set `trustVercelVerifiedBot`: these are ordinary headers wherever Vercel does not set them itself.
+ *
+ * Both the header and the status are required, each with exactly one value: Vercel also reports bots whose
+ * status is something else, such as an impersonation. Repeated headers arrive as one value with a comma in it,
+ * so none of the three exact checks accepts them.
+ * @param {Request} request
+ * @returns {Readonly<{ verified: true, botName: string }> | null} the name in lowercase
+ */
+export function readVercelVerifiedBotMetadata(request) {
+  try {
+    const { headers } = request;
+    if (headers.get("x-vercel-verified-bot") !== "true") return null;
+    if (headers.get("x-vercel-bot-status") !== "verified") return null;
+    const name = headers.get("x-vercel-bot-name");
+    if (typeof name !== "string" || !VERCEL_BOT_NAME_RE.test(name)) return null;
+    return Object.freeze({ verified: true, botName: name.toLowerCase() });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The names Vercel gives verified bots, in lowercase, and the family of core/agents.mjs each one is evidence
+ * of. A name that is not here is evidence of nothing.
+ */
+export const VERCEL_VERIFIED_BOT_ALLOWLIST = Object.freeze({
+  // readers
+  "chatgpt-user": "ChatGPT-User",
+  "claude-user": "Claude-User",
+  "perplexity-user": "Perplexity-User",
+  // fetchers
+  "google-gemininotebook": "Google-GeminiNotebook",
+  "google-notebooklm": "Google-GeminiNotebook",
+  "mistralai-user": "MistralAI-User",
+  "exauser": "ExaUser",
+  "shap-user": "Shap-User",
+  "firecrawlagent": "FirecrawlAgent",
+  "duckassistbot": "DuckAssistBot",
+  "meta-externalfetcher": "Meta-ExternalFetcher",
+  // browsers
+  "claude-agent": "Claude-Agent",
+  "google-agent": "Google-Agent",
+  "chatgpt-agent": "ChatGPT-Agent",
+  "chatgpt-operator": "ChatGPT-Agent",
+  // search
+  "oai-searchbot": "OAI-SearchBot",
+  "claude-searchbot": "Claude-SearchBot",
+  "perplexitybot": "PerplexityBot",
+  "googlebot": "Googlebot",
+  "bingbot": "Bingbot",
+  "duckduckbot": "DuckDuckBot",
+  "applebot": "Applebot",
+  "exasearchbot": "ExaSearchBot",
+  "shapbot": "ShapBot",
+  // training
+  "gptbot": "GPTBot",
+  "claudebot": "ClaudeBot",
+  "ccbot": "CCBot",
+  "bytespider": "Bytespider",
+  "meta-externalagent": "Meta-ExternalAgent",
+});
+
+/**
+ * A function that gives the evidence Vercel has about a request's agent, as core's classifyAgent() takes it,
+ * or undefined. It never throws. A verified bot that is not on the list is no evidence, not a bot without a name.
+ * @returns {(request: Request) => Readonly<{ host: Readonly<{ verified: true, family: string }> }> | undefined}
+ */
+export function createVercelAgentEvidenceGetter() {
+  return (request) => {
+    const metadata = readVercelVerifiedBotMetadata(request);
+    if (metadata === null || !Object.hasOwn(VERCEL_VERIFIED_BOT_ALLOWLIST, metadata.botName)) return undefined;
+    return Object.freeze({ host: Object.freeze({ verified: true, family: VERCEL_VERIFIED_BOT_ALLOWLIST[metadata.botName] }) });
+  };
+}
+
+/** The evidence core takes while serving. It can only have a request refused. */
+export const SERVING_EVIDENCE_KEYS = Object.freeze(["host", "verifiedSignature", "verifySignature"]);
+/** The evidence core's classifyAgent() takes, and all that is kept of a site's own answer. */
+export const EVIDENCE_KEYS = Object.freeze([...SERVING_EVIDENCE_KEYS, "clientIp", "ipRanges"]);
+/** What an evidence reader would say of a request that nobody is asked about. */
+export const NO_EVIDENCE = Object.freeze({ serving: undefined, analytics: undefined, failed: false });
+
+/** Whether a value is a promise, or acts like one: that answer comes too late. Its rejection is contained. */
+function isAsyncResult(value) {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
+  if (typeof value.then !== "function") return false;
+  Promise.resolve(value).catch(() => {});
+  return true;
+}
+
+/**
+ * A signature check that runs on its first use and at most once, always on `request`. The collector and core
+ * both ask for it, core in more than one step, and a check may accept a nonce only once. One that throws or
+ * returns a promise proves nothing, which core reads from undefined.
+ */
+function verifyOnce(verify, owner, request) {
+  let isDone = false;
+  let answer;
+  return function verifySignature() {
+    if (!isDone) {
+      isDone = true;
+      try {
+        const result = Reflect.apply(verify, owner, [request]);
+        answer = isAsyncResult(result) ? undefined : result;
+      } catch {
+        // No answer.
+      }
+    }
+    return answer;
+  };
+}
+
+/** The fields of a site's own answer that can be used. Throws for a promise, and for a field that cannot be read. */
+function keepEvidence(raw, request) {
+  if (isAsyncResult(raw)) throw new TypeError("marque: getAgentEvidence must be synchronous");
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const kept = {};
+  for (const key of EVIDENCE_KEYS) {
+    const value = raw[key];
+    if (value !== undefined && !isAsyncResult(value)) kept[key] = value;
+  }
+  if (typeof kept.verifySignature === "function") kept.verifySignature = verifyOnce(kept.verifySignature, raw, request);
+  return kept;
+}
+
+/** The given fields of `evidence` that are set, or undefined for none. */
+function pickEvidence(evidence, keys) {
+  const fields = keys.filter((key) => evidence[key] !== undefined).map((key) => [key, evidence[key]]);
+  return fields.length > 0 ? Object.fromEntries(fields) : undefined;
+}
+
+/**
+ * What is known about who sent a request: what Vercel says, when it is to be believed, then what the site's own
+ * `getAgentEvidence` says. Every Vercel entry point serves by it. Null when there is nobody to ask. The
+ * `getAgentEvidence` of an `analytics` option is the collector's alone and must never be given here.
+ *
+ * The reader never throws. Call it once for each GET, with the original request. `serving` is for core, and
+ * `analytics` for the collector: both hold the same verifySignature, so they cannot disagree. `failed` says that
+ * the site's own function threw or returned a promise. Then nobody knows who is asking, and only named readers may be
+ * served. An answer that is no object, such as null, is not a failure.
+ * @param {{ getAgentEvidence?: ((request: Request) => object | null | undefined) | null, trustVercelVerifiedBot?: boolean }} [options]
+ * @returns {((request: Request) => { serving: object | undefined, analytics: object | undefined, failed: boolean }) | null}
+ * @throws {TypeError} on a `getAgentEvidence` that is not a function
+ */
+export function createServingEvidenceReader({ getAgentEvidence, trustVercelVerifiedBot = false } = {}) {
+  const hasCaller = typeof getAgentEvidence === "function";
+  if (!hasCaller && getAgentEvidence !== undefined && getAgentEvidence !== null) {
+    throw new TypeError("marque: getAgentEvidence must be a function");
+  }
+  const readVercel = trustVercelVerifiedBot ? createVercelAgentEvidenceGetter() : null;
+  if (!hasCaller && !readVercel) return null;
+  return function readEvidence(request) {
+    const vercel = readVercel ? readVercel(request) : undefined;
+    let caller;
+    let failed = false;
+    if (hasCaller) {
+      try {
+        caller = keepEvidence(getAgentEvidence(request), request);
+      } catch {
+        failed = true;
+      }
+    }
+    const merged = { ...vercel, ...caller };
+    return { serving: pickEvidence(merged, SERVING_EVIDENCE_KEYS), analytics: pickEvidence(merged, EVIDENCE_KEYS), failed };
+  };
+}
+
+/** A copy of a GET for the `getAgentEvidence` of an `analytics` option, which must not change the request that is served. */
+export function copyForTelemetry(request) {
+  try {
+    return request.method === "GET" ? request.clone() : request;
+  } catch {
+    return request;
+  }
+}
+
+// ---------------------------------------------------------------- published IP ranges
+
+/** The most ranges one family may have, which is also core's own limit for a list it reads. */
+export const MAX_AGENT_IP_PREFIXES_PER_FAMILY = 4096;
+/** The most ranges one build may have, repeated ones included. */
+export const MAX_AGENT_IP_TOTAL_PREFIXES = 4096;
+
+// The address rules of core/agents.mjs, repeated here because this file imports nothing. Core reads the ranges
+// again for each request and skips one it cannot read, so a build has to refuse it.
+const MAX_IP_LENGTH = 64; // also the longest range
+const IPV4_OCTET_RE = /^(?:0|[1-9][0-9]{0,2})$/;
+const IPV6_GROUP_RE = /^[0-9a-f]{1,4}$/i;
+const PREFIX_LENGTH_RE = /^[1-9][0-9]{0,2}$/; // no leading zero, and never 0
+
+/** The four octets of an IPv4 address, or null. */
+function parseIpv4(text) {
+  const octets = text.split(".");
+  return octets.length === 4 && octets.every((octet) => IPV4_OCTET_RE.test(octet) && Number(octet) <= 255) ? octets.map(Number) : null;
+}
+
+/** The eight groups of an IPv6 address, or null. */
+function parseIpv6(text) {
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const groups = halves.map((half) => (half === "" ? [] : half.split(":")));
+  // Dotted-quad notation is allowed only for the last 32 bits.
+  const tail = groups[groups.length - 1];
+  if (tail.length > 0 && tail[tail.length - 1].includes(".")) {
+    const ipv4 = parseIpv4(tail.pop());
+    if (ipv4 === null) return null;
+    tail.push((ipv4[0] * 256 + ipv4[1]).toString(16), (ipv4[2] * 256 + ipv4[3]).toString(16));
+  }
+  const absent = 8 - groups.flat().length;
+  if (halves.length === 2 ? absent < 1 : absent !== 0) return null;
+  const all = halves.length === 2 ? [...groups[0], ...Array(absent).fill("0"), ...groups[1]] : groups[0];
+  return all.every((group) => IPV6_GROUP_RE.test(group)) ? all.map((group) => parseInt(group, 16)) : null;
+}
+
+/** An address as `{ bits, parts }`, or null. */
+function parseIp(text) {
+  const bits = text.includes(":") ? 128 : 32;
+  const parts = bits === 128 ? parseIpv6(text) : parseIpv4(text);
+  return parts && { bits, parts };
+}
+
+/** Whether this is a range core can match: it never matches one of length 0, however that is written. */
+function isAgentCidr(value) {
+  if (typeof value !== "string" || value.length > MAX_IP_LENGTH) return false;
+  const slash = value.indexOf("/");
+  if (slash === -1) return false;
+  const network = parseIp(value.slice(0, slash));
+  const digits = value.slice(slash + 1);
+  if (network === null || !PREFIX_LENGTH_RE.test(digits) || Number(digits) > network.bits) return false;
+  // ::ffff:0:0/96 is every IPv4 address, so it is 0.0.0.0/0 in another notation.
+  const isAllOfIpv4 = network.bits === 128 && Number(digits) === 96 && network.parts.slice(0, 6).join() === "0,0,0,0,0,65535";
+  return !isAllOfIpv4;
+}
+
+/**
+ * The client's address as Vercel states it, or null. Never throws. Only the header Vercel sets itself is read:
+ * a client can write anything into the common forwarding header. A list of addresses says nothing certain
+ * about which one is the client, so it is null too.
+ * @param {Request} request
+ * @returns {string | null} exactly as in the header
+ */
+export function readSingleVercelClientIp(request) {
+  try {
+    const value = request?.headers?.get?.("x-vercel-forwarded-for");
+    return typeof value === "string" && value.length <= MAX_IP_LENGTH && parseIp(value) !== null ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A plain object's own keys, or null for anything else, and for an object with symbol or hidden keys. */
+function plainKeys(value) {
+  if (value === null || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return null;
+  const keys = Object.keys(value);
+  return Reflect.ownKeys(value).length === keys.length ? keys : null;
+}
+
+const UTC_TIME_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/;
+
+/** The time as milliseconds, or null unless it is a real one, written in full in UTC. */
+function parseUtcTime(value) {
+  const match = typeof value === "string" ? UTC_TIME_RE.exec(value) : null;
+  const ms = match ? Date.parse(value) : NaN;
+  // Date.parse() turns February 30 into a day in March. Written out again, that is not the same date.
+  return Number.isFinite(ms) && new Date(ms).toISOString() === `${match[1]}.${(match[2] ?? "").padEnd(3, "0")}Z` ? ms : null;
+}
+
+/**
+ * The checked `agentIpRanges` option, or null when it is off: the IP ranges that agents' operators publish.
+ * An address in one confirms an agent that the request already names, and never names one itself.
+ *
+ * The ranges are part of the build, so they need an end: at `expiresAt` the function stops using them. A time
+ * in the past is not an error here, or an old commit could no longer be built.
+ * @param {unknown} value `{ expiresAt, families }`, with `expiresAt` such as "2027-01-31T00:00:00Z" and `families`
+ *   an array of CIDR strings by family name
+ * @param {ReadonlySet<string> | readonly string[]} validFamilies core's AGENT_FAMILIES
+ * @returns {Readonly<{ expiresAt: string, expiresAtMs: number, families: Readonly<Record<string, readonly string[]>>,
+ *   familyCount: number, prefixCount: number }> | null} without repeated ranges
+ * @throws {TypeError}
+ */
+export function normalizeAgentIpRanges(value, validFamilies) {
+  if (value === undefined || value === null || value === false) return null;
+  const known = new Set(validFamilies);
+  if (plainKeys(value)?.toSorted().join() !== "expiresAt,families") {
+    throw new TypeError("marque: agentIpRanges must be a plain object with exactly expiresAt and families");
+  }
+  const { expiresAt, families: given } = value;
+  const expiresAtMs = parseUtcTime(expiresAt);
+  if (expiresAtMs === null) throw new TypeError('marque: agentIpRanges.expiresAt must be a real UTC time, such as "2027-01-31T00:00:00Z"');
+  const names = plainKeys(given);
+  if (names === null || names.length === 0) throw new TypeError("marque: agentIpRanges.families must be a plain object with at least one agent family");
+
+  const families = {};
+  let givenCount = 0;
+  let prefixCount = 0;
+  for (const name of names) {
+    if (!known.has(name)) throw new TypeError(`marque: agentIpRanges.families has ${JSON.stringify(name)}, which is not an agent family Marque knows`);
+    const list = given[name];
+    if (!Array.isArray(list) || list.length === 0 || list.length > MAX_AGENT_IP_PREFIXES_PER_FAMILY) {
+      throw new TypeError(`marque: agentIpRanges.families[${JSON.stringify(name)}] must be an array of 1 to ${MAX_AGENT_IP_PREFIXES_PER_FAMILY} CIDR ranges`);
+    }
+    givenCount += list.length;
+    if (givenCount > MAX_AGENT_IP_TOTAL_PREFIXES) throw new TypeError(`marque: agentIpRanges must have at most ${MAX_AGENT_IP_TOTAL_PREFIXES} CIDR ranges in all`);
+    const ranges = Array.from(list);
+    const bad = ranges.findIndex((range) => !isAgentCidr(range));
+    if (bad !== -1) {
+      throw new TypeError(`marque: agentIpRanges.families[${JSON.stringify(name)}][${bad}] must be an IPv4 or IPv6 CIDR range that is not the whole internet, such as "203.0.113.0/24"`);
+    }
+    families[name] = Object.freeze([...new Set(ranges)]);
+    prefixCount += families[name].length;
+  }
+  return Object.freeze({ expiresAt, expiresAtMs, families: Object.freeze(families), familyCount: names.length, prefixCount });
+}
+
 // ---------------------------------------------------------------- measured fields
 
 /** A Vercel region code: an airport code and a number. */

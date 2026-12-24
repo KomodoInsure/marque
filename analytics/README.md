@@ -5,7 +5,8 @@ for a person, how often did Marque serve the compact copy?
 
 - **Counted:** `GET` requests from `ChatGPT-User`, `Claude-User` and
   `Perplexity-User` on the exact pages you configure. Nothing else is counted,
-  so this is not site-wide analytics.
+  so this is not site-wide analytics. [Observing agents](#observe-agents) adds other
+  AI agents as separate events, and leaves these counts as they are.
 - **An estimate:** the assistant name comes from the `User-Agent`, an unverified
   hint that anyone can send.
 - **Off by default:** nothing is recorded until you configure a destination.
@@ -192,6 +193,182 @@ HTTP collector or ingress answers `400`, which is final, and the event is lost.
 
 Events with and without `metrics` can share a log, a queue and a report.
 
+### Observe agents
+
+`observeAgents: true` also records which agent made each request. It is off by default, and
+never changes what is served:
+
+```js
+const collector = createAnalyticsCollector({
+  paths: ["/pricing"],
+  jsonLog: true,
+  observeAgents: true, // exactly true
+});
+```
+
+It does two things:
+
+- **The three readers keep their event,** `marque.response.v1`, which gains `agent` and
+  `format`.
+- **Other agents get an event of their own,** `marque.agent_observation.v1`: any other
+  [agent that core knows](../core/README.md#agent-classification-and-verification), such as
+  `FirecrawlAgent` or `GPTBot`, any client whose `Accept` prefers Markdown, and any client that
+  names agents that contradict each other. An ordinary browser is not recorded.
+
+Each request still produces at most one event.
+
+```json
+{"schema":"marque.response.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345,"agent":{"schema":"marque.agent.v1","family":"Claude-User","kind":"reader","verification":"claimed","prefersMarkdown":true},"format":"markdown"}
+{"schema":"marque.agent_observation.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","agent":{"schema":"marque.agent.v1","family":"FirecrawlAgent","kind":"fetcher","verification":"claimed","prefersMarkdown":true},"result":"compact","reason":"optimized","format":"markdown","htmlBytesBefore":6412,"htmlBytesAfter":2345}
+```
+
+**Why two schemas.** Your reader counts must not jump because you started to look at crawlers.
+Anything that counts `marque.response.v1` events keeps the same meaning before and after you
+turn this on, the compact share included. An observation has no `reader` field, so nothing can
+take it for a reader visit.
+
+#### The agent
+
+`agent` is a closed object, `marque.agent.v1`. It never holds text from the request:
+
+| Field | Meaning |
+|---|---|
+| `family` | A name from core's fixed list, or `null` when no agent was identified |
+| `kind` | `reader`, `fetcher`, `browser`, `search`, `training` or `unknown` |
+| `verification` | `verified`: trusted evidence confirms it. `claimed`: only a request header says so, which anyone can send. `unknown`: no agent was identified |
+| `prefersMarkdown` | Whether `Accept` prefers Markdown, whatever was served |
+
+On a `marque.response.v1` event, `family` is the event's `reader` or `null`. It is `null` when the
+request's other signals contradict its `User-Agent`. An event that names another family there is
+invalid (`invalid_agent`).
+
+#### The format served
+
+`format` is what was actually delivered, not what was asked for:
+
+| `format` | Meaning |
+|---|---|
+| `markdown` | Markdown. Always `compact` |
+| `html` | Compact HTML, or an original that the adapter knows to be HTML |
+| `null` | An original passed through as it is, with no format recorded, or an error |
+
+Observing agents alone adds no `metrics`. If you also turn on
+[serving metrics](#serving-metrics), `metrics.format` repeats the same value.
+
+#### Why an agent got the original
+
+Observations use the same results and reasons as `marque.response.v1`, and seven more. All seven
+are for an `original`:
+
+| `reason` | Meaning |
+|---|---|
+| `markdown_unavailable` | It asked for Markdown, but the page has no safe Markdown version |
+| `markdown_not_preferred` | It did not ask for Markdown, the only thing a client other than the three readers can get |
+| `ambiguous_agent` | Its signals are malformed, contradict each other or were disproved |
+| `interactive_agent` | It drives a browser, so it needs the real page |
+| `signed_browser_hint` | It has signature headers that do not name a known fetcher, so it may be a browser |
+| `navigation_request` | It looks like a browser opening a page |
+| `crawler_not_eligible` | It is a search or training crawler that asked for Markdown |
+
+- **Most agents that did not ask for Markdown** have `markdown_not_preferred`, crawlers included. If
+  [`markdownByAccept`](../core/README.md#markdown-for-other-clients-markdownbyaccept) is off they have
+  `not_optimized` instead, because core then serves nobody but the three readers.
+- **A `marque.response.v1` event never has these reasons.** Its list of reasons is unchanged, so an
+  older report still reads it. If core turns a reader's request down for one of the last six, the
+  event says `request_bypass`.
+- **A client without any signal is recorded in one case only:** its agents contradict each other,
+  such as a `User-Agent` with both `ExaUser` and `MistralAI-User`. The event then has `family: null`,
+  `result: "original"`, `reason: "ambiguous_agent"` and `format: null`. With any other result or
+  reason, such an event is invalid (`agent_no_signal`).
+
+#### Verify an agent
+
+**Request headers alone never make an agent `verified`.** To verify one, pass evidence that your
+host or your own code established:
+
+```js
+const collector = createAnalyticsCollector({
+  paths: ["/pricing"],
+  jsonLog: true,
+  observeAgents: true,
+  getAgentEvidence(request) {
+    const family = platformVerifiedFamily(request); // your code, from your host's own metadata
+    return family ? { host: { verified: true, family } } : null;
+  },
+});
+```
+
+| Evidence | Effect |
+|---|---|
+| `{ host: { verified: true, family } }` | Your platform identified the agent |
+| `{ clientIp, ipRanges }` | The address is in the ranges that the agent's operator publishes. This only confirms a family that the request already names |
+| `{ verifiedSignature }` or `{ verifySignature }` | The result of a Web Bot Auth check, or a synchronous function that makes one |
+
+[Core's guide](../core/README.md#verification) has the exact shapes, and what
+`verified: false` does.
+
+- **It must be synchronous.** A promise counts as no evidence. Do slow checks first, then pass
+  the result for that request: `collector.startRequest(request, { agentEvidence })`. It replaces
+  `getAgentEvidence` for the request.
+- **It fails open.** If the function throws or returns something unusable, the event is still
+  recorded and only the verification is lost. The response never depends on it.
+- **Never build it from request headers,** such as `X-Forwarded-For`. A client can send anything.
+- **It is asked only when needed:** with `observeAgents` on, for a `GET` to a page you configured.
+- **Neither the evidence nor the IP address is recorded.** The event only says `verified`.
+
+#### Where observations go
+
+| Destination | Takes observations |
+|---|---|
+| `jsonLog`, `onEvent`, `sink` and `sinks` | Yes. Tell the two kinds apart by `schema` |
+| `createHttpSink`, queues and the HTTP ingress | Yes |
+| The reference collector | With [`--observe-agents`](../examples/analytics-collector/README.md#observing-agents). They go to a file of their own |
+| Postgres | After [a migration that you run yourself](./QUEUE.md#let-a-table-take-agent-observations), or in a new table made for them |
+| PostHog | Yes, as [`marque_agent_observation`](./POSTHOG.md#marque_agent_observation) |
+| Workers Analytics Engine | Only in `agentAnalyticsEngine`, a dataset of their own |
+
+**`analyticsEngine` keeps holding reader events only,** with the same columns, so your existing
+queries stay right. Give observations a second dataset:
+
+```js
+createAnalyticsCollector({
+  paths: ["/pricing"],
+  observeAgents: true,
+  analyticsEngine: env.READER_EVENTS,     // marque.response.v1, without `agent` and `format`
+  agentAnalyticsEngine: env.AGENT_EVENTS, // marque.agent_observation.v1
+});
+```
+
+- **Never give both the same dataset.** Their columns differ.
+- **With `analyticsEngine` alone, other agents are not recorded at all:** `startRequest()` returns
+  `null` for them, because no destination could hold the event.
+- For your own list of sinks, use `createAgentObservationAnalyticsEngineSink(dataset)`.
+
+#### Turn observing on safely
+
+A version of Marque from before `observeAgents` refuses both an event with `agent` and an
+observation. An older HTTP collector or ingress answers `400`, which is final, and the event is lost.
+
+**To turn it on:**
+
+1. Upgrade everything that receives events, in the order for
+   [metrics](#turn-metrics-on-safely): collectors, workers and forwarders, the PostHog sink and the
+   machine that runs `marque report`, then the HTTP ingress.
+2. Start the reference collector with `--observe-agents`. Run the migration if you use Postgres.
+   Marque never runs it for you.
+3. Turn on `observeAgents` where events are made.
+
+**To roll back:**
+
+1. Turn `observeAgents` off where events are made, and wait until no older deployment serves traffic.
+2. Empty every queue and outbox of observations and of events with `agent`: pending, leased and
+   dead-lettered.
+3. Downgrade the HTTP ingress, then the workers and forwarders.
+4. Before you downgrade a self-hosted collector or drop its `--observe-agents`, stop it and archive
+   its files together. It refuses to open a journal with events it does not accept.
+
+[Agents in the queue](./QUEUE.md#events-with-agents) has the details for queues.
+
 ## Reliable HTTP delivery
 
 `createHttpSink` POSTs each event to a collector you run: best-effort delivery
@@ -236,8 +413,9 @@ invalid. The error never quotes them.
 
 ### What the collector receives
 
-- **Body:** one `marque.response.v1` event as plain JSON, with no wrapper. Invalid
-  events are never sent.
+- **Body:** one event as plain JSON, with no wrapper: a `marque.response.v1`, or with
+  [`observeAgents`](#observe-agents) also a `marque.agent_observation.v1`. Invalid events are
+  never sent.
 - **`Authorization: Bearer <token>`:** your runtime secret.
 - **`Idempotency-Key`:** random for each event and the same on every retry. Two
   identical events get different keys.
@@ -386,7 +564,8 @@ not that Marque will try again. A callback that throws or rejects changes nothin
 [`examples/analytics-collector/`](../examples/analytics-collector/) in the source
 checkout is a minimal Node collector that follows this contract. Its bearer token
 can only add events. It writes them to a local `events.jsonl` for `marque report`
-and has no remote endpoint for reading them back.
+and has no remote endpoint for reading them back. With `--observe-agents` it also takes
+[agent observations](#observe-agents), and keeps them in a separate `agent-observations.jsonl`.
 
 ### Send events to PostHog
 
@@ -429,12 +608,13 @@ Reads one local file of JSON lines, or stdin when no file or `-` is given.
 - **environment** defaults to `production`. Excluded `test` events are still
   shown as a count.
 
-When the log has [serving metrics](#serving-metrics), the text report adds the lines and
-tables below. The JSON report always has the same figures for every row, and also
-`byFormat`, `byRegion` and `byScopeFormatRegion` (adapter, result, format and region).
+When reader events have [serving metrics](#serving-metrics) (`metrics`) or an `agent`, the text
+report adds the lines and tables below. The JSON report always has the same figures for every
+row, and also `byFormat`, `byRegion` and `byScopeFormatRegion` (adapter, result, format and region).
 
-- **formats** counts `html`, `markdown` and `unreported`. An event without a format is
-  never assumed to be HTML.
+- **formats** counts `html`, `markdown` and `unreported`. Events with an `agent` report their
+  format, so this line is printed for them even with serving metrics off. An event without a
+  format is never assumed to be HTML.
 - **latency** is the p50 and p95 of `processingUs` over compact, original and failed
   responses. Events without a time are `unmeasured` and left out. A clock that did
   not advance is `unmeasured` on every built-in adapter, so expect no latency from Cloudflare
@@ -445,6 +625,31 @@ tables below. The JSON report always has the same figures for every row, and als
   version is larger.
 - **By format** and **By region** split the same figures. Events without a format or region
   are in the row `(unreported)`. The parentheses keep it apart from any real region name.
+- **metrics coverage** says how many reader events have each measurement. It is printed when
+  the log has events with an `agent` and some `metrics` lack a time or region.
+
+Everything except **formats** needs reader events with `metrics`. If the log has events with an
+`agent` and its `metrics` hold no time, region or compressed size, the report leaves out
+**latency**, **est. compressed**, **By region** and the latency columns of **By format**,
+instead of filling them with `n/a`.
+
+When the log has [agent observations](#observe-agents), the text report ends with a section
+**Agent observations**: their own totals, `prefers md`, `verification`, `formats` and decoded
+bytes, then tables by agent and by page, and their reasons. All of these are printed even with
+serving metrics off. `latency` and `est. compressed` are added only when an observation has a
+time or a compressed size, and `metrics coverage` when observations have `metrics` but some of
+the measurements are missing.
+
+- **They never enter the figures above it.** The totals, the share and the tables by family count
+  `marque.response.v1` events only. The `counted` line says how many there are of each kind.
+- **reader signals** says how many reader events have an `agent`, how many of those asked for
+  Markdown, and how many are verified. These events stay in the reader totals.
+- **In JSON** the observations are under `agentObservations`, and the reader signals under
+  `readerAgentSignals`. `totals`, `byPage` and the other tables keep their meaning.
+- **An older `marque report`** counts these lines as `invalid`, so upgrade it first.
+
+The reference collector keeps the two kinds in separate files, so its `events.jsonl` gives a report
+of readers alone. Run `marque report` on `agent-observations.jsonl` for the rest.
 
 The percentiles are exact, with no interpolation or sampling. `marque report`, the PostHog
 dashboard and the `report-sql` queries of
@@ -465,10 +670,11 @@ microseconds when you need an exact match.
 
 - Events hold the page path or alias you configured, a timestamp, byte counts
   and fixed codes. Optional metrics add a processing time and the region code of
-  your own host. They never hold a requested URL, query, IP address, header or
-  raw `User-Agent`.
+  your own host. With `observeAgents`, they add an agent's name and kind from a fixed list,
+  whether it was verified and whether it asked for Markdown. They never hold a requested URL,
+  query, IP address, header or raw `User-Agent`.
 - The report is offline and read-only. Lines that are not valid events are
   counted as `invalid` and never printed.
 - It reads at most 8 KiB per line, 1,000,000 lines and 256 MiB, and says so when
-  it stops early. Beyond 200 pages, 64 regions or 32 reasons per row, the rest are
+  it stops early. Beyond 200 pages, 64 regions or 64 reasons per result, the rest are
   grouped as `(other)` and `(other reasons)`. The first ones in the log keep their own row.

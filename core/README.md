@@ -1,6 +1,6 @@
 # Marque core
 
-Marque core is a portable optimizer for approved public HTML pages. When a user-initiated AI retrieval reader (`ChatGPT-User`, `Claude-User`, or `Perplexity-User`) requests an enrolled page, it removes scripts other than JSON-LD, `<style>` blocks, presentation-only inline `style` attributes, stylesheet and preload links, and HTML comments. Text, tables, links, metadata, canonical tags, and JSON-LD stay intact. The repository demo measures sample HTML bytes on offline fixtures, and there is no evidence that Marque increases citations.
+Marque core is a portable optimizer for approved public HTML pages. When a user-initiated AI retrieval reader (`ChatGPT-User`, `Claude-User`, or `Perplexity-User`) requests an enrolled page, it removes scripts other than JSON-LD, `<style>` blocks, presentation-only inline `style` attributes, stylesheet and preload links, and HTML comments. Text, tables, links, metadata, canonical tags, and JSON-LD stay intact. The opt-in [`markdownByAccept`](#markdown-for-other-clients-markdownbyaccept) option also serves Markdown, never compact HTML, to other clients that ask for it and are not browsers or crawlers. The repository demo measures sample HTML bytes on offline fixtures, and there is no evidence that Marque increases citations.
 
 The runtime is plain ESM JavaScript with zero dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`), so it runs unchanged on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun, and AWS Lambda. It makes no network calls, no AI calls, and no telemetry. The same input always produces the same output.
 
@@ -18,20 +18,20 @@ export default {
 
 ## Install and packaging
 
-The package is `marque` version `0.3.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
+The package is `marque` version `0.4.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
 
 ```sh
 # in the marque source checkout
 npm pack --dry-run                         # inspect included files
-npm pack                                   # writes marque-0.3.0.tgz
+npm pack                                   # writes marque-0.4.0.tgz
 
 # in your project
-npm install /path/to/marque/marque-0.3.0.tgz
+npm install /path/to/marque/marque-0.4.0.tgz
 ```
 
-The `marque-0.3.0.tgz` tarball ships five things.
+The `marque-0.4.0.tgz` tarball ships five things.
 
-- The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
+- The portable core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
 - The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
 - Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
 - The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
@@ -41,7 +41,7 @@ The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README
 
 Tests, store conformance suites and live-service test harnesses stay out. Except for the five Vercel overlay files behind `"marque/vercel/overlay"`, hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
 
-`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same ten portable Web-API exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
+`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same 24 portable Web-API exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
 
 | Import | File | Provides |
 | --- | --- | --- |
@@ -68,7 +68,7 @@ The CLI (`marque check`, `marque report` and `marque measure`) is reachable only
 - `Claude-User` ([Anthropic crawlers](https://support.claude.com/en/articles/8896518-does-anthropic-crawl-data-from-the-web-and-how-can-site-owners-block-the-crawler))
 - `Perplexity-User` ([Perplexity crawlers](https://docs.perplexity.ai/docs/resources/perplexity-crawlers))
 
-Provider bots serve distinct roles and do not behave alike. Marque matches only the three user-triggered retrieval tokens and serves the original page HTML for every other category.
+Provider bots serve distinct roles and do not behave alike. `isReader` matches only the three user-triggered retrieval tokens, and by default Marque serves the original page HTML for every other category.
 
 | Traffic role | Documented tokens and clients | `isReader` and Marque behavior |
 | --- | --- | --- |
@@ -77,9 +77,86 @@ Provider bots serve distinct roles and do not behave alike. Marque matches only 
 | Model training crawlers | `GPTBot`, `ClaudeBot` | Skips (`false`), serves original page HTML |
 | Ordinary and hosted interactive browsers | Chrome, Safari, Firefox, and Anthropic's hosted browser [`Claude-Agent`](https://support.claude.com/en/articles/18234133-how-do-anthropic-hosted-browsers-identify-themselves-when-they-browse-the-web-on-a-user-s-behalf) | Skips (`false`), serves original page HTML |
 
+Named crawlers, browser agents, and ordinary browser page loads keep the original page with every option on. [`classifyAgent`](#agent-classification-and-verification) names many more agents without changing what any of them is served.
+
 Perplexity classifies `PerplexityBot` strictly as a search and indexing crawler and states it does not crawl for model training. Anthropic documents `Claude-Agent` as a hosted browser that may need JavaScript for interactive tasks, so leaving browser traffic untouched keeps interactive pages working. Look-alike substrings such as `NotChatGPT-User`, `Claude-UserPreview`, `Claude-User-Preview`, `X-ChatGPT-User/1.0`, and `ChatGPT-Users` also return `false`.
 
 A `User-Agent` header is an unverified format hint that any client can send. It proves neither caller identity nor user intent, and grants no access, so keep authentication and access control at your site and enable public pages only. Many AI-assisted tools fetch through ordinary browsers, proxies, or other clients, so Marque makes no claim to detect all AI traffic.
+
+## Agent classification and verification
+
+Two modules answer two different questions.
+
+- `core/reader.mjs` decides who may be served compact HTML. It holds the three readers above and nothing else, and `isReader` is unchanged.
+- `core/agents.mjs` names known agents for observation. `classifyAgent(request, options?)` says who appears to be calling and how reliable that is, never what to serve. A family listed here gains no eligibility.
+
+```js
+classifyAgent(request);
+// { family: "ExaUser", kind: "fetcher", verification: "claimed", prefersMarkdown: true }
+```
+
+The result is a frozen object with exactly these four keys. `family` is a member of `AGENT_FAMILIES` or `null`, `kind` a member of `AGENT_KINDS`, `verification` a member of `AGENT_VERIFICATIONS`, and `prefersMarkdown` the result of `prefersMarkdown` for the request's `Accept`. It never contains text from the request, and `classifyAgent` never throws.
+
+| `kind` | Canonical families |
+| --- | --- |
+| `reader` | `ChatGPT-User`, `Claude-User`, `Perplexity-User` |
+| `fetcher` | `Google-GeminiNotebook`, `MistralAI-User`, `ExaUser`, `Shap-User`, `FirecrawlAgent`, `DuckAssistBot`, `Meta-ExternalFetcher` |
+| `browser` | `Claude-Agent`, `Google-Agent`, `ChatGPT-Agent` |
+| `search` | `OAI-SearchBot`, `Claude-SearchBot`, `PerplexityBot`, `Googlebot`, `Bingbot`, `DuckDuckBot`, `Applebot`, `ExaSearchBot`, `ShapBot` |
+| `training` | `GPTBot`, `ClaudeBot`, `CCBot`, `Bytespider`, `Meta-ExternalAgent` |
+| `unknown` | None (`family` is `null`) |
+
+User-Agent tokens match case-insensitively on the same boundaries as `isReader`.
+
+- `Google-NotebookLM`, a retired name, maps to the canonical `Google-GeminiNotebook`.
+- `ChatGPT-Agent` is OpenAI's signed ChatGPT cloud browser, recognized by `Signature-Agent: "https://chatgpt.com"` or a verified identity. It is not the `ChatGPT-User` reader.
+- `FirecrawlAgent` means Firecrawl made the request. The harness that called Firecrawl, such as Hermes, is never inferred.
+
+`Signature-Agent` also names a family when it holds an authority documented for exactly one.
+
+| Authority | Family |
+| --- | --- |
+| `https://chatgpt.com` | `ChatGPT-Agent` |
+| `https://agent.bot.goog` | `Google-Agent` |
+| `https://api.firecrawl.dev` | `FirecrawlAgent` |
+| `https://shap-user.parallel.ai` | `Shap-User` |
+| `https://shapbot.parallel.ai` | `ShapBot` |
+
+`https://crawler.exa.ai` is left out on purpose, because `ExaUser` and `ExaSearchBot` share it and it identifies neither.
+
+### Verification
+
+| `verification` | Meaning |
+| --- | --- |
+| `verified` | Trusted evidence in `options` confirms the family |
+| `claimed` | Only request headers name the family |
+| `unknown` | No family, or the signals are malformed or conflict |
+
+**Raw client headers never yield `verified`.** `User-Agent`, `Signature`, `Signature-Input`, `Signature-Agent`, `X-Forwarded-For` and every other header can be sent by anyone. Core does not check signatures or read forwarding headers. A User-Agent never authorizes access.
+
+Verification is opt-in. Core takes the evidence at its word, so pass only what your platform or your own code established, never a value copied from a request header.
+
+| Option | Accepted value | Effect |
+| --- | --- | --- |
+| `host` | `{ verified: true, family }` | An identity established by the hosting platform. Both keys are required. `{ verified: false, family }` disproves that family and says nothing about any other |
+| `clientIp` with `ipRanges` | An IPv4 or IPv6 address string, and published ranges by family in an object or `Map` | Confirms a family that another signal already names |
+| `verifiedSignature` | `{ verified: true, family }` or `{ verified: true, signatureAgent }` | The result of a signature check that already ran. `signatureAgent` must be one of the authorities above. `{ verified: false }` means the check failed |
+| `verifySignature` | `(request) => result` | The same result from a synchronous callback, which must not consume the request body |
+
+- Each `ipRanges` entry is an array of CIDR strings or the JSON shape providers publish, `{ prefixes: [{ ipv4Prefix }, { ipv6Prefix }] }`. Matching is offline. Prefix length `/0` never matches, malformed entries are skipped, and a list of more than 4,096 entries is refused. Providers share address pools, so an address alone never yields a family.
+- `{ verified: false }` from a signature check counts only when the request has a `Signature`, `Signature-Input` or `Signature-Agent` header, or when the other signature option reports a positive result. The family is then `null`, whatever `host` or `ipRanges` say. An unsigned request has no signature to disprove, so there the result creates no evidence and no conflict, and `host` and `ipRanges` verify as usual.
+- `verifySignature` must be a plain function that does not rely on `this`. Await an asynchronous check first and pass its result as `verifiedSignature`.
+
+Unsupported evidence is ignored, as if the option were missing. It neither verifies nor disproves anything, and does not hide the other sources.
+
+| Option | Ignored when |
+| --- | --- |
+| `host` | `verified` is missing or not a boolean, as in `{ family }`, or `family` is missing or not an exact member of `AGENT_FAMILIES`, as in `{ verified: true }` |
+| `verifiedSignature`, or the result of `verifySignature` | `verified` is missing or not a boolean, a positive result has neither `family` nor `signatureAgent`, `family` is unknown, `signatureAgent` is unlisted or shared (such as `https://crawler.exa.ai`), or the value is a promise |
+| `verifySignature` | It is not a function, is `async`, or throws |
+| Any | Reading it throws |
+
+Malformed or conflicting input fails closed to `{ family: null, kind: "unknown", verification: "unknown", prefersMarkdown }`, never a best guess. That covers an oversized or malformed `User-Agent` or `Signature-Agent`, sources or product tokens that name different families, several `Signature-Agent` authorities, a named family the host disproved, a failed signature check on a request with signature headers, and two signature results that contradict each other. `prefersMarkdown` still reflects `Accept`, and is `false` when the headers cannot be read.
 
 ## Checking a page before enrolling
 
@@ -103,7 +180,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 
 ### Local preview check
 
-Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.3.0` tarball.
+Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.4.0` tarball.
 
 ```sh
 marque check https://example.com/pricing          # live URL (source checkout: node cli/check.mjs check <url>)
@@ -122,12 +199,14 @@ Avoid `curl -s https://example.com/pricing | grep '$49'`. It gives false positiv
 
 ## API
 
-These eleven exports are stable for adapters.
+These 24 exports are stable for adapters.
 
 | Export | Signature | Notes |
 | --- | --- | --- |
 | `isReader` | `(userAgent: unknown) => boolean` | Synchronous. Returns `true` only for `ChatGPT-User`, `Claude-User`, or `Perplexity-User`, case-insensitive on a token boundary. |
-| `shouldOptimize` | `(request: Request, paths: string[]) => boolean` | Synchronous. Checks only the request side and never throws. |
+| `shouldOptimize` | `(request: Request, paths: string[], options?) => boolean` | Synchronous. Checks only the request side and never throws. Without `options`, only the three readers qualify. |
+| `inspectRequestDelivery` | `(request: Request, paths: string[], options?) => { ok, mode, allowCompactHtml, allowMarkdown, reason }` | Synchronous. The same checks, with [what may be served](#delivery-policy-inspectrequestdelivery) and why not. Returns a frozen object and never throws. |
+| `DELIVERY_MODES` | `readonly string[]` | Frozen `["none", "reader", "markdown_only"]`. |
 | `optimize` | `(request, response, paths, options?) => Promise<Response>` | Returns either a rewritten `Response` or the original `response` object, unread. |
 | `optimizeHtml` | `(html: string, options?) => string` | Synchronous string transform for static builds. Returns `html` unchanged when it does not transform. |
 | `htmlToMarkdown` | `(html: string, options?) => string \| null` | Synchronous. Converts a page, compact or original, to Markdown. Returns `null` when it cannot convert without losing content, and never throws. |
@@ -137,10 +216,23 @@ These eleven exports are stable for adapters.
 | `READER_PATTERN_SOURCE` | `string` | Exact RegExp source `(?:^\|[\s(;])(?:ChatGPT-User\|Claude-User\|Perplexity-User)(?=\/\|[\s;)]\|$)`. |
 | `READER_PATTERN_FLAGS` | `"i"` | Case-insensitive and non-global, so `.test()` keeps no `lastIndex` state. |
 | `UNSAFE_REQUEST_HEADERS` | `readonly string[]` | Frozen array of 23 lowercase request header names that disable the rewrite. |
+| `classifyAgent` | `(request: Request, options?) => { family, kind, verification, prefersMarkdown }` | Synchronous. [Names the calling agent](#agent-classification-and-verification). Returns a frozen object of closed values and never throws. |
+| `AGENT_FAMILIES` | `readonly string[]` | Frozen array of the 27 canonical family names, grouped by kind. |
+| `AGENT_KINDS` | `readonly string[]` | Frozen `["reader", "fetcher", "browser", "search", "training", "unknown"]`. |
+| `AGENT_VERIFICATIONS` | `readonly string[]` | Frozen `["verified", "claimed", "unknown"]`. |
+| `AGENT_PATTERN_SOURCE` | `string` | RegExp source matching every family token and the alias `Google-NotebookLM`, on the same boundaries as `READER_PATTERN_SOURCE`. |
+| `AGENT_PATTERN_FLAGS` | `"i"` | Case-insensitive and non-global. |
+| `isValidAgentFamily` | `(value: unknown) => boolean` | `true` for an exact member of `AGENT_FAMILIES`. Aliases and other casings are `false`. |
+| `isValidAgentKind` | `(value: unknown) => boolean` | `true` for a member of `AGENT_KINDS`. |
+| `isValidAgentVerification` | `(value: unknown) => boolean` | `true` for a member of `AGENT_VERIFICATIONS`. |
+| `isValidAgentClassification` | `(value: unknown) => boolean` | `true` for a plain object with exactly the four classification keys and consistent values: a `null` family with `unknown` kind and verification, or a known family with its own kind and `verified` or `claimed`. Never throws. |
+| `agentKindForFamily` | `(family: unknown) => string \| null` | The kind of a canonical family, or `null` for anything else. |
 
-`isReader` builds its RegExp directly from `READER_PATTERN_SOURCE` and `READER_PATTERN_FLAGS`. The pattern uses ES5 syntax only (a lookahead with no lookbehind, named groups, `\p{...}`, or `u`/`s` flags), so runtimes such as CloudFront Functions (`cloudfront-js-2.0`) can inline it verbatim at build time.
+`isReader` builds its RegExp directly from `READER_PATTERN_SOURCE` and `READER_PATTERN_FLAGS`. `AGENT_PATTERN_SOURCE` is generated from the same registry `classifyAgent` uses. Both patterns use ES5 syntax only (a lookahead with no lookbehind, named groups, `\p{...}`, or `u`/`s` flags), so runtimes such as CloudFront Functions (`cloudfront-js-2.0`) can inline them verbatim at build time.
 
-`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void`, `onProcessingStart?: () => void` and `onOriginalHtml?: (html) => void`. `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source, and `originalHtml` and `allowedOrigins`, which decide the [actions](#actions-extractactions) it lists. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` observer) are ignored.
+`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `markdownByAccept?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void`, `onProcessingStart?: () => void` and `onOriginalHtml?: (html) => void`. `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source, and `originalHtml` and `allowedOrigins`, which decide the [actions](#actions-extractactions) it lists. `extractActions` accepts `url`, `allowedOrigins` and `maxBytes`. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` observer) are ignored.
+
+`shouldOptimize`, `inspectRequestDelivery` and `optimize` share the request options `markdown`, `markdownByAccept`, `host`, `verifiedSignature` and `verifySignature`. The last three are [defensive only](#evidence-while-serving). `classifyAgent` accepts `host`, `clientIp`, `ipRanges`, `verifiedSignature` and `verifySignature`.
 
 ### Serving Markdown (`markdown`)
 
@@ -150,7 +242,7 @@ These eleven exports are stable for adapters.
 optimize(request, await fetch(request), paths, { markdown: true });
 ```
 
-Every request, response, and HTML check still runs first, so this option never makes another reader or page eligible. `optimize` then returns `text/markdown; charset=utf-8` when all of these hold.
+Every request, response, and HTML check still runs first, so this option alone never makes another client or page eligible. `optimize` then returns `text/markdown; charset=utf-8` when all of these hold.
 
 - `prefersMarkdown(request.headers.get("accept"))` is `true`. `text/markdown` must be named with `q` above 0. It must beat an explicit `text/html`, and it wins a tie with `text/*` or `*/*`. A missing or malformed `Accept`, or one with only wildcards, gets HTML.
 - The page converts without losing content.
@@ -177,6 +269,63 @@ A form is an action only when all of these hold. Any doubt puts it in `rejected`
 
 As in a browser, submitting a `GET` form replaces any query in its `action`, so `endpoint` never has one. In `uriTemplate`, hidden fields appear with their fixed values, each as often as the form has them, and a repeated field is an RFC 6570 expression such as `{&tags*}`. A text field that several controls share says how many there are, as `count` and as `text, repeated 3 times`. A hidden control with no value, often a trap for bots, is left out.
 
+### Markdown for other clients (`markdownByAccept`)
+
+Pass `markdownByAccept: true` as well to extend Markdown to clients that are not one of the three readers. Both options must be exactly `true`. Without `markdown: true` it does nothing, and by default only the readers are served.
+
+```js
+optimize(request, await fetch(request), paths, { markdown: true, markdownByAccept: true });
+```
+
+Any client qualifies, named or not, when the request passes every other request check, `prefersMarkdown` is `true` for its `Accept`, and none of these exclusions applies. They are checked in this order.
+
+| `reason` | The request |
+| --- | --- |
+| `markdown_not_preferred` | Does not prefer `text/markdown` in `Accept`. Ordinary browsers stop here |
+| `interactive_agent` | Names a `browser` family |
+| `crawler_not_eligible` | Names a `search` or `training` family |
+| `ambiguous_agent` | Has a malformed `User-Agent` or `Signature-Agent`, or identity signals that conflict or were disproved |
+| `signed_browser_hint` | Has a `Signature`, `Signature-Input` or `Signature-Agent` header, and `Signature-Agent` does not name a `fetcher` authority. A signed `ExaUser` request lands here, because Exa's authority is shared |
+| `navigation_request` | Looks like a browser loading a page: `Sec-Fetch-Mode`, `Sec-Fetch-Dest` or `Sec-Fetch-Site` has a value a programmatic `fetch()` would not send, or `Sec-Fetch-User`, `Upgrade-Insecure-Requests`, `Sec-Purpose` or `Purpose` is present |
+
+These clients never receive compact HTML. If the page cannot be converted (`fallback` / `markdown_unavailable`), or the Markdown is not smaller than the original (`unchanged` / `no_change`), they get the original response unread.
+
+### Delivery policy (`inspectRequestDelivery`)
+
+`inspectRequestDelivery(request, paths, options?)` is the one request-side decision behind `shouldOptimize` and `optimize`. Adapters share it instead of repeating the rules. It returns a frozen object with exactly five keys, and `reason` is `null` when `ok` is `true`.
+
+| `mode` | `ok` | `allowCompactHtml` | `allowMarkdown` | Client gets |
+| --- | --- | --- | --- | --- |
+| `"reader"` | `true` | `true` | `true` with `markdown: true` | Compact HTML, or Markdown when enabled and preferred |
+| `"markdown_only"` | `true` | `false` | `true` | Markdown or the original page |
+| `"none"` | `false` | `false` | `false` | The original page, with a request `bypass` reason |
+
+The mode is an upper limit. Response and HTML checks still follow. `shouldOptimize` returns `true` for both `"reader"` and `"markdown_only"`, so an adapter that needs to tell them apart must read `mode`.
+
+**Reader conflicts.** The three readers keep their defaults, but a request that names a reader and also carries a contradicting sign keeps the original page. These guards apply with every option off, in this order.
+
+| `reason` | Alongside the reader token |
+| --- | --- |
+| `ambiguous_agent` | A malformed `User-Agent` or `Signature-Agent` |
+| `interactive_agent` | A `browser` family |
+| `crawler_not_eligible` | A `search` or `training` family |
+| `signed_browser_hint` | Any other `Signature`, `Signature-Input` or `Signature-Agent` header |
+| `ambiguous_agent` | A `fetcher` family |
+| `ambiguous_agent` | Trusted evidence that disproves the claim: `host: { verified: false, family }` naming a reader in the `User-Agent`, or `verifiedSignature` and `verifySignature` results that contradict each other |
+| `navigation_request` | The browser navigation signs described above |
+
+Two readers in one `User-Agent` are still served as a reader, although `classifyAgent` returns a `null` family for them. If the host disproves either one, the request is refused.
+
+#### Evidence while serving
+
+Nothing is verified on the serving path by default, and `clientIp` and `ipRanges` are never evaluated there. `inspectRequestDelivery`, `requestEligibility`, `shouldOptimize` and `optimize` accept `host`, `verifiedSignature` and `verifySignature` purely as a defense, so that an interactive agent or crawler that the headers do not reveal, or a reader whose claim is disproved, keeps its original page. Evidence can only turn a request down, never make one eligible. It never moves a client into `"reader"` mode, even when it names a reader family. `verifySignature` is not called for a request that an earlier check already refused.
+
+These leave the decision as it was without evidence:
+
+- `{ verified: false }` from a signature check on an unsigned request, unless the other signature option is positive.
+- `host: { verified: false, family }` for a family the request does not name, such as `GPTBot` on a `Claude-User` request.
+- [Unsupported evidence](#verification).
+
 ### Decision reporting (`onDecision`)
 
 When `options.onDecision` is a function, `optimize` calls it exactly once per call, synchronously, just before returning. Non-function values are ignored. It receives a plain object with exactly four keys, or five with `markdown: true`.
@@ -191,12 +340,13 @@ When `options.onDecision` is a function, `optimize` calls it exactly once per ca
 
 | `outcome` | `reason` values | `bytesBefore` / `bytesAfter` |
 | --- | --- | --- |
-| `bypass` (request) | `invalid_input`, `method_not_get`, `path_not_enrolled`, `query_string`, `unsafe_request_header`, `request_cache_control_malformed`, `request_no_transform`, `not_reader` | `null` / `null`. The body is never read. |
+| `bypass` (request) | `invalid_input`, `method_not_get`, `path_not_enrolled`, `query_string`, `unsafe_request_header`, `request_cache_control_malformed`, `request_no_transform`, `not_reader`, `markdown_not_preferred`, `interactive_agent`, `signed_browser_hint`, `crawler_not_eligible`, `ambiguous_agent`, `navigation_request` | `null` / `null`. The body is never read. |
 | `bypass` (response) | `invalid_response`, `status_not_200`, `not_html`, `unsupported_charset`, `response_set_cookie`, `response_signed`, `cache_control_malformed`, `cache_control_forbidden`, `cache_control_not_public`, `cdn_cache_control_malformed`, `cdn_cache_control_forbidden`, `content_length_invalid`, `too_large`, `body_unavailable` | `null` / `null`. The body is never read, and `Content-Length` is not reported. |
 | `fallback` (body read) | `too_large`, `binary_body`, `stream_error` | Bytes received before the read was abandoned (`null` if none) / `null` |
 | `fallback` (empty) | `empty_body` | `0` / `0` |
 | `fallback` (decode) | `invalid_utf8`, `unsupported_charset` | Full body size / same |
 | `fallback` (HTML) | `malformed_html`, `html_shell`, `streamed_suspense`, `too_large`, `nul_byte`, `empty_body` | Full body size / same |
+| `fallback` (Markdown) | `markdown_unavailable`, only for a client that may not have compact HTML | Full body size / same |
 | `fallback` (unexpected) | `runtime_error` | `null` / `null` |
 | `unchanged` | `no_change` | Full body size / same |
 | `optimized` | `optimized` | Full body size / UTF-8 size of the rewritten body |
@@ -211,20 +361,35 @@ When `options.onProcessingStart` is a function, `optimize` calls it with no argu
 
 ### The original page (`onOriginalHtml`)
 
-When `options.onOriginalHtml` is a function, `optimize` calls it with the original page's decoded text just before it returns compact HTML. An adapter that converts that HTML to Markdown itself passes the text on to `htmlToMarkdown` as `originalHtml`. It is not called when `optimize` returns Markdown or the original response, and its errors never change the response.
+When `options.onOriginalHtml` is a function, `optimize` calls it with the original page's decoded text just before it returns compact HTML. An adapter that converts that HTML to Markdown itself passes the text on to `htmlToMarkdown` as `originalHtml`. It is not called when `optimize` returns Markdown or the original response, so never for a [`markdownByAccept`](#markdown-for-other-clients-markdownbyaccept) client that is not a reader. Its errors never change the response.
 
 ### Internal module exports
 
-`core/index.mjs` keeps exactly the eleven exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
+`core/index.mjs` keeps exactly the 24 exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
 
-- `core/policy.mjs`: `requestEligibility(request, paths)` returns `{ ok: true }` or `{ ok: false, reason }`, and `inspectResponseEligibility(response, maxBytes)` returns `{ ok: true, charset }` or `{ ok: false, reason }`. Neither throws, and both use the `bypass` reason codes listed above. `shouldOptimize` and `responseEligibility` are thin wrappers over them. A missing or invalid `maxBytes` means `DEFAULT_MAX_BYTES`. `parseDirectives`, `directives`, `parseHtmlContentType`, and `CDN_CACHE_HEADERS` are exported here too.
+- `core/agents.mjs`: `inspectAgent(request, options?)` returns the `classification` together with the facts behind it, all booleans or closed values: `ambiguous`, `matchedKinds`, `hasSignatureHeaders`, `hasSignedBrowserHint`, `hasKnownFetcherSignature`, `malformedUserAgent`, `malformedSignatureAgent`, `conflictingSignals`, `hasInteractiveConflict`, `hasCrawlerConflict`, and `verificationFailed`. `parseSignatureAgent(headerValue)` strictly parses the RFC 8941 string and dictionary forms and returns `{ valid, authorities }`. The authorities are sender-controlled text, so do not log them. `matchIpCidr(ip, cidr)` and `matchIpRanges(ip, ranges)` return booleans. None of them throws.
+- `core/policy.mjs`: `requestEligibility(request, paths, options?)` returns `{ ok: true }` or `{ ok: false, reason }`, and `inspectResponseEligibility(response, maxBytes)` returns `{ ok: true, charset }` or `{ ok: false, reason }`. Neither throws, and both use the `bypass` reason codes listed above. `requestEligibility` is `inspectRequestDelivery` without the mode, and `shouldOptimize` and `responseEligibility` are thin wrappers over the two. `isNavigationRequest(request)` is the navigation check above, and returns `true` for unknown or malformed values. `defensiveAgentOptions(options)` copies only `host`, `verifiedSignature` and `verifySignature`, and returns `undefined` when none is present. A missing or invalid `maxBytes` means `DEFAULT_MAX_BYTES`. `parseDirectives`, `directives`, `parseHtmlContentType`, and `CDN_CACHE_HEADERS` are exported here too.
 - `core/optimize.mjs`: the header rules used for Markdown responses. `mergeRobotsTag(existingHeader, metaDirectives)` returns the merged `X-Robots-Tag` or `null`, `hasCanonicalLinkHeader(linkValue)` tells whether a `Link` value already names a canonical URL, and `formatCanonicalLink(canonicalUrl)` returns a `Link` entry, or `null` for an unusable URL.
 - `core/actions.mjs`: `extractActionsFromTokens(tokens, options?)` works on buffered `inspectHtml` tokens, `cssHiding(tokens)` returns a function of an element's name and raw attributes that says whether the page's `<style>` elements hide it (`true`, `false` or `"unclear"`), `renderActions(actions)` writes the Markdown section and `parseMarkdownActions(markdown)` reads it back. `compareActionContracts(expected, actual)` returns `null`, or a reason code for the first difference in tool name, method, endpoint, fields, required or repeated flags, allowed or fixed values, or query template.
 - `core/html.mjs`: `inspectHtml(html, options?)` runs the transform in one tokenizer pass and returns `{ html, changed, reason, stats }`, where `reason` is `optimized`, `no_change`, or a fallback code with `html: null`. Its `options.onToken` observer receives one plain object per token, with `kind` of `script`, `style`, `link`, `comment`, `tag`, or `text`. Tokens carry `inert` (inside an inert `<template>`), and `tag` and `text` tokens also carry `hidden` (inside a hidden element or closed `<dialog>`). Observer errors are ignored. `optimize` never passes `onToken` through.
 
+Core modules import only these siblings.
+
+| Module | Imports |
+| --- | --- |
+| `reader.mjs`, `negotiation.mjs` | None |
+| `agents.mjs` | `reader.mjs`, `negotiation.mjs` |
+| `policy.mjs` | `reader.mjs`, `agents.mjs`, `negotiation.mjs` |
+| `html.mjs` | `policy.mjs` |
+| `actions.mjs` | `html.mjs`, `policy.mjs` |
+| `markdown.mjs` | `actions.mjs`, `html.mjs`, `policy.mjs` |
+| `optimize.mjs` | `policy.mjs`, `html.mjs`, `markdown.mjs`, `negotiation.mjs` |
+
+`policy.mjs` stays free of `html.mjs`, `actions.mjs`, `markdown.mjs` and `optimize.mjs`, so request checks load no HTML or Markdown code.
+
 ### Platforms that cannot import the core
 
-On a platform such as a CloudFront Function, inline `READER_PATTERN_SOURCE`, `READER_PATTERN_FLAGS`, and `UNSAFE_REQUEST_HEADERS` at build time.
+On a platform such as a CloudFront Function, inline `READER_PATTERN_SOURCE`, `READER_PATTERN_FLAGS`, and `UNSAFE_REQUEST_HEADERS` at build time. `AGENT_PATTERN_SOURCE` and `AGENT_PATTERN_FLAGS` can be inlined the same way.
 
 ```js
 var READER = new RegExp(READER_PATTERN_SOURCE, READER_PATTERN_FLAGS); // values inlined at build time
@@ -245,7 +410,7 @@ Every condition below must hold for `shouldOptimize` to return `true`.
 - The URL has no query parameters (`url.search === ""`). An empty trailing `?` has `url.search === ""` and matches `/pricing` (matching CloudFront Functions, which cannot tell `/pricing?` from `/pricing`). Any non-empty query such as `?a`, `?=`, `?=1`, or `?&` is rejected. `/pricing/?` fails on the trailing slash, and URL fragments are ignored.
 - None of the 23 headers in `UNSAFE_REQUEST_HEADERS` is present, listed in order as `cookie`, `authorization`, `proxy-authorization`, `range`, `if-range`, `poppy-session`, `x-prerender-revalidate`, `x-prerender-revalidate-if-generated`, `x-vercel-protection-bypass`, `x-vercel-set-bypass-cookie`, `x-draft-mode`, `x-preview`, `x-preview-token`, `cf-access-jwt-assertion`, `cf-access-client-id`, `cf-access-client-secret`, `rsc`, `next-router-state-tree`, `next-router-prefetch`, `next-router-segment-prefetch`, `next-action`, `x-nextjs-data`, and `x-middleware-subrequest`. The final seven are Next.js and React Server Components headers for RSC payloads, router prefetches, server actions, `getServerSideProps` data, and middleware subrequests.
 - Request `Cache-Control` contains no `no-transform` directive and parses cleanly under RFC 9111 §5.2. Unknown directives like `x-no-transform` and quoted parameter values like `ext="a, no-transform"` do not trigger a bypass. Any malformed value fails closed and skips optimization.
-- `isReader(request.headers.get("user-agent"))` returns `true`.
+- `isReader(request.headers.get("user-agent"))` returns `true` and no [reader conflict](#delivery-policy-inspectrequestdelivery) applies. With `markdown: true` and `markdownByAccept: true`, a client that is not a reader can qualify for [Markdown only](#markdown-for-other-clients-markdownbyaccept) instead.
 
 ### Response (`optimize`, checked before reading the body)
 
@@ -291,7 +456,7 @@ Every bypass or fallback returns the exact original `response` object unread, an
 
 A rewrite returns a new `Response` with status `200` and the original `statusText`, copying all headers with these updates.
 
-- Deleted headers include `content-length`, `content-encoding`, `etag`, `last-modified`, `accept-ranges`, `content-md5`, `digest`, `content-digest`, `repr-digest`, `cdn-cache-control`, `cloudflare-cdn-cache-control`, `vercel-cdn-cache-control`, `surrogate-control`, `edge-control`, `expires`, `age`, and `pragma`.
+- Deleted headers include `content-length`, `content-encoding`, `etag`, `last-modified`, `accept-ranges`, `content-md5`, `digest`, `content-digest`, `repr-digest`, `cdn-cache-control`, `cloudflare-cdn-cache-control`, `vercel-cdn-cache-control`, `surrogate-control`, `edge-control`, `expires`, `age`, `cf-cache-status`, and `pragma`.
 - `cache-control` is set to `private, no-store`.
 - `User-Agent` is appended once to `Vary` (case-insensitive check). Existing tokens remain (`Accept-Encoding` becomes `Accept-Encoding, User-Agent`), and `Vary: *` stays `*`.
 - With `markdown: true`, `Accept` is added to `Vary` in the same way, on compact HTML as well as Markdown (`Accept-Encoding` becomes `Accept-Encoding, Accept, User-Agent`).
