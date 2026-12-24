@@ -10,8 +10,12 @@
 #   GET, exact enrolled path (case-sensitive), no query string, reader
 #   User-Agent token, none of the bypass headers below (credentials, ranges,
 #   conditionals, Poppy, preview, protection bypass, framework/RSC, any request
-#   Cache-Control), and the variant file exists. A missing variant means no
-#   match: the original page is served.
+#   Cache-Control, HTTP message signatures, browser navigation), no other agent's
+#   token, and the variant file exists. A missing variant means no match: the
+#   original page is served.
+#
+# Compact HTML for the three named readers only. README.md says which options need
+# the Node handlers, and why: do not add Accept or bot-verification rules here.
 
 example.com {
 	root * /srv/dist
@@ -22,6 +26,8 @@ example.com {
 		method GET
 		# Same token boundaries as core isReader().
 		header_regexp User-Agent `(?i)(?:^|[\s(;])(?:ChatGPT-User|Claude-User|Perplexity-User)(?:[/\s;)]|$)`
+		# A User-Agent that also names another agent from core/agents.mjs is not a reader.
+		not header_regexp User-Agent `(?i)(?:^|[\s(;])(?:Google-GeminiNotebook|MistralAI-User|ExaUser|Shap-User|FirecrawlAgent|DuckAssistBot|Meta-ExternalFetcher|Claude-Agent|Google-Agent|ChatGPT-Agent|OAI-SearchBot|Claude-SearchBot|PerplexityBot|Googlebot|Bingbot|DuckDuckBot|Applebot|ExaSearchBot|ShapBot|GPTBot|ClaudeBot|CCBot|Bytespider|Meta-ExternalAgent|Google-NotebookLM)(?:[/\s;)]|$)`
 		not header Cookie *
 		not header Authorization *
 		not header Proxy-Authorization *
@@ -50,6 +56,24 @@ example.com {
 		not header X-Nextjs-Data *
 		not header X-Middleware-Subrequest *
 		not header Cache-Control *
+		# HTTP message signatures, and headers that only a browser loading a page sends.
+		not header Signature *
+		not header Signature-Input *
+		not header Signature-Agent *
+		not header Sec-Fetch-User *
+		not header Upgrade-Insecure-Requests *
+		not header Sec-Purpose *
+		not header Purpose *
+		# Sec-Fetch-* must be absent or have a value that a programmatic fetch() sends,
+		# the same as core isNavigationRequest(). The placeholder joins repeated headers.
+		# Keep the double negative: Caddy requires every `not` line to hold, but uses only
+		# the last of several `expression` lines.
+		not header Sec-Fetch-Mode ""
+		not expression `!{http.request.header.Sec-Fetch-Mode}.matches("(?i)^(?:cors|no-cors|same-origin|websocket)?$")`
+		not header Sec-Fetch-Dest ""
+		not expression `!{http.request.header.Sec-Fetch-Dest}.matches("(?i)^(?:empty)?$")`
+		not header Sec-Fetch-Site ""
+		not expression `!{http.request.header.Sec-Fetch-Site}.matches("(?i)^(?:same-origin|same-site|cross-site)?$")`
 		file /_marque{http.request.orig_uri.path}/index.html
 	}
 

@@ -95,15 +95,18 @@ function runtimeGraph(url, seen = new Map()) {
   return seen;
 }
 
-test("the HTTP sink's closure is schema and reader, on Web APIs only, and index does not load it", () => {
+test("the HTTP sink's closure is schema and the core it reads, on Web APIs only, and index does not load it", () => {
   const graph = runtimeGraph(new URL("./http.mjs", import.meta.url));
-  assert.deepEqual([...graph.keys()].sort(), ["analytics/http.mjs", "analytics/schema.mjs", "core/reader.mjs"]);
+  assert.deepEqual([...graph.keys()].sort(), [
+    "analytics/http.mjs", "analytics/schema.mjs", "core/agents.mjs", "core/negotiation.mjs", "core/reader.mjs",
+  ]);
   const forbidden = ['"node:', "'node:", "process.", "Buffer", "require(", "import(", "__dirname", "__filename", "global."];
   for (const [name, source] of graph) {
     for (const text of forbidden) assert.ok(!source.includes(text), `${name} contains ${text}`);
   }
   assert.deepEqual([...runtimeGraph(new URL("./index.mjs", import.meta.url)).keys()].sort(), [
-    "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "core/policy.mjs", "core/reader.mjs",
+    "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs", "core/agents.mjs", "core/negotiation.mjs", "core/policy.mjs",
+    "core/reader.mjs",
   ]);
 });
 
@@ -1100,4 +1103,100 @@ test("malformed metrics fail as invalid_event before any request, and are never 
     assert.deepEqual([calls.length, results.length], [0, 1]);
     assert.ok(!inspect(diagnostic).includes("canary"));
   }
+});
+
+// --- Agents ------------------------------------------------------------------------
+
+/** Who made a request, as `observeAgents` records it. */
+const agent = (overrides = {}) => ({
+  schema: "marque.agent.v1", family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true, ...overrides,
+});
+const readerAgent = (overrides = {}) => agent({ family: "Claude-User", kind: "reader", ...overrides });
+/** Neither a known family nor a preference for Markdown. An observation needs one, unless its reason is "ambiguous_agent". */
+const NO_SIGNAL = agent({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+/** A request from an agent that is no reader. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  agent: agent(), result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
+});
+/** The one observation without a signal: the request names agents that contradict each other. */
+const ambiguous = () => observation({ agent: NO_SIGNAL, result: "original", reason: "ambiguous_agent", format: null });
+/** A request from a reader. With an agent, an event carries its format itself. */
+const readerEvent = ({ metrics: measured, ...overrides } = {}) => event({
+  ...(measured !== undefined && { metrics: measured }), agent: readerAgent(), format: "markdown", ...overrides,
+});
+/** Every way an agent can make an event invalid. The text "canary" must never come back. */
+const MALFORMED_AGENT_EVENTS = [
+  observation({ agent: NO_SIGNAL }), observation({ agent: undefined }), observation({ agent: null }), observation({ reader: "Claude-User" }),
+  observation({ agent: agent({ canary: 1 }) }), observation({ agent: agent({ family: "canary" }) }), observation({ agent: agent({ kind: "reader" }) }),
+  observation({ agent: agent({ verification: "unknown" }) }), observation({ agent: agent({ verification: "canary" }) }),
+  observation({ agent: agent({ family: null }) }), observation({ agent: agent({ prefersMarkdown: "canary" }) }), observation({ format: "canary" }),
+  observation({ result: "error", reason: "upstream_5xx", htmlBytesBefore: null, htmlBytesAfter: null }), observation({ reason: "canary" }),
+  observation({ metrics: metrics({ format: "html" }) }), observation({ metrics: null }), observation({ schema: "marque.agent_observation.v2" }),
+  readerEvent({ agent: agent({ family: "canary" }) }), readerEvent({ agent: null }), readerEvent({ agent: agent({ canary: 1 }) }), event({ format: "markdown" }),
+  // An agent that is not the reader, and an agent and a format without each other.
+  readerEvent({ agent: readerAgent({ family: "Perplexity-User" }) }), readerEvent({ agent: agent() }), event({ agent: readerAgent() }),
+  readerEvent({ format: "canary" }), readerEvent({ metrics: metrics({ format: "html" }) }), readerEvent({ reason: "ambiguous_agent", result: "original", format: null }),
+  { ...ambiguous(), reason: "not_optimized" }, { ...ambiguous(), reason: "interactive_agent" },
+];
+
+test("events of both schemas share one sink, each as its canonical body", async () => {
+  const events = [
+    readerEvent(),
+    readerEvent({ agent: NO_SIGNAL }),
+    readerEvent({ metrics: metrics(), agent: readerAgent({ verification: "verified" }) }),
+    observation(),
+    observation({ metrics: metrics() }),
+    observation({ agent: agent({ family: "GPTBot", kind: "training", prefersMarkdown: false }), result: "original", reason: "crawler_not_eligible", format: null }),
+    observation({ agent: agent({ family: null, kind: "unknown", verification: "unknown" }), result: "original", reason: "markdown_unavailable", format: "html" }),
+    observation({ result: "error", reason: "upstream_5xx", format: null, htmlBytesBefore: null, htmlBytesAfter: null }),
+    ambiguous(),
+    event(),
+  ];
+  const { sink, calls } = setup();
+  for (const each of events) assert.deepEqual(pick(await sink(reversed(each))), [true, "ack", 201, 1, false], inspect(each));
+  assert.deepEqual(calls.map(c => c.init.body), events.map(each => JSON.stringify(each)));
+  assert.equal(new Set(calls.map(c => sentKey(c.init))).size, events.length);
+});
+
+test("an observation keeps its key and body for every retry, whatever happens to the caller's object", async () => {
+  for (const given of [observation({ metrics: metrics() }), readerEvent({ metrics: metrics() })]) {
+    const { sink, calls } = setup([fail(503), fail(500), ack]);
+    const mine = reversed(given);
+    const delivery = sink(mine, { idempotencyKey: "stored-key-1" });
+    mine.agent.family = "canary";
+    const diagnostic = await delivery;
+    assert.deepEqual([...pick(diagnostic), diagnostic.idempotencyKey], [true, "ack", 201, 3, false, "stored-key-1"]);
+    assert.deepEqual(calls.map(c => [sentKey(c.init), c.init.body]), Array(3).fill(["stored-key-1", JSON.stringify(given)]));
+    assert.doesNotMatch(JSON.stringify(diagnostic), /Firecrawl|Claude|canary/);
+  }
+});
+
+test("a malformed agent, or an observation without a signal, fails as invalid_event before any request", async () => {
+  const throwing = Object.defineProperty(observation(), "agent", { get: boom, enumerable: true });
+  for (const value of [throwing, ...MALFORMED_AGENT_EVENTS]) {
+    const { sink, calls, results } = setup();
+    const diagnostic = await sink(value);
+    assert.deepEqual([...pick(diagnostic), diagnostic.idempotencyKey], [false, "invalid_event", null, 0, false, null], inspect(value));
+    assert.deepEqual([calls.length, results.length], [0, 1]);
+    assert.ok(!inspect(diagnostic).includes("canary"));
+  }
+});
+
+test("a collector that observes agents delivers readers and other agents through one sink", async () => {
+  const { sink, calls } = setup();
+  const collector = createAnalyticsCollector({ paths: ["/pricing"], adapter: "cloudflare", observeAgents: true, onEvent: sink });
+  const pending = [];
+  const visit = headers => collector
+    .startRequest(new Request("https://site.example/pricing", { headers }), { waitUntil: promise => pending.push(promise) })
+    ?.recordResponse(new Response("<p>x</p>"), { reason: "not_optimized" });
+  visit({ "User-Agent": "Claude-User/1.0" });
+  visit({ "User-Agent": "GPTBot/1.2" });
+  visit({ "User-Agent": "curl/8", Accept: "text/markdown" });
+  visit({ "User-Agent": "Mozilla/5.0" });
+  await Promise.all(pending);
+  assert.deepEqual(calls.map(c => JSON.parse(c.init.body)).map(sent => [sent.schema, sent.agent.family, sent.agent.kind]), [
+    ["marque.response.v1", "Claude-User", "reader"], ["marque.agent_observation.v1", "GPTBot", "training"],
+    ["marque.agent_observation.v1", null, "unknown"],
+  ]);
 });

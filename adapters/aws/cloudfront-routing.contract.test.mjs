@@ -15,6 +15,8 @@ import {
   MAX_CLOUDFRONT_FUNCTION_BYTES,
   MAX_PUBLIC_PATH_LENGTH,
   CONDITIONAL_REQUEST_HEADERS,
+  BROWSER_REQUEST_HEADERS,
+  SIGNED_AGENT_HEADER,
   loadCoreRoutingPolicy,
   generateCloudFrontViewerRequestCode,
   compileCloudFrontViewerRequest,
@@ -66,7 +68,10 @@ import {
 } from "./cloudfront.fixtures.mjs";
 
 import * as core from "../../core/index.mjs";
+import { isNavigationRequest } from "../../core/policy.mjs";
 import { parseDirectives } from "../../core/policy.mjs";
+
+/** Core with its agent classifier, also while core/index.mjs does not export that yet. */
 
 const CODE = generateCloudFrontViewerRequestCode();
 const CODE_BYTES = Buffer.byteLength(CODE, "utf8");
@@ -1172,5 +1177,388 @@ describe("parity with core and shared integration fixtures", () => {
     for (const c of INELIGIBLE_REQUESTS) {
       assertOrigin(readerRequest({ uri: c.path, method: c.method || "GET", headers: c.headers || {} }), c.id);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in routing: observeAgents and markdownByAccept
+// ---------------------------------------------------------------------------
+
+describe("opt-in routing: observeAgents and markdownByAccept", () => {
+  const AGENTS = loadCoreRoutingPolicy(core);
+  const generate = (flags) => generateCloudFrontViewerRequestCode({ policy: AGENTS, ...flags });
+  const MODES = {
+    default: {}, observe: { observeAgents: true }, byAccept: { markdownByAccept: true }, both: { observeAgents: true, markdownByAccept: true },
+  };
+  const codes = Object.fromEntries(Object.entries(MODES).map(([name, flags]) => [name, generate(flags)]));
+  const routers = Object.fromEntries(Object.entries(codes).map(([name, code]) => [name, compileCloudFrontViewerRequest(code)]));
+  const variantIn = (mode, overrides) => {
+    const { variant, runtime } = route(overrides, { router: routers[mode] });
+    const sent = variant === "origin" ? [] : [{ fn: "selectRequestOriginById", args: [DEFAULT_LAMBDA_ORIGIN_ID] }];
+    assert.deepEqual(runtime.calls, sent, `${mode}: ${variant} ${JSON.stringify(overrides)}`);
+    return variant;
+  };
+  /** The variant in each mode, in the order observe, byAccept, both. The default build only knows named readers. */
+  const variants = (overrides) => {
+    assert.equal(variantIn("default", overrides), "origin", JSON.stringify(overrides));
+    return ["observe", "byAccept", "both"].map((mode) => variantIn(mode, overrides));
+  };
+
+  const CHROME = NON_READER_USER_AGENTS.Chrome;
+  const MARKDOWN = "text/markdown, text/html;q=0.9, */*;q=0.1";
+  const PAGE_LOAD = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+  const NAVIGATION = {
+    "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-user": "?1", "sec-fetch-dest": "document", "upgrade-insecure-requests": "1",
+  };
+  const claims = (family) => `Mozilla/5.0 (compatible; ${family}/1.0; +https://example.com/bot)`;
+  const FETCHERS = ["Google-GeminiNotebook", "Google-NotebookLM", "MistralAI-User", "FirecrawlAgent"];
+  const REFUSED = ["Google-Agent", "Claude-Agent", "ChatGPT-Agent", "OAI-SearchBot", "Googlebot", "GPTBot", "ClaudeBot"];
+
+  test("the variants are exactly reader, observe and origin", () => {
+    assert.deepEqual(VARIANTS, { READER: "reader", OBSERVE: "observe", ORIGIN: "origin" });
+    assert.ok(Object.isFrozen(VARIANTS));
+  });
+
+  test("size: every build stays well below the limit", (t) => {
+    for (const [mode, code] of Object.entries(codes)) {
+      const bytes = Buffer.byteLength(code, "utf8");
+      t.diagnostic(`${mode}: ${bytes} bytes`);
+      assert.ok(bytes < 7000, `${mode}: ${bytes}`);
+    }
+  });
+
+  test("off by default: neither the flags at false nor core's agent regex change a byte", () => {
+    assert.equal(codes.default, CODE);
+    assert.equal(generateCloudFrontViewerRequestCode({ observeAgents: false, markdownByAccept: false }), CODE);
+    for (const absent of ["observe", "prefersMarkdown", "signature-agent", "sec-fetch", "Google-Agent"]) assert.ok(!CODE.includes(absent), absent);
+  });
+
+  test("the flags must be booleans", () => {
+    for (const bad of ["true", 1, null]) {
+      assert.throws(() => generate({ observeAgents: bad }), TypeError);
+      assert.throws(() => generate({ markdownByAccept: bad }), TypeError);
+    }
+  });
+
+  test("ES5 only, one cf call, no Node or dynamic-code APIs in any build", () => {
+    for (const [mode, code] of Object.entries(codes)) {
+      assert.equal((code.match(/\bcf\./g) || []).length, 1, mode);
+      for (const banned of [/\brequire\b/, /\bprocess\b/, /\beval\b/, /\bFunction\(/, /=>/, /`/, /\b(?:let|const|class|async|await)\b/, /\(\?</, /\.\.\./, /\?\?/, /\?\./]) {
+        assert.doesNotMatch(code, banned, `${mode}: ${banned}`);
+      }
+    }
+  });
+
+  test("core's agent regex is inlined, never copied, and observeAgents is refused without one", async () => {
+    assert.ok(codes.observe.includes(`new RegExp(${JSON.stringify(core.AGENT_PATTERN_SOURCE)},${JSON.stringify(core.AGENT_PATTERN_FLAGS)})`));
+    assert.equal(AGENTS.provenance.agents, "core/index.mjs AGENT_PATTERN_SOURCE");
+    const { readFileSync } = await import("node:fs");
+    const source = readFileSync(new URL("./cloudfront-viewer-request.mjs", import.meta.url), "utf8").toLowerCase();
+    for (const family of core.AGENT_FAMILIES.filter((name) => !core.isReader(name) && !NON_READER_USER_AGENTS[name])) assert.ok(!source.includes(family.toLowerCase()), `${family} is copied`);
+
+    const { AGENT_PATTERN_SOURCE: _, ...older } = core;
+    const policy = loadCoreRoutingPolicy(older);
+    assert.equal(policy.agents, null);
+    assert.equal(generateCloudFrontViewerRequestCode({ policy }), CODE);
+    assert.throws(() => generateCloudFrontViewerRequestCode({ policy, observeAgents: true }), /observeAgents needs AGENT_PATTERN_SOURCE and AGENT_PATTERN_FLAGS from core\/index\.mjs/);
+    // Markdown by Accept works without it: the Lambda then turns away the agents this function cannot name.
+    const router = compileCloudFrontViewerRequest(generateCloudFrontViewerRequestCode({ policy, markdownByAccept: true }));
+    assertReader({ userAgent: "curl/8", headers: { accept: "text/markdown" } }, "older core", { router });
+    assertOrigin(browserRequest({ headers: { accept: PAGE_LOAD } }), "older core", { router });
+  });
+
+  test("an agent regex that is not ES5, or would match people's browsers, is refused", () => {
+    const load = (AGENT_PATTERN_SOURCE, AGENT_PATTERN_FLAGS = "i") => () => loadCoreRoutingPolicy({ ...core, AGENT_PATTERN_SOURCE, AGENT_PATTERN_FLAGS });
+    for (const source of ["", 1, null]) assert.throws(load(source), /non-empty string/, String(source));
+    for (const flags of ["g", "y", "u", "s", 1]) assert.throws(load("Google-Agent", flags), /flags/, String(flags));
+    for (const source of ["(?<!x)Google-Agent", "(?<name>Google-Agent)", "\\p{L}+-Agent"]) assert.throws(load(source), /ES5/, source);
+    for (const source of ["Mozilla", "Chrome", "Safari|Google-Agent", "x*", "Google-Agent|"]) assert.throws(load(source), /matches an ordinary browser/, source);
+  });
+
+  test("people never reach the Lambda, whatever is turned on", () => {
+    const browsers = [
+      CHROME, "Mozilla/5.0", "",
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+      "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0",
+    ];
+    for (const userAgent of browsers) {
+      for (const accept of [PAGE_LOAD, "text/html", "*/*", "text/x-component", "text/markdown;q=0.5, text/html", undefined]) {
+        for (const extra of [NAVIGATION, {}]) assert.deepEqual(variants({ userAgent, headers: { accept, ...extra } }), ["origin", "origin", "origin"], `${userAgent} ${accept}`);
+      }
+    }
+  });
+
+  test("named readers stay reader in every build, whatever they accept", () => {
+    for (const userAgent of Object.values(READER_USER_AGENTS)) {
+      for (const headers of [{}, { accept: PAGE_LOAD }, { accept: MARKDOWN }, { "signature-agent": '"https://chatgpt.com"' }]) {
+        for (const mode of Object.keys(MODES)) assert.equal(variantIn(mode, { userAgent, headers }), "reader", `${mode} ${userAgent}`);
+      }
+    }
+  });
+
+  test("a client that prefers Markdown: reader with markdownByAccept, observe with observeAgents alone", () => {
+    for (const userAgent of [CHROME, "curl/8.7.1", "node", "", null, ...FETCHERS.map(claims)]) {
+      assert.deepEqual(variants({ userAgent, headers: { accept: MARKDOWN } }), ["observe", "reader", "reader"], String(userAgent));
+    }
+    const split = { value: "text/markdown", multiValue: [{ value: "text/markdown" }, { value: "text/html" }] };
+    assert.deepEqual(variants({ userAgent: CHROME, headers: { accept: split } }), ["origin", "origin", "origin"], "two Accept lines are one list");
+  });
+
+  test("known agents are observed, and interactive or crawling ones never become reader", () => {
+    for (const family of [...FETCHERS, ...REFUSED]) {
+      assert.deepEqual(variants({ userAgent: claims(family), headers: { accept: PAGE_LOAD } }), ["observe", "origin", "observe"], family);
+      assert.deepEqual(variants({ userAgent: family.toLowerCase() }), ["observe", "origin", "observe"], family);
+    }
+    for (const family of REFUSED) assert.deepEqual(variants({ userAgent: claims(family), headers: { accept: MARKDOWN } }), ["observe", "origin", "observe"], family);
+    for (const userAgent of ["NotGoogle-Agent/1.0", "Google-AgentX/1.0", "xGPTBot"]) assert.deepEqual(variants({ userAgent }), ["origin", "origin", "origin"], userAgent);
+  });
+
+  test("one refused name anywhere in the User-Agent rules out reader, whatever the order", () => {
+    const vetoed = [
+      "FirecrawlAgent/1.0 GPTBot/1.0", "GPTBot/1.0 FirecrawlAgent/1.0", "FirecrawlAgent GPTBot", "FirecrawlAgent;GPTBot", "firecrawlagent/1.0 gptbot/1.0",
+      "(FirecrawlAgent/1.0; Claude-Agent/1.0)", "Google-NotebookLM/1.0 GPTBot/1.0", "FirecrawlAgent/1.0 ExaUser/1.0 GPTBot/1.0",
+    ];
+    for (const accept of ["text/markdown", MARKDOWN]) {
+      for (const userAgent of vetoed) assert.deepEqual(variants({ userAgent, headers: { accept } }), ["observe", "origin", "observe"], userAgent);
+      for (const userAgent of ["FirecrawlAgent/1.0", "FirecrawlAgent/1.0 FirecrawlAgent/1.0", "FirecrawlAgent/1.0 ExaUser/1.0", "FirecrawlAgent/1.0 NotGPTBot/1.0"]) {
+        assert.deepEqual(variants({ userAgent, headers: { accept } }), ["observe", "reader", "reader"], userAgent);
+      }
+      // A named reader is routed before the refused names are looked at.
+      for (const userAgent of ["Claude-User/1.0", "Claude-User/1.0 GPTBot/1.0", "GPTBot/1.0 Claude-User/1.0"]) {
+        for (const mode of Object.keys(MODES)) assert.equal(variantIn(mode, { userAgent, headers: { accept } }), "reader", `${mode} ${userAgent}`);
+      }
+    }
+  });
+
+  test("with markdownByAccept alone, a refused name after a fetcher's never invokes the Lambda", async () => {
+    const { simulator, siteHandler, lambdaHandler } = createScenario({ routerConfig: { policy: AGENTS, observeAgents: false, markdownByAccept: true } });
+    const headers = { accept: "text/markdown" };
+    const out = await simulator.request({ userAgent: "FirecrawlAgent/1.0 GPTBot/1.0", headers });
+    assert.equal(out.variant, "origin");
+    assert.equal(out.servedBy, DEFAULT_SITE_ORIGIN_ID);
+    assert.equal(siteHandler.calls.length, 1);
+    assert.equal(lambdaHandler.calls.length, 0, "zero Lambda invocations");
+    const control = await simulator.request({ userAgent: "FirecrawlAgent/1.0", headers });
+    assert.equal(control.servedBy, DEFAULT_LAMBDA_ORIGIN_ID, "control: the fetcher alone is routed");
+    assert.equal(lambdaHandler.calls.length, 1);
+  });
+
+  test("one compiled router gives the same answer on every call: no regex state outlives a request", () => {
+    // [User-Agent, byAccept, both]
+    const clients = [
+      ["FirecrawlAgent/1.0 GPTBot/1.0", "origin", "observe"], ["FirecrawlAgent/1.0", "reader", "reader"], ["GPTBot/1.0", "origin", "observe"], ["curl/8", "reader", "reader"],
+      ["FirecrawlAgent/1.0 ExaUser/1.0 GPTBot/1.0", "origin", "observe"], ["Claude-User/1.0", "reader", "reader"], ["GPTBot/1.0 FirecrawlAgent/1.0", "origin", "observe"], ["Claude-User/1.0 GPTBot/1.0", "reader", "reader"],
+    ];
+    const check = (mode, [userAgent, byAccept, both], label) => {
+      assert.equal(variantIn(mode, { userAgent, headers: { accept: "text/markdown" } }), mode === "both" ? both : byAccept, `${mode} ${label}: ${userAgent}`);
+    };
+    for (const mode of ["byAccept", "both"]) {
+      for (const client of clients) for (let i = 0; i < 5; i++) check(mode, client, `repeat ${i}`);
+      // Every ordered pair, so each client follows each other one.
+      for (const first of clients) {
+        for (const second of clients) {
+          check(mode, first, "first");
+          check(mode, second, `after ${first[0]}`);
+        }
+      }
+      // The only global regex over the agent names is the one refused() builds, and it does not repeat core's source.
+      const flags = JSON.stringify(`${core.AGENT_PATTERN_FLAGS}g`);
+      assert.equal(codes[mode].split(`new RegExp(A.source,${flags})`).length, 2, mode);
+      assert.equal(codes[mode].split(JSON.stringify(core.AGENT_PATTERN_SOURCE)).length, 2, mode);
+      assert.doesNotMatch(codes[mode], /\.flags\b/, mode);
+      assert.doesNotMatch(codes[mode], /^var \w+=new RegExp\(.*,"[a-z]*g[a-z]*"\);$/m, `${mode}: no module-level global regex`);
+    }
+  });
+
+  test("the refused families are core's own browser, search and training kinds", () => {
+    const kind = (family) => core.classifyAgent(new Request("https://kestrel.example/", { headers: { "user-agent": family } })).kind;
+    const want = core.AGENT_FAMILIES.filter((family) => ["browser", "search", "training"].includes(kind(family))).map((family) => family.toLowerCase());
+    assert.ok(want.length > 5);
+    assert.deepEqual([...AGENTS.agents.noMarkdown], want);
+  });
+
+  test("a signed cloud browser loading a page is observed by Signature-Agent alone, and never becomes reader", () => {
+    assert.equal(SIGNED_AGENT_HEADER, "signature-agent");
+    for (const value of ['"https://chatgpt.com"', 'sig1="https://agent.bot.goog"', "", "garbage"]) {
+      for (const accept of [PAGE_LOAD, MARKDOWN]) {
+        const headers = { ...NAVIGATION, accept, "Signature-Agent": value, Signature: "sig1=:AA==:", "Signature-Input": "sig1=()" };
+        assert.deepEqual(variants({ userAgent: CHROME, headers }), ["observe", "origin", "observe"], value);
+      }
+    }
+  });
+
+  test("signatures do not rule out Markdown: known fetchers sign too, and core tells them from signed browsers", () => {
+    assert.deepEqual(BROWSER_REQUEST_HEADERS, ["sec-fetch-user", "upgrade-insecure-requests", "sec-purpose", "purpose"]);
+    for (const authority of ["https://api.firecrawl.dev", "https://shap-user.parallel.ai", "https://chatgpt.com"]) {
+      const signed = { "Signature-Agent": `"${authority}"`, Signature: "sig1=:AA==:", "Signature-Input": "sig1=()" };
+      for (const userAgent of ["curl/8", CHROME]) {
+        assert.deepEqual(variants({ userAgent, headers: { ...signed, accept: MARKDOWN } }), ["observe", "reader", "reader"], authority);
+        assert.deepEqual(variants({ userAgent, headers: { ...signed, accept: PAGE_LOAD } }), ["observe", "origin", "observe"], authority);
+        assert.deepEqual(variants({ userAgent, headers: { ...signed, accept: MARKDOWN, "sec-fetch-mode": "navigate" } }), ["observe", "origin", "observe"], authority);
+      }
+    }
+  });
+
+  test("every request core would answer reaches the Lambda as reader", () => {
+    const served = { reader: 0, markdown_only: 0 };
+    const signatures = ["https://api.firecrawl.dev", "https://shap-user.parallel.ai", "https://chatgpt.com"].map((authority) => ({ "signature-agent": `"${authority}"`, signature: "sig1=:AA==:" }));
+    for (const userAgent of ["curl/8", CHROME, ...core.AGENT_FAMILIES, ...core.AGENT_FAMILIES.map(claims)]) {
+      for (const accept of [MARKDOWN, PAGE_LOAD]) {
+        for (const extra of [{}, NAVIGATION, { purpose: "prefetch" }, { "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", "sec-fetch-site": "cross-site" }, ...signatures]) {
+          const headers = { accept, ...extra };
+          const { mode } = core.inspectRequestDelivery(new Request("https://www.example.com/pricing", { headers: { ...headers, "user-agent": userAgent } }), ["/pricing"], { markdown: true, markdownByAccept: true });
+          if (mode === "none") continue;
+          served[mode]++;
+          assert.equal(variantIn("byAccept", { userAgent, headers }), "reader", `${userAgent} ${JSON.stringify(headers)}`);
+        }
+      }
+    }
+    assert.ok(served.reader > 0 && served.markdown_only > 0);
+  });
+
+  test("signs of a browser: exactly what core's isNavigationRequest() refuses", () => {
+    const values = ["", " ", "navigate", "nested-navigate", "cors", "CORS", " cors ", "no-cors", "same-origin", "websocket", "webtransport", "cors, navigate", "corsx", "empty", "Empty", "document", "iframe",
+      "script", "image", "same-site", "cross-site", "Cross-Site", "none", "null", "?1", "caf\u00e9"];
+    const cases = [{}, { "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", "sec-fetch-site": "cross-site" }, { "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", "sec-fetch-site": "none" }];
+    for (const name of [...BROWSER_REQUEST_HEADERS, "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-site"]) cases.push(...values.map((value) => ({ [name]: value })));
+    const seen = { true: 0, false: 0 };
+    for (const headers of cases) {
+      const isBrowser = isNavigationRequest(new Request("https://www.example.com/pricing", { headers }));
+      seen[isBrowser]++;
+      assert.deepEqual(variants({ userAgent: "curl/8", headers: { accept: MARKDOWN, ...headers } }), isBrowser ? ["observe", "origin", "observe"] : ["observe", "reader", "reader"], JSON.stringify(headers));
+    }
+    assert.ok(seen.true > 0 && seen.false > 0);
+  });
+
+  test("a custom origin request policy forwards what core decides on, within CloudFront's quota of ten", () => {
+    assert.deepEqual(LAMBDA_ORIGIN_REQUEST_HEADERS, [
+      "user-agent", "accept", "accept-language", VARIANT_HEADER, "signature", "signature-input", "signature-agent", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-site",
+    ]);
+    assert.ok(Object.isFrozen(LAMBDA_ORIGIN_REQUEST_HEADERS) && LAMBDA_ORIGIN_REQUEST_HEADERS.length <= 10);
+  });
+
+  test("a browser page load is never answered with Markdown", () => {
+    const marks = [
+      ...BROWSER_REQUEST_HEADERS.map((name) => [name, "1"]),
+      ...["navigate", "nested-navigate", "NAVIGATE"].map((value) => ["sec-fetch-mode", value]),
+      ...["document", "iframe", "frame", "fencedframe", "embed", "object"].map((value) => ["sec-fetch-dest", value]),
+    ];
+    for (const [name, value] of marks) {
+      assert.deepEqual(variants({ userAgent: CHROME, headers: { accept: MARKDOWN, [name]: value } }), ["observe", "origin", "observe"], `${name}: ${value}`);
+    }
+    // What fetch() in Node sends.
+    const fetched = { accept: MARKDOWN, "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", "sec-fetch-site": "cross-site" };
+    assert.deepEqual(variants({ userAgent: "node", headers: fetched }), ["observe", "reader", "reader"]);
+  });
+
+  test("cookies, credentials, queries, conditional and unsafe headers and other methods go to the site in every build", () => {
+    const clients = [
+      readerRequest(), { userAgent: claims("Google-Agent") }, { userAgent: claims("GPTBot") }, { userAgent: "curl/8", headers: { accept: MARKDOWN } },
+      { userAgent: CHROME, headers: { "signature-agent": '"https://chatgpt.com"' } },
+    ];
+    const unsafe = [
+      { cookies: { session: "a" } }, { cookieHeader: "session=a" }, { uri: "/pricing?a=1" }, { querystring: { a: "1" } }, { uri: "/other" }, { uri: "/pricing/" },
+      ...["HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].map((method) => ({ method })),
+      ...BYPASS_HEADERS.map((name) => ({ headers: { [name]: "1" } })),
+      ...["no-transform", "max-age=0, No-Transform", 'ext="unclosed', "=a"].map((value) => ({ headers: { "cache-control": value } })),
+    ];
+    for (const name of ["authorization", "proxy-authorization", "poppy-session", "if-none-match", "if-match", "if-modified-since", "if-unmodified-since", "rsc", LOOP_HEADER]) {
+      assert.ok(BYPASS_HEADERS.includes(name), name);
+    }
+    for (const client of clients) {
+      for (const mode of ["observe", "both"]) assert.notEqual(variantIn(mode, client), "origin", "the control does reach the Lambda");
+      for (const change of unsafe) {
+        const input = { ...client, ...change, headers: { ...client.headers, ...change.headers } };
+        for (const mode of Object.keys(MODES)) assert.equal(variantIn(mode, input), "origin", `${mode} ${JSON.stringify(change)}`);
+      }
+    }
+  });
+
+  test("a spoofed x-marque-variant is overwritten, and a failing origin switch falls back to the site", () => {
+    for (const value of ["reader", "observe"]) {
+      assert.deepEqual(variants({ userAgent: CHROME, headers: { [VARIANT_HEADER]: value } }), ["origin", "origin", "origin"]);
+    }
+    for (const headers of [{ accept: MARKDOWN }, { "signature-agent": "x" }]) {
+      const { variant } = route({ userAgent: CHROME, headers }, { router: routers.both, knownOriginIds: [] });
+      assert.equal(variant, "origin");
+    }
+  });
+
+  test("observe and reader each get their own cache partition, and an agent never fills a person's", async () => {
+    for (const lambdaCacheable of [false, true]) {
+      const { simulator, siteHandler, lambdaHandler } = createScenario({
+        behaviorPolicy: PARTITIONED_CACHE_BEHAVIOR_POLICY, lambdaCacheable, routerConfig: { policy: AGENTS, observeAgents: true, markdownByAccept: true },
+      });
+      const agent = { userAgent: claims("Google-Agent") };
+      for (const input of [agent, browserRequest(), readerRequest(), agent, browserRequest()]) await simulator.request(input);
+      assert.deepEqual(simulator.log.map((entry) => entry.variant), ["observe", "origin", "reader", "observe", "origin"]);
+      assert.equal(new Set(simulator.log.slice(0, 3).map((entry) => entry.cacheKey)).size, 3);
+      assert.equal(siteHandler.calls.length, 1, "the second browser is served from the browser's own object");
+      assert.equal(lambdaHandler.calls.length, lambdaCacheable ? 2 : 3);
+      assert.equal(simulator.log[4].response.body, ORIGIN_HTML);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // prefersMarkdown in ES5 against core/negotiation.mjs
+  // -------------------------------------------------------------------------
+
+  /** The generated parser's answer, seen from outside: only it can turn this client into a reader. */
+  const generatedPrefers = (accept) => variantIn("byAccept", { userAgent: "curl/8", headers: { accept } }) === "reader";
+  const assertParity = (accept) => {
+    const want = core.prefersMarkdown(accept);
+    assert.equal(generatedPrefers(accept), want, JSON.stringify(accept.slice(0, 200)));
+    return want;
+  };
+
+  test("Accept parity with core: q-values, ties, wildcards, parameters, charsets and malformed values", () => {
+    const yes = [
+      "text/markdown", "TEXT/Markdown", "  text/markdown\t", "text/markdown;q=0.001", "text/markdown;Q=0.5", "text/markdown \t; \tq=0.5", "text/markdown;q=1.", "text/markdown;q=1.000",
+      "text/markdown, */*", "text/markdown, text/*", "text/markdown;q=0.5, */*;q=0.5", "text/markdown;q=0.5, text/*;q=0.5, */*", "text/markdown;q=0.5, */*, text/*;q=0",
+      "text/markdown;q=0.9, text/html;q=0.8", "text/markdown;q=0.5, text/html;q=0.4, text/*, */*", "text/markdown;q=0.1, text/html;q=0",
+      ",text/markdown", ", ,,text/markdown , ,\t, text/html;q=0.5,,", "text/markdown;variant=GFM", 'text/markdown;a="x, text/html;q=1"', 'text/markdown;a="\\"";q=0.5', 'text/markdown;a=""',
+      "text/markdown;charset=utf-8", "text/markdown;charset=UTF8", 'text/markdown;charset="utf-8"', 'text/markdown;charset=" utf-8 "', 'text/markdown;charset="ut\\f-8"', "text/markdown;q=1;charset=utf-8",
+      "text/markdown;charset=unicode-1-1-utf-8", "text/markdown;charset=unicode11utf8", "text/markdown;charset=unicode20utf8", "text/markdown;charset=x-unicode20utf8",
+      "text/markdown;q=1;ext", "text/markdown;q=1;ext;b=c", 'text/markdown;a="\u00e9"', "text/markdown;charset=latin1, text/markdown",
+    ];
+    const no = [
+      "", " ", ",", "*/*", "text/*", "text/html", PAGE_LOAD, "text/markdownx", "x-text/markdown", "text/x-markdown", "application/json;a=text/markdown",
+      "text/markdown, text/html", "text/markdown;q=0.8, text/html;q=0.80", "text/markdown;q=0.5, text/*", "text/markdown;q=0.5, */*;q=0.8", "text/markdown;q=0.5, text/html;q=0.4, text/html;q=0.6",
+      "text/markdown;q=0", "text/markdown;q=0.000", "text/markdown, text/markdown;q=0", "text/markdown;q=0, text/html;q=0",
+      "text/markdown;q=2", "text/markdown;q=1.001", "text/markdown;q=0.1234", "text/markdown;q=.5", "text/markdown;q=-1", 'text/markdown;q="1"', "text/markdown;q=", "text/markdown;q", "text/markdown;q=1;q=1", "text/markdown;q=1;q",
+      "text/markdown;", "text/markdown;;q=1", "text/markdown;ext", "text/markdown;a=", "text/markdown;a =b", "text/markdown;a= b", "text/markdown;q=1;ext=", "text/markdown;q=1;ext =b", "text/markdown;q=1;charset",
+      "text/markdown;charset=latin1", "text/markdown;charset=utf-16", 'text/markdown;charset=""', "text/markdown;charset=utf-8;charset=utf-8",
+      'text/markdown;a="', 'text/markdown;a="x', 'text/markdown;a="x\\', 'text/markdown;a="x"y', '"text/markdown"', "text/markdown text/html", "text/markdown/x", "text /markdown", "text/ markdown", "/markdown", "text/", "text/markdown, text", "text/markdown, */html", "text/markdown, */**",
+      "text/markdown\n", "text/markdown\r\n", "text/markdown\u0000", "text/markdown\u007f", "text/markdown, \u0100/x", "text/markdown, \ud83d\ude80", "text/mar\u212adown", "text/markdown, a/b\u00e9",
+    ];
+    for (const accept of yes) assert.equal(assertParity(accept), true, JSON.stringify(accept));
+    for (const accept of no) assert.equal(assertParity(accept), false, JSON.stringify(accept));
+    assert.equal(variantIn("byAccept", { userAgent: "curl/8" }), "origin", "no Accept at all");
+  });
+
+  test("Accept parity at the 4096-byte cap", () => {
+    for (const build of [(n) => `text/markdown;a=${"x".repeat(n - 16)}`, (n) => `text/markdown;a="${"\\x".repeat((n - 18) / 2)}"`, (n) => `text/markdown${",".repeat(n - 13)}`]) {
+      for (const [length, want] of [[4094, true], [4096, true], [4098, false]]) {
+        const accept = build(length);
+        assert.equal(accept.length, length);
+        assert.equal(assertParity(accept), want, String(length));
+      }
+    }
+  });
+
+  test("Accept parity fuzz: 60,000 values built from the grammar's own pieces", () => {
+    const pieces = [
+      "text/markdown", "text/html", "text/*", "*/*", "*", "/", ";", "; ", ",", ", ", " ", "\t", "=", "q", ";q=", ";q=0", ";q=1", ";q=0.5", ";q=0.8", ";Q=1.000", "0", "1", "0.", "a", ";ext", ";ext=a",
+      ";charset=", ";charset=utf-8", ";charset=UTF8", ";charset=latin1", '"', '"a,b"', '"utf-8"', "\\", '\\"', "\u00e9", "\u00a0", "\n", "\u0100", ",text/html;q=0.5", ",text/markdown;q=0.9",
+    ];
+    let seed = 0x1f2e3d4c;
+    const rand = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >> 8) % n; };
+    const seen = { true: 0, false: 0 };
+    for (let i = 0; i < 60_000; i++) {
+      let accept = rand(4) ? "text/markdown" : "";
+      for (let left = rand(8); left > 0; left--) accept += pieces[rand(pieces.length)];
+      seen[assertParity(accept)]++;
+    }
+    assert.ok(seen.true > 3000 && seen.false > 3000, JSON.stringify(seen));
   });
 });

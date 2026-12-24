@@ -1,14 +1,14 @@
 # Releasing Marque
 
-Marque `0.3.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
+Marque `0.4.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
 `package.json` stays `"private": true`: nothing is published to the public npm
 registry. Operators get local artifacts and run them offline.
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.3.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery example, contributing guide, host icons, CI |
-| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.3.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque report` or `marque/vercel/overlay` in its build script |
-| The same files, packed by npm | `npm pack` | `marque-0.3.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.4.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, host icons, CI |
+| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.4.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque report` or `marque/vercel/overlay` in its build script |
+| The same files, packed by npm | `npm pack` | `marque-0.4.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
 All are built from the working tree with no network access, no dependencies and no
 credentials. `release/dist/` and `*.tgz` are git-ignored.
@@ -19,15 +19,17 @@ credentials. `release/dist/` and `*.tgz` are git-ignored.
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run release:source            # fails closed, writing nothing, if any curated file is missing
-npm run release:package           # release/dist/marque-0.3.0.tgz, fails closed the same way
-npm pack                          # optional: marque-0.3.0.tgz in the current directory, packed by npm
+npm run release:package           # release/dist/marque-0.4.0.tgz, fails closed the same way
+npm pack                          # optional: marque-0.4.0.tgz in the current directory, packed by npm
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`, `README.md`,
 `MEASURE.md`),
-the Markdown converter (`core/markdown.mjs`), the form reader (`core/actions.mjs`), the `Accept` negotiation module (`core/negotiation.mjs`) and
-their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`),
+the Markdown converter (`core/markdown.mjs`), the form reader (`core/actions.mjs`), the `Accept` negotiation module
+(`core/negotiation.mjs`), agent detection (`core/agents.mjs`) and
+their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`,
+`agents.test.mjs`),
 the portable cache and its guide (`cache/index.mjs`, `policy.mjs`, `memory.mjs`, `front.mjs`, `redis.mjs`,
 `README.md`) with its store conformance suite and tests (`conformance.mjs`, `cache.test.mjs`,
 `redis.test.mjs`, and the opt-in live suite `redis-live.mjs`),
@@ -38,7 +40,7 @@ the analytics modules and guides (`analytics/index.mjs`, `schema.mjs`,
 `postgres.test.mjs`, `ingress.test.mjs`, `posthog.test.mjs`), the unexported PostHog dashboard blueprint and its
 tests (`analytics/posthog-dashboard.mjs`, `posthog-dashboard.test.mjs`), the SQS
 consumer and its tests (`adapters/aws/consumer.mjs`, `consumer.test.mjs`), `adapters/cloudflare/verify.mjs`, the Vercel cache, prebuilt, overlay and
-pilot verification files (`adapters/vercel/CACHE.md`, `cache.mjs`, `cache.test.mjs`, `contracts.mjs`,
+pilot verification files (`adapters/vercel/CACHE.md`, `agent-observation.test.mjs`, `cache.mjs`, `cache.test.mjs`, `contracts.mjs`,
 `markdown-metrics.test.mjs`, `middleware.mjs`, `rewrites.mjs`, `overlay.mjs`, `overlay.test.mjs`, `prebuilt.mjs`, `prebuilt-bundle.mjs`,
 `prebuilt-runtime.mjs`, `prebuilt.test.mjs`, `verify-pilot.mjs`,
 `verify-pilot.test.mjs`), the self-hosted event collector
@@ -47,6 +49,8 @@ pilot verification files (`adapters/vercel/CACHE.md`, `cache.mjs`, `cache.test.m
 (`examples/analytics-postgres/ingress-handler.mjs`, `forwarder.mjs`, `maintenance.mjs`, `schema.sql`, `roles.sql`,
 `README.md`, and the opt-in live suite `postgres.live.mjs`), the PostHog dashboard command
 (`examples/analytics-posthog/provision-dashboard.mjs`, `dashboard-template.json`, `queries.sql`, `README.md`),
+the agent observation lab (`examples/agent-observation/README.md`, `schema.mjs`, `handler.mjs`, `server.mjs`,
+`observation.test.mjs`),
 `integration/analytics-demo.mjs`, the integration suites (including the HTTP sink across every
 adapter, `integration/analytics-http-adapters.test.mjs`, the collector,
 `integration/analytics-collector.test.mjs`, the Redis/Valkey queue,
@@ -55,7 +59,9 @@ the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and P
 `integration/analytics-overlay-postgres-posthog.test.mjs`, direct PostHog delivery from Vercel builds,
 `integration/analytics-vercel-posthog-direct.test.mjs`, the measuring tool,
 `integration/measure.test.mjs`, `marque check --markdown`,
-`integration/check-markdown.test.mjs`, and the import boundaries,
+`integration/check-markdown.test.mjs`, agent observation on every adapter,
+`integration/agent-observation.test.mjs`, the agent flags of `marque check`,
+`integration/check-agents.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
 (`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md` and the
 eight `assets/hosts/` files (seven icons and their `README.md`). If any is missing the
@@ -107,11 +113,11 @@ What that guarantees:
 
 ```sh
 cd release/dist
-shasum -a 256 -c marque-source-0.3.0.tar.gz.sha256 marque-0.3.0.tgz.sha256     # macOS
-sha256sum -c marque-source-0.3.0.tar.gz.sha256 marque-0.3.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-source-0.4.0.tar.gz.sha256 marque-0.4.0.tgz.sha256     # macOS
+sha256sum -c marque-source-0.4.0.tar.gz.sha256 marque-0.4.0.tgz.sha256         # Linux
 
-mkdir -p /tmp/marque-check && tar -xzf marque-source-0.3.0.tar.gz -C /tmp/marque-check
-cd /tmp/marque-check/marque-source-0.3.0
+mkdir -p /tmp/marque-check && tar -xzf marque-source-0.4.0.tar.gz -C /tmp/marque-check
+cd /tmp/marque-check/marque-source-0.4.0
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run demo
@@ -120,6 +126,7 @@ npm run verify:edge
 node adapters/vercel/verify-pilot.mjs                 # in-process rehearsal, no network
 node --test examples/agent-discovery/discovery.test.mjs
 node examples/agent-discovery/transform-check.mjs
+node --test examples/agent-observation/observation.test.mjs
 ./examples/analytics-queue/ingress.mjs --help          # needs no Redis and no redis package
 ./examples/analytics-queue/worker.mjs --help
 node --test analytics/posthog-dashboard.test.mjs adapters/vercel/overlay.test.mjs   # also part of npm test
@@ -140,7 +147,7 @@ and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package.
 
 ```sh
 mkdir site && cd site && npm init -y
-npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.3.0.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.4.0.tgz
 node -e 'import("marque").then((m) => console.log(Object.keys(m)))'
 node -e 'import("marque/cache").then((m) => console.log(typeof m.createCompactHtmlCache))'     # function
 node -e 'import("marque/cache/redis").then((m) => console.log(typeof m.createRedisCacheStore))' # function
@@ -154,11 +161,12 @@ node -e 'import("marque/analytics/posthog").then((m) => console.log(typeof m.cre
 node -e 'import("marque/vercel/overlay").then((m) => console.log(typeof m.overlayBuildOutput))' # function
 npx marque --help
 npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review, 3 bypass
-npx marque report events.jsonl               # summarize marque.response.v1 events
+npx marque report events.jsonl               # summarize recorded events
 npx marque measure --help                    # options for measuring a live URL
 ```
 
-The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICENSE`, `core/*.mjs`,
+The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICENSE`, `core/*.mjs`
+(including `actions.mjs` and `agents.mjs`),
 `core/README.md`, `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), `cache/README.md`,
 `analytics/*.mjs` (`index`, `schema`, `sinks`, `http`, `queue`, `redis`, `aws`, `postgres`, `ingress`,
 `posthog`), `analytics/README.md`,
@@ -196,13 +204,13 @@ the source archive.
 ## Vendor and pin the package in a separate site repository
 
 A private site repository can carry the exact package file and install it with no registry.
-Copy `marque-0.3.0.tgz` and `marque-0.3.0.tgz.sha256` from `release/dist/` into its `vendor/`
+Copy `marque-0.4.0.tgz` and `marque-0.4.0.tgz.sha256` from `release/dist/` into its `vendor/`
 directory and verify them there:
 
 ```sh
 cd vendor
-shasum -a 256 -c marque-0.3.0.tgz.sha256     # macOS
-sha256sum -c marque-0.3.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-0.4.0.tgz.sha256     # macOS
+sha256sum -c marque-0.4.0.tgz.sha256         # Linux
 cd ..
 ```
 
@@ -211,7 +219,7 @@ Pin the file by path in the site's `package.json`:
 ```json
 {
   "dependencies": {
-    "marque": "file:./vendor/marque-0.3.0.tgz"
+    "marque": "file:./vendor/marque-0.4.0.tgz"
   }
 }
 ```
@@ -237,6 +245,51 @@ changes. To upgrade, add the new version's two files, change the path in `packag
 
 The pinned package has everything `marque/vercel/overlay` needs, so a Vercel site's build script can
 [call it](../adapters/vercel/README.md#calling-it-from-a-build-script) with no Marque checkout.
+
+### Upgrading from 0.3.0 to 0.4.0
+
+`0.4.0` adds two options, both off by default: `markdownByAccept`, which gives Markdown to other clients that ask
+for it, and `observeAgents`, which counts agents beyond the three named readers. You can upgrade and change
+nothing else.
+
+**What stays the same with both options off**
+
+- The three named readers, the pages they get and the events they produce, with the two exceptions below.
+- `marque.response.v1` and `marque.metrics.v1`. Events recorded by `0.3.0` stay valid.
+- No runtime dependencies, and the same five files behind `marque/vercel/overlay`.
+
+**Forms in Markdown:** if you already serve Markdown, a page with forms that a reader can submit with a plain `GET`
+request now ends with an [`## Actions` section](../core/README.md#actions-extractactions) that lists them. `0.3.0` left
+these forms out. If the section makes the Markdown larger than the compact HTML, the reader gets the HTML.
+`marque check --expect-action` checks that a form survives.
+
+**Contradictory requests, on purpose:** a request that names a reader now gets the original page if its other headers
+contradict that. `0.3.0` ignored these signs:
+
+- navigation headers: `Sec-Fetch-User`, `Upgrade-Insecure-Requests`, `Sec-Purpose`, `Purpose`, or a `Sec-Fetch-Mode`,
+  `Sec-Fetch-Dest` or `Sec-Fetch-Site` value that a programmatic `fetch()` would not send, such as `navigate` or `document`
+- conflicting or malformed agent evidence: signature headers, the name of a browser agent, crawler or other fetcher,
+  a malformed identity header, or trusted evidence that disproves the claim
+
+An ordinary reader request is not affected. In `marque.response.v1`, a refused one has the reason `request_bypass`, which
+`0.3.0` accepts. nginx and Caddy make these checks once you copy the new `nginx.conf` or `Caddyfile` rules.
+
+**What is new in events.** With `observeAgents` on, `marque.response.v1` can carry an `agent` object
+(`marque.agent.v1`) and `format`. It gets a `metrics` object only if you turn on `metrics` too. Other agents get
+`marque.agent_observation.v1`. Reader totals and compact share do not include the new events.
+
+**What `markdownByAccept` does not exclude.** It keeps the original page for page navigations, browser agents and the
+[crawlers Marque lists](../integration/ADAPTER_ROUTES.md#listed-crawlers). A crawler that is not listed can get Markdown
+if it asks for it, and so can a client with a browser-like `User-Agent` and no navigation headers.
+
+**To upgrade a site,** put `marque-0.4.0.tgz` and its `.sha256` in `vendor/`, change the path in `package.json`
+from `marque-0.3.0.tgz`, run `npm install` as above, and commit the result.
+
+**To turn on `observeAgents`,** first upgrade everything that reads the events: collectors, queue workers, ingress
+endpoints, forwarders and `marque report`. `0.3.0` rejects both the `agent` object and the new event. Then see
+[how to turn it on for each host](../integration/ADAPTER_ROUTES.md#agent-observation-observeagents-true).
+
+**To go back,** remove the new options, let any queue or outbox drain, then pin `marque-0.3.0.tgz` again and rebuild.
 
 ### Upgrading from 0.2.0 to 0.3.0
 
@@ -271,7 +324,7 @@ flags, or the `analyticsPostHog` option. `0.2.0` does not know them.
 
 Marque is licensed under `AGPL-3.0-only`. The package includes the full text in `LICENSE` and the host
 icon credits in `assets/hosts/README.md`. The matching source is
-`marque-source-0.3.0.tar.gz` with its `.sha256`, built from the same tree by
+`marque-source-0.4.0.tar.gz` with its `.sha256`, built from the same tree by
 `npm run release:source`. Keep it with the package it matches.
 
 ## What the source archive contains
@@ -281,18 +334,21 @@ in `scripts/release-source.mjs`), not `git archive`, so approved files that are 
 committed yet are included and nothing else is:
 
 - root: `LICENSE`, `README.md`, `CONTRIBUTING.md`, `package.json`, `package-lock.json`, `.gitignore`
-- `core/` (runtime, tests, `scripts/run-tests.mjs`), `cache/` (portable cache modules,
+- `core/` (runtime, including `actions.mjs` and `agents.mjs`, tests, including `actions.test.mjs` and `agents.test.mjs`, `scripts/run-tests.mjs`), `cache/` (portable cache modules,
   the Redis and Valkey store `redis.mjs`, the store conformance suite `conformance.mjs`, tests, the opt-in
   live suite `redis-live.mjs`, and `README.md`), `analytics/` (runtime, including
   `postgres.mjs`, `ingress.mjs` and `posthog.mjs`, the source-only dashboard blueprint
   `posthog-dashboard.mjs`, tests including `posthog-dashboard.test.mjs`, `README.md`, `QUEUE.md` and `POSTHOG.md`), `cli/`
 - `adapters/aws/`, `adapters/cloudflare/`, `adapters/static/`, `adapters/vercel/`
   (sources, including the SQS consumer `adapters/aws/consumer.mjs` and `consumer.test.mjs`, and the Vercel
-  overlay `overlay.mjs`, `prebuilt-bundle.mjs` and `rewrites.mjs`, tests including `overlay.test.mjs`, docs and config templates)
+  overlay `overlay.mjs`, `prebuilt-bundle.mjs` and `rewrites.mjs`, tests including `overlay.test.mjs` and
+  `agent-observation.test.mjs`, docs and config templates)
 - `integration/`, including `analytics-queue.test.mjs`, the opt-in live suite
-  `analytics-queue-redis.live.mjs`, `aws-queue.test.mjs`, `analytics-overlay-postgres-posthog.test.mjs` and
-  `analytics-vercel-posthog-direct.test.mjs`
+  `analytics-queue-redis.live.mjs`, `aws-queue.test.mjs`, `analytics-overlay-postgres-posthog.test.mjs`,
+  `analytics-vercel-posthog-direct.test.mjs`, `agent-observation.test.mjs` and `check-agents.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
+- `examples/agent-observation/`: only `README.md`, `schema.mjs`, `handler.mjs`, `server.mjs` and
+  `observation.test.mjs`, by exact name. Trial outputs, manifests and logs never ship
 - `examples/analytics-collector/`: only `collector.mjs` and its `README.md`, by exact name
 - `examples/analytics-queue/`: only `ingress.mjs`, `worker.mjs`, `redis-client.mjs` and their `README.md`, by exact name
 - `examples/analytics-postgres/`: only `README.md`, `forwarder.mjs`, `ingress-handler.mjs`, `maintenance.mjs`,

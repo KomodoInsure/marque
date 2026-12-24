@@ -76,9 +76,11 @@ function runtimeGraph(url, seen = new Map()) {
   return seen;
 }
 
-test("the driver's closure is queue, schema and reader, on Web APIs only", () => {
+test("the driver's closure is queue, schema and the core it reads, on Web APIs only", () => {
   const graph = runtimeGraph(new URL("./redis.mjs", import.meta.url));
-  assert.deepEqual([...graph.keys()].sort(), ["analytics/queue.mjs", "analytics/redis.mjs", "analytics/schema.mjs", "core/reader.mjs"]);
+  assert.deepEqual([...graph.keys()].sort(), [
+    "analytics/queue.mjs", "analytics/redis.mjs", "analytics/schema.mjs", "core/agents.mjs", "core/negotiation.mjs", "core/reader.mjs",
+  ]);
   const forbidden = ['"node:', "'node:", "process.", "Buffer", "require(", "import(", "__dirname", "__filename", "global."];
   for (const [name, source] of graph) {
     for (const text of forbidden) assert.ok(!source.includes(text), `${name} contains ${text}`);
@@ -991,4 +993,55 @@ scenario("worker and collector: metrics survive a failed delivery, and malformed
   assert.deepEqual(["body", "reason", "poison"].map(name => dlqField(fields, name)), [bad, "invalid_event", "1"]);
   const { streamLength, pendingCount } = await queue.inspect();
   assert.deepEqual([streamLength, pendingCount], [0, 0]);
+});
+
+// --- Agents ------------------------------------------------------------------------
+
+/** Who made a request, as `observeAgents` records it. */
+const agent = (overrides = {}) => ({
+  schema: "marque.agent.v1", family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true, ...overrides,
+});
+const readerAgent = (overrides = {}) => agent({ family: "Claude-User", kind: "reader", ...overrides });
+/** Neither a known family nor a preference for Markdown. An observation needs one, unless its reason is "ambiguous_agent". */
+const NO_SIGNAL = agent({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+/** A request from an agent that is no reader. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  agent: agent(), result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
+});
+/** The one observation without a signal: the request names agents that contradict each other. */
+const ambiguous = () => observation({ agent: NO_SIGNAL, result: "original", reason: "ambiguous_agent", format: null });
+/** A request from a reader. With an agent, an event carries its format itself. */
+const readerEvent = ({ metrics: measured, ...overrides } = {}) => event({
+  ...(measured !== undefined && { metrics: measured }), agent: readerAgent(), format: "markdown", ...overrides,
+});
+
+scenario("agent events of both schemas survive receive, nack, claim, dead letter and replay byte for byte", async ({ redis, stream, make }) => {
+  const queue = make();
+  const produce = createQueueSink({ queue: make({ consumer: undefined }) });
+  const events = [
+    readerEvent(), observation(), observation({ metrics: metrics() }), readerEvent({ metrics: metrics() }), ambiguous(),
+  ];
+  const keys = [];
+  for (const each of events) keys.push((await produce(reversed(each))).idempotencyKey);
+  assert.equal((await produce(observation({ agent: NO_SIGNAL }))).reason, "invalid_event");
+  const check = (messages, from = 0) => {
+    const parsed = messages.map(({ body }) => parseQueueEnvelope(body).envelope);
+    assert.deepEqual(parsed.map(({ idempotencyKey, event: given }) => [idempotencyKey, JSON.stringify(given)]),
+      events.map((each, i) => [keys[i], JSON.stringify(each)]).slice(from));
+    return messages;
+  };
+
+  const received = check(await queue.receive({ waitTimeMs: 0 }));
+  for (const message of received) assert.deepEqual(await queue.nack(message, { delayMs: LEASE }), { ok: true });
+  await redis.pass(LEASE + 5);
+  const retried = check(await queue.claimPending({ minIdleMs: 60_000 }));
+  assert.deepEqual(bodies(retried), bodies(received));
+  for (const message of retried.slice(0, 2)) assert.deepEqual(await queue.ack(message), { ok: true, ackedCount: 1 });
+  for (const message of retried.slice(2)) assert.equal((await queue.deadLetter(message, { reason: "server_error", exhausted: true })).ok, true);
+
+  const dead = (await redis.send(["XRANGE", `${stream}:dlq`, "-", "+"])).map(([, fields]) => fields);
+  assert.deepEqual(dead.map(fields => [dlqField(fields, "body"), dlqField(fields, "truncated")]), retried.slice(2).map(({ body }) => [body, "0"]));
+  for (const fields of dead) assert.equal((await queue.enqueue({ body: dlqField(fields, "body") })).ok, true);
+  check(await queue.receive({ waitTimeMs: 0 }), 2);
 });

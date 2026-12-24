@@ -31,6 +31,15 @@ The last five need events with [metrics](../../analytics/POSTHOG.md#with-metrics
 `Measurement coverage` shows only `base_v1`, `Savings by format` only `(unestimated)`, and the other three
 stay empty. [How to read them](#reading-the-metrics-panels) is below.
 
+**Four more panels are opt-in**, with [`--include-agent-observations`](#every-detected-agent---include-agent-observations):
+
+| Panel | Shows |
+|---|---|
+| Agent visits over time | Daily visits by every detected agent, by kind |
+| Detected agents and verification | Which agents came, whether that is verified, and what they got |
+| Requested vs actual format | Whether an agent asked for Markdown, what it got, and why |
+| Agent visits by page | The same per page |
+
 - `provision-dashboard.mjs`: the command
 - `dashboard-template.json`, `queries.sql`: its output for the example site `site.example`
 
@@ -63,7 +72,7 @@ node examples/analytics-posthog/provision-dashboard.mjs --site site.example --pl
 ```
 
 **2. Dry run.** Checks the project, all twelve queries and every API input with `hog`, and
-changes nothing. With `--no-worker-health` there are eleven queries.
+changes nothing. With `--no-worker-health` there are eleven queries, and `--include-agent-observations` adds four.
 
 ```sh
 node examples/analytics-posthog/provision-dashboard.mjs --site site.example --dry-run --project-id <PROJECT_ID>
@@ -119,6 +128,43 @@ delivery, the flag updates the other eleven and leaves that one exactly as it is
 is deleted. Remove the tile in PostHog if you no longer want it. Later runs with the flag do not add it back. A run
 without the flag does.
 
+### Every detected agent: `--include-agent-observations`
+
+A collector with `observeAgents: true` also records agents that are not one of the three named readers, such as
+`OAI-SearchBot` or `FirecrawlAgent`, and clients that ask for Markdown. They arrive as
+[`marque_agent_observation`](../../analytics/POSTHOG.md#marque_agent_observation). Add this flag to get four insights
+about them, after the others:
+
+```sh
+node examples/analytics-posthog/provision-dashboard.mjs --site site.example --include-agent-observations --apply --project-id <PROJECT_ID>
+```
+
+That makes 16 insights. A site that sends directly, such as one on Vercel with `--analytics-posthog`, uses both flags
+and gets 15:
+
+```sh
+node examples/analytics-posthog/provision-dashboard.mjs --site site.example \
+  --no-worker-health --include-agent-observations --apply --project-id <PROJECT_ID>
+```
+
+- **The other panels do not change.** They read only `marque_reader_response`, and an observation never has that name.
+  Adding the flag to an existing dashboard keeps every insight, ID and name.
+- **The four panels count both names:** the named readers and all other agents, once per visit. They need
+  `marque_agent_schema`, so reader responses from before `observeAgents` are not in them, and they stay
+  empty until it is on.
+- **A later run without the flag** neither updates nor removes them. To be rid of them, delete them in PostHog.
+- **With a Postgres outbox from an earlier version**, run the migration SQL in [QUEUE.md](../../analytics/QUEUE.md) before
+  you turn on `observeAgents`. Marque does not do it for you.
+
+In these panels:
+
+- **`claimed` is a name that anyone can send.** `verified` means that the host or a signature check confirmed it.
+- **`reader`** is mostly the three named readers. **`unknown`** is a client that asked for Markdown without a known name,
+  or one whose signals contradict each other. Their family is `(unidentified)`.
+- **`requested_format`** is `markdown` when the `Accept` header prefers it, else `default`. `actual_format` is
+  `(passthrough/unknown)` when no format was reported, as on errors and some originals. Look at `reason` for why
+  an agent that asked for Markdown did not get it.
+
 ### Upgrade an earlier dashboard
 
 The same `--apply` upgrades a dashboard with seven insights (`0.1`) or twelve (`0.2.0`) in place. Do the dry run
@@ -160,6 +206,7 @@ after that: it reads both kinds of event.
 | `--host <url>` | the host `hog` is logged in to, such as `https://us.posthog.com` |
 | `--hog-bin <path>` | `hog` |
 | `--no-worker-health` | off. Leaves out `Queue health`, for [direct delivery](#direct-delivery---no-worker-health) |
+| `--include-agent-observations` | off. Adds [four insights about every detected agent](#every-detected-agent---include-agent-observations) |
 | `--emit-template <path>`, `--emit-sql <path>` | write the JSON or SQL offline, then exit |
 
 Results are JSON on stdout, problems are one line on stderr. Exit codes: `0` ok, `4` error or
@@ -227,13 +274,46 @@ AND properties.marque_metrics_schema = 'marque.metrics.v1'  -- with metrics
 AND properties.marque_metrics_schema IS NULL                -- base v1, from before or without metrics
 ```
 
+## Query agent visits yourself
+
+These need events from a collector with `observeAgents`. Which agents came, and whether that is verified:
+
+```sql
+SELECT coalesce(nullIf(toString(properties.marque_agent_family), ''), '(unidentified)') AS family,
+  properties.marque_agent_verification AS verification, count() AS visits
+FROM events
+WHERE event IN ('marque_reader_response', 'marque_agent_observation')
+  AND properties.marque_site = 'site.example' AND properties.marque_environment = 'production'
+  AND properties.marque_agent_schema = 'marque.agent.v1'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY family, verification ORDER BY visits DESC, family ASC, verification ASC LIMIT 50
+```
+
+What the visits that asked for Markdown got:
+
+```sql
+SELECT properties.marque_result AS result,
+  coalesce(nullIf(toString(properties.marque_format), ''), '(passthrough/unknown)') AS actual_format,
+  properties.marque_reason AS reason, count() AS visits
+FROM events
+WHERE event IN ('marque_reader_response', 'marque_agent_observation')
+  AND properties.marque_site = 'site.example' AND properties.marque_environment = 'production'
+  AND properties.marque_agent_schema = 'marque.agent.v1'
+  AND coalesce(toString(properties.marque_prefers_markdown), 'false') = 'true'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY result, actual_format, reason ORDER BY visits DESC, result ASC, actual_format ASC, reason ASC LIMIT 50
+```
+
+To see all other agents alone, use `event = 'marque_agent_observation'`. The panels' own queries come from
+`--include-agent-observations --emit-sql <path>`. `queries.sql` holds only the default twelve.
+
 ## Keep it apart from product metrics
 
 Marque's events create no person and are not `$pageview`s, so visitors, sessions and web analytics
 do not change. Two things still need care:
 
-- An insight over **all events** includes them. Exclude `marque_reader_response` and
-  `marque_worker_heartbeat` there.
+- An insight over **all events** includes them. Exclude `marque_reader_response`, `marque_agent_observation`
+  and `marque_worker_heartbeat` there.
 - Every query pins one `marque_site` and one `marque_environment`, so test events never reach the
   production dashboard. Do the same in insights you add.
 
@@ -297,7 +377,8 @@ because the worker could not read the database. Treat it as a problem, not as `0
 
 ## Limits
 
-- **The assistant is a hint.** It comes from the `User-Agent`, which anyone can send.
+- **The assistant is a hint.** It comes from the `User-Agent`, which anyone can send. So does every agent that is only
+  `claimed`.
 - **CDN cache hits are invisible.** Requests that never reach Marque are not counted.
 - **Days follow the project's time zone.** A day without events has no point on the chart.
 - **An insight opened by itself** has no date range until you pick one. The range belongs to the

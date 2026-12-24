@@ -1,7 +1,7 @@
 # Durable analytics queue
 
-Buffers **accepted** `marque.response.v1` events in a queue you run until your collector
-confirms them. A collector outage then does not drop them, up to the queue's capacity and
+Buffers **accepted** analytics events, `marque.response.v1` and `marque.agent_observation.v1`, in a
+queue you run until your collector confirms them. A collector outage then does not drop them, up to the queue's capacity and
 retention limits. It is opt-in, and a failing queue never changes a served response.
 
 Events can still be lost:
@@ -56,7 +56,7 @@ It never holds the collector's URL, a token, a header, an IP address or a raw
 
 ### Events with metrics
 
-`event` is any valid `marque.response.v1` event: the 10 base fields above, or those plus the
+`event` can be a `marque.response.v1` event with the 10 base fields above, or with those plus the
 optional [`metrics`](./README.md#serving-metrics) object. Both kinds are still
 `marque.queue.v1` items, fit in the same 4096 bytes and can share one queue. Retries, dead
 letters and replays keep `metrics` unchanged.
@@ -86,6 +86,47 @@ If an older worker already dead-lettered such events, the stored items are intac
 worker, then enqueue each stored `body` again, or in Postgres call `replayDeadLetters()` with
 `includePoison: true`. `poison` normally means that a replay fails again. It does not here,
 because the item was fine and the reader was too old.
+
+### Events with agents
+
+With [`observeAgents`](./README.md#observe-agents) on, a site sends two more kinds of event:
+
+- `marque.response.v1` with `agent` and `format`, for the three readers;
+- `marque.agent_observation.v1`, for every other agent.
+
+Both travel in the same `marque.queue.v1` envelope, within the same 4096 bytes, and can share a
+queue with the events above:
+
+```json
+{"schema":"marque.queue.v1","idempotencyKey":"0f7c2a86-3b7e-4d0a-8a55-5d1f0f6f9b21","enqueuedAt":"2026-12-01T09:00:00Z","event":{"schema":"marque.agent_observation.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","agent":{"schema":"marque.agent.v1","family":"FirecrawlAgent","kind":"fetcher","verification":"claimed","prefersMarkdown":true},"result":"compact","reason":"optimized","format":"markdown","htmlBytesBefore":6412,"htmlBytesAfter":2345}}
+```
+
+- **The producer, the ingress and the worker each check the whole event,** `agent` included: only
+  known fields and values, and an agent that does not contradict the `reader`. The ingress answers
+  anything else with `400` and a fixed code.
+- **The ingress's own limits apply to both kinds:** `allowedEnvironments`, `allowedAdapters` and
+  `allowedPages`.
+- **The agent is part of the event.** The same key with another `agent`, `format` or schema is a
+  `409`. Another order of the JSON keys is a duplicate.
+
+**Redis, Valkey, SQS and SNS need no change:** they store the envelope as text. **Postgres** stores
+readers' events with `agent` as it is, but needs
+[a migration](#let-a-table-take-agent-observations) for `marque.agent_observation.v1`.
+
+As with `metrics`, older versions refuse both kinds, so the order matters:
+
+| | Order |
+|---|---|
+| **Turn agents on** | 1. Upgrade the collector. Start the reference collector with `--observe-agents`. 2. Upgrade every worker, forwarder and Lambda consumer, with its sink. 3. Run the Postgres migration, if you have that table. 4. Upgrade the ingress. 5. Turn on `observeAgents` at the sites |
+| **Roll back** | 1. Turn it off at the sites, and wait until no older deployment serves traffic. 2. Let the queue drain, including pending, leased and waiting items. 3. Replay or remove the dead letters that have an `agent`. 4. Downgrade the ingress, then the workers. 5. Stop a self-hosted collector, archive its files, then downgrade it. The Postgres table can stay migrated |
+
+If a step was missed:
+
+| What happened | Result | Fix |
+|---|---|---|
+| The ingress is too old | `400`. The event is lost | Upgrade it |
+| The worker or collector is too old, or the reference collector runs without `--observe-agents` | Dead-lettered with `poison` set | Fix it, then replay as described under [Events with metrics](#events-with-metrics) |
+| The Postgres table was not migrated | Each observation fails as `queue_rejected`, which is a `503` from the ingress. Readers' events are stored as usual | Run the migration. Until then, observations are lost once the site's few retries are used up |
 
 ## Producer
 
@@ -324,7 +365,7 @@ A dead letter holds the original item in `body`, plus:
 | Field | Meaning |
 |---|---|
 | `reason`, `status`, `deliveryCount` | Why and when it was given up |
-| `poison` | `1`: the item itself was refused. Replaying it unchanged fails again, unless [an older version](#events-with-metrics) refused it |
+| `poison` | `1`: the item itself was refused. Replaying it unchanged fails again, unless [an older version](#events-with-metrics) or a collector [without `--observe-agents`](#events-with-agents) refused it |
 | `exhausted` | `1`: a temporary failure reached `maxDeliveries`. Safe to replay |
 | `truncated` | `1`: the body was over 16 KiB and is incomplete. Never replay it |
 | `idempotencyKey` | The stored key, empty when the item was unreadable |
@@ -411,6 +452,42 @@ console.log(createPostgresGrantsSql()); // then this, once both roles exist
 - **Use two roles**, by default `marque_analytics_ingress` and `marque_analytics_worker`. The
   ingress role can add events but not read them back. The worker role can deliver them but not
   add or delete any.
+
+#### Let a table take agent observations
+
+By default the table holds `marque.response.v1` events only, and refuses any other. That is on
+purpose: a query that counts its rows counts reader visits.
+
+**For a new table,** ask for both schemas:
+
+```js
+console.log(createPostgresSchemaSql({ includeAgentObservations: true }));
+```
+
+This does not change a table that already exists. **For one that does,** print the migration, review
+it, and run it yourself as the table's owner:
+
+```js
+import { createPostgresAgentObservationMigrationSql } from "marque/analytics/postgres";
+
+console.log(createPostgresAgentObservationMigrationSql()); // { schema, table } if you renamed them
+```
+
+**Nothing in Marque runs this SQL.** The function only returns text, and no driver, ingress, worker or
+forwarder changes your table. Try it on a copy first.
+
+- **What it changes:** `reader` may be `NULL`, and one constraint, `marque_event_schema_fields`,
+  replaces the two on `schema_version` and `reader`. It keeps the rows, the grants, the indexes and
+  every constraint of your own.
+- **All or nothing.** It is one statement, and safe to repeat. If the table is not as Marque made
+  it, such as with an edited constraint, it stops with an error and changes nothing.
+- **It locks the table** while it checks the existing rows, so ingestion waits. Pick a quiet moment
+  for a large table.
+- **Upgrade the workers first.** An older one would dead-letter the observations it leases.
+
+Then exclude observations wherever you count readers in SQL yourself:
+`WHERE schema_version = 'marque.response.v1'`. In an observation's row `reader` is `NULL`, and the
+agent is only in `canonical_event`.
 
 ### Receive events
 

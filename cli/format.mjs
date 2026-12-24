@@ -85,6 +85,41 @@ function table(title, pairs) {
 /** A titled section, or nothing when it has no lines. */
 const section = (title, lines) => (lines.length ? [...wrap(title, "", "  "), ...lines] : []);
 
+// --- Agent (only with --accept or --markdown-by-accept)
+
+function deliveryText(a) {
+  if (a.deliveryMode === "markdown_only") return "markdown_only: Markdown or original HTML, never compact HTML";
+  if (a.deliveryMode === "reader") {
+    return `reader: ${a.allowMarkdown && a.prefersMarkdown ? "Markdown if it converts and is smaller, else compact HTML" : "compact HTML"}`;
+  }
+  return `none: original HTML (${clean(a.deliveryReason ?? "unknown")})`;
+}
+
+const ACCEPT_SOURCES = { explicit: "from --accept", implied_markdown: "implied text/markdown by --markdown" };
+
+/** Names of the headers on the local request, never their values. */
+function localHeadersText(a) {
+  const names = list(a.simulatedRequestHeaders).map(name => headerLabel(clean(name)));
+  if (names.length === 1) return `${names[0]} only`;
+  const source = Object.hasOwn(ACCEPT_SOURCES, a.acceptSource) ? ` (${ACCEPT_SOURCES[a.acceptSource]})` : "";
+  return names.length ? names.join(", ") + source : "";
+}
+
+const MARKDOWN_ONLY_LIMITS =
+  "No Sec-Fetch-* or Signature-* headers simulated; only listed crawlers are excluded by User-Agent alone.";
+
+/** The local request, who core takes it for, and what that client may be served. */
+function agentSection(a) {
+  if (!a) return [];
+  return table("Agent (local classification)", [
+    ["Local headers", localHeadersText(a)],
+    ["Identity", `${clean(a.family ?? "unknown")} (${clean(a.kind)}, ${clean(a.verification)})`],
+    ["Markdown pref", a.prefersMarkdown ? "yes" : "no"],
+    ["Delivery", deliveryText(a)],
+    ["Limits", a.deliveryMode === "markdown_only" ? MARKDOWN_ONLY_LIMITS : ""],
+  ]);
+}
+
 // --- Response headers
 
 const SENSITIVE_HEADER = /cookie|authorization|token|secret|api-?key|credential/i;
@@ -242,7 +277,7 @@ function reviewText(f, r) {
     const rest = equivalentVerified(r) ? "but a plain HTML equivalent is verified" : "so confirm a plain HTML form or link works";
     return `Removed scripts appear to register in-page tools, ${rest}.`;
   }
-  if (f.code === "markdown_fallback_to_html") {
+  if (f.code === "markdown_fallback_to_html" && r.markdown?.fallbackReason !== "markdown_not_preferred") {
     return `Markdown conversion fell back to compact HTML (${clean(r.markdown?.fallbackReason ?? "unknown").replaceAll("_", " ")}).`;
   }
   if (f.code === "visible_text_reduced" && isNum(r.stats?.visibleCharsBefore)) {
@@ -305,7 +340,7 @@ export function formatHuman(r, { verbose = false } = {}) {
   const path = r.target?.path ? `  ${clean(r.target.path)}` : "";
   const sections = [[`marque check: ${clean(r.verdict).toUpperCase()} (exit ${r.exitCode})${path}`]];
   if (r.error) sections.push(["Error", ...wrap(`${clean(r.error.code)}: ${clean(r.error.message)}`, "  ", "    ")]);
-  sections.push(responseSection(r, headers, verbose));
+  sections.push(agentSection(r.agent), responseSection(r, headers, verbose));
   const optimized = verbose && headerMap(r.optimizedHeaders);
   if (optimized) sections.push(table("Local rewrite headers (simulated preview, not deployed)", allHeaderRows(optimized)));
   sections.push(resultSection(r, headers, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));

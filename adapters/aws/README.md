@@ -1,6 +1,6 @@
 # Marque on AWS
 
-This adapter serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on a site behind Amazon CloudFront. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers receive your origin page unchanged. All matching and HTML rewriting come from [`core/`](../../core/README.md).
+This adapter serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on a site behind Amazon CloudFront. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers receive your origin page unchanged. Two build options, [`--markdown-by-accept` and `--observe-agents`](#opt-in-agent-routing), are off by default and widen which agents the Lambda sees, never which people. All matching and HTML rewriting come from [`core/`](../../core/README.md).
 
 - Exact, reviewed public paths only
 - `User-Agent` treated as an unverified format hint (see [`core/README.md`](../../core/README.md#user-agents))
@@ -15,7 +15,7 @@ By default nothing runs continuously. The stack deploys one `cloudfront-js-2.0` 
 
 Before enrolling a page, run the raw-response check in [`core/README.md`](../../core/README.md#checking-a-page-before-enrolling) to verify its facts exist in pre-hydration HTML without CSS-hidden price conflicts.
 
-Each enrolled path gets one exact-path CloudFront behavior configured with all 7 HTTP methods, `Managed-CachingDisabled`, `Managed-AllViewerExceptHostHeader`, and the Marque `viewer-request` function. That function sends only eligible reader `GET` requests to the Lambda. Every other request on that path reaches your site origin with cookies, `Authorization`, query string, conditional headers such as `If-None-Match`, Next.js/RSC headers, CORS `OPTIONS`, and `POST` intact, with nothing shared-cached on enrolled paths.
+Each enrolled path gets one exact-path CloudFront behavior configured with all 7 HTTP methods, `Managed-CachingDisabled`, `Managed-AllViewerExceptHostHeader`, and the Marque `viewer-request` function. By default that function sends only eligible reader `GET` requests to the Lambda. Every other request on that path reaches your site origin with cookies, `Authorization`, query string, conditional headers such as `If-None-Match`, Next.js/RSC headers, CORS `OPTIONS`, and `POST` intact, with nothing shared-cached on enrolled paths.
 
 On enrolled paths, `Host` is always set to the origin's own domain (never the viewer's domain).
 
@@ -42,11 +42,12 @@ Everything below runs offline with zero AWS credentials.
 cd adapters/aws
 npm run build                                                # writes dist/ (same as npm run package)
 npm run build -- --public-paths '["/pricing","/docs/api"]'   # custom enrolled paths in one command
+npm run build -- --markdown-by-accept --observe-agents        # opt-in agent routing, both off by default
 npm test                                                     # builds into a temp dir, needs no dist/
 npm run verify                                               # builds dist/, then runs tests
 ```
 
-The build renders `dist/template.yaml` from a single list of public paths covering the `PublicPaths` parameter (`Default` and its single `AllowedValues` entry so mismatched deploys fail), one exact-path `CacheBehaviors` entry per path, and the inlined `FunctionCode`. You never hand-edit `template.yaml` to change enrolled paths.
+The build renders `dist/template.yaml` from a single list of public paths covering the `PublicPaths` parameter (`Default` and its single `AllowedValues` entry so mismatched deploys fail), one exact-path `CacheBehaviors` entry per path, and the inlined `FunctionCode`. The two [agent routing options](#opt-in-agent-routing) are pinned the same way. You never hand-edit `template.yaml` to change any of them.
 
 Before touching `dist/`, the build rejects wildcards (`*`), `\`, `//`, `?`, `#`, `%`, whitespace, control characters, dot segments, duplicates, and paths longer than 255 characters (CloudFront's `PathPattern` limit). `/` and `/docs/api` are valid. CloudFront allows 25 cache behaviors per distribution by default.
 
@@ -56,7 +57,7 @@ Keep `--stack-name` at 42 characters or fewer so `${AWS::StackName}-marque-viewe
 | --- | --- |
 | `cloudfront-viewer-request.js` | Generated function code (fails the build above 10,240 bytes or outside `cloudfront-js-2.0`) |
 | `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/*` imports map), and the runtime `core/*.mjs` and `analytics/*.mjs` modules |
-| `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of path config |
+| `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of paths and agent routing options |
 | `consumer/` | SAM `CodeUri` of the optional analytics consumer: `consumer.mjs`, `LICENSE`, `package.json`, and only the `analytics/*.mjs` and `core/*.mjs` modules it uses. Always built, deployed only with `AnalyticsDurable=true` |
 | `marque-analytics-consumer.zip` | Same files at the zip root (`Handler: consumer.handler`), reproducible in the same way |
 | `template.yaml` | Self-contained, deployable SAM/CloudFormation template |
@@ -79,7 +80,7 @@ sam deploy --template-file dist/template.yaml --stack-name marque \
 Wire two items onto your existing distribution using the stack outputs.
 
 1. **Add origin `marque-reader-lambda`** pointing to `ReaderFunctionUrlDomain` with `https-only`, `TLSv1.2`, and Origin Access Control set to `LambdaOriginAccessControlId`. Keep the exact origin ID `marque-reader-lambda` because the viewer-request function selects it by name.
-2. **Add one behavior per enrolled path** matching the entries rendered in `dist/template.yaml`, using the exact path as `PathPattern`, your site origin as target, `redirect-to-https`, all 7 methods, `Managed-CachingDisabled` (`4135ea2d-6df8-44a3-9df3-4b5a84be39ad`), `Managed-AllViewerExceptHostHeader` (`b689b0a8-53d0-40ab-baf2-68738e2966ac`), and `CloudFrontFunctionArn` on `viewer-request`. Place these behaviors ahead of any broader matching pattern.
+2. **Add one behavior per enrolled path** matching the entries rendered in `dist/template.yaml`, using the exact path as `PathPattern`, your site origin as target, `redirect-to-https`, all 7 methods, `Managed-CachingDisabled` (`4135ea2d-6df8-44a3-9df3-4b5a84be39ad`), `Managed-AllViewerExceptHostHeader` (`b689b0a8-53d0-40ab-baf2-68738e2966ac`), and `CloudFrontFunctionArn` on `viewer-request`. Place these behaviors ahead of any broader matching pattern. Keep that origin request policy: it applies to your site's requests on these paths too. If you must write your own, it has to forward at least the ten headers in `LAMBDA_ORIGIN_REQUEST_HEADERS` ([`cloudfront-viewer-request.mjs`](cloudfront-viewer-request.mjs)), which is CloudFront's default quota.
 
 If you enroll `/` on a distribution with `DefaultRootObject` set (such as `index.html`), verify live that CloudFront's root-object mapping does not rewrite `/` before the behavior or function matches it. Set `SiteOriginDomain` to the same HTTPS origin your distribution already calls.
 
@@ -92,7 +93,7 @@ Leave `ExistingDistributionId` empty to create a separate `*.cloudfront.net` dis
 ```sh
 cd adapters/aws && npm run verify
 cp parameters.example.json parameters.json   # set SiteOriginDomain to your HTTPS origin
-# parameters.example.json omits PublicPaths so the rendered template's pinned Default applies.
+# parameters.example.json omits PublicPaths, MarkdownByAccept and ObserveAgents so the rendered template's pinned Defaults apply.
 
 # AWS SAM
 sam deploy --template-file dist/template.yaml --stack-name marque-test \
@@ -141,6 +142,78 @@ Markdown names its source and resolves links with that origin. It never uses `Si
 
 CloudFront needs no change: enrolled behaviors already forward `Accept` and cache nothing. Generated copies in either format carry `Cache-Control: private, no-store`, with `User-Agent` and `Accept` in `Vary`.
 
+## Opt-in agent routing
+
+Two independent build options send more agents to the Lambda. Both are off by default, and a build without them produces the same CloudFront Function as before.
+
+**If you only want to know which agents visit, start with logs, not `--observe-agents`.** CloudFront standard or real-time logs record the `User-Agent` of every request, and AWS WAF Bot Control logs also label bots that AWS has verified. Neither puts anything in the agent's path, and both see the requests that the Lambda [cannot](#what-cannot-be-observed). Marque does not set them up or read them, and AWS bills for them separately. Choose `--observe-agents` when you want those visits as Marque events and accept [what it costs](#what---observe-agents-costs).
+
+| Build option | Parameter and Lambda variable | Effect |
+| --- | --- | --- |
+| `--markdown-by-accept` | `MarkdownByAccept`, `MARQUE_MARKDOWN_BY_ACCEPT` | Clients other than the three named readers can also get Markdown, when their `Accept` strictly prefers it |
+| `--observe-agents` | `ObserveAgents`, `MARQUE_OBSERVE_AGENTS` | Agents other than the named readers are also counted in analytics. They get your original page, [through the Lambda](#what---observe-agents-costs) |
+
+```sh
+npm run build -- --markdown-by-accept --observe-agents
+sam deploy --template-file dist/template.yaml ... --parameter-overrides 'SiteOriginDomain=origin.example.com' \
+  'Markdown=true' 'PublicSiteOrigin=https://www.example.com' 'AnalyticsJson=true'
+```
+
+**These are set by the build, not at deploy time**, because the CloudFront Function and the Lambda must agree. The rendered template allows only the value it was built with, so CloudFormation refuses an override. To change one, build and deploy again. Your enrolled behaviors do not change, with option A either.
+
+### What --observe-agents costs
+
+An observed agent gets your original page through the Lambda instead of straight from your site. That is a proxy, with four effects on search crawlers, training crawlers, and interactive agents:
+
+1. **Large pages fail.** A page over `MaxResponseBytes` (4 MiB by default, 4.5 MB at most), or whose response envelope exceeds 6 MB, returns `502 response-too-large`.
+2. **Slow pages fail.** If your origin takes longer than `OriginTimeoutMs` (5 seconds by default), the agent gets `504 upstream-timeout`.
+3. **Cache headers change.** A `200` carries `Cache-Control: private, no-store`, and your CDN cache headers are removed.
+4. **Your origin does not see the agent.** It sees `User-Agent: Marque-Origin-Fetch/1`, so its own logs, bot rules, and prerendering for crawlers no longer apply. Do not observe agents on pages that treat them specially.
+
+Each observed request is also a Lambda invocation, and crawlers can send many. Requests with cookies, credentials, a query string, or conditional headers, and any method but `GET`, stay on your site and are not observed.
+
+### Where the settings live
+
+`--observe-agents` reads its agent list from `core/index.mjs`. The build fails with a clear message, before touching `dist/`, if that core does not export one.
+
+### What each option depends on
+
+- `MarkdownByAccept` needs `Markdown=true` and `PublicSiteOrigin`. The stack is refused without them. A Lambda configured by hand ignores the setting instead, and returns the original page.
+- `ObserveAgents` needs [analytics](#opt-in-response-analytics): `AnalyticsJson=true` or `AnalyticsDurable=true`. The stack is refused without either, because agents would go through the Lambda with nothing counted.
+- An observed agent's event has the schema `marque.agent_observation.v1`. JSON lines and durable analytics both carry it. The named readers keep `marque.response.v1`, so the log queries below still count readers only.
+- With `ObserveAgents` off, analytics counts the three named readers only, even if `MarkdownByAccept` serves Markdown to another client.
+
+### Which requests the function sends to the Lambda
+
+The request must first be a safe anonymous `GET`, by the same [rules as for readers](#architecture-and-request-rules). Then the first match wins:
+
+| `x-marque-variant` | Request | Origin |
+| --- | --- | --- |
+| `reader` | `User-Agent` is a named reader | Lambda |
+| `reader` | With `--markdown-by-accept`: `Accept` strictly prefers `text/markdown`, there is no sign of a browser, and the `User-Agent` is not a known browser, search, or training agent | Lambda |
+| `observe` | With `--observe-agents`: `User-Agent` matches core's agent list, a `Signature-Agent` header is present, or `Accept` strictly prefers `text/markdown` | Lambda, never optimized |
+| `origin` | Everything else | Your site |
+
+A sign of a browser is `Sec-Fetch-User`, `Upgrade-Insecure-Requests`, `Sec-Purpose`, `Purpose`, or any `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, or `Sec-Fetch-Site` that a programmatic `fetch()` does not send, such as `navigate`, `document`, or `none`. The function only filters. Core in the Lambda decides who gets Markdown. A signed request is not ruled out here, because known fetchers sign too: core serves those, and gives signed interactive browsers the original page.
+
+**People are never sent to the Lambda.** A browser's page load has no agent name, no `Signature-Agent`, and no preference for Markdown, so it goes straight to your site.
+
+### What cannot be observed
+
+**Some agent requests can never be seen by the Lambda, with either option.** These always go straight to your site, and are neither counted nor answered with Markdown:
+
+- signed-in requests: any cookie, `Authorization`, `Proxy-Authorization`, or `Poppy-Session`
+- any query string
+- conditional requests, such as `If-None-Match`
+- any method but `GET`
+- requests with `no-transform` or a malformed `Cache-Control`, or another of core's unsafe request headers
+
+This is a limit of the design, not a setting. OAC replaces the viewer's `Authorization` before the Lambda sees it, and the Lambda fetches your page anonymously, so it could not answer such a request correctly. Agent counts are therefore a lower bound. An agent that looks exactly like a browser is not seen either.
+
+### Names are claims, not proof
+
+This stack does not verify bots. It has no WAF, and `requestContext.authorizer.iam` only proves that CloudFront made the call. A `User-Agent` or `Signature-Agent` can be sent by anyone, so events describe agents as claimed. If you have real evidence, a custom handler can pass it with [`getAgentEvidence`](lambda-url-v2.contract.md#agent-evidence). Never build it from a header that a viewer could have sent.
+
 ## Opt-in response analytics
 
 Analytics answers one question: when an assistant fetched an enrolled page for a person, did it get the compact copy? It is off by default. Turn it on with a stack parameter:
@@ -149,7 +222,7 @@ Analytics answers one question: when an assistant fetched an enrolled page for a
 sam deploy ... --parameter-overrides 'SiteOriginDomain=origin.example.com' 'AnalyticsJson=true'
 ```
 
-The Lambda then writes one `marque.response.v1` JSON line per counted request to its log group. Responses do not change and never wait for the log write. Delivery is best effort: a line can arrive late or be lost if Lambda freezes or stops the environment first, so treat counts as estimates. To keep events through collector outages and send them to your own endpoint, see [Durable analytics](#durable-analytics-with-sqs-and-optional-sns).
+The Lambda then writes one `marque.response.v1` JSON line per counted request to its log group, and one `marque.agent_observation.v1` line for each other agent with [`--observe-agents`](#opt-in-agent-routing). Responses do not change and never wait for the log write. Delivery is best effort: a line can arrive late or be lost if Lambda freezes or stops the environment first, so treat counts as estimates. To keep events through collector outages and send them to your own endpoint, see [Durable analytics](#durable-analytics-with-sqs-and-optional-sns).
 
 ```json
 {"schema":"marque.response.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"aws","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345}
@@ -170,7 +243,7 @@ With `Metrics=true`, each event also carries a `metrics` object:
 {"schema":"marque.metrics.v1","format":"html","processingUs":3512,"region":"us-east-1","compression":null,"compressedBytesBefore":null,"compressedBytesAfter":null}
 ```
 
-- **`format`** is `html` or `markdown` for a compact page, and `null` for an original or an error. `Markdown=true` adds it even without `Metrics`.
+- **`format`** is `html` or `markdown` for a compact page, and `null` for an original or an error. `Markdown=true` adds it even without `Metrics`. A build with `--observe-agents` puts `format` on the event itself instead, and `metrics` repeats it only with `Metrics=true`.
 - **`processingUs`** is how long Marque worked on the page, in microseconds of elapsed time. Timing starts in core's `onProcessingStart`, once your origin's whole response body has been read, so it includes neither the wait for the response headers nor the body download. It is `null` when that hook did not run (a bypassed request, an ineligible, unreadable, empty, or oversized page, or a custom core without the hook) or `optimize()` did not finish in time.
 - **`region`** is the Lambda's own `AWS_REGION`, never a viewer or edge location from a header.
 - **The compression fields** are always `null`, because the Lambda does not compress.
@@ -183,7 +256,7 @@ With `Metrics=true`, each event also carries a `metrics` object:
 | `original` | The reader got your origin's response unoptimized. `reason` says why, for example `no_change` or `cache_control_forbidden`. |
 | `error` | Your origin answered `4xx` or `5xx`, the fetch to it failed or timed out, or the response was over a [size limit](#architecture-and-request-rules) (`too_large`). |
 
-**Only requests that reach the Lambda are counted.** The CloudFront function sends browsers, crawlers, `HEAD`, and any reader request with cookies, credentials, a query string, a conditional header, or another bypass header straight to your site, so none of those appear. Compact share, `compact / (compact + original)`, therefore covers eligible reader requests, not all reader traffic. Requests the Lambda rejects before contacting your origin, such as an unsigned call, are not counted either.
+**Only requests that reach the Lambda are counted.** The CloudFront function sends browsers, crawlers, `HEAD`, and any reader request with cookies, credentials, a query string, a conditional header, or another bypass header straight to your site, so none of those appear. [`--observe-agents`](#opt-in-agent-routing) adds other agents, within the same limits. Compact share, `compact / (compact + original)`, therefore covers eligible reader requests, not all reader traffic. Requests the Lambda rejects before contacting your origin, such as an unsigned call, are not counted either.
 
 A path containing `<`, `>`, `"`, a backtick, or non-ASCII characters is not a safe page ID, so its requests are not counted even with an alias.
 
@@ -395,19 +468,19 @@ Every step reverses cleanly with no cache invalidation because nothing Marque se
 
 ```
 viewer ─► CloudFront exact-path behavior (all methods, CachingDisabled, AllViewerExceptHostHeader)
-           viewer-request function overwrites x-marque-variant = reader | origin
-             reader (eligible GET only) calls cf.selectRequestOriginById("marque-reader-lambda")
+           viewer-request function overwrites x-marque-variant = reader | observe | origin
+             reader and observe (eligible GET only; observe needs --observe-agents) call cf.selectRequestOriginById("marque-reader-lambda")
              ├─► origin -> site origin (Host: SiteOriginDomain), cookies/headers/query/method intact
-             └─► reader -> OAC SigV4 -> AWS_IAM Function URL -> Lambda (Host: Function URL domain)
+             └─► reader, observe -> OAC SigV4 -> AWS_IAM Function URL -> Lambda (Host: Function URL domain)
                    Lambda re-checks eligibility, GETs fixed site origin with
-                   x-marque-origin-fetch: 1, runs core.optimize(), returns
+                   x-marque-origin-fetch: 1, runs core.optimize() (never for observe), returns
                    Cache-Control: private, no-store and Vary: Accept-Encoding, User-Agent
 viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, existing settings)
 ```
 
 - **Regional Lambda for body access.** CloudFront Functions and Lambda@Edge response triggers cannot read origin response bodies. A regional Lambda fetches the approved origin itself and scales to zero while idle.
-- **No shared cache on enrolled paths.** `Managed-CachingDisabled` prevents browser and reader responses from mixing in either order. Every OAC Lambda response also returns `Cache-Control: private, no-store`, including unoptimized fallbacks, so even a custom cache policy partitioned by `x-marque-variant` keeps the reader partition empty.
-- **Reader eligibility.** The viewer-request function routes to `reader` only when the request is a `GET` on an exact case-sensitive enrolled path, carries an empty query string (bare `?` counts as empty in both layers), matches `core.isReader`, has no cookies, no `Authorization` or `Proxy-Authorization`, none of `core.UNSAFE_REQUEST_HEADERS` (including preview, bypass, and the 7 Next.js/RSC headers read from core at build time), none of the conditional headers below, no `x-marque-origin-fetch` loop guard, and a well-formed `Cache-Control` without a `no-transform` directive. Any exception or malformed header falls back to `origin`.
+- **No shared cache on enrolled paths.** `Managed-CachingDisabled` prevents browser and reader responses from mixing in either order. Every OAC Lambda response also returns `Cache-Control: private, no-store`, including unoptimized fallbacks, so even a custom cache policy partitioned by `x-marque-variant` keeps the `reader` and `observe` partitions empty.
+- **Reader eligibility.** The viewer-request function routes to `reader` only when the request is a `GET` on an exact case-sensitive enrolled path, carries an empty query string (bare `?` counts as empty in both layers), matches `core.isReader`, has no cookies, no `Authorization` or `Proxy-Authorization`, none of `core.UNSAFE_REQUEST_HEADERS` (including preview, bypass, and the 7 Next.js/RSC headers read from core at build time), none of the conditional headers below, no `x-marque-origin-fetch` loop guard, and a well-formed `Cache-Control` without a `no-transform` directive. [Agent routing](#opt-in-agent-routing) replaces only the `core.isReader` condition. Any exception or malformed header falls back to `origin`.
 - **Conditional requests.** A request with `If-Match`, `If-None-Match`, `If-Modified-Since`, or `If-Unmodified-Since` is never optimized, because a compact copy has no `ETag` or `Last-Modified` of its own. The viewer-request function sends it straight to your site origin, which answers `304`, `412`, or the full page. If one reaches the Lambda anyway, the Lambda passes it through with those four headers and returns your origin's answer. It never sends them on a request it may optimize.
 - **Credential isolation.** Because OAC (`always`) replaces viewer `Authorization` with SigV4, the viewer-request function routes every credentialed request to your site origin before signing. For `AWS_IAM` Function URLs, Lambda validates SigV4, strips `Authorization`, and populates `requestContext.authorizer.iam`. `handler.mjs` accepts service auth only when `authorizer.iam` carries an identity and `Authorization` is absent (or `AWS4-HMAC-SHA256 ...` from a local proxy). Outbound origin fetches copy only `accept` and `accept-language` (plus the conditional headers on a pass-through), set `user-agent: Marque-Origin-Fetch/1`, `accept-encoding: identity`, and `x-marque-origin-fetch: 1`, and strip all cookies, credentials, and `x-amz-*` headers.
 - **Fixed origin and loop guard.** The Lambda fetches `MARQUE_ORIGIN_BASE_URL` plus the enrolled path, rejecting loopback addresses, IP literals, and its own Function URL host. `x-marque-origin-fetch` forces `origin` if requests ever loop back through CloudFront.
@@ -416,7 +489,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 
 ## Unverified live AWS checks
 
-Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, the rest only with `AnalyticsDurable=true`.
+Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, 8 to 12 only with `AnalyticsDurable=true`, and the last with [agent routing](#opt-in-agent-routing).
 
 1. Confirm the exact `requestContext.authorizer.iam` fields Lambda populates for OAC-signed calls (the handler requires any one non-empty field among `accountId`, `userArn`, `callerId`, `callerIdentity`, `userId`, or `accessKey`).
 2. Confirm whether Lambda strips `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` alongside `authorization` (the handler never relays them upstream either way).
@@ -430,3 +503,4 @@ Everything above is verified offline against models built from AWS documentation
 10. Confirm that the consumer reads the secret through the runtime's own SDK, and that it picks up a rotated token without a deployment.
 11. Stop the collector and confirm that events return to the queue one by one (`ReportBatchItemFailures`), reach `AnalyticsDeadLetterQueue` after the last receive, and arrive once after `start-message-move-task`.
 12. With SNS, confirm that a message in `AnalyticsQueue` is the bare `marque.queue.v1` body, and remove `AnalyticsQueuePolicy` on a test stack to confirm that `AnalyticsSubscriptionDeadLetterQueue` gets the same bare body.
+13. With `--observe-agents` or `--markdown-by-accept`, check the function's `ComputeUtilization` metric in CloudWatch, because it runs more code. Then confirm that a page load in Chrome, Safari, and Firefox does not add a Lambda invocation, and that `GPTBot/1.0` with `--observe-agents` does.

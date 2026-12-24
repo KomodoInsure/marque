@@ -6,9 +6,13 @@
 // One row is both the stored event and its delivery state. An acknowledged row
 // stays, so its idempotency key keeps rejecting repeats until you prune it.
 //
-// The columns hold the fields that every event has. An event's optional `metrics` are only
-// in `canonical_event`, which is what the digest covers and what a worker gets back. Such an
-// event has the same `schema_version`, so a table made before `metrics` existed needs no change.
+// The columns hold the fields that every event has. An event's optional `metrics` and `agent`
+// are only in `canonical_event`, which is what the digest covers and what a worker gets back.
+// Such an event has the same `schema_version`, so a table made before they existed needs no change.
+//
+// A marque.agent_observation.v1 event has another `schema_version` and no reader. Only a table
+// made with `includeAgentObservations`, or upgraded with the SQL that
+// createPostgresAgentObservationMigrationSql() returns, takes one.
 //
 // A message's receipt names the consumer, lease token and delivery count that hold
 // it. Every ack, nack, release and dead letter checks all three in the statement that makes
@@ -17,8 +21,8 @@
 // A Postgres error is reduced to a fixed reason by its code and name. Its other
 // fields are never read: they can hold addresses, SQL and row data.
 import {
-  canonicalizeEvent, EVENT_ADAPTERS, EVENT_ENVIRONMENTS, EVENT_RESULTS, EVENT_SCHEMA, READER_FAMILIES,
-  formatTimestamp, parseEventLine, serializeEvent,
+  AGENT_OBSERVATION_SCHEMA, canonicalizeAnalyticsEvent, EVENT_ADAPTERS, EVENT_ENVIRONMENTS, EVENT_RESULTS, EVENT_SCHEMA,
+  formatTimestamp, parseAnalyticsEventLine, READER_FAMILIES, serializeAnalyticsEvent,
 } from "./schema.mjs";
 import {
   createQueueWorker, isValidIdempotencyKey, parseQueueEnvelope, QUEUE_ENVELOPE_SCHEMA, QUEUE_PRODUCER_REASONS, serializeQueueEnvelope,
@@ -130,15 +134,16 @@ function toEpochMs(value) {
   return typeof value === "number" ? new Date(value).getTime() : NaN;
 }
 
-/** An event, with any `metrics`, in the contract's key order, and its JSON line. Null when it is invalid. */
+/** An event of either schema in the contract's key order, and its JSON line. Null when it is invalid. */
 function canonicalize(event) {
-  const canonical = canonicalizeEvent(event);
+  const canonical = canonicalizeAnalyticsEvent(event);
   return canonical === null ? null : { event: canonical, line: JSON.stringify(canonical) };
 }
 
-/** Freeze an event of our own, and its `metrics` when it has them. */
+/** Freeze an event of our own, and its `metrics` and `agent` when it has them. */
 function freezeEvent(event) {
   if (event.metrics) Object.freeze(event.metrics);
+  if (event.agent) Object.freeze(event.agent);
   return Object.freeze(event);
 }
 
@@ -299,20 +304,38 @@ BEGIN
 END
 $$;`;
 
+const SCHEMA_FIELDS_CONSTRAINT = "marque_event_schema_fields";
+
+/**
+ * Which `reader` goes with which `schema_version`, in a table that holds both schemas. The
+ * IS NOT NULL is needed: `NULL IN (...)` is NULL, and a CHECK accepts whatever is not false.
+ */
+const SCHEMA_FIELDS_SQL = `CONSTRAINT "${SCHEMA_FIELDS_CONSTRAINT}" CHECK (` +
+  `(schema_version = '${EVENT_SCHEMA}' AND reader IS NOT NULL AND reader IN (${sqlList(READER_FAMILIES)})) ` +
+  `OR (schema_version = '${AGENT_OBSERVATION_SCHEMA}' AND reader IS NULL))`;
+
 /**
  * SQL that creates the private schema, table and indexes. Run it once as the
  * owner, with psql or your migration tool: it has several statements. It is safe
- * to repeat, but does not alter a table that already exists.
+ * to repeat, but does not alter a table that already exists: for that, see
+ * createPostgresAgentObservationMigrationSql().
  * @param {object} [options]
  * @param {string} [options.schema] never "public", which hosted APIs can expose
  * @param {string} [options.table]
+ * @param {boolean} [options.includeAgentObservations] also take marque.agent_observation.v1
+ *   events, whose `reader` is NULL. By default the table refuses them
  * @returns {string}
  */
 export function createPostgresSchemaSql(options = {}) {
   const option = optionReader("Postgres schema", options);
   const schema = option.schema();
   const table = option.identifier("table", POSTGRES_QUEUE_DEFAULTS.table);
+  const includeAgentObservations = option.boolean("includeAgentObservations", false);
   const target = `"${schema}"."${table}"`;
+  const schemaVersionCheck = includeAgentObservations
+    ? `schema_version IN (${sqlList([EVENT_SCHEMA, AGENT_OBSERVATION_SCHEMA])})`
+    : `schema_version = '${EVENT_SCHEMA}'`;
+  const readerColumn = includeAgentObservations ? "TEXT NULL" : `TEXT NOT NULL CHECK (reader IN (${sqlList(READER_FAMILIES)}))`;
   const index = (suffix, columns, where) =>
     `CREATE INDEX IF NOT EXISTS "${indexName(table, suffix)}" ON ${target} (${columns})${where ? ` WHERE ${where}` : ""};`;
   return `-- Marque analytics event log and outbox. Private: reachable only by the roles you grant.
@@ -323,12 +346,12 @@ CREATE TABLE IF NOT EXISTS ${target} (
   idempotency_key TEXT NOT NULL UNIQUE CHECK (idempotency_key ~ '^[A-Za-z0-9._-]{8,128}$'),
   payload_sha256 TEXT NOT NULL CHECK (payload_sha256 ~ '^[0-9a-f]{64}$'),
   received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  schema_version TEXT NOT NULL CHECK (schema_version = '${EVENT_SCHEMA}'),
+  schema_version TEXT NOT NULL CHECK (${schemaVersionCheck}),
   event_ts TIMESTAMPTZ NOT NULL,
   environment TEXT NOT NULL CHECK (environment IN (${sqlList(EVENT_ENVIRONMENTS)})),
   adapter TEXT NOT NULL CHECK (adapter IN (${sqlList(EVENT_ADAPTERS)})),
   page TEXT NOT NULL CHECK (char_length(page) BETWEEN 1 AND 255),
-  reader TEXT NOT NULL CHECK (reader IN (${sqlList(READER_FAMILIES)})),
+  reader ${readerColumn},
   result TEXT NOT NULL CHECK (result IN (${sqlList(EVENT_RESULTS)})),
   reason TEXT NOT NULL CHECK (reason ~ '^[a-z][a-z0-9_]{0,63}$'),
   html_bytes_before BIGINT NULL CHECK (html_bytes_before IS NULL OR (result <> 'error' AND html_bytes_before >= 0)),
@@ -356,7 +379,7 @@ CREATE TABLE IF NOT EXISTS ${target} (
       AND lease_expires_at IS NULL AND dead_lettered_at IS NULL)
     OR (delivery_state = 'dead_letter' AND dead_lettered_at IS NOT NULL AND lease_owner IS NULL AND lease_token IS NULL
       AND lease_expires_at IS NULL AND delivered_at IS NULL)
-  )
+  )${includeAgentObservations ? `,\n  ${SCHEMA_FIELDS_SQL}` : ""}
 );
 
 ${revokeSql(schema, table)}
@@ -368,6 +391,98 @@ ${index("leased_expiry_idx", "lease_expires_at, id", "delivery_state = 'leased'"
 ${index("dead_letter_idx", "dead_lettered_at, id", "delivery_state = 'dead_letter'")}
 ${index("reporting_idx", "environment, event_ts DESC")}
 ${index("retention_idx", "delivery_state, received_at")}
+`;
+}
+
+/**
+ * The name Postgres gives to an unnamed CHECK on one column. It shortens the longer
+ * of the two names until the result fits.
+ */
+function columnCheckName(table, column) {
+  const names = [table, column];
+  while (`${names.join("_")}_check`.length > MAX_IDENTIFIER_LENGTH) {
+    const longer = names[0].length > names[1].length ? 0 : 1;
+    names[longer] = names[longer].slice(0, -1);
+  }
+  return `${names.join("_")}_check`;
+}
+
+const sqlText = value => `'${value.replaceAll("'", "''")}'`;
+
+// The constraints above as pg_get_constraintdef() prints them. The migration compares
+// against these, so they must change with the constraints.
+const READER_LIST_DEFINITION = `(reader = ANY (ARRAY[${READER_FAMILIES.map(family => `'${family}'::text`).join(", ")}]))`;
+const V1_CHECK_DEFINITIONS = Object.freeze({
+  schema_version: `CHECK ((schema_version = '${EVENT_SCHEMA}'::text))`,
+  reader: `CHECK (${READER_LIST_DEFINITION})`,
+});
+const SCHEMA_FIELDS_DEFINITION = `CHECK ((((schema_version = '${EVENT_SCHEMA}'::text) AND (reader IS NOT NULL) AND ${READER_LIST_DEFINITION}) ` +
+  `OR ((schema_version = '${AGENT_OBSERVATION_SCHEMA}'::text) AND (reader IS NULL))))`;
+
+/**
+ * SQL that lets a table made by createPostgresSchemaSql() without
+ * `includeAgentObservations` take marque.agent_observation.v1 events. It is only text:
+ * nothing in Marque runs it. Review it, then run it as the owner of the table.
+ *
+ * It is one statement, so it applies in full or not at all, and is safe to repeat. It
+ * drops the two CHECK constraints that createPostgresSchemaSql() put on `schema_version`
+ * and `reader`, each only if both its name and its definition are Marque's, and adds
+ * one that covers both columns. Rows, every other constraint, indexes and grants stay
+ * as they are. A table that is not as expected raises an exception and is not changed.
+ * The table is locked while its rows are checked.
+ * @param {object} [options]
+ * @param {string} [options.schema] never "public"
+ * @param {string} [options.table]
+ * @returns {string}
+ */
+export function createPostgresAgentObservationMigrationSql(options = {}) {
+  const option = optionReader("Postgres migration", options);
+  const schema = option.schema();
+  const table = option.identifier("table", POSTGRES_QUEUE_DEFAULTS.table);
+  const target = `"${schema}"."${table}"`;
+  const dropV1Check = column => {
+    const name = columnCheckName(table, column);
+    return `  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = target AND contype = 'c' AND conname = '${name}'
+      AND pg_get_constraintdef(oid) = ${sqlText(V1_CHECK_DEFINITIONS[column])}
+  ) THEN
+    ALTER TABLE ${target} DROP CONSTRAINT "${name}";
+  ELSIF fields_definition IS NULL THEN
+    RAISE EXCEPTION 'marque: ${target} has no constraint "${name}" with the definition Marque gave it; nothing was changed';
+  END IF;`;
+  };
+  return `-- Let an existing Marque analytics table take ${AGENT_OBSERVATION_SCHEMA} events.
+-- Upgrade every worker and collector first: an older one refuses or dead-letters them.
+DO $$
+DECLARE
+  target CONSTANT REGCLASS := to_regclass('${target}');
+  fields_definition TEXT;
+BEGIN
+  IF target IS NULL THEN
+    RAISE EXCEPTION 'marque: table ${target} does not exist';
+  END IF;
+  LOCK TABLE ${target} IN ACCESS EXCLUSIVE MODE;
+  IF (
+    SELECT count(*) FROM pg_catalog.pg_attribute
+    WHERE attrelid = target AND attname IN ('schema_version', 'reader') AND atttypid = 'text'::regtype AND NOT attisdropped
+  ) <> 2 THEN
+    RAISE EXCEPTION 'marque: ${target} must have the text columns schema_version and reader; nothing was changed';
+  END IF;
+  -- NULL the first time. After that there is nothing left to do.
+  SELECT pg_get_constraintdef(oid) INTO fields_definition FROM pg_catalog.pg_constraint
+    WHERE conrelid = target AND conname = '${SCHEMA_FIELDS_CONSTRAINT}';
+  IF fields_definition <> ${sqlText(SCHEMA_FIELDS_DEFINITION)} THEN
+    RAISE EXCEPTION 'marque: ${target} has another constraint named "${SCHEMA_FIELDS_CONSTRAINT}"; nothing was changed';
+  END IF;
+
+${dropV1Check("schema_version")}
+${dropV1Check("reader")}
+  ALTER TABLE ${target} ALTER COLUMN reader DROP NOT NULL;
+  IF fields_definition IS NULL THEN
+    ALTER TABLE ${target} ADD ${SCHEMA_FIELDS_SQL};
+  END IF;
+END
+$$;
 `;
 }
 
@@ -567,7 +682,7 @@ export function createPostgresQueue(options) {
 VALUES (${INGRESS_INSERT_COLUMNS.map((_, i) => `$${i + 1}`).join(", ")})
 ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
       [
-        idempotencyKey, digest, event.schema, event.ts, event.environment, event.adapter, event.page, event.reader, event.result, event.reason,
+        idempotencyKey, digest, event.schema, event.ts, event.environment, event.adapter, event.page, event.reader ?? null, event.result, event.reason,
         event.htmlBytesBefore, event.htmlBytesAfter, line,
       ],
       signal,
@@ -587,7 +702,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
    * the same key: an event that was stored after all is then a duplicate.
    * @param {string} idempotencyKey
    * @param {string | null | undefined} canonicalLine the event as JSON; checked against `event` when given
-   * @param {object} event a valid marque.response.v1 event, with or without `metrics`
+   * @param {object} event a valid event of either schema. A marque.agent_observation.v1 needs a table that takes it
    * @param {{ signal?: AbortSignal }} [callOptions]
    * @returns {Promise<{ status: "created" | "duplicate", id: string } | { status: "conflict" } |
    *   { status: "failed", reason: string, retryable: boolean }>}
@@ -595,7 +710,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
   async function commit(idempotencyKey, canonicalLine, event, callOptions) {
     try {
       const canonical = canonicalize(event);
-      const isSame = canonicalLine == null || canonicalize(parseEventLine(canonicalLine))?.line === canonical?.line;
+      const isSame = canonicalLine == null || canonicalize(parseAnalyticsEventLine(canonicalLine))?.line === canonical?.line;
       if (!isValidIdempotencyKey(idempotencyKey) || canonical === null || !isSame) return failed(refused("invalid_event"));
       if (environment !== null && canonical.event.environment !== environment) return failed(refused("environment_mismatch"));
       return await store(idempotencyKey, canonical, read(callOptions, "signal"));
@@ -614,7 +729,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
     const parsed = parseQueueEnvelope(read(item, "body") ?? read(item, "envelope"));
     if (!parsed.ok) return refused("invalid_event");
     const { idempotencyKey, event } = parsed.envelope;
-    const result = await commit(idempotencyKey, serializeEvent(event), event, callOptions);
+    const result = await commit(idempotencyKey, serializeAnalyticsEvent(event), event, callOptions);
     if (result.status === "created") return Object.freeze({ ok: true, messageId: result.id });
     if (result.status === "duplicate") return Object.freeze({ ok: true, messageId: result.id, duplicate: true });
     if (result.status === "conflict" || !QUEUE_PRODUCER_REASONS.includes(result.reason)) return refused("queue_rejected");
@@ -636,7 +751,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
     // formatTimestamp() would turn an unreadable time into the current one.
     if (idempotencyKey == null || !Number.isFinite(toEpochMs(receivedAt))) throw driverError("queue_misconfigured");
     const receipt = Object.freeze({ id, consumer, leaseToken, deliveryCount });
-    const [enqueuedAt, event] = [formatTimestamp(receivedAt), parseEventLine(stored)];
+    const [enqueuedAt, event] = [formatTimestamp(receivedAt), parseAnalyticsEventLine(stored)];
     const body = serializeQueueEnvelope({ schema: QUEUE_ENVELOPE_SCHEMA, idempotencyKey, enqueuedAt, event });
     if (body === null || (environment !== null && event.environment !== environment)) {
       return Object.freeze({ id, body: stored ?? "", deliveryCount, receipt, reclaimed });

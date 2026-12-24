@@ -11,8 +11,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { EVENT_EXTENDED_KEYS, EVENT_KEYS, isValidRegion, parseEventLine, validateEvent } from "../../analytics/index.mjs";
+import { EVENT_EXTENDED_KEYS, EVENT_KEYS, isValidRegion, parseAnalyticsEventLine, parseEventLine, validateAgentObservationEvent, validateEvent } from "../../analytics/index.mjs";
 import { parseQueueEnvelope } from "../../analytics/queue.mjs";
+import { createConsumerHandler } from "./consumer.mjs";
 import * as layer1 from "./cloudfront-viewer-request.mjs";
 import * as repoHandler from "./handler.mjs";
 import * as fx from "./lambda-url-v2.fixtures.mjs";
@@ -27,7 +28,7 @@ const {
   NON_CREDENTIAL_BYPASS_HEADERS, ORIGIN_FETCH_USER_AGENT, CDN_CACHE_HEADERS,
   classifyLambdaUrlAuth, inspectOriginResponseEligibility, isOptimizableOriginResponse, isRewrittenResponse, configFromEnv, isReader,
   validateLambdaUrlConfig, MAX_PUBLIC_PATH_LENGTH,
-  VARIANT_HEADER, READER_VARIANT, hasMalformedQuotes, hasUnsafeRequestCacheControl, isRawEncodedBody,
+  VARIANT_HEADER, READER_VARIANT, OBSERVE_VARIANT, hasMalformedQuotes, hasUnsafeRequestCacheControl, isRawEncodedBody,
   parseDirectives,
   LAMBDA_URL_MAX_ENVELOPE_BYTES, CONDITIONAL_REQUEST_HEADERS,
 } = repoHandler;
@@ -66,9 +67,9 @@ function spyCore({ forceEligible = false, optimize } = {}) {
   return {
     calls,
     isReader: defaultCore.isReader,
-    shouldOptimize(request, paths) {
-      calls.shouldOptimize.push(snap(request));
-      return forceEligible ? true : defaultCore.shouldOptimize(request, paths);
+    shouldOptimize(request, paths, ...rest) {
+      calls.shouldOptimize.push({ ...snap(request), rest });
+      return forceEligible ? true : defaultCore.shouldOptimize(request, paths, ...rest);
     },
     async optimize(request, response, paths, options) {
       calls.optimize.push({ ...snap(request), options });
@@ -772,7 +773,8 @@ describe("env-backed handler(event) entrypoint", () => {
   const KEYS = ["MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
     "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
     "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
-    "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION"];
+    "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
+    "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT"];
 
   async function withEnv(env, fn) {
     const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
@@ -1058,12 +1060,12 @@ describe("OAC-signed reader requests optimize and relay no auth upstream", () =>
 describe("Layer 1 router variant gate", () => {
   test("constants match Layer 1", () => {
     assert.equal(VARIANT_HEADER, "x-marque-variant");
-    assert.equal(READER_VARIANT, "reader");
+    assert.deepEqual({ READER: READER_VARIANT, OBSERVE: OBSERVE_VARIANT, ORIGIN: "origin" }, layer1.VARIANTS);
     assert.deepEqual(CONDITIONAL_REQUEST_HEADERS, layer1.CONDITIONAL_REQUEST_HEADERS);
   });
 
   test("OAC reader request missing x-marque-variant, or with any non-reader value, is never optimized", async () => {
-    for (const variant of [null, "origin", "READER", "reader ", "", "reader,reader"]) {
+    for (const variant of [null, "origin", "observe", "READER", "reader ", "", "reader,reader"]) {
       for (const includeSigV4Header of [false, true]) {
         const { res, fetch, core } = await run(createOacSignedEvent({ variant, includeSigV4Header }));
         assert.equal(res.statusCode, 200, String(variant));
@@ -1084,9 +1086,11 @@ describe("Layer 1 router variant gate", () => {
   test("requireServiceAuth:false: absent variant may optimize, but a present non-reader variant never does", async () => {
     const absent = await run(createDirectViewerEvent(), { requireServiceAuth: false });
     assertOptimized(absent.res);
-    for (const variant of ["origin", "x"]) {
+    for (const variant of ["origin", "observe", "x"]) {
       const { res } = await run(createDirectViewerEvent({ headers: { [VARIANT_HEADER]: variant } }), { requireServiceAuth: false });
       assertUnoptimized(res);
+      if (variant === "observe") assertPrivateFallback(res, variant);
+      else assert.equal(res.headers["cache-control"], "public, max-age=60", variant);
     }
     const reader = await run(createDirectViewerEvent({ headers: { [VARIANT_HEADER]: "reader" } }), { requireServiceAuth: false });
     assertOptimized(reader.res);
@@ -2502,6 +2506,553 @@ describe("opt-in markdown and metrics", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Opt-in: observeAgents and markdownByAccept
+// ---------------------------------------------------------------------------
+
+describe("observeAgents and markdownByAccept", () => {
+  const CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+  const AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling)";
+  const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+  const UNNAMED = ["curl/8.7.1", CHROME];
+  const CLAUDE_USER = READER_USER_AGENTS.find((userAgent) => userAgent.includes("Claude-User"));
+  const send = (userAgent, { accept = "text/markdown", variant = "reader", headers, ...options } = {}) =>
+    createOacSignedEvent({ userAgent, variant, ...options, headers: { accept, ...headers } });
+  const byAccept = { markdown: true, markdownByAccept: true };
+
+  /**
+   * Core's side of the contract, whatever this checkout's core supports: only with both options does a
+   * client that is not a named reader qualify, and it gets Markdown or the original, never compact HTML.
+   */
+  const acceptCore = ({ declines = false } = {}) => {
+    const spy = spyCore({
+      async optimize(request, response, paths, options) {
+        if (defaultCore.isReader(request.headers.get("user-agent"))) return defaultCore.optimize(request, response, paths, options);
+        if (options.markdownByAccept !== true || declines) return response;
+        return new Response("# Pricing\n", { headers: { "content-type": MARKDOWN_TYPE, "cache-control": "private, no-store", vary: "User-Agent, Accept" } });
+      },
+    });
+    const { shouldOptimize } = spy;
+    spy.shouldOptimize = (request, paths, ...rest) => shouldOptimize(request, paths, ...rest) ||
+      (rest[0]?.markdown === true && rest[0].markdownByAccept === true && request.headers.get("accept") === "text/markdown");
+    return spy;
+  };
+
+  test("configuration: two independent booleans, off by default, exact strings from the environment", () => {
+    const base = { originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: DEFAULT_PUBLIC_PATHS };
+    const pick = ({ observeAgents, markdownByAccept }) => [observeAgents, markdownByAccept];
+    const validate = (options) => pick(validateLambdaUrlConfig({ ...base, ...options }));
+    assert.deepEqual(validate({}), [false, false]);
+    assert.deepEqual(validate({ observeAgents: true }), [true, false]);
+    assert.deepEqual(validate({ ...byAccept, siteOrigin: SITE_ORIGIN }), [false, true]);
+    // Without markdown it does nothing, and it does not ask for a siteOrigin either.
+    assert.deepEqual(validate({ markdownByAccept: true }), [false, false]);
+    for (const bad of ["true", 1, null]) {
+      for (const name of ["observeAgents", "markdownByAccept"]) assert.throws(() => validate({ [name]: bad }), { name: "TypeError", message: `${name} must be a boolean` });
+    }
+    assert.deepEqual(pick(configFromEnv({})), [false, false]);
+    assert.deepEqual(pick(configFromEnv({ MARQUE_OBSERVE_AGENTS: "true" })), [true, false]);
+    assert.deepEqual(pick(configFromEnv({ MARQUE_MARKDOWN_BY_ACCEPT: "true" })), [false, true]);
+    for (const value of ["", "false", "TRUE", "1", " true"]) assert.deepEqual(pick(configFromEnv({ MARQUE_OBSERVE_AGENTS: value, MARQUE_MARKDOWN_BY_ACCEPT: value })), [false, false], value);
+  });
+
+  test("off by default: core is asked exactly as before, and other clients get the original", async () => {
+    for (const options of [{}, { markdown: true }, { markdownByAccept: true }, { observeAgents: true }, { observeAgents: true, markdown: true }]) {
+      const reader = await run(send(READER_USER_AGENTS[0]), { ...options, core: acceptCore() });
+      assert.deepEqual(reader.core.calls.shouldOptimize.map((call) => call.rest), [[]]);
+      assert.deepEqual(reader.core.calls.optimize.map((call) => call.options), [{ maxBytes: DEFAULT_MAX_BYTES, ...(options.markdown ? { markdown: true } : {}) }]);
+      for (const userAgent of UNNAMED) {
+        const { res, core } = await run(send(userAgent), { ...options, core: acceptCore() });
+        assertUnoptimized(res);
+        assertPrivateFallback(res);
+        assert.equal(core.calls.optimize.length, 0);
+      }
+    }
+  });
+
+  test("markdownByAccept: a client core accepts gets Markdown, or the original when core declines", async () => {
+    const options = { markdown: true, markdownByAccept: true };
+    for (const userAgent of UNNAMED) {
+      const { res, core, fetch } = await run(send(userAgent), { ...byAccept, core: acceptCore() });
+      assert.deepEqual([res.headers["content-type"], res.headers["cache-control"], res.headers.vary, res.body], [MARKDOWN_TYPE, "private, no-store", "User-Agent, Accept", "# Pricing\n"]);
+      assert.deepEqual(core.calls.shouldOptimize.map((call) => call.rest), [[options]]);
+      assert.deepEqual(core.calls.optimize[0].options, { maxBytes: DEFAULT_MAX_BYTES, ...options });
+      assert.equal(core.calls.optimize[0].url, `${SITE_ORIGIN}/pricing`);
+      assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+
+      const declined = await run(send(userAgent), { ...byAccept, core: acceptCore({ declines: true }) });
+      assertUnoptimized(declined.res);
+      assertPrivateFallback(declined.res);
+      assert.match(declined.res.headers["content-type"], /^text\/html/);
+    }
+    for (const accept of ["text/html", "*/*"]) {
+      const { res, core } = await run(send(CHROME, { accept }), { ...byAccept, core: acceptCore() });
+      assertUnoptimized(res);
+      assert.equal(core.calls.optimize.length, 0);
+    }
+  });
+
+  test("markdownByAccept leaves named readers as they were", async () => {
+    for (const userAgent of READER_USER_AGENTS) {
+      for (const accept of ["text/html", "text/markdown", "*/*"]) {
+        const want = await run(send(userAgent, { accept }), { markdown: true });
+        const { res } = await run(send(userAgent, { accept }), byAccept);
+        assert.deepEqual(res, want.res);
+      }
+    }
+  });
+
+  test("the adapter's own gates hold before core is asked, for every kind of client", async () => {
+    const unsafe = [
+      { method: "HEAD" }, { rawQueryString: "a=1" }, { cookies: ["session=a"] },
+      ...["cookie", "proxy-authorization", "poppy-session", "range", "rsc", "if-none-match", "if-match", "if-modified-since", "if-unmodified-since"].map((name) => ({ headers: { [name]: "1" } })),
+      { headers: { "cache-control": "no-transform" } }, { headers: { "cache-control": 'x="' } },
+      ...["origin", "observe", "READER", "", null].map((variant) => ({ variant })),
+    ];
+    for (const change of unsafe) {
+      for (const userAgent of [READER_USER_AGENTS[0], ...UNNAMED]) {
+        const { res, core } = await run(send(userAgent, change), { ...byAccept, observeAgents: true, core: spyCore({ forceEligible: true }) });
+        if (change.method !== "HEAD") assertUnoptimized(res);
+        assertPrivateFallback(res);
+        assert.deepEqual([core.calls.shouldOptimize.length, core.calls.optimize.length], [0, 0], JSON.stringify(change));
+      }
+    }
+  });
+
+  test("observe: always the origin's own page, byte for byte, and never shared-cacheable", async () => {
+    const shared = () => createOriginResponse({ headers: { "cache-control": "public, max-age=60", "cdn-cache-control": "max-age=60", "surrogate-control": "max-age=60", expires: "Thu, 31 Dec 2026 00:00:00 GMT", age: "5" } });
+    for (const options of [{}, { observeAgents: true }, { observeAgents: true, ...byAccept }]) {
+      for (const userAgent of [AGENT, CHROME, READER_USER_AGENTS[0]]) {
+        for (const [event, auth] of [
+          [send(userAgent, { variant: "observe" }), {}],
+          [createDirectViewerEvent({ userAgent, headers: { accept: "text/markdown", [VARIANT_HEADER]: "observe" } }), { requireServiceAuth: false }],
+        ]) {
+          const { res, core, fetch } = await run(event, { ...options, ...auth, origin: shared, core: spyCore({ forceEligible: true }) });
+          assertUnoptimized(res);
+          assertPrivateFallback(res, "observe");
+          assert.equal(core.calls.optimize.length, 0);
+          assert.equal(fetch.calls[0].headers.accept, "text/markdown");
+          assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+        }
+      }
+    }
+  });
+
+  test("getAgentEvidence: core gets only its evidence keys, asked once for each request", async () => {
+    const evidence = { host: { verified: true, family: "MistralAI-User" }, clientIp: "203.0.113.7", ipRanges: {}, verifiedSignature: { verified: false } };
+    const seen = [];
+    const hook = (request) => { seen.push(request); return { ...evidence, markdownByAccept: false, maxBytes: 1, verified: true, onDecision: () => {} }; };
+    const { res, core } = await run(send("curl/8"), { ...byAccept, observeAgents: true, analytics: () => {}, getAgentEvidence: hook, core: acceptCore() });
+    assert.equal(res.headers["content-type"], MARKDOWN_TYPE);
+    assert.deepEqual(core.calls.shouldOptimize[0].rest, [{ markdown: true, markdownByAccept: true, ...evidence }]);
+    const { onDecision, ...options } = core.calls.optimize[0].options;
+    assert.deepEqual(options, { maxBytes: DEFAULT_MAX_BYTES, markdown: true, markdownByAccept: true, ...evidence });
+    assert.equal(seen.length, 1);
+    assert.deepEqual([seen[0].url, seen[0].headers.get("user-agent"), seen[0].headers.get("authorization")], [`${SITE_ORIGIN}/pricing`, "curl/8", null]);
+
+    for (const none of [() => null, () => undefined, () => ({}), () => true, "not a function", null]) {
+      const { core } = await run(send("curl/8"), { ...byAccept, getAgentEvidence: none, core: acceptCore() });
+      assert.deepEqual(core.calls.shouldOptimize[0].rest, [{ markdown: true, markdownByAccept: true }]);
+    }
+  });
+
+  test("getAgentEvidence applies to serving without markdownByAccept too, and only turns requests down", async () => {
+    for (const options of [{}, { markdown: true }, byAccept, { observeAgents: true }]) {
+      for (const accept of ["text/html", "text/markdown"]) {
+        const visit = async (evidence) => {
+          const events = [];
+          const { res, core } = await run(send(CLAUDE_USER, { accept }), {
+            ...options, core: spyCore(), analytics: (event) => { events.push(event); }, ...(evidence && { getAgentEvidence: () => evidence }),
+          });
+          assert.equal(events.length, 1);
+          assert.deepEqual(validateEvent(events[0]), { ok: true });
+          return { res, core, outcome: `${events[0].result}/${events[0].reason}` };
+        };
+        const label = `${JSON.stringify(options)} ${accept}`;
+        const plain = await visit(null);
+        assert.equal(plain.outcome, "compact/optimized", label);
+        for (const family of ["GPTBot", "ChatGPT-Agent", "Google-Agent"]) {
+          const { res, core, outcome } = await visit({ host: { verified: true, family } });
+          assertUnoptimized(res);
+          assertPrivateFallback(res);
+          assert.equal(core.calls.optimize.length, 0, label);
+          assert.equal(outcome, "original/request_bypass", label);
+        }
+        for (const evidence of [{ verifySignature: () => ({ verified: true, family: "GPTBot" }) }, { verifiedSignature: { verified: true, family: "GPTBot" } }]) {
+          assert.equal((await visit(evidence)).outcome, "original/request_bypass", label);
+        }
+        // Evidence that agrees, or says nothing, leaves the page as it was.
+        for (const evidence of [{ host: { verified: true, family: "Claude-User" } }, {}, { verifySignature: () => null }]) {
+          const { res, outcome } = await visit(evidence);
+          assert.deepEqual([res, outcome], [plain.res, plain.outcome], label);
+        }
+        // Evidence for analytics alone never reaches a response.
+        const events = [];
+        const { res, core } = await run(send(CLAUDE_USER, { accept }), {
+          ...options, core: spyCore(), analytics: { onEvent: (event) => { events.push(event); }, getAgentEvidence: () => ({ host: { verified: true, family: "GPTBot" } }) },
+        });
+        assert.deepEqual(res, plain.res, label);
+        assert.deepEqual(core.calls.shouldOptimize.map((call) => call.rest), plain.core.calls.shouldOptimize.map((call) => call.rest), label);
+      }
+    }
+  });
+
+  test("getAgentEvidence never makes a client a reader, and core gets no more than evidence without markdownByAccept", async () => {
+    const host = { verified: true, family: "Claude-User" };
+    for (const [options, extra] of [[{}, {}], [{ markdown: true }, { markdown: true }]]) {
+      const unnamed = await run(send("curl/8"), { ...options, getAgentEvidence: () => ({ host }), core: spyCore() });
+      assertUnoptimized(unnamed.res);
+      assert.equal(unnamed.core.calls.optimize.length, 0);
+      const { core } = await run(send(CLAUDE_USER), { ...options, getAgentEvidence: () => ({ host, maxBytes: 1 }), core: spyCore() });
+      assert.deepEqual(core.calls.shouldOptimize.map((call) => call.rest), [[{ ...extra, host }]]);
+      assert.deepEqual(core.calls.optimize.map((call) => call.options), [{ maxBytes: DEFAULT_MAX_BYTES, ...extra, host }]);
+    }
+  });
+
+  test("verifySignature runs at most once for each request, however often core and analytics ask", async () => {
+    for (const options of [{}, { markdown: true }, byAccept]) {
+      for (const [userAgent, variant] of [[READER_USER_AGENTS[0], "reader"], ["MistralAI-User/1.0", "reader"], [READER_USER_AGENTS[0], "observe"], [AGENT, "observe"]]) {
+        for (const answer of [() => null, () => ({ verified: false }), () => { throw new Error("CANARY"); }, async () => { throw new Error("CANARY"); }]) {
+          const evidence = { calls: [], verifySignature(request) { assert.equal(this, evidence); evidence.calls.push(request); return answer(); } };
+          const events = [];
+          const { handler } = setup({
+            ...options, core: defaultCore, observeAgents: true, analytics: (event) => { events.push(event); }, getAgentEvidence: () => evidence,
+          });
+          for (const requests of [1, 2]) {
+            await handler(send(userAgent, { variant }));
+            assert.deepEqual([evidence.calls.length, events.length], [requests, requests], `${userAgent} ${variant}`);
+          }
+          assert.notEqual(evidence.calls[0], evidence.calls[1]);
+        }
+      }
+    }
+    // A check that refuses replays accepts the one signature, and every part of the handler hears that.
+    const used = new Set();
+    const verifySignature = (request) => {
+      const signature = request.headers.get("signature");
+      if (used.has(signature)) return { verified: false };
+      used.add(signature);
+      return { verified: true, family: "FirecrawlAgent" };
+    };
+    const events = [];
+    const { handler } = setup({ ...byAccept, core: defaultCore, observeAgents: true, analytics: (event) => { events.push(event); }, getAgentEvidence: () => ({ verifySignature }) });
+    const headers = { "signature-agent": '"https://api.firecrawl.dev"', signature: "sig1=:AA==:", "signature-input": 'sig1=("@authority")' };
+    for (const [type, verification] of [["text/markdown", "verified"], ["text/html", "unknown"]]) {
+      const res = await handler(send("curl/8", { headers }));
+      assert.ok(res.headers["content-type"].startsWith(type));
+      assert.equal(events.at(-1)?.agent.verification, verification);
+    }
+  });
+
+  test("a header core cannot read: the original page, never optimized as if it were absent", async () => {
+    for (const [change, label] of [
+      [{ headers: { "signature-agent": '"https://chatgpt.com\u2603"' } }, "signature-agent"],
+      [{ headers: { signature: "sig1=\u2603" } }, "signature"], [{ headers: { "sec-fetch-mode": "navigate\u2603" } }, "sec-fetch-mode"],
+      [{ headers: { "x-anything": "\u2603" } }, "any header"], [{ headers: { cookie: "a=\u2603" } }, "cookie header"], [{ cookies: ["a=\u2603"] }, "cookies"],
+    ]) {
+      for (const userAgent of [READER_USER_AGENTS[0], "curl/8"]) {
+        for (const options of [{}, byAccept, { ...byAccept, observeAgents: true, analytics: () => {} }]) {
+          const { res, core, fetch } = await run(send(userAgent, change), { ...options, core: spyCore({ forceEligible: true }) });
+          assert.equal(res.statusCode, 200, label);
+          assertUnoptimized(res);
+          assertPrivateFallback(res);
+          assert.deepEqual([core.calls.shouldOptimize.length, core.calls.optimize.length], [0, 0], label);
+          assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+        }
+      }
+    }
+    // Latin-1 is readable, and stays core's to judge.
+    assertOptimized((await run(send(READER_USER_AGENTS[0], { headers: { "x-anything": "caf\u00e9" } }), { core: spyCore() })).res);
+  });
+
+  test("getAgentEvidence that throws or returns a promise: named readers only", async () => {
+    for (const hook of [() => { throw new Error("CANARY"); }, async () => ({}), () => Promise.reject(new Error("CANARY"))]) {
+      const options = { ...byAccept, getAgentEvidence: hook };
+      const unnamed = await run(send("curl/8"), { ...options, core: acceptCore() });
+      assertUnoptimized(unnamed.res);
+      assert.equal(unnamed.core.calls.optimize.length, 0);
+      const reader = await run(send(READER_USER_AGENTS[0], { accept: "text/html" }), { ...options, core: acceptCore() });
+      assertOptimized(reader.res);
+      assert.deepEqual(reader.core.calls.shouldOptimize[0].rest, []);
+    }
+  });
+
+  test("no header is evidence: AWS and bot-looking headers never reach core as options", async () => {
+    const headers = {
+      "x-amzn-waf-bot": "verified", "x-amzn-waf-bot-name": "Google-Agent", "x-verified-bot": "true", "cf-verified-bot": "true", "x-forwarded-for": "66.249.64.1",
+      "cloudfront-viewer-address": "66.249.64.1:443", "signature-agent": '"https://chatgpt.com"',
+    };
+    const { core } = await run(send("curl/8", { headers }), { ...byAccept, core: acceptCore() });
+    for (const call of core.calls.shouldOptimize) assert.deepEqual(call.rest, [{ markdown: true, markdownByAccept: true }]);
+    for (const call of core.calls.optimize) assert.deepEqual(call.options, { maxBytes: DEFAULT_MAX_BYTES, markdown: true, markdownByAccept: true });
+  });
+
+  test("without observeAgents, analytics counts named readers only, also when others get Markdown", async () => {
+    const events = [];
+    const analytics = (event) => { events.push(event); };
+    for (const [userAgent, variant] of [["curl/8", "reader"], [CHROME, "reader"], [AGENT, "observe"], [CHROME, "observe"]]) {
+      await run(send(userAgent, { variant }), { ...byAccept, analytics, core: acceptCore() });
+    }
+    assert.deepEqual(events, []);
+    await run(send(READER_USER_AGENTS[0]), { ...byAccept, analytics, core: acceptCore() });
+    assert.equal(events.length, 1);
+  });
+
+  test("observeAgents never changes a response, and writes at most one valid event", async () => {
+    for (const variant of ["reader", "observe"]) {
+      for (const userAgent of [READER_USER_AGENTS[0], AGENT, CHROME]) {
+        for (const origin of ["public-html", () => createOriginResponse({ status: 503 }), () => new TypeError("CANARY")]) {
+          const events = [];
+          const options = { ...byAccept, origin };
+          const want = await run(send(userAgent, { variant }), { ...options, core: acceptCore() });
+          const { res } = await run(send(userAgent, { variant }), { ...options, core: acceptCore(), observeAgents: true, analytics: (event) => { events.push(event); } });
+          assert.deepEqual(res, want.res);
+          assert.ok(events.length <= 1);
+          for (const event of events) {
+            if (userAgent === READER_USER_AGENTS[0]) assert.deepEqual(validateEvent(event), { ok: true });
+            else assert.deepEqual(validateAgentObservationEvent(event), { ok: true });
+            assert.doesNotMatch(JSON.stringify(event), /Mozilla|CANARY|https?:/);
+          }
+        }
+      }
+    }
+  });
+
+  test("the default core passes on inspectRequestDelivery()", () => {
+    assert.equal(typeof defaultCore.inspectRequestDelivery, "function");
+  });
+
+  test("with the real core: fetchers get Markdown, signed or not; browsers and crawlers get the original", async () => {
+    const signed = (authority) => ({ "signature-agent": `"${authority}"`, signature: "sig1=:AA==:", "signature-input": 'sig1=("@authority")' });
+    for (const [userAgent, headers, isServed] of [
+      ["curl/8.7.1", {}, true], ["MistralAI-User/1.0", {}, true],
+      ["curl/8.7.1", signed("https://api.firecrawl.dev"), true], ["curl/8.7.1", signed("https://shap-user.parallel.ai"), true],
+      [CHROME, signed("https://chatgpt.com"), false], [AGENT, {}, false], ["GPTBot/1.3", {}, false],
+    ]) {
+      const { res } = await run(send(userAgent, { headers }), { ...byAccept, core: defaultCore });
+      assertPrivateFallback(res);
+      if (isServed) assert.equal(res.headers["content-type"], MARKDOWN_TYPE, `${userAgent} ${JSON.stringify(headers)}`);
+      else assertUnoptimized(res);
+    }
+  });
+
+  describe("the reason of an unoptimized request", () => {
+    /** A core with inspectRequestDelivery(), which answers `delivery` to every request. */
+    const deliveryCore = (delivery) => {
+      const core = acceptCore();
+      core.deliveries = [];
+      core.inspectRequestDelivery = (request, paths, options) => {
+        core.deliveries.push(options);
+        if (delivery instanceof Error) throw delivery;
+        return delivery;
+      };
+      return core;
+    };
+    const deny = (reason) => ({ ok: false, mode: "none", reason });
+    const visit = async (userAgent, delivery, options = {}, spec = {}) => {
+      const events = [];
+      const core = deliveryCore(delivery);
+      await run(send(userAgent, { variant: "observe", ...spec }), { observeAgents: true, analytics: (event) => { events.push(event); }, ...options, core });
+      return { events, core };
+    };
+
+    test("a named reader's event keeps the reasons it has always had", async () => {
+      for (const [delivery, reason] of [
+        [deny("query_string"), "query_string"], [deny("unsafe_request_header"), "unsafe_request_header"],
+        [deny("ambiguous_agent"), "request_bypass"], [deny("signed_browser_hint"), "request_bypass"], [deny("anything_new"), "request_bypass"],
+        [{ ok: true, mode: "reader", reason: null }, "request_bypass"], [undefined, "request_bypass"], [new Error("CANARY"), "request_bypass"],
+      ]) {
+        const { events } = await visit(READER_USER_AGENTS[0], delivery);
+        assert.deepEqual(events.map((event) => [event.schema, event.result, event.reason]), [["marque.response.v1", "original", reason]]);
+      }
+      // A failed origin is still an error, whatever core says about the request.
+      const { events } = await visit(READER_USER_AGENTS[0], deny("query_string"), { origin: () => createOriginResponse({ status: 503 }) });
+      assert.deepEqual(events.map((event) => `${event.result}/${event.reason}`), ["error/upstream_5xx"]);
+    });
+
+    test("core gets the options and evidence the request was served with", async () => {
+      const host = { verified: true, family: "Google-Agent" };
+      const none = { markdown: false, markdownByAccept: false };
+      for (const [options, want] of [
+        [{}, none], [{ markdown: true }, { ...none, markdown: true }], [byAccept, byAccept],
+        [{ ...byAccept, getAgentEvidence: () => ({ host, maxBytes: 1 }) }, { ...byAccept, host }],
+        [{ getAgentEvidence: () => ({ host, maxBytes: 1 }) }, { ...none, host }],
+        [{ ...byAccept, getAgentEvidence: () => { throw new Error("CANARY"); } }, { ...none, markdown: true }],
+      ]) {
+        const { core } = await visit(READER_USER_AGENTS[0], deny("ambiguous_agent"), options);
+        assert.deepEqual(core.deliveries, [want]);
+      }
+      const { core } = await visit(READER_USER_AGENTS[0], deny("ambiguous_agent"), { analytics: null });
+      assert.deepEqual(core.deliveries, [], "not asked without analytics");
+    });
+
+    test("an observed agent's event carries core's own reason", async () => {
+      for (const [delivery, reason] of [
+        ...["markdown_unavailable", "markdown_not_preferred", "ambiguous_agent", "interactive_agent", "signed_browser_hint", "navigation_request", "crawler_not_eligible"]
+          .map((reason) => [deny(reason), reason]),
+        [{ ok: true, mode: "markdown_only", reason: null }, "request_bypass"], [deny("not_reader"), "not_optimized"], [new Error("CANARY"), "request_bypass"],
+      ]) {
+        const { events } = await visit(AGENT, delivery);
+        assert.deepEqual(events.map((event) => [event.schema, event.result, event.reason, "metrics" in event]), [["marque.agent_observation.v1", "original", reason, false]]);
+        assert.deepEqual((await visit(AGENT, delivery, { observeAgents: false })).events, []);
+      }
+      const served = await visit("curl/8", { ok: true }, byAccept, { variant: "reader" });
+      assert.deepEqual(served.events.map((event) => [event.schema, event.result, event.format]), [["marque.agent_observation.v1", "compact", "markdown"]]);
+    });
+  });
+
+  describe("events from the real core and the real collector", () => {
+    const signedBrowser = { "signature-agent": '"https://chatgpt.com"', signature: "sig1=:AA==:", "signature-input": 'sig1=("@authority")' };
+    // Compact HTML would be smaller, but nothing is left for Markdown when the whole page is aria-hidden.
+    const noMarkdown = () => createOriginResponse({
+      body: `<!doctype html><html><head><title>P</title><style>${"/* pad */".repeat(400)}</style></head><body><div aria-hidden="true"><p>A paragraph that assistive technology never sees at all.</p></div></body></html>`,
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" },
+    });
+    /** The one event of a request, or null, checked and as an operator's JSON line carries it. */
+    const eventOf = async (userAgent, { options = {}, origin, ...spec } = {}) => {
+      const events = [];
+      const lines = [];
+      const { res } = await run(send(userAgent, spec), {
+        ...byAccept, observeAgents: true, core: defaultCore, ...(origin ? { origin } : {}), ...options,
+        analytics: { onEvent: (event) => { events.push(event); }, jsonLog: true }, writeLine: (line) => { lines.push(line); },
+      });
+      assertPrivateFallback(res);
+      assert.ok(events.length <= 1);
+      assert.deepEqual(lines.map(parseAnalyticsEventLine), events);
+      return { event: events[0] ?? null, res };
+    };
+    const agent = (family, kind, verification, prefersMarkdown) => ({ schema: "marque.agent.v1", family, kind, verification, prefersMarkdown });
+
+    test("a named reader keeps marque.response.v1 and gains its agent", async () => {
+      const [userAgent] = READER_USER_AGENTS;
+      const { event } = await eventOf(userAgent, { accept: "text/html" });
+      assert.deepEqual(validateEvent(event), { ok: true });
+      assert.deepEqual([event.schema, event.reader, event.result, event.reason, event.format, "metrics" in event], ["marque.response.v1", event.agent.family, "compact", "optimized", "html", false]);
+      assert.deepEqual(event.agent, agent(event.reader, "reader", "claimed", false));
+      const off = await eventOf(userAgent, { accept: "text/html", options: { observeAgents: false } });
+      assert.ok(!("agent" in off.event));
+    });
+
+    test("a named reader with a conflicting signature: the original, as request_bypass", async () => {
+      for (const options of [{}, { markdownByAccept: false }, { markdown: false, markdownByAccept: false }, { observeAgents: false }]) {
+        const { event, res } = await eventOf(READER_USER_AGENTS[0], { headers: signedBrowser, options });
+        assertUnoptimized(res);
+        assert.deepEqual(validateEvent(event), { ok: true });
+        assert.deepEqual([event.schema, event.result, event.reason], ["marque.response.v1", "original", "request_bypass"]);
+      }
+    });
+
+    test("other agents and clients: marque.agent_observation.v1 with what was served and why", async () => {
+      const readersOnly = { markdown: false, markdownByAccept: false };
+      const markdown = "text/markdown";
+      const html = "text/html";
+      const rows = [
+        // user agent, spec, agent, result, reason, format
+        ["curl/8.7.1", {}, agent(null, "unknown", "unknown", true), "compact", "optimized", "markdown"],
+        ["MistralAI-User/1.0", {}, agent("MistralAI-User", "fetcher", "claimed", true), "compact", "optimized", "markdown"],
+        ["curl/8.7.1", { origin: noMarkdown }, agent(null, "unknown", "unknown", true), "original", "markdown_unavailable", null],
+        [AGENT, {}, agent("Google-Agent", "browser", "claimed", true), "original", "interactive_agent", null],
+        [CHROME, { headers: signedBrowser }, agent("ChatGPT-Agent", "browser", "claimed", true), "original", "interactive_agent", null],
+        ["GPTBot/1.3", {}, agent("GPTBot", "training", "claimed", true), "original", "crawler_not_eligible", null],
+        ["GPTBot/1.3", { accept: html }, agent("GPTBot", "training", "claimed", false), "original", "markdown_not_preferred", null],
+        ["GPTBot/1.3", { accept: html, options: readersOnly }, agent("GPTBot", "training", "claimed", false), "original", "not_optimized", null],
+        ["curl/8.7.1", { accept: markdown, options: readersOnly }, agent(null, "unknown", "unknown", true), "original", "not_optimized", null],
+        [CHROME, { headers: { "sec-fetch-mode": "navigate" } }, agent(null, "unknown", "unknown", true), "original", "navigation_request", null],
+      ];
+      for (const [userAgent, spec, wantAgent, result, reason, format] of rows) {
+        // The reason does not depend on which layer stopped the request.
+        for (const variant of result === "original" && reason !== "markdown_unavailable" ? ["reader", "observe"] : ["reader"]) {
+          const label = `${userAgent} ${variant} ${reason}`;
+          const { event, res } = await eventOf(userAgent, { ...spec, variant });
+          assert.deepEqual(validateAgentObservationEvent(event), { ok: true }, label);
+          assert.deepEqual([event.adapter, event.page, event.agent, event.result, event.reason, event.format], ["aws", "/pricing", wantAgent, result, reason, format], label);
+          assert.equal(res.headers["content-type"].startsWith("text/markdown"), format === "markdown", label);
+          if (spec.options === readersOnly) assert.ok(!("metrics" in event), label);
+          // Whatever was served, only named readers are counted with observeAgents off.
+          const off = await eventOf(userAgent, { ...spec, variant, options: { ...spec.options, observeAgents: false } });
+          assert.equal(off.event, null, label);
+          assert.deepEqual(off.res, res, label);
+        }
+      }
+      // Core would have answered this one, but it was sent here only to be counted.
+      const { event } = await eventOf("MistralAI-User/1.0", { variant: "observe" });
+      assert.deepEqual([event.result, event.reason, event.format], ["original", "request_bypass", null]);
+      // A person's browser is not an agent.
+      assert.equal((await eventOf(CHROME, { accept: html })).event, null);
+    });
+
+    test("only the evidence hook makes an agent verified", async () => {
+      const host = { verified: true, family: "MistralAI-User" };
+      const { event } = await eventOf("curl/8.7.1", { options: { getAgentEvidence: () => ({ host }) } });
+      assert.deepEqual([event.agent.family, event.agent.verification, event.format], ["MistralAI-User", "verified", "markdown"]);
+      const claimed = await eventOf("MistralAI-User/1.0", { headers: { "x-verified-bot": "true", "x-amzn-waf-bot": "verified" } });
+      assert.equal(claimed.event.agent.verification, "claimed");
+      const failed = await eventOf("MistralAI-User/1.0", { options: { getAgentEvidence: () => { throw new Error("CANARY"); } } });
+      assert.deepEqual([failed.event.agent.verification, failed.event.result, failed.event.reason], ["claimed", "original", "not_optimized"]);
+    });
+
+    test("a named reader's event: format is its own with observeAgents, and metrics is there only when asked for", async () => {
+      for (const [accept, format, options] of [
+        ["text/html", "html", { markdown: false, markdownByAccept: false }], ["text/html", "html", {}], ["text/markdown", "markdown", {}],
+      ]) {
+        const visit = async (extra) => {
+          const { event } = await eventOf(CLAUDE_USER, { accept, options: { ...options, region: "us-east-1", ...extra } });
+          assert.deepEqual(validateEvent(event), { ok: true });
+          assert.deepEqual([event.schema, event.result, event.reason], ["marque.response.v1", "compact", "optimized"]);
+          return event;
+        };
+        const label = `${format} ${JSON.stringify(options)}`;
+        const claimed = agent("Claude-User", "reader", "claimed", format === "markdown");
+
+        const measured = await visit({ metrics: true });
+        assert.deepEqual([measured.agent, measured.format, measured.metrics.format, measured.metrics.region], [claimed, format, format, "us-east-1"], label);
+        assert.ok(Number.isSafeInteger(measured.metrics.processingUs) && measured.metrics.processingUs >= 1, label);
+
+        const plain = await visit({ metrics: false });
+        assert.deepEqual([plain.agent, plain.format, "metrics" in plain], [claimed, format, false], label);
+
+        // Without observeAgents: the shape from before it existed, where markdown alone adds metrics.
+        for (const metrics of [true, false]) {
+          const legacy = await visit({ observeAgents: false, metrics });
+          assert.deepEqual(["agent" in legacy, "format" in legacy], [false, false], label);
+          assert.equal(legacy.metrics?.format, metrics || options.markdown !== false ? format : undefined, label);
+        }
+      }
+      // An original has a null format in both places.
+      const { event } = await eventOf(CLAUDE_USER, { variant: "observe", options: { metrics: true, region: "us-east-1" } });
+      assert.deepEqual([event.result, event.agent.family, event.format, event.metrics.format, event.metrics.processingUs], ["original", "Claude-User", null, null, null]);
+    });
+
+    test("metrics: the event's format and the one in metrics agree", async () => {
+      const { event } = await eventOf("curl/8.7.1", { options: { metrics: true, region: "us-east-1" } });
+      assert.deepEqual([event.format, event.metrics.format, event.metrics.region], ["markdown", "markdown", "us-east-1"]);
+      assert.ok(event.metrics.processingUs >= 1);
+    });
+  });
+
+  test("handler.handler re-reads both variables when they change", async () => {
+    const env = {
+      MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_MARKDOWN: undefined, MARQUE_SITE_ORIGIN: undefined,
+      MARQUE_OBSERVE_AGENTS: undefined, MARQUE_MARKDOWN_BY_ACCEPT: undefined,
+    };
+    const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    const savedFetch = globalThis.fetch;
+    const set = (values) => { for (const [k, v] of Object.entries(values)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } };
+    try {
+      set(env);
+      globalThis.fetch = createRecordingFetch("public-html");
+      for (const values of [{}, { MARQUE_OBSERVE_AGENTS: "true" }, { MARQUE_MARKDOWN_BY_ACCEPT: "true" }, { MARQUE_MARKDOWN: "true", MARQUE_SITE_ORIGIN: SITE_ORIGIN }]) {
+        set(values);
+        assertOptimized(await envHandler(send(READER_USER_AGENTS[0], { accept: "text/html" })));
+        assertUnoptimized(await envHandler(send(READER_USER_AGENTS[0], { accept: "text/html", variant: "observe" })));
+      }
+    } finally {
+      globalThis.fetch = savedFetch;
+      set(saved);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Opt-in durable analytics: the event is queued before the page is returned
 // ---------------------------------------------------------------------------
 
@@ -2629,6 +3180,50 @@ describe("durable analytics", () => {
       ok: true, outcome: "enqueued", reason: "enqueued", attempts: 1, retries: 0, retryable: false,
       idempotencyKey, messageId: SENT.MessageId, driver: "sqs",
     });
+  });
+
+  test("SQS carries agent observations too, and the consumer delivers them to the collector", async () => {
+    const collected = [];
+    const consume = createConsumerHandler({
+      collectorUrl: "https://collector.example/v1/events", token: "CANARY-token", onLog: (line) => assert.fail(line),
+      fetch: async (url, init) => {
+        const request = new Request(url, init);
+        const key = request.headers.get("idempotency-key");
+        collected.push({ key, body: await request.text() });
+        return new Response(null, { status: 201, headers: { "Idempotency-Key": key } });
+      },
+    });
+    const markdown = { headers: { accept: "text/markdown" } };
+    for (const [spec, options, agent, outcome] of [
+      [{ userAgent: "GPTBot/1.3", variant: "observe" }, {}, ["GPTBot", "training", false], ["original", "not_optimized", null]],
+      [{ userAgent: "curl/8.7.1", variant: "observe", ...markdown }, {}, [null, "unknown", true], ["original", "not_optimized", null]],
+      [{ userAgent: "curl/8.7.1", ...markdown }, { markdown: true, markdownByAccept: true }, [null, "unknown", true], ["compact", "optimized", "markdown"]],
+    ]) {
+      const sent = [];
+      const results = [];
+      const { res } = await run(createOacSignedEvent(spec), {
+        ...options, core: defaultCore, observeAgents: true,
+        durableAnalytics: { queueUrl: QUEUE_URL, sendMessage: async (params) => { sent.push(params); return SENT; }, onResult: (r) => { results.push(r); } },
+      });
+      assert.equal(res.statusCode, 200);
+      assert.deepEqual(results.map(({ ok, reason, attempts }) => [ok, reason, attempts]), [[true, "enqueued", 1]]);
+      assert.equal(sent.length, 1);
+      const { idempotencyKey, event } = envelopeOf(sent[0].MessageBody);
+      assert.deepEqual(validateAgentObservationEvent(event), { ok: true });
+      assert.deepEqual([event.schema, event.adapter, event.page], ["marque.agent_observation.v1", "aws", "/pricing"]);
+      assert.deepEqual([event.agent.family, event.agent.kind, event.agent.prefersMarkdown], agent);
+      assert.deepEqual([event.result, event.reason, event.format], outcome);
+
+      const Records = [{ messageId: "message-1", receiptHandle: "receipt-1", attributes: { ApproximateReceiveCount: "1" }, body: sent[0].MessageBody }];
+      assert.deepEqual(await consume({ Records }, remaining(30_000)), { batchItemFailures: [] });
+      const { key, body } = collected.pop();
+      assert.equal(key, idempotencyKey);
+      assert.deepEqual(parseAnalyticsEventLine(body), event);
+      assert.equal(collected.length, 0, "delivered once");
+
+      // Without observeAgents, the same request queues nothing.
+      await run(createOacSignedEvent(spec), { ...options, core: defaultCore, durableAnalytics: { queueUrl: QUEUE_URL, sendMessage: () => assert.fail("not counted") } });
+    }
   });
 
   test("SNS is opt-in, and any queue.mjs driver can replace both", async () => {

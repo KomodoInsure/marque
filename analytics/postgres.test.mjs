@@ -8,8 +8,8 @@ import { getEventListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import { inspect } from "node:util";
 import {
-  classifyPostgresError, createPostgresForwarder, createPostgresGrantsSql, createPostgresQueue, createPostgresSchemaSql,
-  isValidPostgresIdentifier, POSTGRES_DELIVERY_STATES, POSTGRES_QUEUE_DEFAULTS,
+  classifyPostgresError, createPostgresAgentObservationMigrationSql, createPostgresForwarder, createPostgresGrantsSql, createPostgresQueue,
+  createPostgresSchemaSql, isValidPostgresIdentifier, POSTGRES_DELIVERY_STATES, POSTGRES_QUEUE_DEFAULTS,
 } from "./postgres.mjs";
 import { createHttpSink } from "./http.mjs";
 import { createQueueDeliverer, createQueueSink, parseQueueEnvelope, QUEUE_PRODUCER_REASONS } from "./queue.mjs";
@@ -301,7 +301,9 @@ test("queue options are checked, without quoting values", () => {
     generateLeaseToken: [SECRET, 7],
   })) for (const value of values) refuse(() => createPostgresQueue({ query, [name]: value }), new RegExp(`^marque: Postgres queue option "${name}|^marque: Postgres schema option "${name}`));
   const isPublic = /^marque: Postgres schema must not be "public"; use a private schema$/;
-  for (const make of [createPostgresSchemaSql, createPostgresGrantsSql, options => createPostgresQueue({ query, ...options })]) refuse(() => make({ schema: "public" }), isPublic);
+  for (const make of [
+    createPostgresSchemaSql, createPostgresGrantsSql, createPostgresAgentObservationMigrationSql, options => createPostgresQueue({ query, ...options }),
+  ]) refuse(() => make({ schema: "public" }), isPublic);
 
   const queue = createPostgresQueue({ query });
   assert.ok(Object.isFrozen(queue));
@@ -376,7 +378,7 @@ test("names are quoted, and index names fit and stay apart", () => {
   const [a, b] = [names(`${"t".repeat(62)}a`), names(`${"t".repeat(62)}b`)];
   assert.equal(new Set([...a, ...b, ...names("events")]).size, 21);
   for (const name of [...a, ...b, ...names("events")]) assert.ok(isValidPostgresIdentifier(name), name);
-  for (const make of [createPostgresSchemaSql, createPostgresGrantsSql]) {
+  for (const make of [createPostgresSchemaSql, createPostgresGrantsSql, createPostgresAgentObservationMigrationSql]) {
     for (const options of [null, SECRET, { schema: "s3cr3t;" }, { schema: 'x" CASCADE' }, { table: "A" }, { table: 7 }]) refuse(() => make(options));
   }
 });
@@ -1576,4 +1578,303 @@ test("the forwarder delivers metrics, also after retries and a replay", async ()
   });
   assert.equal((await createPostgresForwarder({ queue: http.queue, sink, environment: "production" }).runOnce()).delivered, 6);
   assert.deepEqual(bodies.sort(), [...http.db.table.values()].map(row => row.canonical_event).sort());
+});
+
+// --- Agents --------------------------------------------------------------------------------
+
+/** Who made a request, as `observeAgents` records it. */
+const agent = (overrides = {}) => ({
+  schema: "marque.agent.v1", family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true, ...overrides,
+});
+const readerAgent = (overrides = {}) => agent({ family: "Claude-User", kind: "reader", ...overrides });
+/** Neither a known family nor a preference for Markdown. An observation needs one, unless its reason is "ambiguous_agent". */
+const NO_SIGNAL = agent({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+/** A request from an agent that is no reader. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  agent: agent(), result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
+});
+/** The one observation without a signal: the request names agents that contradict each other. */
+const ambiguous = () => observation({ agent: NO_SIGNAL, result: "original", reason: "ambiguous_agent", format: null });
+/** A request from a reader. With an agent, an event carries its format itself. */
+const readerEvent = ({ metrics: measured, ...overrides } = {}) => event({
+  ...(measured !== undefined && { metrics: measured }), agent: readerAgent(), format: "markdown", ...overrides,
+});
+
+/** Events of both schemas, as `observeAgents` sends them. */
+const OBSERVED = [
+  readerEvent({ page: "/reader" }),
+  readerEvent({ page: "/reader-metrics", metrics: metrics(), agent: readerAgent({ verification: "verified" }) }),
+  observation({ page: "/observed" }),
+  observation({ page: "/observed-metrics", metrics: metrics() }),
+  observation({ page: "/crawler", agent: agent({ family: "GPTBot", kind: "training", prefersMarkdown: false }), result: "original", reason: "crawler_not_eligible", format: null }),
+  observation({ page: "/error", result: "error", reason: "upstream_5xx", format: null, htmlBytesBefore: null, htmlBytesAfter: null }),
+  { ...ambiguous(), page: "/ambiguous" },
+];
+const agentKey = i => `agent-key-${i + 1}`;
+const envelopeOf = (value, idempotencyKey = KEY) => ({ ...envelope({}, idempotencyKey), event: value });
+/** The same event with its own keys and those of its nested objects the other way round. */
+const allBackwards = value => backwards(Object.fromEntries(Object.entries(value).map(([key, inner]) => [
+  key, inner !== null && typeof inner === "object" ? backwards(inner) : inner,
+])));
+
+async function storeObserved(options) {
+  const { db, queue } = setup({ environment: "production", ...options });
+  for (const [i, value] of OBSERVED.entries()) assert.equal((await queue.commit(agentKey(i), null, value)).status, "created");
+  return { db, queue };
+}
+
+const FIELDS_CONSTRAINT = 'CONSTRAINT "marque_event_schema_fields" CHECK (' +
+  "(schema_version = 'marque.response.v1' AND reader IS NOT NULL AND reader IN ('ChatGPT-User', 'Claude-User', 'Perplexity-User')) " +
+  "OR (schema_version = 'marque.agent_observation.v1' AND reader IS NULL))";
+
+test("only on request does the schema take observations, and nothing else about it changes", () => {
+  const sql = createPostgresSchemaSql({ includeAgentObservations: true });
+  const plain = createPostgresSchemaSql();
+  assert.equal(createPostgresSchemaSql({ includeAgentObservations: false }), plain);
+  assert.equal(createPostgresSchemaSql({ includeAgentObservations: undefined }), plain);
+  assert.ok(!plain.includes("agent_observation") && !plain.includes("marque_event_schema_fields"));
+
+  // Three edits turn one into the other, so every other line is the one tested above.
+  const edits = [
+    ["CHECK (schema_version = 'marque.response.v1'),", "CHECK (schema_version IN ('marque.response.v1', 'marque.agent_observation.v1')),"],
+    ["  reader TEXT NOT NULL CHECK (reader IN ('ChatGPT-User', 'Claude-User', 'Perplexity-User')),", "  reader TEXT NULL,"],
+    ["AND delivered_at IS NULL)\n  )\n);", `AND delivered_at IS NULL)\n  ),\n  ${FIELDS_CONSTRAINT}\n);`],
+  ];
+  assert.equal(edits.reduce((text, [from, to]) => {
+    assert.equal(text.split(from).length, 2, from);
+    return text.replace(from, () => to);
+  }, plain), sql);
+  assert.doesNotMatch(sql, /\bGRANT\b|\bDROP\b|"public"/);
+  assert.equal(sql.split("(").length, sql.split(")").length);
+  assert.equal(sql.split("$$").length, 3);
+
+  const custom = createPostgresSchemaSql({ schema: "private_1", table: "log", includeAgentObservations: true });
+  assert.ok(custom.includes('"private_1"."log"') && custom.includes(FIELDS_CONSTRAINT) && !custom.includes("marque_analytics"));
+  for (const value of [null, 1, 0, "true", "s3cr3t", {}]) refuse(() => createPostgresSchemaSql({ includeAgentObservations: value }), /option "includeAgentObservations" must be a boolean$/);
+});
+
+// What pg_get_constraintdef() prints on PostgreSQL 17. examples/analytics-postgres/postgres.live.mjs checks it there.
+const V1_CHECKS = {
+  events_schema_version_check: "CHECK ((schema_version = 'marque.response.v1'::text))",
+  events_reader_check: "CHECK ((reader = ANY (ARRAY['ChatGPT-User'::text, 'Claude-User'::text, 'Perplexity-User'::text])))",
+};
+const FIELDS_DEFINITION = "CHECK ((((schema_version = 'marque.response.v1'::text) AND " +
+  "(reader IS NOT NULL) AND (reader = ANY (ARRAY['ChatGPT-User'::text, 'Claude-User'::text, 'Perplexity-User'::text]))) OR " +
+  "((schema_version = 'marque.agent_observation.v1'::text) AND (reader IS NULL))))";
+const quoted = text => `'${text.replaceAll("'", "''")}'`;
+
+test("the migration is one repeatable statement that checks the table before it changes it", () => {
+  const sql = createPostgresAgentObservationMigrationSql();
+  assert.equal(createPostgresAgentObservationMigrationSql({}), sql);
+  const code = squash(sql.replace(/^\s*--.*$/gm, ""));
+  assert.match(code, /^DO \$\$ DECLARE .+ BEGIN .+ END \$\$;$/, "one statement, so all of it applies or nothing");
+
+  // In this order: what must hold, then the changes, each under its own condition.
+  const steps = [
+    `target CONSTANT REGCLASS := to_regclass('${TARGET}');`,
+    `IF target IS NULL THEN RAISE EXCEPTION 'marque: table ${TARGET} does not exist'; END IF;`,
+    `LOCK TABLE ${TARGET} IN ACCESS EXCLUSIVE MODE;`,
+    "WHERE attrelid = target AND attname IN ('schema_version', 'reader') AND atttypid = 'text'::regtype AND NOT attisdropped ) <> 2 THEN RAISE EXCEPTION",
+    "SELECT pg_get_constraintdef(oid) INTO fields_definition FROM pg_catalog.pg_constraint WHERE conrelid = target AND conname = 'marque_event_schema_fields';",
+    `IF fields_definition <> ${quoted(FIELDS_DEFINITION)} THEN RAISE EXCEPTION`,
+    ...Object.entries(V1_CHECKS).map(([name, definition]) =>
+      `IF EXISTS ( SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = target AND contype = 'c' AND conname = '${name}' AND pg_get_constraintdef(oid) = ${quoted(definition)} ) ` +
+      `THEN ALTER TABLE ${TARGET} DROP CONSTRAINT "${name}"; ELSIF fields_definition IS NULL THEN RAISE EXCEPTION`),
+    `ALTER TABLE ${TARGET} ALTER COLUMN reader DROP NOT NULL;`,
+    `IF fields_definition IS NULL THEN ALTER TABLE ${TARGET} ADD ${FIELDS_CONSTRAINT}; END IF; END $$;`,
+  ];
+  let at = 0;
+  for (const step of steps) {
+    const found = code.indexOf(step, at);
+    assert.ok(found >= at, step);
+    assert.equal(code.split(step).length, 2, step);
+    at = found + step.length;
+  }
+  // It ends with the constraint that a new table has.
+  assert.ok(createPostgresSchemaSql({ includeAgentObservations: true }).includes(FIELDS_CONSTRAINT));
+
+  // Constraints are dropped by fixed names only, so one of your own is never found by its column.
+  assert.deepEqual([...code.matchAll(/DROP CONSTRAINT (\S+);/g)].map(match => match[1]), Object.keys(V1_CHECKS).map(name => `"${name}"`));
+  assert.doesNotMatch(code, /\b(?:conkey|LIKE|EXECUTE|LOOP|CASCADE|GRANT|REVOKE|DELETE|UPDATE|INSERT|TRUNCATE|COMMIT)\b|DROP (?:TABLE|COLUMN|SCHEMA|INDEX)|public/i);
+  assert.equal(code.match(/ALTER TABLE/g).length, 4);
+  assert.equal(code.match(/RAISE EXCEPTION 'marque: [^'%]+';/g).length, 5, "fixed messages, without a placeholder");
+  // Balanced, so that no string or block is left open.
+  assert.equal(sql.split("(").length, sql.split(")").length);
+  assert.equal(sql.split("'").length % 2, 1);
+  assert.equal(sql.split("$$").length, 3);
+  assert.equal(code.match(/\bTHEN\b/g).length, code.match(/\bEND IF;/g).length + code.match(/\bELSIF\b/g).length);
+});
+
+test("the migration's names are quoted, checked, and cut as Postgres cuts them", () => {
+  const custom = createPostgresAgentObservationMigrationSql({ schema: "private_1", table: "log" });
+  assert.equal(custom, createPostgresAgentObservationMigrationSql()
+    .replaceAll(TARGET, '"private_1"."log"').replaceAll("events_schema_version_check", "log_schema_version_check").replaceAll("events_reader_check", "log_reader_check"));
+
+  const dropped = table => [...createPostgresAgentObservationMigrationSql({ table }).matchAll(/DROP CONSTRAINT "([^"]+)";/g)].map(match => match[1]);
+  assert.deepEqual(dropped("t".repeat(42)), [`${"t".repeat(42)}_schema_version_check`, `${"t".repeat(42)}_reader_check`]);
+  assert.deepEqual(dropped("t".repeat(43)), [`${"t".repeat(42)}_schema_version_check`, `${"t".repeat(43)}_reader_check`]);
+  assert.deepEqual(dropped("t".repeat(63)), [`${"t".repeat(42)}_schema_version_check`, `${"t".repeat(50)}_reader_check`]);
+
+  for (const options of [
+    { schema: "public" }, { schema: "" }, { schema: "Private" }, { schema: "a.b" }, { schema: "s3cr3t'; DROP TABLE x; --" }, { schema: "a".repeat(64) },
+    { table: 's3cr3t"' }, { table: "s3cr3t$$" }, { table: "" }, { table: 7 }, null, SECRET,
+  ]) refuse(() => createPostgresAgentObservationMigrationSql(options));
+});
+
+test("observations are stored with a null reader, and both schemas with their whole event and digest", async () => {
+  for (const store of [
+    (queue, value) => queue.commit(KEY, null, value),
+    (queue, value) => queue.commit(KEY, JSON.stringify(allBackwards(value)), allBackwards(value)),
+    (queue, value) => queue.enqueue({ envelope: envelopeOf(allBackwards(value)) }),
+    (queue, value) => queue.enqueue({ body: JSON.stringify(envelopeOf(value)) }),
+    (queue, value) => createQueueSink({ queue })(value, { idempotencyKey: KEY }),
+  ]) {
+    for (const value of OBSERVED) {
+      const { db, queue } = setup();
+      const { status, ok } = await store(queue, value);
+      assert.ok(status === "created" || ok === true);
+      const text = JSON.stringify(value);
+      assert.deepEqual(db.log[0].params, [
+        KEY, sha256(text), value.schema, value.ts, "production", "cloudflare", value.page, value.schema === "marque.response.v1" ? "Claude-User" : null,
+        value.result, value.reason, value.htmlBytesBefore, value.htmlBytesAfter, text,
+      ]);
+      assert.match(db.log[0].text, /adapter, page, reader, result/);
+    }
+  }
+});
+
+test("a reordered agent is a repeat, and a different one, or the other schema, is a conflict", async () => {
+  const { db, queue } = setup();
+  const original = observation({ metrics: metrics() });
+  assert.deepEqual(await queue.commit(KEY, null, original), { status: "created", id: "1" });
+  const row = db.row(1);
+  for (const text of [undefined, JSON.stringify(original), JSON.stringify(allBackwards(original))]) {
+    assert.deepEqual(await queue.commit(KEY, text, allBackwards(original)), { status: "duplicate", id: "1" });
+  }
+  for (const other of [
+    observation(), observation({ metrics: metrics(), agent: agent({ verification: "verified" }) }), observation({ metrics: metrics(), agent: agent({ prefersMarkdown: false }) }),
+    observation({ metrics: metrics(), agent: agent({ family: "ExaUser" }) }), readerEvent({ metrics: metrics() }), event(),
+  ]) {
+    assert.deepEqual(await queue.commit(KEY, null, other), { status: "conflict" }, inspect(other));
+    assert.deepEqual(await queue.enqueue({ envelope: envelopeOf(other) }), refusal("queue_rejected"));
+  }
+  assert.deepEqual([db.table.size, db.row(1)], [1, row], "the stored row did not change");
+
+  await commit(queue, "event-key-2");
+  assert.deepEqual(await queue.commit("event-key-2", null, readerEvent()), { status: "conflict" }, "an event cannot gain an agent");
+});
+
+test("malformed agents and observations without a signal are refused before anything is sent", async () => {
+  const { db, queue } = setup();
+  const malformed = [
+    observation({ agent: NO_SIGNAL }), observation({ agent: undefined }), observation({ agent: null }), observation({ reader: "Claude-User" }), observation({ reader: null }),
+    observation({ agent: agent({ family: "s3cr3t" }) }), observation({ agent: agent({ kind: "browser" }) }), observation({ agent: agent({ verification: "unknown" }) }),
+    observation({ agent: { ...agent(), ip: "10.0.0.9" } }), observation({ format: "pdf" }), observation({ metrics: metrics({ format: "html" }) }),
+    observation({ metrics: metrics({ format: null, ...UNCOMPRESSED }) }), observation({ agent: new Proxy(agent(), { get: boom }) }),
+    { ...ambiguous(), reason: "not_optimized" }, { ...ambiguous(), reason: "crawler_not_eligible" },
+    readerEvent({ agent: readerAgent({ family: "Perplexity-User" }) }), readerEvent({ agent: agent() }), event({ agent: readerAgent() }),
+    readerEvent({ metrics: metrics({ format: "html" }) }), readerEvent({ agent: agent({ kind: "reader" }) }), readerEvent({ agent: null }), readerEvent({ reader: null }),
+  ];
+  for (const value of malformed) {
+    assert.deepEqual(await queue.commit(KEY, null, value), failure("invalid_event"), inspect(value));
+    assert.deepEqual(await queue.enqueue({ envelope: envelopeOf(value) }), refusal("invalid_event"), inspect(value));
+  }
+  // A line and an event that are not the same event.
+  for (const [text, value] of [
+    [JSON.stringify(observation()), event()], [line(), observation()], [JSON.stringify(observation({ metrics: metrics() })), observation()],
+    [JSON.stringify(observation({ agent: agent({ verification: "verified" }) })), observation()], [JSON.stringify(observation({ agent: NO_SIGNAL })), observation()],
+  ]) assert.deepEqual(await queue.commit(KEY, text, value), failure("invalid_event"));
+  assert.equal(db.log.length, 0);
+});
+
+test("a table that was not upgraded refuses an observation for good, and still takes responses", async () => {
+  const { db } = setup();
+  const query = async (text, params, extra) => {
+    if (params[2] === "marque.agent_observation.v1") throw Object.assign(new Error(`violates check constraint ${SECRET}`), { code: "23514" });
+    return db.query(text, params, extra);
+  };
+  const queue = createPostgresQueue({ query });
+  assert.deepEqual(await queue.commit(KEY, null, observation()), failure("queue_rejected"));
+  assert.deepEqual(await queue.enqueue({ envelope: envelopeOf(observation()) }), refusal("queue_rejected"));
+  assert.equal((await queue.commit(KEY, null, OBSERVED[0])).status, "created");
+});
+
+test("agent events survive every way through the queue, frozen and unchanged", async () => {
+  const { db, queue } = await storeObserved();
+  const before = [...db.table.values()].map(({ canonical_event, payload_sha256 }) => [canonical_event, payload_sha256]);
+  const check = (messages, ids = OBSERVED.map((_, i) => String(i + 1))) => {
+    assert.deepEqual(messages.map(({ id }) => id).sort(), ids);
+    for (const { id, event: received, body, idempotencyKey } of messages) {
+      const want = JSON.stringify(OBSERVED[id - 1]);
+      assert.deepEqual([JSON.stringify(received), JSON.stringify(parseQueueEnvelope(body).envelope.event), idempotencyKey], [want, want, agentKey(id - 1)]);
+      assert.ok(Object.isFrozen(received) && Object.isFrozen(received.agent) && (!received.metrics || Object.isFrozen(received.metrics)));
+    }
+    return messages;
+  };
+  const settleAll = async (messages, settle) => { for (const message of messages) assert.equal((await settle(message)).ok, true); };
+
+  await settleAll(check(await queue.receive()), message => queue.release(message));
+  await settleAll(check(await queue.receive()), message => queue.nack(message, { delayMs: 1_000, reason: "server_error", status: 503 }));
+  db.advance(1_000);
+  check(await queue.claimPending());
+  db.advance(30_000); // the worker crashed
+  const reclaimed = check(await queue.claimPending());
+  await settleAll(reclaimed, message => queue.deadLetter(message, { reason: "server_error", status: 503, exhausted: true, poison: message.id === "4" }));
+  assert.deepEqual((await queue.replayDeadLetters()).replayedIds, ["1", "2", "3", "5", "6", "7"]);
+  await settleAll(check(await queue.receive(), ["1", "2", "3", "5", "6", "7"]), message => queue.ack(message));
+  assert.deepEqual((await queue.replayDeadLetters({ ids: ["4"], includePoison: true })).replayedIds, ["4"]);
+  await settleAll(check(await queue.receive(), ["4"]), message => queue.ack(message));
+
+  assert.deepEqual([...db.table.values()].map(({ canonical_event, payload_sha256 }) => [canonical_event, payload_sha256]), before, "what was stored never changed");
+  assert.equal((await queue.commit(agentKey(3), null, allBackwards(OBSERVED[3]))).status, "duplicate", "also after delivery");
+});
+
+test("the forwarder delivers both schemas, retries them, and delivers a replayed observation under its own key", async () => {
+  const { db, queue } = await storeObserved();
+  const seen = [];
+  let respond = answer({ reason: "server_error", status: 503, retryable: true });
+  const forwarder = createPostgresForwarder({
+    queue, environment: "production", maxDeliveries: 2, defaultRetryDelayMs: 1_000, maxRetryDelayMs: 1_000,
+    sink: async (value, options) => { seen.push([options.idempotencyKey, JSON.stringify(value)]); return respond(value, options); },
+  });
+  const all = OBSERVED.map((value, i) => [agentKey(i), JSON.stringify(value)]);
+  const run = async () => { seen.length = 0; return forwarder.runOnce(); };
+  assert.equal((await run()).retried, OBSERVED.length);
+  assert.deepEqual([...seen].sort(), all);
+  db.advance(1_000);
+  assert.equal((await run()).deadLettered, OBSERVED.length);
+  assert.ok([...db.table.values()].every(row => row.dead_letter_exhausted && !row.dead_letter_poison));
+
+  respond = acked;
+  assert.equal((await queue.replayDeadLetters()).replayedCount, OBSERVED.length);
+  assert.equal((await run()).delivered, OBSERVED.length);
+  assert.deepEqual([...seen].sort(), all);
+});
+
+test("an observation never crosses environments, and one that is invalid in the table is dead-lettered", async () => {
+  const { db } = setup();
+  const production = createPostgresQueue({ query: db.query, consumer: "w1", environment: "production" });
+  const other = createPostgresQueue({ query: db.query, consumer: "w2", environment: "test" });
+  const staged = observation({ environment: "test" });
+  assert.deepEqual(await production.commit(KEY, null, staged), failure("environment_mismatch"));
+  assert.deepEqual(await production.enqueue({ envelope: envelopeOf(staged) }), refusal("queue_rejected"));
+  assert.equal(db.log.length, 0);
+  assert.equal((await other.commit("test-key-1", null, staged)).status, "created");
+  assert.equal((await production.commit("prod-key-1", null, observation())).status, "created");
+  const put = (key, value) => db.insert({ idempotency_key: key, payload_sha256: sha256(JSON.stringify(value)), environment: "production", canonical_event: JSON.stringify(value) });
+  put("broken-key-1", observation({ agent: NO_SIGNAL }));
+  put("broken-key-2", staged); // the column says production
+
+  const run = async (queue, environment) => {
+    const delivered = [];
+    const summary = await createPostgresForwarder({
+      queue, environment, sink: async (value, options) => { delivered.push([options.idempotencyKey, value.environment]); return acked(value, options); },
+    }).runOnce();
+    return [delivered, summary.deadLettered];
+  };
+  assert.deepEqual(await run(production, "production"), [[["prod-key-1", "production"]], 2]);
+  assert.deepEqual(db.states(), { 1: "pending", 2: "delivered", 3: "dead_letter", 4: "dead_letter" });
+  assert.ok(db.row(3).dead_letter_poison && db.row(4).dead_letter_poison);
+  assert.deepEqual(await run(other, "test"), [[["test-key-1", "test"]], 0]);
 });

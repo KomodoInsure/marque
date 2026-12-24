@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { gzipSync } from "node:zlib";
 
 import * as analytics from "../../analytics/index.mjs";
@@ -483,12 +485,13 @@ describe("cloudflare: Workers runtime portability", () => {
     assert.deepEqual(files, [
       "adapters/cloudflare/index.mjs",
       "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-      "core/actions.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+      "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
     ]);
-    assert.equal(files.length, 12);
+    assert.equal(files.length, 13);
     for (const file of graph) {
       const source = readFileSync(file, "utf8");
-      assert.doesNotMatch(source, /\bimport\s*\(/, `${file} uses dynamic import()`);
+      // A JSDoc line may name a type as import("./x.mjs").T, which loads nothing.
+      assert.doesNotMatch(source.replace(/^\s*\*.*$/gm, ""), /\bimport\s*\(/, `${file} uses dynamic import()`);
       assert.doesNotMatch(source, /["']node:/, `${file} references node:*`);
       assert.doesNotMatch(source, /\brequire\s*\(/, `${file} uses require()`);
       for (const nodeOnly of ["process.", "Buffer", "__dirname", "__filename", "global."]) {
@@ -779,13 +782,20 @@ describe("cloudflare: optional onDecision hook", () => {
     assert.equal(withOptions.length, 1, "exactly one optimize call passes a 4th argument");
     assert.equal(withoutOptions.length, 1, "a plain 3-argument optimize call remains");
     assert.equal(withOptions[0][3], "options");
-    assert.match(code, /observer\s*\|\|\s*markdown\s*\?\s*optimize\(coreRequest,\s*originResponse,\s*enrolled,\s*options\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
-    // Core sees another URL only for Markdown, and then only one on the configured origin.
-    assert.match(code, /const\s+coreRequest\s*=\s*markdown\s*\?\s*publicRequest\(request,\s*siteOrigin\)\s*:\s*request;/);
+    assert.match(code, /observer\s*\|\|\s*markdown\s*\|\|\s*hasPolicyOptions\s*\?\s*optimize\(request,\s*originResponse,\s*enrolled,\s*options\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
+    // Core always gets the request that came in, and the public URL only as an option.
+    assert.doesNotMatch(code, /new Request\(|publicRequest|coreRequest/);
     assert.equal(code.split("pathname").length - 1, 1, "the path is read once, to build that URL");
-    assert.ok(code.includes("return new Request(siteOrigin + url.pathname + url.search, { method: request.method, headers: request.headers });"));
-    // Those options are only ever the isolated observer, an explicit markdown: true and, when timed, a hook that reads the clock.
-    assert.match(code, /const\s+options\s*=\s*\{\s*\.\.\.\(observer\s*\?\s*\{\s*onDecision:\s*observer\s*\}\s*:\s*\{\}\),\s*\.\.\.\(markdown\s*\?\s*\{\s*markdown:\s*true\s*\}\s*:\s*\{\}\),\s*\.\.\.\(isTimed\s*\?\s*\{\s*onProcessingStart:\s*\(\)\s*=>\s*\{\s*startedAt\s*=\s*monotonicNow\(\);\s*\}\s*\}\s*:\s*\{\}\),?\s*\};/);
+    // Those options are only ever the isolated observer, the policy below, the public URL for Markdown and, when timed, a hook that reads the clock.
+    assert.match(code, /const\s+options\s*=\s*\{\s*\.\.\.\(observer\s*\?\s*\{\s*onDecision:\s*observer\s*\}\s*:\s*\{\}\),\s*\.\.\.policy,\s*\.\.\.\(markdown\s*\?\s*\{\s*url:\s*siteOrigin\s*\+\s*new URL\(request\.url\)\.pathname\s*\}\s*:\s*\{\}\),\s*\.\.\.\(isTimed\s*\?\s*\{\s*onProcessingStart:\s*\(\)\s*=>\s*\{\s*startedAt\s*=\s*monotonicNow\(\);\s*\}\s*\}\s*:\s*\{\}\),?\s*\};/);
+    // markdownByAccept needs Markdown, which needs a site origin, and its evidence comes from the original request.
+    assert.match(code, /const\s+markdown\s*=\s*isMarkdownOn\s*&&\s*siteOrigin\s*!==\s*null;/);
+    assert.ok(code.includes("const evidence = enrolled.length > 0 ? servingEvidence(request) : null;"));
+    assert.ok(code.includes("const byAccept = markdown && markdownByAccept && evidence !== null;"));
+    assert.ok(code.includes("const defensive = pickSet(evidence, SERVING_EVIDENCE_KEYS);"));
+    assert.ok(code.includes("const policy = { ...(markdown ? { markdown: true } : {}), ...(byAccept ? { markdownByAccept: true } : {}), ...defensive };"));
+    assert.match(code, /hasPolicyOptions\s*\?\s*shouldOptimize\(request,\s*enrolled,\s*policy\)\s*:\s*shouldOptimize\(request,\s*enrolled\)/);
+    assert.match(code, /if\s*\(\s*!observeAgents\s*&&\s*readerFamily\([^\n]*===\s*null\s*\)\s*return\s+null;/, "legacy counting stays reader-only");
     assert.match(code, /const\s+isTimed\s*=\s*metrics\s*&&\s*tracker\s*!==\s*null;/);
     assert.doesNotMatch(code, /\boptions(?:\.\w+|\[[^\]]*\])\s*=[^=]/, "and never changed afterwards");
     assert.doesNotMatch(code, /optimize\([^)]*\bonDecision\s*[,)]/, "raw onDecision never passed to core");
@@ -794,7 +804,7 @@ describe("cloudflare: optional onDecision hook", () => {
     assert.ok(observeDecision, "the tracker's own observer present");
     assert.match(observeDecision[1], /^\s*tracker\s*\?[\s\S]*tracker\.observeDecision\(markdown\s*\|\|\s*metrics\s*\?\s*snapshot\s*:\s*withoutFormat\(snapshot\)\);\s*\}\s*:\s*undefined$/);
     assert.doesNotMatch(observeDecision[1], /\b(?:onDecision|safeOnDecision)\b/, "user code is never part of it");
-    const observer = code.match(/const\s+observer\s*=([\s\S]*?);\n\s*const\s+options\b/);
+    const observer = code.match(/const\s+observer\s*=([\s\S]*?);\n\s*const\s+isTimed\b/);
     assert.ok(observer, "composed observer present");
     assert.match(observer[1], /safeOnDecision\s*&&\s*tracker\s*\?/);
     assert.match(observer[1], /\bobserveDecision\(snapshot\);\s*safeOnDecision\(snapshot\);/);
@@ -833,6 +843,9 @@ describe("cloudflare: optional onDecision hook", () => {
     for (const name of ["MARKDOWN", "METRICS"]) {
       assert.match(code, new RegExp(`envFlag\\(env\\?\\.MARQUE_${name}, ${name.toLowerCase()} === true\\)`));
     }
+    assert.ok(code.includes("envFlag(env?.MARQUE_MARKDOWN_BY_ACCEPT, markdownByAccept === true)"));
+    assert.ok(code.includes("envFlag(env?.MARQUE_OBSERVE_AGENTS, codeObserveAgents)"));
+    assert.doesNotMatch(code, /signature-agent|verified-?bot|signedAgent|botManagement/i, "no platform flag or header is taken as evidence");
     assert.doesNotMatch(code, /cf-ray|cf-ipcountry|request\.cf|colo|forwarded|\baccept\b/i);
   });
 });
@@ -2213,7 +2226,8 @@ describe("cloudflare: opt-in response analytics", () => {
     const section = readme.slice(readme.indexOf("## Opt-in response analytics"), readme.indexOf("## Verification & staging runbook"));
 
     test("documents the data point layout in the exported order", () => {
-      const columns = Object.fromEntries([...section.matchAll(/`((?:blob|double)\d+)` \| `(\w+)`/g)].map(([, column, field]) => [column, field]));
+      const own = section.slice(section.indexOf("### Data point layout")); // MARQUE_AGENT_ANALYTICS has its own table before it
+      const columns = Object.fromEntries([...own.matchAll(/`((?:blob|double)\d+)` \| `(\w+)`/g)].map(([, column, field]) => [column, field]));
       const layout = (prefix, fields) => fields.map((field, i) => [`${prefix}${i + 1}`, field]);
       assert.deepEqual(columns, Object.fromEntries([
         ...layout("blob", analytics.ANALYTICS_ENGINE_BLOBS), ...layout("double", analytics.ANALYTICS_ENGINE_DOUBLES),
@@ -2222,17 +2236,19 @@ describe("cloudflare: opt-in response analytics", () => {
 
     test("every SQL aggregate is weighted by _sample_interval and uses no NULL literal", () => {
       const queries = [...section.matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]);
-      assert.equal(queries.length, 3);
+      assert.equal(queries.length, 4);
       for (const sql of queries) {
         assert.doesNotMatch(sql, /\b(?:COUNT|AVG)\s*\(/i);
         const sums = [...sql.matchAll(/\bSUM\(([^)]*)/g)];
         assert.ok(sums.length > 0);
         for (const [, body] of sums) assert.match(body, /^_sample_interval \* /);
-        assert.match(sql, /blob5 = 'production'/);
+        const isAgents = /FROM marque_agent_analytics\b/.test(sql);
+        assert.match(sql, isAgents ? /blob8 = 'production'\s+AND blob10 = 'marque\.agent_observation\.v1'/ : /blob5 = 'production'\s+AND blob7 = 'marque\.response\.v1'/);
         // NULL is not a documented Analytics Engine SQL literal.
         assert.doesNotMatch(sql, /\bNULL\b/i);
       }
-      const [share] = queries;
+      const [share, ...others] = queries.filter((sql) => /FROM marque_analytics\b/.test(sql));
+      assert.equal(others.length, 2);
       assert.ok(share.includes("SUM(_sample_interval * double2) AS compact,"));
       assert.ok(share.includes("SUM(_sample_interval * (double2 + double3)) AS delivered,"));
       assert.doesNotMatch(share, /\bIF\s*\(/i);
@@ -2340,7 +2356,7 @@ describe("cloudflare: opt-in markdown and metrics", () => {
     const { upstream, returned } = recordingUpstream();
     const w = create({ paths: ENROLLED_PATHS, upstream, markdown: true, siteOrigin: SITE_ORIGIN });
     const markdown = await w.fetch(reader(WANTS_MARKDOWN), {});
-    assert.deepEqual(calls[0][3], { markdown: true }, "without analytics no observer is added");
+    assert.deepEqual(calls[0][3], { markdown: true, url: `${SITE_ORIGIN}/pricing` }, "without analytics no observer is added");
     assert.equal(markdown.headers.get("content-type"), MARKDOWN_TYPE);
     assert.equal(markdown.headers.get("cache-control"), "private, no-store");
     assert.equal(markdown.headers.get("vary"), "Accept-Encoding, User-Agent, Accept");
@@ -2739,5 +2755,998 @@ describe("cloudflare: opt-in markdown and metrics", () => {
       assert.match(toml, new RegExp(`^# ${name} = "${value}"$`, "m"));
       assert.ok(!toml.replace(/#.*$/gm, "").includes(name));
     }
+  });
+});
+
+// The two OPT-12 switches. Most tests load the adapter next to stand-ins for core and
+// analytics that follow the agreed options, so they check this adapter's wiring alone.
+describe("cloudflare: opt-in agent observation and Markdown by Accept", () => {
+  const SITE_ORIGIN = "https://kestrel.example";
+  const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+  const WANTS_MARKDOWN = Object.freeze({ accept: "text/markdown" });
+  const UNNAMED_UA = "some-fetcher/1.0";
+  const KEPT = Object.freeze({ // interactive agents and crawlers: their page is never changed
+    "Claude-Agent": "Mozilla/5.0 (compatible; Claude-Agent/1.0)",
+    "Google-Agent": "Mozilla/5.0 (compatible; Google-Agent/1.0)",
+    GPTBot: USER_AGENTS.trainingBots.GPTBot,
+    Googlebot: USER_AGENTS.searchCrawlers.Googlebot,
+  });
+  const HOST = Object.freeze({ verified: true, family: "ChatGPT-Agent" });
+  const SPOOFED = Object.freeze({
+    "signature-agent": '"https://chatgpt.com"', "signature-input": "sig1=()", signature: "sig1=:AA==:",
+    "x-verified-bot": "true", "cf-verified-bot": "true", "x-marque-host": '{"verified":true,"family":"ChatGPT-Agent"}',
+  });
+  const NOT_TRUE = ["TRUE", "1", "", true, false, null, undefined, {}];
+
+  const from = (ua, headers = {}, { path = "/pricing", method = "GET", cf, host = SITE_ORIGIN } = {}) => {
+    const request = new Request(host + path, { method, headers: { ...(ua ? { "user-agent": ua } : {}), ...headers } });
+    return cf === undefined ? request : Object.defineProperty(request, "cf", { value: cf });
+  };
+  const wantsMarkdown = (spec) => from(UNNAMED_UA, WANTS_MARKDOWN, spec);
+  const isMarkdown = (response) => response.headers.get("content-type") === MARKDOWN_TYPE;
+  const snapshot = async (response) => ({ status: response.status, headers: [...response.headers], body: await response.text() });
+
+  const CORE = `
+    import * as real from "./real-index.mjs";
+    export * from "./real-index.mjs";
+    export const calls = { should: [], optimize: [], inspect: [] };
+    const asReader = (request) => new Request(request.url, { method: request.method, headers: { ...Object.fromEntries(request.headers), "user-agent": "Claude-User/1.0" } });
+    const byAccept = (request, paths, options) => options?.markdown === true && options.markdownByAccept === true
+      && request.headers.get("accept") === "text/markdown" && options.host?.verified !== true
+      && !/Claude-Agent|Google-Agent|GPTBot|Googlebot/.test(request.headers.get("user-agent")) && real.shouldOptimize(asReader(request), paths);
+    export function shouldOptimize(...args) {
+      calls.should.push(args);
+      if (args[2] && args[0].headers.has("x-conflict")) return false;
+      return real.shouldOptimize(args[0], args[1]) || byAccept(...args);
+    }
+    export function inspectRequestDelivery(...args) {
+      calls.inspect.push(args);
+      const [request, , options] = args;
+      const ua = request.headers.get("user-agent") ?? "";
+      const reason = request.headers.has("cookie") ? "unsafe_request_header" : request.headers.has("x-conflict") ? "ambiguous_agent"
+        : options.host?.verified || /Claude-Agent|Google-Agent/.test(ua) ? "interactive_agent" : /GPTBot|Googlebot/.test(ua) ? "crawler_not_eligible" : "not_reader";
+      return { ok: false, mode: "none", allowCompactHtml: false, allowMarkdown: false, reason };
+    }
+    export async function optimize(...args) {
+      calls.optimize.push(args);
+      const [request, response, paths, options] = args;
+      if (real.shouldOptimize(request, paths) || !byAccept(request, paths, options)) return real.optimize(...args);
+      return real.optimize(asReader(request), response, paths, { markdown: true, url: options.url, onDecision: options.onDecision });
+    }`;
+  const ANALYTICS = `
+    import * as real from "./real-index.mjs";
+    export * from "./real-index.mjs";
+    export const collectors = [];
+    export const evidence = []; // of every collector, in the order requests came
+    export const bypasses = [];
+    export function createAnalyticsCollector(options) {
+      const inner = real.createAnalyticsCollector({ ...options, observeAgents: false });
+      collectors.push({ options });
+      const spied = (tracker, reader) => tracker && { ...tracker, reader, recordBypassResponse(...args) {
+        bypasses.push([reader, args[3]]);
+        return tracker.recordBypassResponse(...args);
+      } };
+      return { ...inner, startRequest(request, more) {
+        if (options.observeAgents !== true) return inner.startRequest(request, more);
+        evidence.push([request, more.agentEvidence]);
+        if (options.getAgentEvidence(request) !== more.agentEvidence && Object.keys(more.agentEvidence).length > 0) throw new Error("two answers");
+        const ua = request.headers.get("user-agent") ?? "";
+        const observed = /-Agent|GPTBot|Googlebot/.test(ua) || request.headers.get("accept") === "text/markdown";
+        if (real.readerFamily(ua) !== null || !observed) return spied(inner.startRequest(request, more), real.readerFamily(ua));
+        const headers = new Headers(request.headers);
+        headers.set("user-agent", "Claude-User/1.0");
+        return spied(inner.startRequest(new Request(request.url, { method: request.method, headers }), more), null);
+      } };
+    }`;
+
+  async function loadStubbed(t, stubs = [["core", CORE], ["analytics", ANALYTICS]]) {
+    const dir = mkdtempSync(join(tmpdir(), "marque-cloudflare-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const name of ["core", "analytics", "adapters/cloudflare"]) {
+      mkdirSync(join(dir, name), { recursive: true });
+      const source = join(here, "..", "..", name);
+      for (const file of readdirSync(source)) if (/^[\w-]+\.mjs$/.test(file)) copyFileSync(join(source, file), join(dir, name, file));
+    }
+    for (const [name, stub] of stubs) {
+      renameSync(join(dir, name, "index.mjs"), join(dir, name, "real-index.mjs"));
+      writeFileSync(join(dir, name, "index.mjs"), stub);
+    }
+    const load = (file) => import(pathToFileURL(join(dir, file)).href);
+    const [{ calls }, api] = [await load("core/index.mjs"), await load("analytics/index.mjs")];
+    const { collectors, evidence, bypasses } = api;
+    return { ...await load("adapters/cloudflare/index.mjs"), calls, collectors, evidence, bypasses, api };
+  }
+
+  /** Both entry points over one recording origin, each as (request, env) => Response. The handler has no env. */
+  function entryPoints({ createWorker: create, createHandleRequest: createHandler }, options) {
+    const w = create(options);
+    return { createWorker: (request, env = {}) => w.fetch(request, env, {}), createHandleRequest: createHandler(options) };
+  }
+
+  test("off by default: core's calls, events and responses are exactly what they were", async (t) => {
+    const adapter = await loadStubbed(t);
+    const { calls, collectors } = adapter;
+    let asked = 0; // counted, because the adapter contains whatever the hook throws
+    const getAgentEvidence = () => { asked += 1; return {}; };
+    for (const off of [{}, { observeAgents: false, markdownByAccept: false }, { observeAgents: "true", markdownByAccept: 1 }, { observeAgents: null, markdownByAccept: null }]) {
+      const events = [];
+      const rec = recordingUpstream();
+      asked = 0;
+      const shared = { paths: ENROLLED_PATHS, upstream: rec.upstream, getAgentEvidence, ...off };
+      for (const [name, send] of Object.entries(entryPoints(adapter, shared))) {
+        calls.should.length = calls.optimize.length = 0;
+        await assertOptimized(await send(from(READER_UA, WANTS_MARKDOWN)), "/pricing");
+        assert.deepEqual([calls.should[0].length, calls.optimize[0].length], [2, 3], name);
+      }
+      const observed = { ...shared, analytics: (event) => { events.push(event); }, markdown: true, siteOrigin: SITE_ORIGIN };
+      for (const [name, send] of Object.entries(entryPoints(adapter, observed))) {
+        calls.should.length = calls.optimize.length = 0;
+        for (const ua of [BROWSER_UA, UNNAMED_UA, null, ...Object.values(KEPT)]) {
+          const response = await send(from(ua, WANTS_MARKDOWN));
+          assert.equal(response, rec.returned.at(-1), `${name} ${ua}`);
+          assert.equal(response.bodyUsed, false);
+        }
+        assert.deepEqual(events, [], name);
+        assert.ok(isMarkdown(await send(from(READER_UA, WANTS_MARKDOWN))), "Markdown for named readers is its own option");
+        assert.ok(calls.should.every((args) => args.length === 2));
+        assert.deepEqual(calls.optimize.map((args) => Object.keys(args[3])), [["onDecision", "markdown", "url"]]);
+        assert.equal(events.splice(0).length, 1);
+      }
+      assert.ok(collectors.splice(0).every(({ options }) => options.observeAgents === false));
+      assert.deepEqual([asked, calls.inspect.length], [rec.calls.length, 0], "asked once per request, and an empty answer changes nothing");
+    }
+  });
+
+  test("env.MARQUE_MARKDOWN_BY_ACCEPT and env.MARQUE_OBSERVE_AGENTS: exactly \"true\" or \"false\" wins over the code", async (t) => {
+    const { createWorker: create } = await loadStubbed(t);
+    const settings = (inCode) => [["true", true], ["false", false], ...NOT_TRUE.map((value) => [value, inCode])];
+    for (const inCode of [false, true]) {
+      for (const MARQUE_PATHS of [undefined, "/pricing"]) {
+        for (const [value, want] of settings(inCode)) {
+          const label = `${inCode} ${String(value)} ${MARQUE_PATHS}`;
+          const w = create({ paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: inCode });
+          assert.equal(isMarkdown(await w.fetch(wantsMarkdown(), { MARQUE_PATHS, MARQUE_MARKDOWN_BY_ACCEPT: value })), want, label);
+          for (const place of ["option", "analytics"]) {
+            const events = [];
+            const onEvent = (event) => { events.push(event); };
+            const options = place === "option" ? { observeAgents: inCode, analytics: onEvent } : { analytics: { onEvent, observeAgents: inCode } };
+            await create({ paths: ENROLLED_PATHS, upstream: fetchOrigin, ...options })
+              .fetch(from(KEPT["Claude-Agent"]), { MARQUE_PATHS, MARQUE_OBSERVE_AGENTS: value });
+            assert.equal(events.length, want ? 1 : 0, `${place} ${label}`);
+          }
+        }
+      }
+    }
+  });
+
+  test("the switches are independent: each one alone does only its own job", async (t) => {
+    const adapter = await loadStubbed(t);
+    for (const observeAgents of [false, true]) {
+      for (const markdownByAccept of [false, true]) {
+        const events = [];
+        const options = {
+          paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, observeAgents, markdownByAccept, analytics: (event) => { events.push(event); },
+        };
+        for (const [name, send] of Object.entries(entryPoints(adapter, options))) {
+          const label = JSON.stringify({ name, observeAgents, markdownByAccept });
+          assert.equal(isMarkdown(await send(wantsMarkdown())), markdownByAccept, label);
+          // Without observeAgents, Markdown served to an unnamed client is still not an event.
+          assert.deepEqual(events.splice(0).map((event) => event.result), observeAgents ? [markdownByAccept ? "compact" : "original"] : [], label);
+        }
+      }
+    }
+  });
+
+  test("markdownByAccept without Markdown or a valid site origin is a silent no-op", async (t) => {
+    const adapter = await loadStubbed(t);
+    const { calls } = adapter;
+    const rec = recordingUpstream();
+    const getAgentEvidence = () => ({});
+    const base = { paths: ENROLLED_PATHS, upstream: rec.upstream, markdownByAccept: true, getAgentEvidence };
+    const sends = [
+      adapter.createHandleRequest(base),
+      adapter.createHandleRequest({ ...base, siteOrigin: SITE_ORIGIN }),
+      ...[
+        [{}, {}], [{ siteOrigin: SITE_ORIGIN }, {}], [{ markdown: true }, {}], [{}, { MARQUE_MARKDOWN: "true", MARQUE_MARKDOWN_BY_ACCEPT: "true" }],
+        [{ markdown: true, siteOrigin: SITE_ORIGIN }, { MARQUE_MARKDOWN: "false" }],
+        ...["https://kestrel.example/x", "kestrel.example", "https://u:p@kestrel.example"].map((bad) => [{ markdown: true, siteOrigin: SITE_ORIGIN }, { MARQUE_SITE_ORIGIN: bad }]),
+      ].map(([code, env]) => (request) => adapter.createWorker({ ...base, ...code }).fetch(request, env)),
+    ];
+    for (const send of sends) {
+      calls.should.length = 0;
+      for (const host of [SITE_ORIGIN, "https://evil.example"]) {
+        const response = await send(wantsMarkdown({ host }));
+        assert.equal(response, rec.returned.at(-1));
+        assert.equal(response.bodyUsed, false);
+      }
+      const named = await send(from(READER_UA, WANTS_MARKDOWN, { host: "https://evil.example" }));
+      assert.match(named.headers.get("content-type"), /^text\/html/);
+      assert.doesNotMatch(await named.text(), /evil\.example/);
+      assert.ok(calls.should.every((args) => args.length === 2));
+    }
+  });
+
+  test("markdownByAccept: private Markdown under the site's own origin, and the exact origin Response for everyone else", async (t) => {
+    const adapter = await loadStubbed(t);
+    const { calls } = adapter;
+    const rec = recordingUpstream();
+    for (const observeAgents of [false, true]) {
+      const events = [];
+      const options = { paths: ENROLLED_PATHS, upstream: rec.upstream, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true, observeAgents, analytics: (event) => { events.push(event); } };
+      for (const [name, send] of Object.entries(entryPoints(adapter, options))) {
+        const request = wantsMarkdown({ host: "https://marque.someone.workers.dev" });
+        const response = await send(request);
+        assert.equal(rec.calls.at(-1), request, "the origin gets the original request");
+        assert.equal(calls.optimize.at(-1)[0], request, "and so does core");
+        assert.equal(calls.optimize.at(-1)[3].url, `${SITE_ORIGIN}/pricing`);
+        assert.ok(isMarkdown(response), name);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(response.headers.get("vary").split(", ").sort(), ["Accept", "Accept-Encoding", "User-Agent"]);
+        assert.doesNotMatch(await response.text(), /workers\.dev/);
+
+        const optimized = calls.optimize.length;
+        const untouched = [
+          from(BROWSER_UA, { accept: "text/html,*/*;q=0.8" }), from(UNNAMED_UA, { accept: "text/html" }), from(UNNAMED_UA), from(null),
+          ...Object.values(KEPT).map((ua) => from(ua, WANTS_MARKDOWN)),
+          ...[{ cookie: "a=b" }, { authorization: "Bearer x" }, { range: "bytes=0-1" }, { rsc: "1" }].map((headers) => from(UNNAMED_UA, { ...WANTS_MARKDOWN, ...headers })),
+          ...[{ path: "/pricing?a=1" }, { path: "/app" }, { method: "HEAD" }].map((spec) => wantsMarkdown(spec)),
+        ];
+        for (const kept of untouched) {
+          const label = `${name} ${kept.method} ${kept.url} ${JSON.stringify([...kept.headers])}`;
+          const plain = await snapshot(await fetchOrigin(kept.clone()));
+          const served = await send(kept);
+          assert.equal(served, rec.returned.at(-1), label);
+          assert.equal(served.bodyUsed, false, label);
+          assert.deepEqual(await snapshot(served), plain, label);
+        }
+        assert.equal(calls.optimize.length, optimized, "core is not asked to read any of them");
+        if (!observeAgents) assert.deepEqual(events, []);
+      }
+    }
+    const w = adapter.createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true });
+    const noTransform = await w.fetch(wantsMarkdown(), { MARQUE_READER_NO_TRANSFORM: "true" });
+    assert.equal(noTransform.headers.get("cache-control"), "private, no-store, no-transform");
+  });
+
+  test("observeAgents: one event per observed agent, and never a different response", async (t) => {
+    const adapter = await loadStubbed(t);
+    const rec = recordingUpstream();
+    const events = [];
+    const options = { paths: ENROLLED_PATHS, upstream: rec.upstream, observeAgents: true, analytics: (event) => { events.push(event); } };
+    for (const [name, send] of Object.entries(entryPoints(adapter, options))) {
+      for (const [ua, headers, count] of [...Object.values(KEPT).map((ua) => [ua, {}, 1]), [UNNAMED_UA, WANTS_MARKDOWN, 1], [UNNAMED_UA, {}, 0], [BROWSER_UA, {}, 0]]) {
+        const response = await send(from(ua, headers));
+        assert.equal(response, rec.returned.at(-1), `${name} ${ua}`);
+        assert.equal(response.bodyUsed, false);
+        assert.deepEqual(events.splice(0).map((event) => event.result), Array(count).fill("original"), `${name} ${ua}`);
+      }
+      for (const spec of [{ method: "HEAD" }, { path: "/app" }]) {
+        assert.equal(await send(from(KEPT["Claude-Agent"], {}, spec)), rec.returned.at(-1));
+        assert.deepEqual(events, []);
+      }
+      assert.equal(events.length, 0);
+      await assertOptimized(await send(from(READER_UA)), "/pricing");
+      assert.deepEqual(events.splice(0).map((event) => event.result), ["compact"]);
+    }
+    const down = new Error("origin down");
+    const broken = adapter.createWorker({ ...options, upstream: async () => { throw down; } });
+    await assert.rejects(broken.fetch(from(KEPT["Claude-Agent"]), {}), (error) => error === down);
+    assert.deepEqual(events.map((event) => [event.result, event.reason]), [["error", "upstream_error"]]);
+
+    // Without a destination there is nothing to observe for.
+    adapter.collectors.length = 0;
+    const silent = adapter.createWorker({ paths: ENROLLED_PATHS, upstream: rec.upstream, observeAgents: true });
+    assert.equal(await silent.fetch(from(KEPT["Claude-Agent"]), { MARQUE_OBSERVE_AGENTS: "true" }), rec.returned.at(-1));
+    assert.deepEqual(adapter.collectors, []);
+  });
+
+  test("observeAgents: a bypass carries core's reason, limited to the fixed list for a named reader", async (t) => {
+    const adapter = await loadStubbed(t);
+    const { calls, bypasses } = adapter;
+    const events = [];
+    const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true, analytics: (event) => { events.push(event); } };
+    const cases = [
+      [from(KEPT["Claude-Agent"]), [null, "interactive_agent"]], [from(KEPT.GPTBot), [null, "crawler_not_eligible"]],
+      [wantsMarkdown().clone(), null], [from(UNNAMED_UA, { ...WANTS_MARKDOWN, "x-conflict": "1" }), [null, "ambiguous_agent"]],
+      [from(UNNAMED_UA, { ...WANTS_MARKDOWN, cookie: "a=b" }), [null, "unsafe_request_header"]],
+      [from(READER_UA, { cookie: "a=b" }), ["Claude-User", "unsafe_request_header"]], [from(READER_UA, { "x-conflict": "1" }), ["Claude-User", "request_bypass"]],
+    ];
+    for (const metrics of [false, true]) {
+      for (const [name, send] of Object.entries(entryPoints(adapter, { ...options, metrics, observeAgents: true }))) {
+        for (const [request, want] of cases) {
+          await send(request.clone());
+          const bypass = bypasses.splice(0);
+          assert.deepEqual(bypass.map(([reader, meta]) => [reader, meta.reason]), want ? [want] : [], `${name} ${[...request.headers]}`);
+          if (want) assert.equal("processingUs" in bypass[0][1], metrics);
+          assert.equal(events.splice(0).length, 1);
+        }
+        assert.deepEqual(calls.inspect.at(-1)[2], { markdown: true, markdownByAccept: true });
+      }
+    }
+    // Observation alone: core is told only about what is on.
+    for (const [on, want] of [[{}, {}], [{ markdown: true, siteOrigin: SITE_ORIGIN }, { markdown: true }]]) {
+      const send = adapter.createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, observeAgents: true, analytics() {}, ...on });
+      await send(wantsMarkdown());
+      assert.deepEqual(calls.inspect.at(-1)[2], want);
+    }
+    // Without observeAgents a named reader's bypass is recorded as it always was.
+    calls.inspect.length = 0;
+    await adapter.createHandleRequest({ ...options, observeAgents: false })(from(READER_UA, { cookie: "a=b" }));
+    assert.deepEqual([events.map((event) => event.reason), calls.inspect], [["unsafe_request_header"], []]);
+  });
+
+  test("one Worker: overlapping requests with different env never share a switch or a collector", async (t) => {
+    const { createWorker: create, collectors } = await loadStubbed(t);
+    const points = [];
+    const MARQUE_ANALYTICS = { writeDataPoint(point) { points.push(point); } };
+    const upstream = async (request) => { await new Promise((r) => setImmediate(r)); return fetchOrigin(request); };
+    const w = create({ paths: ENROLLED_PATHS, upstream, siteOrigin: SITE_ORIGIN });
+    const jobs = Array.from({ length: 40 }, (_, i) => ({ observe: i % 2 === 1, serve: i % 4 > 1 }));
+    const served = await Promise.all(jobs.map(async ({ observe, serve }) => isMarkdown(await w.fetch(wantsMarkdown(), {
+      MARQUE_ANALYTICS, MARQUE_MARKDOWN: "true", MARQUE_OBSERVE_AGENTS: String(observe), MARQUE_MARKDOWN_BY_ACCEPT: String(serve),
+    }))));
+    assert.deepEqual(served, jobs.map(({ serve }) => serve));
+    assert.deepEqual([points.length, points.filter(({ blobs }) => blobs[2] === "compact").length], [20, 10]);
+    // A named reader is counted either way, by a collector built for its own setting.
+    for (const value of ["false", "true", "false", "true"]) await w.fetch(from(READER_UA), { MARQUE_ANALYTICS, MARQUE_OBSERVE_AGENTS: value });
+    assert.equal(points.length, 24);
+    assert.deepEqual(collectors.map(({ options }) => options.observeAgents), [true, false], "one per setting, then reused");
+  });
+
+  test("by default nothing is verified: Cloudflare's flags name no agent, and headers are never evidence", async (t) => {
+    const adapter = await loadStubbed(t);
+    const reads = [];
+    const cf = new Proxy({ botManagement: { verifiedBot: true, signedAgent: true, detectionIds: [1] }, verifiedBotCategory: "AI Assistant" }, {
+      get(target, key) { reads.push(key); return target[key]; },
+    });
+    const request = from(KEPT["Claude-Agent"], { ...SPOOFED, ...WANTS_MARKDOWN }, { cf });
+    assert.deepEqual(adapter.getCloudflareAgentEvidence(request), {});
+    const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, observeAgents: true, markdownByAccept: true, analytics() {} };
+    for (const getAgentEvidence of [undefined, null, true, { host: HOST }]) {
+      for (const [name, send] of Object.entries(entryPoints(adapter, { ...options, getAgentEvidence }))) {
+        await send(request);
+        assert.deepEqual(adapter.calls.should.at(-1)[2], { markdown: true, markdownByAccept: true }, name);
+        const [[observed, given], ...rest] = adapter.evidence.splice(0);
+        assert.equal(observed, request, name);
+        assert.deepEqual([given, rest], [{}, []], name);
+      }
+    }
+    assert.deepEqual(reads, []);
+  });
+
+  test("getAgentEvidence gets the original request, cf included, and its answer reaches core and analytics", async (t) => {
+    const adapter = await loadStubbed(t);
+    const { calls } = adapter;
+    const cf = { botManagement: { detectionIds: [7] } };
+    const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, observeAgents: true, markdownByAccept: true };
+    const network = { clientIp: "192.0.2.1", ipRanges: { "Claude-User": ["192.0.2.0/24"] } };
+    for (const evidence of [network, { verifiedSignature: { family: "Claude-User" } }, { host: HOST }]) {
+      const seen = [];
+      const getAgentEvidence = (request) => { seen.push([request, request.cf]); return request.cf?.botManagement.detectionIds.includes(7) ? evidence : undefined; };
+      const other = () => ({ host: { verified: true, family: "GPTBot" } }); // the option on the Worker comes first
+      for (const placed of [{ getAgentEvidence, analytics() {} }, { getAgentEvidence, analytics: { onEvent() {}, getAgentEvidence: other } }]) {
+        for (const [name, send] of Object.entries(entryPoints(adapter, { ...options, ...placed }))) {
+          seen.length = calls.optimize.length = 0;
+          const request = wantsMarkdown({ cf, host: "https://marque.someone.workers.dev" });
+          const response = await send(request);
+          assert.equal(seen.length, 1, "asked once for both");
+          assert.ok(seen[0][0] === request && seen[0][1] === cf, name);
+          // An address can only confirm a name, so core gets it for the event's label and not while serving.
+          const serving = evidence === network ? {} : evidence;
+          assert.deepEqual(calls.should.at(-1)[2], { markdown: true, markdownByAccept: true, ...serving }, name);
+          const [[observed, given], ...rest] = adapter.evidence.splice(0);
+          assert.equal(observed, request, name);
+          assert.deepEqual([given, rest], [evidence, []], name);
+          assert.equal(isMarkdown(response), !evidence.host, "the stand-in core keeps the page for a verified interactive agent");
+          if (evidence.host) continue;
+          const [coreRequest, , , { onDecision, ...passed }] = calls.optimize[0];
+          assert.equal(coreRequest, request, "core reads the request that came in, never a copy");
+          assert.deepEqual(passed, { markdown: true, markdownByAccept: true, url: `${SITE_ORIGIN}/pricing`, ...serving }, name);
+        }
+      }
+    }
+  });
+
+  test("analytics.getAgentEvidence labels events and never changes what is served", async (t) => {
+    const adapter = await loadStubbed(t);
+    const { calls, evidence } = adapter;
+    const rec = recordingUpstream();
+    const base = { paths: ENROLLED_PATHS, upstream: rec.upstream, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true };
+    const requests = () => [
+      wantsMarkdown(), from(READER_UA, WANTS_MARKDOWN), from(READER_UA), from(KEPT["Claude-Agent"], WANTS_MARKDOWN), from(BROWSER_UA), from(UNNAMED_UA, { ...WANTS_MARKDOWN, cookie: "a=b" }),
+    ];
+    // What a Worker does with one request: the response, whether it is the origin's own, and what core was told.
+    const outcome = async (send, request) => {
+      calls.should.length = calls.optimize.length = 0;
+      const response = await send(request);
+      const passed = (options) => options && Object.keys(options).filter((key) => key !== "onDecision").map((key) => [key, options[key]]);
+      return {
+        untouched: response === rec.returned.at(-1), ...await snapshot(response),
+        should: calls.should.map((args) => passed(args[2])), optimize: calls.optimize.map((args) => passed(args[3])),
+      };
+    };
+    for (const [answer, given] of [[() => ({ host: HOST }), { host: HOST }], [() => { throw new Error("boom"); }, {}], [async () => ({ host: HOST }), {}]]) {
+      for (const observeAgents of [false, true]) {
+        let asked = 0;
+        const getAgentEvidence = (request) => { asked += 1; return answer(request); };
+        const without = entryPoints(adapter, base);
+        const observed = entryPoints(adapter, { ...base, observeAgents, analytics: { onEvent() {}, getAgentEvidence } });
+        for (const name of Object.keys(without)) {
+          for (const [i, request] of requests().entries()) {
+            const label = `${name} ${observeAgents} ${answer} #${i}`;
+            const want = await outcome(without[name], request.clone());
+            asked = evidence.length = 0;
+            assert.deepEqual(await outcome(observed[name], request), want, label);
+            assert.deepEqual(evidence.map(([, seen]) => seen), observeAgents ? [given] : [], label);
+            assert.equal(asked, observeAgents ? 1 : 0, label);
+          }
+        }
+        assert.ok(isMarkdown(await observed.createWorker(wantsMarkdown())), "not vacuous: the same evidence on the Worker keeps the page");
+        const onWorker = adapter.createHandleRequest({ ...base, getAgentEvidence });
+        assert.equal(await onWorker(wantsMarkdown()), rec.returned.at(-1));
+      }
+    }
+  });
+
+  test("getAgentEvidence can set no option but evidence, and when it fails only named readers are served", async (t) => {
+    const settle = trackRejections(t);
+    const adapter = await loadStubbed(t);
+    const { calls, evidence } = adapter;
+    const boom = () => { throw new Error("boom"); };
+    const rec = recordingUpstream();
+    const run = async (getAgentEvidence, check) => {
+      const options = { paths: ENROLLED_PATHS, upstream: rec.upstream, markdown: true, siteOrigin: SITE_ORIGIN, observeAgents: true, markdownByAccept: true, analytics() {}, getAgentEvidence };
+      for (const [name, send] of Object.entries(entryPoints(adapter, options))) await check(send, `${name} ${getAgentEvidence}`);
+    };
+    for (const [getAgentEvidence, want] of [
+      [() => null, {}], [() => undefined, {}], [() => true, {}], [() => "Claude-User", {}], [() => ({ verified: true }), {}],
+      [() => ({ host: HOST, markdown: false, markdownByAccept: false, maxBytes: 1, url: "https://evil.example", onDecision: boom, verified: true }), { host: HOST }],
+    ]) {
+      await run(getAgentEvidence, async (send, label) => {
+        assert.equal(isMarkdown(await send(wantsMarkdown())), !want.host, label);
+        assert.deepEqual(calls.should.at(-1)[2], { markdown: true, markdownByAccept: true, ...want }, label);
+        assert.deepEqual(evidence.splice(0).map(([, given]) => given), [want], label);
+      });
+    }
+    for (const failing of [boom, async () => ({ host: HOST }), async () => boom(), () => ({ get host() { return boom(); } }), () => new Proxy({}, { get: boom })]) {
+      await run(failing, async (send, label) => {
+        const response = await send(wantsMarkdown());
+        assert.equal(response, rec.returned.at(-1), label);
+        assert.equal(response.bodyUsed, false, label);
+        assert.equal(calls.should.at(-1).length, 2, label);
+        assert.deepEqual(evidence.splice(0).map(([, given]) => given), [{}], label);
+        assert.ok(isMarkdown(await send(from(READER_UA, WANTS_MARKDOWN))), label);
+        evidence.length = 0;
+      });
+    }
+    await settle();
+  });
+
+  test("getAgentEvidence can turn down a named reader even without markdownByAccept, and only ever turn it down", async () => {
+    const claim = (family) => ({ host: { verified: true, family } });
+    const verified = (family) => ({ verified: true, family });
+    // [evidence, whether the page must stay the origin's]
+    const cases = [
+      [claim("GPTBot"), true], [claim("ChatGPT-Agent"), true], [claim("Googlebot"), true], [{ host: { verified: false, family: "Claude-User" } }, true],
+      [{ verifiedSignature: verified("GPTBot") }, true], [{ verifySignature: () => verified("ChatGPT-Agent") }, true],
+      [claim("Claude-User"), false], [{}, false], [undefined, false], [{ clientIp: "192.0.2.1", ipRanges: {} }, false],
+    ];
+    for (const [evidence, isKept] of cases) {
+      for (const on of [{}, { markdown: true, siteOrigin: SITE_ORIGIN }]) {
+        for (const observeAgents of [undefined, false, true]) { // undefined: no analytics at all
+          const events = [];
+          const rec = recordingUpstream();
+          const options = {
+            paths: ENROLLED_PATHS, upstream: rec.upstream, markdownByAccept: false, getAgentEvidence: () => evidence, ...on,
+            ...(observeAgents === undefined ? {} : { observeAgents, analytics: (event) => { events.push(event); } }),
+          };
+          for (const [name, send] of Object.entries(entryPoints({ createWorker, createHandleRequest }, options))) {
+            for (const headers of [{}, WANTS_MARKDOWN]) {
+              const label = JSON.stringify({ name, evidence, on, observeAgents, headers });
+              const response = await send(from("Claude-User/1.0", headers));
+              assert.equal(response === rec.returned.at(-1), isKept, label);
+              if (isKept) {
+                assert.equal(response.bodyUsed, false, label);
+                assert.deepEqual(await snapshot(response), await snapshot(await fetchOrigin(from("Claude-User/1.0", headers))), label);
+              } else {
+                assert.equal(isMarkdown(response), Boolean(on.markdown) && headers === WANTS_MARKDOWN, label);
+              }
+              const want = isKept ? ["Claude-User", "original", "request_bypass"] : ["Claude-User", "compact", "optimized"];
+              assert.deepEqual(events.splice(0).map((event) => [event.reader, event.result, event.reason]), observeAgents === undefined ? [] : [want], label);
+            }
+            // No evidence lets a client in that core would not serve anyway.
+            assert.equal(await send(from(UNNAMED_UA, WANTS_MARKDOWN)), rec.returned.at(-1), name);
+            assert.equal(await send(from(BROWSER_UA)), rec.returned.at(-1), name);
+            events.length = 0;
+          }
+        }
+      }
+    }
+  });
+
+  test("verifySignature checks the request that came in, once, while Markdown names the site's own origin", async () => {
+    const HOST_NAME = "marque.someone.workers.dev";
+    const signedFetcher = from("FirecrawlAgent/1.0", {
+      ...WANTS_MARKDOWN, "signature-agent": '"https://api.firecrawl.dev"', "signature-input": "sig1=()", signature: "sig1=:AA==:",
+    }, { host: `https://${HOST_NAME}` });
+    for (const [request, family] of [[signedFetcher, "FirecrawlAgent"], [from("Claude-User/1.0", WANTS_MARKDOWN, { host: `https://${HOST_NAME}` }), "Claude-User"]]) {
+      for (const observeAgents of [true, false]) {
+        const events = [];
+        let source;
+        const received = [];
+        const getAgentEvidence = () => {
+          source = {
+            verifySignature(...args) {
+              received.push([this === source, ...args]);
+              return new URL(args[0].url).host === HOST_NAME ? { verified: true, family } : { verified: false };
+            },
+          };
+          return source;
+        };
+        const options = {
+          paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true, observeAgents, getAgentEvidence,
+          analytics: (event) => { events.push(event); },
+        };
+        for (const [name, send] of Object.entries(entryPoints({ createWorker, createHandleRequest }, options))) {
+          const label = `${name} ${family} ${observeAgents}`;
+          const sent = request.clone();
+          received.length = 0;
+          const response = await send(sent);
+          assert.ok(isMarkdown(response), label);
+          const body = await response.text();
+          assert.ok(body.includes(`${SITE_ORIGIN}/`), label);
+          assert.doesNotMatch(body, /workers\.dev/, label);
+          assert.equal(received.length, 1, label);
+          assert.ok(received[0].length === 2 && received[0][0] && received[0][1] === sent, `${label}: called as a method, on the original request`);
+          const seen = events.splice(0);
+          assert.equal(seen.length, observeAgents || family === "Claude-User" ? 1 : 0, label);
+          if (observeAgents) assert.deepEqual([seen[0].agent.family, seen[0].agent.verification], [family, "verified"], label);
+        }
+      }
+    }
+  });
+
+  test("verifySignature: a refused request is checked once too, and a check that throws or is asynchronous proves nothing", async (t) => {
+    const settle = trackRejections(t);
+    const events = [];
+    const rec = recordingUpstream();
+    let checks = 0;
+    let check;
+    const getAgentEvidence = () => ({ verifySignature: () => { checks += 1; return check(); } });
+    const options = {
+      paths: ENROLLED_PATHS, upstream: rec.upstream, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true, observeAgents: true, getAgentEvidence,
+      analytics: (event) => { events.push(event); },
+    };
+    const boom = () => { throw new Error("boom"); };
+    for (const [answer, want] of [
+      [() => ({ verified: true, family: "ChatGPT-Agent" }), ["original", "request_bypass", null]],
+      // An unsigned request has no signature to disprove, so core ignores that answer too.
+      ...[() => ({ verified: false }), boom, async () => boom(), async () => ({ verified: false }), () => ({ then: boom }), () => ({ get then() { return boom(); } }), () => null]
+        .map((failing) => [failing, ["compact", "optimized", "Claude-User", "claimed"]]),
+    ]) {
+      check = answer;
+      for (const [name, send] of Object.entries(entryPoints({ createWorker, createHandleRequest }, options))) {
+        checks = 0;
+        const response = await send(from("Claude-User/1.0", WANTS_MARKDOWN));
+        const label = `${name} ${answer}`;
+        assert.equal(checks, 1, label);
+        assert.equal(response === rec.returned.at(-1), want[0] === "original", label);
+        const [{ result, reason, agent }] = events.splice(0);
+        assert.deepEqual([result, reason, agent.family, agent.verification].slice(0, want.length), want, label);
+        // It is lazy: a browser's page never needs it.
+        await send(from(BROWSER_UA, { accept: "text/html" }));
+        assert.ok(checks <= 2, label);
+        events.length = 0;
+      }
+    }
+    await settle();
+  });
+
+  test("this checkout's core and analytics: all on, pages for browsers, interactive agents and crawlers stay the exact origin Response", async () => {
+    const rec = recordingUpstream();
+    const events = [];
+    const options = { paths: ENROLLED_PATHS, upstream: rec.upstream, markdown: true, siteOrigin: SITE_ORIGIN, observeAgents: true, markdownByAccept: true, analytics: (event) => { events.push(event); } };
+    for (const [name, send] of Object.entries(entryPoints({ createWorker, createHandleRequest }, options))) {
+      const clients = [[BROWSER_UA, { accept: "text/html,*/*;q=0.8" }], [UNNAMED_UA, { accept: "text/html" }], ...Object.values(KEPT).map((ua) => [ua, WANTS_MARKDOWN])];
+      for (const [ua, headers] of clients) {
+        const response = await send(from(ua, { ...headers, ...SPOOFED }));
+        assert.equal(response, rec.returned.at(-1), `${name} ${ua}`);
+        assert.equal(response.bodyUsed, false, `${name} ${ua}`);
+        const seen = events.splice(0);
+        assert.ok(seen.length <= 1 && seen.every((event) => event.result === "original"), `${name} ${ua}`);
+      }
+      assert.ok(isMarkdown(await send(from(READER_UA, WANTS_MARKDOWN))), name);
+      assert.deepEqual(events.splice(0).map((event) => [event.reader, event.result]), [["Claude-User", "compact"]]);
+    }
+  });
+
+  test("this checkout's core: an unnamed client that prefers Markdown gets Markdown or the original, never compact HTML", async () => {
+    const options = { paths: ENROLLED_PATHS, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true };
+    const markdown = await createHandleRequest({ ...options, upstream: fetchOrigin })(wantsMarkdown({ host: "https://evil.example" }));
+    assert.ok(isMarkdown(markdown));
+    assert.equal(markdown.headers.get("cache-control"), "private, no-store");
+    assert.doesNotMatch(await markdown.text(), /evil\.example/);
+    // Core will not guess whether this is cents or a footnote, so there is no Markdown for it.
+    const unconvertible = recordingUpstream(async (request) => {
+      const response = await fetchOrigin(request);
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      return new Response((await response.text()).replace("$19/seat/mo", "$19<sup>99</sup>"), { headers });
+    });
+    assert.equal(await createHandleRequest({ ...options, upstream: unconvertible.upstream })(wantsMarkdown()), unconvertible.returned[0]);
+  });
+
+  test("this checkout's core and analytics: exact events, both schemas in JSON lines and callbacks, only marque.response.v1 in Analytics Engine", async (t) => {
+    const lines = [];
+    t.mock.method(console, "log", (line) => { lines.push(line); });
+    const RESPONSE = "marque.response.v1";
+    const OBSERVATION = "marque.agent_observation.v1";
+    const agent = (family, kind, verification, prefersMarkdown) => ({ schema: "marque.agent.v1", family, kind, verification, prefersMarkdown });
+    const reader = (prefersMarkdown) => agent("Claude-User", "reader", "claimed", prefersMarkdown);
+    const interactive = agent("Claude-Agent", "browser", "claimed", true);
+    const crawler = agent("GPTBot", "training", "claimed", true);
+    const unnamed = agent(null, "unknown", "unknown", true);
+    const CONFLICT = { host: { verified: true, family: "Claude-Agent" } };
+    const cf = { botManagement: { verifiedBot: true, signedAgent: true }, verifiedBotCategory: "AI Assistant" };
+
+    // [client, headers, markdownByAccept, wanted event or null, { page nobody can convert, evidence }]
+    const cases = [
+      [READER_UA, WANTS_MARKDOWN, true, [RESPONSE, "compact", "optimized", "markdown", reader(true)]],
+      [READER_UA, WANTS_MARKDOWN, false, [RESPONSE, "compact", "optimized", "markdown", reader(true)]],
+      [READER_UA, {}, true, [RESPONSE, "compact", "optimized", "html", reader(false)]],
+      [READER_UA, { cookie: "secret=1" }, true, [RESPONSE, "original", "unsafe_request_header", null, reader(false)]],
+      // The platform says it is another agent than the one it names, so it is neither.
+      [READER_UA, WANTS_MARKDOWN, true, [RESPONSE, "original", "request_bypass", null, unnamed], { evidence: CONFLICT }],
+      [READER_UA, WANTS_MARKDOWN, false, [RESPONSE, "original", "request_bypass", null, unnamed], { evidence: CONFLICT }],
+      [KEPT["Claude-Agent"], WANTS_MARKDOWN, true, [OBSERVATION, "original", "interactive_agent", null, interactive]],
+      [KEPT["Claude-Agent"], WANTS_MARKDOWN, true, [OBSERVATION, "original", "interactive_agent", null, { ...interactive, verification: "verified" }], { evidence: CONFLICT }],
+      [KEPT["Claude-Agent"], WANTS_MARKDOWN, false, [OBSERVATION, "original", "not_optimized", null, interactive]],
+      [KEPT.GPTBot, WANTS_MARKDOWN, true, [OBSERVATION, "original", "crawler_not_eligible", null, crawler]],
+      [KEPT.GPTBot, WANTS_MARKDOWN, false, [OBSERVATION, "original", "not_optimized", null, crawler]],
+      [UNNAMED_UA, WANTS_MARKDOWN, true, [OBSERVATION, "compact", "optimized", "markdown", unnamed]],
+      [UNNAMED_UA, WANTS_MARKDOWN, false, [OBSERVATION, "original", "not_optimized", null, unnamed]],
+      [UNNAMED_UA, WANTS_MARKDOWN, true, [OBSERVATION, "original", "markdown_unavailable", null, unnamed], { unconvertible: true }],
+      [BROWSER_UA, { accept: "text/html" }, true, null],
+      [BROWSER_UA, { accept: "text/html" }, false, null],
+    ];
+    const unconvertibleOrigin = async (request) => {
+      const response = await fetchOrigin(request);
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      return new Response((await response.text()).replace("$19/seat/mo", "$19<sup>99</sup>"), { headers });
+    };
+    for (const [i, [ua, headers, markdownByAccept, want, { unconvertible = false, evidence } = {}]] of cases.entries()) {
+      for (const observeAgents of [true, false]) {
+        const label = `case ${i}, observeAgents ${observeAgents}`;
+        const rec = recordingUpstream(unconvertible ? unconvertibleOrigin : fetchOrigin);
+        const events = [];
+        const points = [];
+        lines.length = 0;
+        const w = createWorker({
+          paths: ENROLLED_PATHS, upstream: rec.upstream, markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept, observeAgents,
+          analytics: (event) => { events.push(event); }, ...(evidence ? { getAgentEvidence: () => evidence } : {}),
+        });
+        const response = await w.fetch(from(ua, headers, { cf }), { MARQUE_ANALYTICS: { writeDataPoint(point) { points.push(point); } }, MARQUE_ANALYTICS_JSON: "true" }, {});
+        const isReader = ua === READER_UA;
+        assert.equal(response === rec.returned[0], want?.[1] !== "compact", label);
+
+        // With observation off only named readers are counted, and no event has an agent.
+        assert.equal(events.length, want && (observeAgents || isReader) ? 1 : 0, label);
+        assert.deepEqual(lines.map((line) => JSON.parse(line)), events, label);
+        assert.deepEqual(points.map(({ blobs }) => blobs[6]), events.length === 1 && isReader ? [RESPONSE] : [], label);
+        for (const event of events) {
+          assert.equal(analytics.validateAnalyticsEvent(event).ok, true, label);
+          assert.doesNotMatch(JSON.stringify(event), /secret|some-fetcher|Mozilla|AI Assistant|kestrel/, label);
+          if (!observeAgents) {
+            assert.deepEqual([event.schema, event.result, "agent" in event], [RESPONSE, want[1], false], label);
+            continue;
+          }
+          assert.deepEqual([event.schema, event.result, event.reason, event.format, event.agent], want, label);
+          assert.equal("metrics" in event, false, `${label}: the format alone adds no metrics`);
+          assert.equal("reader" in event, isReader, label);
+        }
+      }
+    }
+  });
+
+  test("this checkout's core and analytics: a reader event keeps its metrics next to agent and format", async () => {
+    const METRICS = ["schema", "format", "processingUs", "region", "compression", "compressedBytesBefore", "compressedBytesAfter"];
+    for (const observeAgents of [true, false]) {
+      for (const metrics of [true, false]) {
+        for (const markdown of [true, false]) {
+          for (const [headers, served, result] of [[WANTS_MARKDOWN, markdown ? "markdown" : "html", "compact"], [{ accept: "text/html" }, "html", "compact"], [{ cookie: "a=b" }, null, "original"]]) {
+            const events = [];
+            const options = {
+              paths: ENROLLED_PATHS, upstream: fetchOrigin, observeAgents, metrics, analytics: (event) => { events.push(event); }, ...(markdown ? { markdown, siteOrigin: SITE_ORIGIN } : {}),
+            };
+            for (const [name, send] of Object.entries(entryPoints({ createWorker, createHandleRequest }, options))) {
+              const label = JSON.stringify({ name, observeAgents, metrics, markdown, served });
+              const response = await send(from(READER_UA, headers));
+              assert.equal(isMarkdown(response), served === "markdown", label);
+              const [event, ...rest] = events.splice(0);
+              assert.deepEqual([event.schema, event.reader, event.result, rest], ["marque.response.v1", "Claude-User", result, []], label);
+              assert.deepEqual(analytics.validateEvent(event), { ok: true }, label);
+              assert.deepEqual(["agent" in event, "format" in event], [observeAgents, observeAgents], label);
+              if (observeAgents) assert.deepEqual([event.agent.family, event.format], ["Claude-User", served], label);
+              // Without observeAgents, Markdown alone still adds metrics for the format of a page core read, as it always has.
+              const hasMetrics = metrics || (markdown && !observeAgents && result === "compact");
+              assert.equal("metrics" in event, hasMetrics, label);
+              if (!hasMetrics) continue;
+              assert.deepEqual(Object.keys(event.metrics), METRICS, label);
+              assert.equal(event.metrics.format, served, label);
+              const isTimed = metrics && result === "compact";
+              assert.ok(isTimed ? Number.isSafeInteger(event.metrics.processingUs) && event.metrics.processingUs > 0 : event.metrics.processingUs === null, label);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  // The real core and analytics, except that every collector built is counted.
+  const COUNTED = `
+    import * as real from "./real-index.mjs";
+    export * from "./real-index.mjs";
+    export const collectors = [];
+    export const tracked = []; // for each request a collector was asked about, whether it was tracked
+    export function createAnalyticsCollector(options) {
+      collectors.push(options.observeAgents);
+      const collector = real.createAnalyticsCollector(options);
+      return { ...collector, startRequest(...args) {
+        const tracker = collector.startRequest(...args);
+        tracked.push(tracker !== null);
+        return tracker;
+      } };
+    }`;
+  describe("MARQUE_AGENT_ANALYTICS", () => {
+    const load = (t) => loadStubbed(t, [["analytics", COUNTED]]);
+    class Dataset {
+      points = [];
+      writeDataPoint(point) {
+        assert.ok(this instanceof Dataset, "called with the binding as receiver");
+        this.points.push(point);
+      }
+      take() { return this.points.splice(0); }
+    }
+    const OBSERVE = Object.freeze({ MARQUE_OBSERVE_AGENTS: "true" });
+    const VISITS = [
+      [READER_UA], [READER_UA, WANTS_MARKDOWN], [USER_AGENTS.readers["ChatGPT-User"]], [USER_AGENTS.readers["Perplexity-User"], { cookie: "a=b" }],
+      ...Object.values(KEPT).map((ua) => [ua, WANTS_MARKDOWN]), [UNNAMED_UA, WANTS_MARKDOWN], [BROWSER_UA, { accept: "text/html" }],
+    ];
+    const READERS = 4;
+    const AGENTS = 5;
+    const visitAll = async (send, env) => { for (const [ua, headers] of VISITS) await send(from(ua, headers), env); };
+    const captureLines = (t) => {
+      const lines = [];
+      t.mock.method(console, "log", (line) => { lines.push(line); });
+      return () => lines.splice(0).map((line) => JSON.parse(line));
+    };
+    const workerFor = ({ createWorker: create }, options = {}) => {
+      const w = create({ paths: ENROLLED_PATHS, upstream: fetchOrigin, ...options });
+      return (request, env = {}, ctx = {}) => w.fetch(request, env, ctx);
+    };
+
+    test("each event is stored once, in the dataset for its kind, and JSON lines carry both", async (t) => {
+      const adapter = await load(t);
+      const { toAnalyticsEngineDataPoint: readerPoint, toAgentObservationAnalyticsEngineDataPoint: agentPoint } = adapter.api;
+      const takeLines = captureLines(t);
+      const send = workerFor(adapter, { markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true });
+      for (const [readers, agents, json] of [[1, 1, 1], [1, 1, 0], [0, 1, 0], [0, 1, 1], [1, 0, 1], [1, 0, 0]]) {
+        const events = [];
+        const observed = workerFor(adapter, { markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true, analytics: { onEvent: (event) => { events.push(event); }, now: () => "2026-12-23T00:00:00Z" } });
+        const [a, b] = [new Dataset(), new Dataset()];
+        const env = { ...OBSERVE, ...(readers ? { MARQUE_ANALYTICS: a } : {}), ...(agents ? { MARQUE_AGENT_ANALYTICS: b } : {}), ...(json ? { MARQUE_ANALYTICS_JSON: "true" } : {}) };
+        const label = JSON.stringify({ readers, agents, json });
+        await visitAll(observed, env);
+        const byReaders = events.filter((event) => event.schema === "marque.response.v1");
+        const byAgents = events.filter((event) => event.schema === "marque.agent_observation.v1");
+        assert.deepEqual([byReaders.length, byAgents.length, events.length], [READERS, AGENTS, READERS + AGENTS], label);
+        assert.deepEqual(a.take(), readers ? byReaders.map(readerPoint) : [], label);
+        assert.deepEqual(b.take(), agents ? byAgents.map(agentPoint) : [], label);
+        assert.ok(byAgents.every((event) => agentPoint(event) !== null && readerPoint(event) === null));
+        assert.ok(byReaders.every((event) => agentPoint(event) === null && readerPoint(event) !== null));
+        assert.deepEqual(takeLines(), json ? events : [], label);
+        // The bindings are enough by themselves, without analytics in code.
+        await visitAll(send, env);
+        assert.deepEqual([a.take().length, b.take().length, takeLines().length], [readers * READERS, agents * AGENTS, json * (READERS + AGENTS)], label);
+      }
+    });
+
+    test("one binding alone tracks only the requests it can store", async (t) => {
+      const adapter = await load(t);
+      const { tracked } = adapter.api;
+      const trackedBy = async (send, env) => {
+        tracked.length = 0;
+        await visitAll(send, { ...OBSERVE, ...env });
+        return tracked.filter(Boolean).length;
+      };
+      const [a, b] = [new Dataset(), new Dataset()];
+      const inEnv = workerFor(adapter);
+      assert.equal(await trackedBy(inEnv, { MARQUE_ANALYTICS: a }), READERS);
+      assert.equal(await trackedBy(inEnv, { MARQUE_AGENT_ANALYTICS: b }), AGENTS);
+      assert.equal(await trackedBy(inEnv, { MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: b }), READERS + AGENTS);
+      assert.equal(await trackedBy(inEnv, { MARQUE_AGENT_ANALYTICS: b, MARQUE_ANALYTICS_JSON: "true" }), READERS + AGENTS);
+      assert.deepEqual([a.take().length, b.take().length], [2 * READERS, 3 * AGENTS]);
+      // One in code and another in env are both written.
+      const [codeA, codeB] = [new Dataset(), new Dataset()];
+      const both = workerFor(adapter, { analytics: { analyticsEngine: codeA, agentAnalyticsEngine: codeB } });
+      await visitAll(both, { ...OBSERVE, MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: b });
+      assert.deepEqual([codeA, a, codeB, b].map((dataset) => dataset.take().length), [READERS, READERS, AGENTS, AGENTS]);
+      // A malformed one in code does not hide the one in env.
+      const malformed = workerFor(adapter, { analytics: { analyticsEngine: {}, agentAnalyticsEngine: "x" } });
+      await visitAll(malformed, { ...OBSERVE, MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: b });
+      assert.deepEqual([a.take().length, b.take().length], [READERS, AGENTS]);
+    });
+
+    test("without observeAgents it gets nothing, builds no collector, and the readers' rows stay the same", async (t) => {
+      const adapter = await load(t);
+      const plain = workerFor(adapter);
+      const rows = async (env) => {
+        const a = new Dataset();
+        await visitAll(plain, { ...env, MARQUE_ANALYTICS: a });
+        return a.take();
+      };
+      const want = await rows({});
+      assert.equal(want.length, READERS);
+      for (const MARQUE_OBSERVE_AGENTS of [undefined, "false", "TRUE", "1"]) {
+        const b = new Dataset();
+        assert.deepEqual(await rows({ MARQUE_OBSERVE_AGENTS, MARQUE_AGENT_ANALYTICS: b }), want);
+        const built = adapter.collectors.length;
+        await visitAll(plain, { MARQUE_OBSERVE_AGENTS, MARQUE_AGENT_ANALYTICS: b });
+        assert.deepEqual([b.points, adapter.collectors.length], [[], built], "with nothing to store, no collector is built");
+      }
+      assert.deepEqual(await rows({ ...OBSERVE, MARQUE_AGENT_ANALYTICS: new Dataset() }), want, "nor does observing change them");
+    });
+
+    test("a malformed binding is ignored, and the other destinations still work", async (t) => {
+      const adapter = await load(t);
+      const send = workerFor(adapter);
+      for (const MARQUE_AGENT_ANALYTICS of [null, undefined, {}, { writeDataPoint: 1 }, "marque_agent_analytics", 1, true, []]) {
+        const a = new Dataset();
+        await visitAll(send, { ...OBSERVE, MARQUE_AGENT_ANALYTICS });
+        await visitAll(send, { ...OBSERVE, MARQUE_AGENT_ANALYTICS, MARQUE_ANALYTICS: a });
+        assert.equal(a.points.length, READERS);
+      }
+    });
+
+    test("analytics.agentAnalyticsEngine works in code, and a binding set in both places gets each event once", async (t) => {
+      const adapter = await load(t);
+      const inCode = new Dataset();
+      const options = { observeAgents: true, analytics: { agentAnalyticsEngine: inCode } };
+      const send = workerFor(adapter, options);
+      await visitAll(adapter.createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, ...options }));
+      assert.equal(inCode.take().length, AGENTS);
+      await visitAll(send);
+      assert.equal(inCode.take().length, AGENTS);
+      await visitAll(send, { MARQUE_AGENT_ANALYTICS: inCode });
+      assert.equal(inCode.take().length, AGENTS, "once, not twice");
+      const other = new Dataset();
+      await visitAll(send, { MARQUE_AGENT_ANALYTICS: other });
+      assert.deepEqual([inCode.take().length, other.take().length], [AGENTS, AGENTS]);
+      await visitAll(send, { MARQUE_OBSERVE_AGENTS: "false", MARQUE_AGENT_ANALYTICS: other });
+      assert.deepEqual([inCode.points, other.points], [[], []]);
+    });
+
+    test('MARQUE_ANALYTICS_ENABLED="false" pauses both bindings and JSON, and nothing set in code', async (t) => {
+      const adapter = await load(t);
+      const takeLines = captureLines(t);
+      const inCode = new Dataset();
+      const sends = [workerFor(adapter), workerFor(adapter, { analytics: { agentAnalyticsEngine: inCode } })];
+      for (const [value, on] of [["false", 0], ["true", 1], ["FALSE", 1], [undefined, 1]]) {
+        for (const [i, send] of sends.entries()) {
+          const [a, b] = [new Dataset(), new Dataset()];
+          await visitAll(send, { ...OBSERVE, MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: b, MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_ENABLED: value });
+          assert.deepEqual([a.points.length, b.points.length, takeLines().length], [on * READERS, on * AGENTS, on * (READERS + AGENTS)], String(value));
+          assert.equal(inCode.take().length, i * AGENTS, "set in code: stays on");
+        }
+      }
+    });
+
+    test("overlapping requests with different bindings never cross, whichever of the two differs", async (t) => {
+      const adapter = await load(t);
+      const upstream = async (request) => { await new Promise((r) => setImmediate(r)); return fetchOrigin(request); };
+      const send = workerFor(adapter, { upstream });
+      const readers = [null, new Dataset(), new Dataset()];
+      const agents = [null, new Dataset(), new Dataset()];
+      const combos = readers.flatMap((a, i) => agents.map((b, j) => ({ a, b, page: `r${i}-a${j}` })));
+      // Each combination names the page after itself, so a stray row shows where it came from.
+      const jobs = Array.from({ length: 4 }, () => combos).flat().flatMap(({ a, b, page }) => VISITS.map(([ua, headers]) => [from(ua, headers), {
+        ...OBSERVE, MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: b, MARQUE_ANALYTICS_PAGE_ALIASES: JSON.stringify({ "/pricing": page }),
+      }]));
+      await Promise.all(jobs.map(([request, env]) => send(request, env)));
+      const pagesIn = (dataset) => dataset.take().map(({ blobs }) => blobs.find((blob) => /^r\d-a\d$/.test(blob))).sort();
+      const want = (key, dataset, count) => combos.filter((combo) => combo[key] === dataset).flatMap(({ page }) => Array(4 * count).fill(page)).sort();
+      for (const a of readers.slice(1)) assert.deepEqual(pagesIn(a), want("a", a, READERS));
+      for (const b of agents.slice(1)) assert.deepEqual(pagesIn(b), want("b", b, AGENTS));
+      assert.equal(adapter.collectors.length, combos.length - 1, "one collector per combination, and none without a destination");
+    });
+
+    test("one with the same settings but another agent binding is never reused, and stable ones are, up to the limit", async (t) => {
+      const adapter = await load(t);
+      const send = workerFor(adapter);
+      const [b1, b2] = [new Dataset(), new Dataset()];
+      for (let i = 0; i < 10; i++) await send(from(KEPT.GPTBot), { ...OBSERVE, MARQUE_AGENT_ANALYTICS: i % 2 ? b1 : b2 });
+      assert.deepEqual([b1.points.length, b2.points.length], [5, 5]);
+      assert.equal(adapter.collectors.length, 2);
+      const visit = (n) => send(from(KEPT.GPTBot), { ...OBSERVE, MARQUE_AGENT_ANALYTICS: b1, MARQUE_ANALYTICS_PAGE_ALIASES: `{"/pricing":"p${n}"}` });
+      for (let n = 0; n < 20; n++) await visit(n);
+      assert.equal(adapter.collectors.length, 22);
+      for (let n = 4; n < 20; n++) await visit(n); // the newest 16 are kept
+      assert.equal(adapter.collectors.length, 22);
+      await visit(3);
+      assert.equal(adapter.collectors.length, 23);
+    });
+
+    test("neither binding is kept alive by the Worker, even while the other one is in use", async (t) => {
+      const adapter = await load(t);
+      const send = workerFor(adapter);
+      setFlagsFromString("--expose-gc");
+      const gc = runInNewContext("gc");
+      const [a, b] = [new Dataset(), new Dataset()];
+      const visitOnce = async (bindings) => {
+        const refs = Object.values(bindings).filter((dataset) => dataset !== a && dataset !== b).map((dataset) => new WeakRef(dataset));
+        await visitAll(send, { ...OBSERVE, ...bindings });
+        return refs;
+      };
+      const refs = [
+        ...await visitOnce({ MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: new Dataset() }), ...await visitOnce({ MARQUE_ANALYTICS: new Dataset(), MARQUE_AGENT_ANALYTICS: b }),
+        ...await visitOnce({ MARQUE_AGENT_ANALYTICS: new Dataset() }), ...await visitOnce({ MARQUE_ANALYTICS: new Dataset(), MARQUE_AGENT_ANALYTICS: new Dataset() }),
+      ];
+      assert.equal(refs.length, 5);
+      for (let i = 0; i < 20 && refs.some((ref) => ref.deref()); i++) {
+        await new Promise((r) => setImmediate(r));
+        gc();
+      }
+      assert.deepEqual(refs.map((ref) => ref.deref()), Array(5).fill(undefined));
+      await visitAll(send, { ...OBSERVE, MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: b });
+      assert.equal(b.points.length, 2 * AGENTS, "the ones still in use keep working");
+    });
+
+    test("a failing dataset never changes a response, and the other one still gets its rows", async (t) => {
+      const settle = trackRejections(t);
+      const adapter = await load(t);
+      const options = { markdown: true, siteOrigin: SITE_ORIGIN, markdownByAccept: true };
+      const plain = workerFor(adapter, options);
+      const send = workerFor(adapter, options);
+      for (const writeDataPoint of [() => { throw new Error("quota"); }, async () => { throw new Error("quota"); }, () => new Promise(() => {})]) {
+        const a = new Dataset();
+        for (const [ua, headers] of VISITS) {
+          const want = await snapshot(await plain(from(ua, headers)));
+          for (const ctx of [{}, { waitUntil() { throw new Error("ctx"); } }]) {
+            assert.deepEqual(await snapshot(await send(from(ua, headers), { ...OBSERVE, MARQUE_ANALYTICS: a, MARQUE_AGENT_ANALYTICS: { writeDataPoint } }, ctx)), want, ua);
+          }
+        }
+        assert.equal(a.points.length, 2 * READERS);
+      }
+      await settle();
+    });
+  });
+
+  test("wrangler.toml and the README give MARQUE_AGENT_ANALYTICS its own dataset, commented out", () => {
+    const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+    const readme = readFileSync(join(here, "README.md"), "utf8");
+    const datasets = [...toml.matchAll(/^# \[\[([\w.]*)analytics_engine_datasets\]\]\n# binding = "(\w+)"\n# dataset = "(\w+)"$/gm)].map((m) => m.slice(1));
+    assert.deepEqual(datasets, [
+      ["", "MARQUE_ANALYTICS", "marque_analytics"], ["", "MARQUE_AGENT_ANALYTICS", "marque_agent_analytics"],
+      ["env.staging.", "MARQUE_ANALYTICS", "marque_analytics_test"], ["env.staging.", "MARQUE_AGENT_ANALYTICS", "marque_agent_analytics_test"],
+    ]);
+    assert.ok(!toml.replace(/#.*$/gm, "").includes("analytics"), "nothing about analytics is live");
+    assert.match(readme, /binding = "MARQUE_AGENT_ANALYTICS"\ndataset = "marque_agent_analytics"/);
+    assert.ok(readme.includes("agentAnalyticsEngine"));
+    const layout = readme.slice(readme.indexOf("#### `MARQUE_AGENT_ANALYTICS` columns"), readme.indexOf("### Data point layout"));
+    const column = (kind) => [...layout.matchAll(new RegExp(`\\| \`${kind}(\\d+)\` \\| \`(\\w+)\``, "g"))].sort((a, b) => a[1] - b[1]).map((m) => m[2]);
+    assert.deepEqual(column("blob"), [...analytics.ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS], "the README's columns are the real ones");
+    assert.deepEqual(column("double"), [...analytics.ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES]);
+  });
+
+  test("wrangler.toml lists both switches only as commented options, and the README documents them", () => {
+    const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+    const readme = readFileSync(join(here, "README.md"), "utf8");
+    for (const name of ["MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT"]) {
+      assert.match(toml, new RegExp(`^# ${name} = "true"$`, "m"));
+      assert.ok(!toml.replace(/#.*$/gm, "").includes(name));
+      assert.ok(readme.includes(name));
+    }
+    for (const name of ["observeAgents", "markdownByAccept", "getAgentEvidence"]) assert.ok(readme.includes(name));
   });
 });

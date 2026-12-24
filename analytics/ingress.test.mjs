@@ -7,7 +7,10 @@ import { connect } from "node:net";
 import { inspect } from "node:util";
 import { createHttpSink } from "./http.mjs";
 import { createAnalyticsIngressHandler, createNodeIngressHandler, INGRESS_DEFAULTS } from "./ingress.mjs";
-import { EVENT_EXTENDED_KEYS, EVENT_KEYS, EVENT_METRICS_KEYS, serializeEvent } from "./schema.mjs";
+import {
+  AGENT_OBSERVATION_EXTENDED_KEYS, AGENT_OBSERVATION_KEYS, EVENT_AGENT_KEYS, EVENT_EXTENDED_KEYS, EVENT_KEYS, EVENT_METRICS_KEYS, serializeAnalyticsEvent,
+  serializeEvent,
+} from "./schema.mjs";
 
 const URL_OK = "https://ingress.example/v1/events?secret-query=1";
 const TOKEN = "ingest-token-1";
@@ -783,7 +786,7 @@ async function sendConsumed(props, { options, stored = event(), ...request } = {
     const { status, text } = await send(port, { headers: nodeHeaders(null, "Transfer-Encoding", "chunked"), ...request });
     const { error, reason } = JSON.parse(text);
     assert.equal(store.lines.size, status === 201 ? 1 : 0);
-    if (status === 201) assert.equal(store.lines.get(KEY), serializeEvent(stored));
+    if (status === 201) assert.equal(store.lines.get(KEY), serializeAnalyticsEvent(stored));
     result = [status, error, reason].filter(value => value !== undefined);
   }, async (handler, req, res) => {
     for await (const chunk of req) void chunk;
@@ -993,4 +996,130 @@ test("a lost ACK of an extended event is retried to a duplicate with the same by
   const extended = event({ metrics: metrics() });
   assert.deepEqual(pick(await sinkFor(handler, { fetch })(reversed(extended))), [true, "ack", 200, 2]);
   assert.deepEqual(store.calls.map(([, line]) => line), Array(2).fill(JSON.stringify(extended)));
+});
+
+// --- Agents ---------------------------------------------------------------------------------------
+
+/** Who made a request, as `observeAgents` records it. */
+const agent = (overrides = {}) => ({
+  schema: "marque.agent.v1", family: "FirecrawlAgent", kind: "fetcher", verification: "claimed", prefersMarkdown: true, ...overrides,
+});
+const readerAgent = (overrides = {}) => agent({ family: "Claude-User", kind: "reader", ...overrides });
+/** Neither a known family nor a preference for Markdown. An observation needs one, unless its reason is "ambiguous_agent". */
+const NO_SIGNAL = agent({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown: false });
+/** A request from an agent that is no reader. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  agent: agent(), result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
+});
+/** The one observation without a signal: the request names agents that contradict each other. */
+const ambiguous = () => observation({ agent: NO_SIGNAL, result: "original", reason: "ambiguous_agent", format: null });
+/** A request from a reader. With an agent, an event carries its format itself. */
+const readerEvent = ({ metrics: measured, ...overrides } = {}) => event({
+  ...(measured !== undefined && { metrics: measured }), agent: readerAgent(), format: "markdown", ...overrides,
+});
+
+const ERROR_FIELDS = { result: "error", reason: "upstream_5xx", format: null, ...NO_BYTES };
+const AGENT_EVENTS = {
+  "a reader": readerEvent(),
+  "a reader without a signal of its own": readerEvent({ agent: NO_SIGNAL }),
+  "a verified reader, measured": readerEvent({ metrics: metrics(), agent: readerAgent({ verification: "verified" }) }),
+  "an observation": observation(),
+  "an observation, measured": observation({ metrics: metrics() }),
+  "a crawler": observation({ agent: agent({ family: "GPTBot", kind: "training", prefersMarkdown: false }), result: "original", reason: "crawler_not_eligible", format: null }),
+  "an unknown client": observation({ agent: agent({ family: null, kind: "unknown", verification: "unknown" }), result: "original", reason: "markdown_unavailable", format: "html" }),
+  "a failed observation": observation(ERROR_FIELDS),
+  "agents that contradict each other": ambiguous(),
+};
+/** Events whose agent or observation is not in the contract, each with the schema's code for it. */
+const MALFORMED_AGENTS = [
+  ...[null, SECRET, 7, [agent()]].map(value => [observation({ agent: value }), "invalid_agent"]),
+  ...[{}, agent({ [SECRET]: 1 })].map(value => [observation({ agent: value }), "invalid_agent_keys"]),
+  ...[
+    [{ schema: SECRET }, "invalid_agent_schema"], [{ family: SECRET }, "invalid_agent_family"], [{ kind: SECRET }, "invalid_agent_kind"],
+    [{ verification: SECRET }, "invalid_agent_verification"], [{ prefersMarkdown: SECRET }, "invalid_agent_prefers_markdown"],
+    // Each value is known, but together they are not a classification.
+    [{ kind: "reader" }, "invalid_agent"], [{ verification: "unknown" }, "invalid_agent"], [{ family: null }, "invalid_agent"],
+  ].flatMap(([overrides, reason]) => [observation({ agent: agent(overrides) }), readerEvent({ agent: agent(overrides) })].map(value => [value, reason])),
+  [observation({ agent: NO_SIGNAL }), "agent_no_signal"], [{ ...ambiguous(), reason: "not_optimized" }, "agent_no_signal"],
+  // An agent that is not the reader the event names.
+  ...[readerAgent({ family: "Perplexity-User" }), agent()].map(value => [readerEvent({ agent: value }), "invalid_agent"]),
+  [event({ agent: readerAgent() }), "invalid_keys"], [readerEvent({ format: SECRET }), "invalid_format"],
+  [readerEvent({ metrics: metrics({ format: "html" }) }), "invalid_format"],
+  [observation({ reader: "Claude-User" }), "invalid_keys"], [observation({ [SECRET]: 1 }), "invalid_keys"],
+  [event({ format: "markdown" }), "invalid_keys"], [observation({ schema: SECRET }), "invalid_keys"],
+  [observation({ format: SECRET }), "invalid_format"], [observation({ ...ERROR_FIELDS, format: "html" }), "invalid_format"],
+  [observation({ result: "original", reason: "no_change" }), "invalid_format"],
+  [observation({ metrics: metrics({ format: "html" }) }), "invalid_format"], [observation({ metrics: metrics({ region: SECRET.toUpperCase() }) }), "invalid_region"],
+  [observation({ reason: SECRET }), "invalid_reason"], [observation({ reason: "interactive_agent" }), "invalid_reason"],
+  [event({ result: "original", reason: "interactive_agent" }), "invalid_reason"], [observation({ page: `/${SECRET}?q=1` }), "invalid_page"],
+];
+const without = (value, key) => Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
+
+for (const [name, sendAll] of Object.entries(TRANSPORTS)) {
+  test(`${name}: events of both schemas reach the store whole and in canonical order`, async () => {
+    const events = Object.values(AGENT_EVENTS);
+    const { answers, store } = await sendAll(events.map((value, i) => [`agent-key-${i}`, JSON.stringify(reversed(value))]));
+    assert.deepEqual(answers, events.map(() => CREATED));
+    assert.deepEqual(store.calls.map(([key, line, given]) => [key, line, JSON.stringify(given)]), events.map((value, i) => {
+      const line = JSON.stringify(value);
+      return [`agent-key-${i}`, line, line];
+    }));
+    const [reader, , , observed, measured] = store.calls.map(([, , given]) => given);
+    assert.deepEqual([Object.keys(reader), Object.keys(observed), Object.keys(measured)], [[...EVENT_KEYS, "agent", "format"], AGENT_OBSERVATION_KEYS, AGENT_OBSERVATION_EXTENDED_KEYS]);
+    for (const given of [reader, observed, measured]) assert.deepEqual(Object.keys(given.agent), EVENT_AGENT_KEYS);
+  });
+
+  test(`${name}: a reordered agent is a duplicate, and another agent, format or schema a conflict`, async () => {
+    const original = observation({ metrics: metrics() });
+    const { answers, store } = await sendAll([
+      original, { ...original, agent: reversed(original.agent) }, reversed(original),
+      observation({ metrics: metrics(), agent: agent({ verification: "verified" }) }), observation({ metrics: metrics(), agent: agent({ prefersMarkdown: false }) }),
+      observation(), observation({ format: "html", metrics: metrics({ format: "html" }) }), readerEvent({ metrics: metrics() }), original,
+    ].map(value => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(answers, [CREATED, DUPLICATE, DUPLICATE, CONFLICT, CONFLICT, CONFLICT, CONFLICT, CONFLICT, DUPLICATE]);
+    assert.deepEqual([...store.lines], [[KEY, JSON.stringify(original)]]);
+
+    const upgraded = await sendAll([event(), readerEvent()].map(value => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(upgraded.answers, [CREATED, CONFLICT], "a key keeps the event it was first used for");
+  });
+
+  test(`${name}: observations pass the same allowlists as responses`, async () => {
+    const cases = [
+      [{ environment: "test" }, "environment_not_allowed"], [{ adapter: "vercel" }, "adapter_not_allowed"], [{ page: SECRET_PAGE }, "page_not_allowed"],
+    ].flatMap(([overrides, reason]) => [observation(overrides), readerEvent({ ...overrides })].map(value => [value, reason]));
+    const { answers, store, logs } = await sendAll(cases.map(([value]) => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(answers, cases.map(([, reason]) => [403, JSON.stringify({ ok: false, error: "forbidden", reason })]));
+    assert.equal(store.calls.length, 0);
+    assert.ok(!inspect([answers, logs]).includes(SECRET_PAGE));
+  });
+
+  test(`${name}: a malformed agent, or an observation without a signal, is a 400 with a fixed code, and reveals nothing`, async () => {
+    const { answers, store, logs } = await sendAll(MALFORMED_AGENTS.map(([value]) => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(answers, MALFORMED_AGENTS.map(([, reason]) => [400, JSON.stringify({ ok: false, error: "invalid_event", reason })]));
+    assert.deepEqual(logs.map(entry => entry.reason), MALFORMED_AGENTS.map(([, reason]) => reason));
+    assert.equal(store.calls.length, 0);
+    assert.doesNotMatch(inspect([answers, logs]), new RegExp(`${SECRET}|Firecrawl|Claude`, "i"));
+
+    const incomplete = await sendAll(AGENT_OBSERVATION_KEYS.map(key => [KEY, JSON.stringify(without(observation(), key))]));
+    assert.deepEqual(incomplete.answers, AGENT_OBSERVATION_KEYS.map(() => [400, '{"ok":false,"error":"invalid_event","reason":"invalid_keys"}']));
+  });
+}
+
+test("Node: an observation that a framework already parsed is stored whole", async () => {
+  const stored = observation({ metrics: metrics() });
+  assert.deepEqual(await sendConsumed({ body: reversed(stored) }, { stored }), [201]);
+  assert.deepEqual(await sendConsumed({ body: observation({ agent: NO_SIGNAL }) }), [400, "invalid_event", "agent_no_signal"]);
+});
+
+test("createHttpSink delivers an observation, and a lost ACK is retried to a duplicate", async () => {
+  const { handler, store } = setup();
+  let sent = 0;
+  const fetch = async (url, init) => {
+    const response = await handler(new Request(url, init));
+    if (++sent === 1) throw new TypeError("connection reset");
+    return response;
+  };
+  assert.deepEqual(pick(await sinkFor(handler, { fetch })(reversed(observation()))), [true, "ack", 200, 2]);
+  assert.deepEqual(store.calls.map(([, line]) => line), Array(2).fill(JSON.stringify(observation())));
 });

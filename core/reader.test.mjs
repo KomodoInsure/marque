@@ -140,7 +140,10 @@ test("the reader pattern and the core public exports are unchanged", () => {
   assert.equal(READER_PATTERN_SOURCE, "(?:^|[\\s(;])(?:ChatGPT-User|Claude-User|Perplexity-User)(?=\\/|[\\s;)]|$)");
   assert.equal(READER_PATTERN_FLAGS, "i");
   assert.deepEqual(Object.keys(core).sort(), [
-    "DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS",
-    "extractActions", "htmlToMarkdown", "isReader", "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize",
+    "AGENT_FAMILIES", "AGENT_KINDS", "AGENT_PATTERN_FLAGS", "AGENT_PATTERN_SOURCE", "AGENT_VERIFICATIONS",
+    "DEFAULT_MAX_BYTES", "DELIVERY_MODES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS",
+    "agentKindForFamily", "classifyAgent", "extractActions", "htmlToMarkdown", "inspectRequestDelivery", "isReader",
+    "isValidAgentClassification", "isValidAgentFamily", "isValidAgentKind", "isValidAgentVerification",
+    "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize",
   ]);
 });

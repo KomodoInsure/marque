@@ -1,5 +1,6 @@
-// An opt-in ingress that receives marque.response.v1 events over HTTP, as
-// createHttpSink sends them, and hands each one to a durable store you inject.
+// An opt-in ingress that receives marque.response.v1 and
+// marque.agent_observation.v1 events over HTTP, as createHttpSink sends them, and
+// hands each one to a durable store you inject.
 // Standard Web APIs only. It mounts on any host that serves a Web Request, or on
 // Node's (req, res), and your own route decides its URL.
 //
@@ -9,7 +10,7 @@
 // it is durable. The handlers never throw. No URL, credential, header, address,
 // body or error text reaches a response, an error or a log entry, except for the
 // Idempotency-Key that an ACK echoes.
-import { canonicalizeEvent, EVENT_ADAPTERS, EVENT_ENVIRONMENTS, isSafePageAlias, isSafeRoutePath, serializeEvent, validateEvent } from "./schema.mjs";
+import { canonicalizeAnalyticsEvent, EVENT_ADAPTERS, EVENT_ENVIRONMENTS, isSafePageAlias, isSafeRoutePath, serializeAnalyticsEvent, validateAnalyticsEvent } from "./schema.mjs";
 import { IDEMPOTENCY_KEY_HEADER, isValidBearerToken, isValidIdempotencyKey } from "./http.mjs";
 
 export const INGRESS_DEFAULTS = Object.freeze({ maxBodyBytes: 4096, requestTimeoutMs: 5_000, commitTimeoutMs: 2_000 });
@@ -427,11 +428,11 @@ function createIngress(options) {
     } catch {
       return reject(400, "invalid_json");
     }
-    const check = validateEvent(given);
+    const check = validateAnalyticsEvent(given);
     if (!check.ok) return reject(400, "invalid_event", { reason: check.reason });
-    // One key order, also inside `metrics`, so that a store can compare lines: a retry may order its JSON differently.
-    const event = canonicalizeEvent(given);
-    const canonicalLine = serializeEvent(event);
+    // One key order, also inside `metrics` and `agent`, so that a store can compare lines: a retry may order its JSON differently.
+    const event = canonicalizeAnalyticsEvent(given);
+    const canonicalLine = serializeAnalyticsEvent(event);
     if (canonicalLine === null) return reject(400, "invalid_event", { reason: "invalid_event" });
     const forbidden = checkPolicy(event);
     if (forbidden) return forbidden;
@@ -481,9 +482,10 @@ function render({ status, outcome, error, reason, headers, body }) {
 /**
  * Where the ingress puts its events.
  *
- * commit() gets a valid key, the event from serializeEvent() and the validated
- * event, both in canonical key order and with `metrics` if it was sent, after
- * every check has passed. It resolves to "created" or "duplicate" only once the
+ * commit() gets a valid key, the event from serializeAnalyticsEvent() and the validated
+ * event, both in canonical key order and with `metrics` and `agent` if they were
+ * sent, after every check has passed. The event is a marque.response.v1 or a
+ * marque.agent_observation.v1, which has no `reader`. It resolves to "created" or "duplicate" only once the
  * event is durable: these become the ACK, after which the sender forgets the
  * event. "conflict" means the key already belongs to another event. Anything else
  * is a 503, so the sender retries with the same key. That includes a commit that

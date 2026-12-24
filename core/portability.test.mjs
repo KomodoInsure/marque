@@ -39,11 +39,16 @@ test("runtime modules import nothing but each other", () => {
 
 test("public API surface is stable", () => {
   assert.deepEqual(Object.keys(core).sort(), [
-    "DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS",
-    "extractActions", "htmlToMarkdown", "isReader", "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize",
+    "AGENT_FAMILIES", "AGENT_KINDS", "AGENT_PATTERN_FLAGS", "AGENT_PATTERN_SOURCE", "AGENT_VERIFICATIONS",
+    "DEFAULT_MAX_BYTES", "DELIVERY_MODES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS",
+    "agentKindForFamily", "classifyAgent", "extractActions", "htmlToMarkdown", "inspectRequestDelivery", "isReader",
+    "isValidAgentClassification", "isValidAgentFamily", "isValidAgentKind", "isValidAgentVerification",
+    "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize",
   ]);
   assert.equal(core.isReader.length, 1);
-  assert.equal(core.shouldOptimize.length, 2);
+  assert.equal(core.classifyAgent.length, 1); // (request, options?)
+  assert.equal(core.inspectRequestDelivery.length, 2); // (request, paths, options?)
+  assert.equal(core.shouldOptimize.length, 2); // (request, paths, options?)
   assert.equal(core.optimize.length, 3); // (request, response, paths, options?)
   assert.equal(core.optimizeHtml.length, 2); // (html, options?)
   assert.equal(core.htmlToMarkdown.length, 2); // (compactHtml, options?)
@@ -51,6 +56,8 @@ test("public API surface is stable", () => {
   assert.equal(core.prefersMarkdown.length, 1);
   assert.equal(core.optimize.constructor.name, "AsyncFunction");
   assert.equal(core.DEFAULT_MAX_BYTES, 1_048_576);
+  assert.deepEqual(core.DELIVERY_MODES, ["none", "reader", "markdown_only"]);
+  assert.ok(Object.isFrozen(core.DELIVERY_MODES));
 });
 
 test("UNSAFE_REQUEST_HEADERS is frozen, lowercase and unique", () => {

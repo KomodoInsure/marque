@@ -161,6 +161,18 @@ describe("access-log: rejected records", () => {
     }
   });
 
+  test("agent observation: neither server log can do it, so other agents and agent fields are not ours", () => {
+    for (const reader of ["Claude-Agent", "Google-Agent", "ChatGPT-Agent", "MistralAI-User", "Google-GeminiNotebook", "GPTBot", "Googlebot", "unknown"]) {
+      assertRejected(nginxRecord({ reader }), reader);
+      assertRejected(caddyRecord({ reader }), reader);
+    }
+    const agent = { family: "GPTBot", kind: "training", verification: "claimed", prefersMarkdown: false };
+    for (const extra of [{ agent }, { agent: null }, ...Object.entries(agent).map(([key, value]) => ({ [key]: value }))]) {
+      assertRejected(nginxRecord(extra), JSON.stringify(extra));
+      assertRejected(caddyRecord(extra), JSON.stringify(extra));
+    }
+  });
+
   test("a repeated key: a site field named like ours would replace the value", () => {
     assert.equal(JSON.parse(CADDY.repeatedKey).page, "/leak1", "JSON.parse keeps the last one");
     assert.equal(normalizeAccessLogLine(CADDY.repeatedKey), null);

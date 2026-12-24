@@ -3,7 +3,8 @@
 A small server that receives `marque.response.v1` events from
 [`createHttpSink`](../../analytics/README.md#reliable-http-delivery) and stores
 them in a local file for `marque report`. One Node file, no dependencies, Node 22
-or newer.
+or newer. It can also take [agent observations](#observing-agents), which are off by
+default.
 
 - **Durable before the ACK.** An event is confirmed only after it is fsynced.
 - **Deduplicated.** Retries with the same `Idempotency-Key` are stored once, also
@@ -93,6 +94,7 @@ the internet without TLS.
 | `--port <port>` | `MARQUE_COLLECTOR_PORT` | `8787` |
 | `--path <path>` | | `/v1/events` |
 | `--max-body-bytes <n>` | | `4096` |
+| `--observe-agents` | | off. See [Observing agents](#observing-agents) |
 
 `SIGINT` and `SIGTERM` finish the requests in progress, then stop. Exit codes: `0`
 ok, `4` error, `5` usage.
@@ -130,21 +132,31 @@ with the event, next to events without it. It is part of what a key stands for: 
 same key with other `metrics` is a `409`, while another order of the JSON keys is still
 a duplicate.
 
+The same goes for `agent` and `format`, which a site with `observeAgents` adds to a
+`marque.response.v1` event. They need no option here. A `marque.agent_observation.v1`
+event does: without `--observe-agents` it is a `400 invalid_event`.
+
+Only events that match their schema exactly are stored. An unknown field, an unknown agent
+name, or an agent that contradicts the event's `reader` is a `400` with a fixed `reason`,
+such as `invalid_agent`. The value itself is never echoed or logged.
+
 ## Storage and recovery
 
 | File | Contents |
 |---|---|
 | `journal.jsonl` | The authority: each event with its `Idempotency-Key` |
-| `events.jsonl` | The same events alone, in the same order, for `marque report` |
+| `events.jsonl` | The same events alone, in the same order, for `marque report`. Only `marque.response.v1` |
+| `agent-observations.jsonl` | The `marque.agent_observation.v1` events alone, in the same order. Only with `--observe-agents` |
 | `.collector.lock` | Which process is using the directory |
 
-Each event is written and fsynced to the journal, then to `events.jsonl`, then
-confirmed. At startup the collector checks both files in full:
+Each event is written and fsynced to the journal, then to the file for its schema,
+then confirmed. At startup the collector checks all its files in full:
 
 - **An unfinished last line**, as a crash leaves, is dropped. It was never
   confirmed.
-- **Events missing from the end of `events.jsonl`** are restored from the journal.
-- **Anything else** stops startup and changes neither file: an invalid line, an
+- **Events missing from the end of `events.jsonl` or `agent-observations.jsonl`** are
+  restored from the journal. A file that is missing altogether is made again.
+- **Anything else** stops startup and changes no file: an invalid line, an
   edited event, or an event the journal does not have. Look before you repair,
   since confirmed events may be affected.
 
@@ -160,6 +172,51 @@ send `metrics`.
 An older collector also cannot start on files that hold such events: it stops with
 `corrupt_journal` and changes nothing. To roll back, first turn `metrics` off at the
 sites, then archive the files as described in [Limits](#limits).
+
+### Observing agents
+
+A site with [`observeAgents`](../../analytics/README.md#observe-agents) also sends
+`marque.agent_observation.v1` events, about agents other than the three readers. Start
+the collector with `--observe-agents` to take them:
+
+```sh
+node examples/analytics-collector/collector.mjs \
+  --data-dir "$COLLECTOR_DIR/data" --token-file "$COLLECTOR_DIR/token" --observe-agents
+```
+
+In code it is `observeAgents: true`, for `createCollectorServer` and
+`createCollectorStore`. Anything but a boolean is an `invalid_options` error.
+
+**`events.jsonl` stays clean.** It never holds an observation, so reports and scripts that
+read it keep counting reader visits only. For the other agents, run:
+
+```sh
+node cli/check.mjs report "${HOME}/.local/state/marque-collector/data/agent-observations.jsonl"
+```
+
+Both kinds share `journal.jsonl` and its keys: one key stands for one event, whichever
+schema it has.
+
+**To turn it on**, in this order:
+
+1. Upgrade the collector, and restart it with `--observe-agents`. An existing data
+   directory needs no conversion: the first start adds an empty `agent-observations.jsonl`
+   and leaves the other files as they are.
+2. Turn on `observeAgents` at the sites. A site that is ahead of its collector loses those
+   events, because a `400` is final.
+
+**To turn it off** or go back to an older version:
+
+1. Turn `observeAgents` off at the sites, and wait until no older deployment serves traffic.
+   Empty any queue in front of the collector.
+2. Stop the collector and archive its files as described in [Limits](#limits).
+3. Start it without `--observe-agents`.
+
+**Once the journal holds an observation, the collector does not start without
+`--observe-agents`.** It stops with `corrupt_journal` and changes no file, because starting
+would mean dropping events it has confirmed. Your data is fine: add the option again, or
+archive the files first. Until the first observation arrives, you can remove the option
+freely. A version from before agents also stops on events with `agent`.
 
 ## Custom store
 
@@ -188,6 +245,10 @@ sender retries. Return `created` or `duplicate` only once the event is durable. 
 storage, recovery and deduplication described above belong to the file store; a
 custom store provides its own.
 
+Add `observeAgents: true` to give your store `marque.agent_observation.v1` events too.
+They have an `agent` and no `reader`, so tell the two kinds apart by `event.schema`.
+Without it, your store never sees one.
+
 ## Limits
 
 These apply to the file store.
@@ -205,13 +266,14 @@ no `flock`, so the lock is a file that records the process ID and hostname:
   `.collector.lock` and, if present, `.collector.lock.reclaim`.
 - NFS and other shared or network filesystems are not supported.
 
-**Growth is not managed.** Both files only grow, and nothing rotates them. Every
-key is held in memory, and both files are read into memory at startup, so memory
+**Growth is not managed.** The files only grow, and nothing rotates them. Every
+key is held in memory, and all files are read into memory at startup, so memory
 use and startup time grow with them. `marque report` reads at most 1,000,000 lines
 and 256 MiB. To archive:
 
 1. Stop the collector.
-2. Move `journal.jsonl` and `events.jsonl` away together.
+2. Move `journal.jsonl`, `events.jsonl` and, if present, `agent-observations.jsonl` away
+   together.
 3. Start it again.
 
 Keys in the archive are forgotten, so a retry that spans the move is stored again.

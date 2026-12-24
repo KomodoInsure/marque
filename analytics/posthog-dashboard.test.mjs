@@ -11,13 +11,14 @@ import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import * as dashboard from "./posthog-dashboard.mjs";
 import { createWorkerHealthSnapshot, toPostHogEvent, toPostHogWorkerHealthEvent } from "./posthog.mjs";
-import { READER_FAMILIES } from "./schema.mjs";
+import { AGENT_KINDS, READER_FAMILIES } from "./schema.mjs";
 import {
   PROVISION_EXIT_CODES, PROVISION_HELP, createHogRunner, parseProvisionArgs, provisionDashboard, runProvisioner, unwrapHogPayload,
 } from "../examples/analytics-posthog/provision-dashboard.mjs";
 
 const {
-  POSTHOG_DASHBOARD_PANEL_KEYS, POSTHOG_DASHBOARD_SCHEMA, buildPostHogDashboardBlueprint, defaultDashboardTitle, renderStandaloneQueriesSql,
+  POSTHOG_AGENT_OBSERVATION_PANEL_KEYS, POSTHOG_DASHBOARD_PANEL_KEYS, POSTHOG_DASHBOARD_SCHEMA, buildPostHogDashboardBlueprint,
+  defaultDashboardTitle, renderStandaloneQueriesSql,
 } = dashboard;
 
 const EXAMPLE = fileURLToPath(new URL("../examples/analytics-posthog/", import.meta.url));
@@ -30,6 +31,8 @@ const TAGS = ["marque:managed", "marque:dashboard:reader-delivery:v1", `marque:s
 const build = (options = {}) => buildPostHogDashboardBlueprint({ siteId: SITE, ...options });
 /** For direct delivery, without the outbox worker panel. */
 const buildDirect = (options = {}) => build({ includeWorkerHealth: false, ...options });
+/** With the panels about every detected agent. */
+const buildAgents = (options = {}) => build({ includeAgentObservations: true, ...options });
 const panelOf = (blueprint, key) => blueprint.panels.find(panel => panel.key === key);
 
 /** Each panel's label, and the titles earlier versions gave it, newest first. Written out, so that a lost one fails here. */
@@ -61,10 +64,12 @@ function withTempDir(run) {
 
 test("exports only the blueprint API", () => {
   assert.deepEqual(Object.keys(dashboard).sort(), [
-    "POSTHOG_DASHBOARD_PANEL_KEYS", "POSTHOG_DASHBOARD_SCHEMA", "buildPostHogDashboardBlueprint", "defaultDashboardTitle", "renderStandaloneQueriesSql",
+    "POSTHOG_AGENT_OBSERVATION_PANEL_KEYS", "POSTHOG_DASHBOARD_PANEL_KEYS", "POSTHOG_DASHBOARD_SCHEMA", "buildPostHogDashboardBlueprint",
+    "defaultDashboardTitle", "renderStandaloneQueriesSql",
   ]);
   assert.equal(POSTHOG_DASHBOARD_SCHEMA, "marque.posthog_dashboard.v1");
   assert.ok(Object.isFrozen(POSTHOG_DASHBOARD_PANEL_KEYS));
+  assert.ok(Object.isFrozen(POSTHOG_AGENT_OBSERVATION_PANEL_KEYS));
 });
 
 test("the blueprint is plain, deterministic data with exact names, tags and filters", () => {
@@ -118,6 +123,7 @@ test("invalid options throw a fixed message that never quotes them", () => {
     projectId: ["", 0, -1, 1.5, "0", "012", "canary", " 1", "1\n", "12345678901234567", 2 ** 60, {}, true],
     title: [null, "", " ", " canary", "canary ", "canary\n1", "canary\u0000", "canary\u007f", "canary\u200b", "canary\u2028x", "canary\u202e", "x".repeat(121), 7],
     includeWorkerHealth: [null, 0, 1, "", "true", "false", "canary", ["canary"], {}, NaN],
+    includeAgentObservations: [null, 0, 1, "", "true", "false", "canary", ["canary"], {}, NaN],
   };
   for (const [option, values] of Object.entries(bad)) {
     const messages = new Set();
@@ -178,7 +184,7 @@ test("twelve panels, each pinned to one site and environment", () => {
 });
 
 test("each description is one short sentence, and none needs Postgres", () => {
-  for (const blueprint of [build(), buildDirect()]) {
+  for (const blueprint of [build(), buildDirect(), buildAgents(), buildAgents({ includeWorkerHealth: false })]) {
     for (const { key, description } of blueprint.panels) {
       assert.match(description, /^[A-Z].*[^.!?]\.$/, key);
       assert.doesNotMatch(description, /[.!?]\s/, `${key} is one sentence`);
@@ -455,6 +461,143 @@ test("queries read only properties that ./posthog.mjs sends, and nothing persona
   }
 });
 
+// Panels about every detected agent
+
+const AGENT_TITLES = {
+  agent_observations_over_time: "Agent visits over time",
+  agent_visits_by_family_and_verification: "Detected agents and verification",
+  agent_requested_vs_actual_format: "Requested vs actual format",
+  agent_observations_by_page: "Agent visits by page",
+};
+const AGENT_PANEL_KEYS = Object.keys(AGENT_TITLES);
+const AGENT_PANEL_COUNT = 4;
+const agentPanelName = (key, environment = "production") => `${AGENT_TITLES[key]} \u00b7 ${SITE} (${environment})`;
+
+test("includeAgentObservations adds four panels at the end and changes nothing else", () => {
+  assert.deepEqual(POSTHOG_AGENT_OBSERVATION_PANEL_KEYS, AGENT_PANEL_KEYS);
+  assert.equal(AGENT_PANEL_KEYS.length, AGENT_PANEL_COUNT);
+  assert.ok(AGENT_PANEL_KEYS.every(key => !POSTHOG_DASHBOARD_PANEL_KEYS.includes(key)));
+  for (const environment of ["production", "test"]) for (const includeWorkerHealth of [true, false]) {
+    const options = { environment, includeWorkerHealth, days: 30 };
+    const [without, with_] = [build(options), buildAgents(options)];
+    for (const off of [false, undefined]) assert.deepEqual(build({ ...options, includeAgentObservations: off }), without);
+    assert.deepEqual(buildAgents(options), with_);
+    assert.deepEqual(JSON.parse(JSON.stringify(with_)), with_);
+    assert.equal(with_.panels.length, includeWorkerHealth ? 16 : 15);
+    assert.deepEqual({ ...with_, panels: with_.panels.slice(0, -AGENT_PANEL_COUNT) }, without);
+
+    const added = with_.panels.slice(-AGENT_PANEL_COUNT);
+    assert.deepEqual(added.map(({ key }) => key), AGENT_PANEL_KEYS);
+    for (const { key, name, legacyNames, tags } of added) {
+      assert.equal(name, agentPanelName(key, environment));
+      assert.deepEqual(legacyNames, []);
+      assert.deepEqual(tags, [...without.dashboard.tags, `marque:panel:${key}`]);
+    }
+    const allNames = with_.panels.flatMap(({ name, legacyNames }) => [name, ...legacyNames]);
+    assert.equal(new Set(allNames).size, allNames.length);
+    assert.doesNotMatch(JSON.stringify(added), /worker|outbox|queue/i);
+  }
+});
+
+test("agent panels count both event streams of one site and environment, and only events with an agent", () => {
+  for (const environment of ["production", "test"]) {
+    for (const { key, query, standaloneSql } of buildAgents({ environment, days: 365 }).panels.slice(-AGENT_PANEL_COUNT)) {
+      const sql = query.source.query;
+      assert.equal(sql.slice(sql.indexOf("WHERE "), sql.indexOf("\nGROUP BY")), [
+        "WHERE event IN ('marque_reader_response', 'marque_agent_observation')",
+        `properties.marque_site = '${SITE}'`,
+        `properties.marque_environment = '${environment}'`,
+        "properties.marque_agent_schema = 'marque.agent.v1'",
+        "{filters}",
+      ].join("\n  AND "), key);
+      assert.equal(standaloneSql, sql.replace("{filters}", "timestamp >= now() - INTERVAL 365 DAY"));
+      assert.equal(sql.match(/\bFROM\b/g).length, 1);
+      assert.doesNotMatch(sql, /\bOR\b/i, "nothing can widen the scope");
+      const isDaily = key === "agent_observations_over_time";
+      assert.ok(sql.endsWith(`\nLIMIT ${isDaily ? 1000 : 50}`), key);
+
+      assert.deepEqual([query.kind, query.source.kind, query.display], ["DataVisualizationNode", "HogQLQuery", isDaily ? "ActionsLineGraph" : "ActionsTable"]);
+      assert.deepEqual(query.chartSettings, isDaily ? { xAxis: { column: "day" }, yAxis: AGENT_KINDS.map(column => ({ column })) } : {});
+      // Every column that is not an aggregate is grouped by, and every sort key is a column.
+      const columns = columnsOf(sql).map(column => [column.split(" AS ").at(-1), /^(?:count|countIf|uniqExact|max)\(/.test(column)]);
+      const listed = keyword => new RegExp(`\\n${keyword} BY (.+)\\n`).exec(sql)[1].split(", ").map(term => term.split(" ")[0]);
+      assert.deepEqual(listed("GROUP"), columns.filter(([, isAggregate]) => !isAggregate).map(([name]) => name), key);
+      for (const name of listed("ORDER")) assert.ok(columns.some(([column]) => column === name), `${key} ${name}`);
+    }
+  }
+});
+
+test("agent panels have exactly these columns", () => {
+  const family = "coalesce(nullIf(toString(properties.marque_agent_family), ''), '(unidentified)') AS family";
+  const kind = "properties.marque_agent_kind AS kind";
+  const wantsMarkdown = "coalesce(toString(properties.marque_prefers_markdown), 'false') = 'true'";
+  const verified = "countIf(properties.marque_agent_verification = 'verified') AS verified_requests";
+  const expected = {
+    agent_observations_over_time: [
+      "toStartOfDay(timestamp) AS day",
+      ...["reader", "fetcher", "browser", "search", "training", "unknown"].map(name => `countIf(properties.marque_agent_kind = '${name}') AS ${name}`),
+      "countIf(event = 'marque_reader_response') AS reader_response_events",
+      "countIf(event = 'marque_agent_observation') AS agent_observation_events",
+      "count() AS total_visits",
+    ],
+    agent_visits_by_family_and_verification: [
+      family, kind, "properties.marque_agent_verification AS verification", "event AS event_stream", "count() AS requests",
+      `countIf(${wantsMarkdown}) AS prefers_markdown`,
+      "countIf(properties.marque_result = 'compact') AS compact",
+      "countIf(properties.marque_result = 'original') AS original",
+      "countIf(properties.marque_result = 'error') AS errors",
+      "uniqExact(properties.marque_page) AS pages_seen", "max(timestamp) AS last_seen",
+    ],
+    agent_requested_vs_actual_format: [
+      family, kind, `if(${wantsMarkdown}, 'markdown', 'default') AS requested_format`, "properties.marque_result AS actual_result",
+      "coalesce(nullIf(toString(properties.marque_format), ''), '(passthrough/unknown)') AS actual_format",
+      "properties.marque_reason AS reason", "count() AS requests", verified,
+      "uniqExact(properties.marque_page) AS pages_affected", "max(timestamp) AS last_seen",
+    ],
+    agent_observations_by_page: [
+      "properties.marque_page AS page", "count() AS requests",
+      "uniqExact(nullIf(toString(properties.marque_agent_family), '')) AS identified_families",
+      verified, `countIf(${wantsMarkdown}) AS markdown_requested`,
+      "countIf(properties.marque_result = 'compact' AND properties.marque_format = 'markdown') AS served_markdown",
+      "countIf(properties.marque_result = 'compact' AND properties.marque_format = 'html') AS served_compact_html",
+      "countIf(properties.marque_result = 'original') AS passthrough_original",
+      "countIf(properties.marque_result = 'error') AS errors",
+    ],
+  };
+  const blueprint = buildAgents();
+  for (const key of AGENT_PANEL_KEYS) assert.deepEqual(columnsOf(panelOf(blueprint, key).query.source.query), expected[key], key);
+  // A kind without a line on the chart would be a visit that nobody sees.
+  assert.equal(AGENT_KINDS.length, 6);
+});
+
+test("agent panels read only properties that every event they count can have, and nothing personal", async () => {
+  const idempotencyKey = "5b0c4c52-6a0e-4c0e-9c61-0d8f7f1f2a11";
+  const agent = { schema: "marque.agent.v1", family: "Claude-User", kind: "reader", verification: "claimed", prefersMarkdown: true };
+  const common = { ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "custom", page: "/pricing", result: "compact", reason: "optimized", htmlBytesBefore: 9, htmlBytesAfter: 4 };
+  const sent = [
+    await toPostHogEvent({ schema: "marque.response.v1", ...common, reader: "Claude-User", agent, format: "markdown" }, { siteId: SITE, idempotencyKey }),
+    await toPostHogEvent({ schema: "marque.agent_observation.v1", ...common, format: "markdown", agent }, { siteId: SITE, idempotencyKey }),
+  ];
+  for (const { key, standaloneSql } of buildAgents().panels.slice(-AGENT_PANEL_COUNT)) {
+    const used = [...standaloneSql.matchAll(/properties\.([$\w]+)/g)].map(match => match[1]);
+    for (const { event, properties } of sent) {
+      assert.ok(standaloneSql.includes(`'${event}'`));
+      assert.deepEqual(used.filter(name => !Object.hasOwn(properties, name)), [], `${key} ${event}`);
+    }
+    assert.doesNotMatch(standaloneSql, /person|distinct_id|\$ip|email|user_agent|\$current_url|marque_reader\b|SELECT \*/i, key);
+  }
+  // The panels about readers never see an observation.
+  for (const { key, standaloneSql } of build().panels) assert.doesNotMatch(standaloneSql, /agent/, key);
+});
+
+test("the SQL document holds the agent queries when asked", () => {
+  const blueprint = buildAgents({ includeWorkerHealth: false });
+  const text = renderStandaloneQueriesSql(blueprint);
+  assert.equal(text.match(/;\n/g).length, DIRECT_PANEL_COUNT + AGENT_PANEL_COUNT);
+  assert.ok(text.startsWith(renderStandaloneQueriesSql(buildDirect())));
+  for (const { key, name, standaloneSql } of blueprint.panels) assert.ok(text.includes(`-- ${key}\n-- ${name}\n${standaloneSql};\n`), key);
+});
+
 test("the SQL document holds every standalone query", () => {
   const blueprint = build();
   const text = renderStandaloneQueriesSql(blueprint);
@@ -634,6 +777,7 @@ async function run(argv, fake) {
 }
 const APPLY = ["--site", SITE, "--apply", "--project-id", PROJECT];
 const APPLY_DIRECT = [...APPLY, "--no-worker-health"];
+const APPLY_AGENTS = [...APPLY, "--include-agent-observations"];
 
 /** The run was refused with this code and changed nothing. */
 function assertRefused(result, fake, code) {
@@ -662,6 +806,13 @@ test("arguments: defaults, both spellings and overrides", () => {
   assert.deepEqual(directRest, rest);
   // Like a mode, it may be repeated.
   assert.deepEqual(parseProvisionArgs(["--site", SITE, "--no-worker-health", "--no-worker-health"]).blueprint, buildDirect());
+
+  const { blueprint: agents, ...agentsRest } = parseProvisionArgs(["--include-agent-observations", "--site", SITE, "--include-agent-observations"]);
+  assert.deepEqual(agents, buildAgents());
+  assert.deepEqual(agentsRest, rest);
+  for (const flags of [["--include-agent-observations", "--no-worker-health"], ["--no-worker-health", "--include-agent-observations"]]) {
+    assert.deepEqual(parseProvisionArgs(["--site", SITE, ...flags]).blueprint, buildAgents({ includeWorkerHealth: false }));
+  }
 });
 
 test("usage errors exit 5, run nothing and never repeat an argument", async () => {
@@ -673,6 +824,8 @@ test("usage errors exit 5, run nothing and never repeat an argument", async () =
     [...site, "--host", "http://canary.example"], [...site, "--host", "https://canary:canary@site.example"], [...site, "--host", "canary"],
     [...site, "--api-key", "phx_canary"], [...site, "phx_canary"], [...site, "--canary=1"], [...site, "--plan=canary"],
     [...site, "--no-worker-health=canary"], [...site, "--no-worker-health", "canary"], [...site, "--no-worker-health-canary"], [...site, "--title", "--no-worker-health"],
+    [...site, "--include-agent-observations=canary"], [...site, "--include-agent-observations", "canary"], [...site, "--include-agent-observations-canary"],
+    [...site, "--days", "--include-agent-observations"],
     [...site, "--apply"], [...site, "--apply", "--dry-run", "--project-id", "1"], [...site, "--dry-run", "--emit-sql", "canary"],
   ]) {
     const { exitCode, stdout, stderr } = await run(argv);
@@ -688,11 +841,12 @@ test("--help prints the usage and exits 0", async () => {
   for (const argv of [["--help"], ["-h"], ["--site", SITE, "--apply", "--help"]]) {
     assert.deepEqual(await run(argv), { exitCode: 0, stdout: PROVISION_HELP, stderr: "", json: null });
   }
-  for (const flag of ["--site", "--environment", "--title", "--days", "--project-id", "--host", "--hog-bin", "--plan", "--dry-run", "--apply", "--emit-template", "--emit-sql", "--no-worker-health"]) {
+  for (const flag of ["--site", "--environment", "--title", "--days", "--project-id", "--host", "--hog-bin", "--plan", "--dry-run", "--apply", "--emit-template", "--emit-sql", "--no-worker-health", "--include-agent-observations"]) {
     assert.ok(PROVISION_HELP.includes(flag), flag);
   }
   assert.ok(PROVISION_HELP.includes(`with ${PANEL_COUNT} insights`));
   assert.ok(PROVISION_HELP.includes(`delivery_health panel (${DIRECT_PANEL_COUNT} insights)`));
+  assert.match(PROVISION_HELP, /Add 4 insights about every detected agent \(16 insights, or 15 with\n +--no-worker-health\)/);
 });
 
 test("the plan is the default, offline and deterministic", async () => {
@@ -717,6 +871,16 @@ test("the plan is the default, offline and deterministic", async () => {
   assert.deepEqual(direct.json.blueprint, buildDirect());
   assert.deepEqual(direct.json.panelKeys, DIRECT_PANEL_KEYS);
   assert.deepEqual(direct.json.operations, json.operations);
+
+  for (const [flags, options, count] of [[[], {}, 16], [["--no-worker-health"], { includeWorkerHealth: false }, 15]]) {
+    const agents = await run(["--site", SITE, "--include-agent-observations", ...flags]);
+    assert.equal(agents.exitCode, 0, agents.stderr);
+    assert.deepEqual((await run(["--site", SITE, "--plan", ...flags, "--include-agent-observations"])).json, agents.json);
+    assert.deepEqual(agents.json.blueprint, buildAgents(options));
+    assert.equal(agents.json.panelKeys.length, count);
+    assert.deepEqual(agents.json.panelKeys.slice(-AGENT_PANEL_COUNT), AGENT_PANEL_KEYS);
+    assert.deepEqual(agents.json.operations, json.operations);
+  }
 });
 
 test("--emit-template and --emit-sql write the generated files offline", () => withTempDir(async dir => {
@@ -731,6 +895,13 @@ test("--emit-template and --emit-sql write the generated files offline", () => w
   assert.equal(direct.exitCode, 0, direct.stderr);
   assert.equal(readFileSync(template, "utf8"), `${JSON.stringify(buildDirect(), null, 2)}\n`);
   assert.equal(readFileSync(sql, "utf8"), renderStandaloneQueriesSql(buildDirect()));
+
+  for (const [flags, options] of [[[], {}], [["--no-worker-health"], { includeWorkerHealth: false }]]) {
+    const agents = await run(["--site", SITE, ...flags, "--include-agent-observations", "--emit-template", template, "--emit-sql", sql]);
+    assert.equal(agents.exitCode, 0, agents.stderr);
+    assert.equal(readFileSync(template, "utf8"), `${JSON.stringify(buildAgents(options), null, 2)}\n`);
+    assert.equal(readFileSync(sql, "utf8"), renderStandaloneQueriesSql(buildAgents(options)));
+  }
 
   const failed = await run(["--site", SITE, "--emit-sql", path.join(dir, "missing", "queries.sql")]);
   assert.equal(failed.exitCode, 4);
@@ -1114,6 +1285,102 @@ for (const generation of Object.keys(SCHEMAS)) {
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// Panels about every detected agent
+
+for (const generation of Object.keys(SCHEMAS)) {
+  test(`--include-agent-observations checks and creates its insights too, then updates them in place (${generation} schemas)`, async () => {
+    for (const [flags, options, count] of [[[], {}, 16], [["--no-worker-health"], { includeWorkerHealth: false }, 15]]) {
+      const fake = createFakeHog({ generation });
+      const { panels } = buildAgents(options);
+      const checked = await run(["--site", SITE, "--dry-run", "--project-id", PROJECT, "--include-agent-observations", ...flags], fake);
+      assert.equal(checked.exitCode, 0, checked.stderr);
+      assert.deepEqual(fake.log.checks, panels.map(({ standaloneSql }) => standaloneSql));
+      assert.deepEqual([checked.json.queriesChecked, checked.json.writes], [count, 0]);
+      assert.equal(checked.json.inputsChecked, 2 + 2 * count + (generation === "current" ? 0 : 1));
+      assert.deepEqual(fake.log.writes, []);
+
+      const first = await run([...APPLY_AGENTS, ...flags], fake);
+      assert.equal(first.exitCode, 0, first.stderr);
+      assert.deepEqual(first.json.insights.map(({ key, action, attached }) => [key, action, attached]), panels.map(({ key }) => [key, "created", "added"]));
+      assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, count, count]);
+      assert.deepEqual(fake.state.insights.map(({ name, query, tags }) => ({ name, query, tags })), panels.map(({ name, query, tags }) => ({ name, query, tags })));
+
+      const snapshot = structuredClone(fake.state);
+      fake.log.writes.length = 0;
+      const second = await run([...APPLY_AGENTS, ...flags], fake);
+      assert.equal(second.exitCode, 0, second.stderr);
+      assert.deepEqual(fake.state, snapshot, "a second run changes nothing");
+      assert.deepEqual(second.json.insights, first.json.insights.map(insight => ({ ...insight, action: "updated", attached: "already" })));
+      assert.equal(second.json.writes, 1 + count);
+      assert.deepEqual([...new Set(fake.log.writes.map(({ tool }) => tool))], ["dashboard-update", "insight-update"]);
+    }
+  });
+
+  test(`--include-agent-observations adds four insights to an existing dashboard, and leaving it out keeps them (${generation} schemas)`, async () => {
+    const fake = createFakeHog({ generation });
+    const before = await run(APPLY, fake);
+    assert.equal(before.exitCode, 0, before.stderr);
+    fake.state.insights[0].tags = ["mine", ...fake.state.insights[0].tags];
+    const was = structuredClone(fake.state);
+    fake.log.writes.length = 0;
+
+    const upgraded = await run(APPLY_AGENTS, fake);
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+    assert.deepEqual([upgraded.json.dashboard.id, upgraded.json.dashboard.action], [before.json.dashboard.id, "updated"]);
+    assert.deepEqual(upgraded.json.insights.slice(0, PANEL_COUNT), before.json.insights.map(insight => ({ ...insight, action: "updated", attached: "already" })));
+    assert.deepEqual(upgraded.json.insights.slice(PANEL_COUNT).map(({ key, action, attached }) => [key, action, attached]), AGENT_PANEL_KEYS.map(key => [key, "created", "added"]));
+    assert.deepEqual(fake.state.dashboards, was.dashboards);
+    assert.deepEqual(fake.state.insights.slice(0, PANEL_COUNT), was.insights, "every ID, name, query and tag is as it was");
+    assert.deepEqual(fake.state.insights.slice(PANEL_COUNT).map(({ name }) => name), AGENT_PANEL_KEYS.map(key => agentPanelName(key)));
+    assert.deepEqual(fake.state.tiles.slice(0, PANEL_COUNT), was.tiles);
+    assertHandsOff(fake);
+
+    // Without the flag, and for direct delivery, they are neither updated nor removed.
+    const added = fake.state.insights.slice(PANEL_COUNT);
+    added[0].description = "edited by its owner";
+    const kept = structuredClone({ added, tiles: fake.state.tiles });
+    for (const [argv, count] of [[APPLY, PANEL_COUNT], [APPLY_DIRECT, DIRECT_PANEL_COUNT]]) {
+      fake.log.writes.length = 0;
+      const { exitCode, json, stderr } = await run(argv, fake);
+      assert.equal(exitCode, 0, stderr);
+      assert.equal(json.insights.length, count);
+      assert.deepEqual(fake.log.writes.map(({ tool }) => tool), ["dashboard-update", ...Array(count).fill("insight-update")]);
+      assert.deepEqual({ added: fake.state.insights.slice(PANEL_COUNT), tiles: fake.state.tiles }, kept);
+      assertHandsOff(fake);
+    }
+  });
+
+  test(`--include-agent-observations upgrades the dashboards of earlier versions too (${generation} schemas)`, async () => {
+    for (const old of Object.values(OLD_VERSIONS)) {
+      const fake = createFakeHog({ generation, firstId: 900 });
+      seedOldDashboard(fake, old);
+      const { tiles } = structuredClone(fake.state);
+      const { exitCode, json, stderr } = await run(APPLY_AGENTS, fake);
+      assert.equal(exitCode, 0, stderr);
+      const created = [...POSTHOG_DASHBOARD_PANEL_KEYS.slice(old.keys.length), ...AGENT_PANEL_KEYS];
+      assert.deepEqual(json.insights, [
+        ...old.keys.map((key, index) => ({ key, id: 101 + index, action: "updated", attached: "already" })),
+        ...created.map((key, index) => ({ key, id: 900 + index, action: "created", attached: "added" })),
+      ]);
+      assert.deepEqual(fake.state.tiles.slice(0, tiles.length), tiles);
+      assertHandsOff(fake);
+    }
+  });
+}
+
+test("an insight of yours with the name of an agent panel stops the run before any write, only with the flag", async () => {
+  for (const key of AGENT_PANEL_KEYS) {
+    const fake = createFakeHog();
+    fake.state.insights.push({ id: 1, name: agentPanelName(key), tags: ["mine"] });
+    const result = await run(APPLY_AGENTS, fake);
+    assertRefused(result, fake, "unmanaged_insight_conflict");
+    assert.ok(result.stderr.includes(`the ${key} insight`));
+    assert.equal((await run(APPLY, fake)).exitCode, 0);
+    assert.deepEqual(fake.state.insights[0], { id: 1, name: agentPanelName(key), tags: ["mine"] });
+  }
+});
 
 test("sites and environments get their own dashboards in one project", async () => {
   const fake = createFakeHog();

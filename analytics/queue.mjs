@@ -1,13 +1,14 @@
-// Durable delivery of marque.response.v1 events through a queue you run: a
-// versioned envelope, a producer sink, a delivery helper for push consumers such
-// as Lambda, and a polling worker. Standard Web APIs only. The queue itself is
-// injected as a small driver, such as ./redis.mjs.
+// Durable delivery of marque.response.v1 and marque.agent_observation.v1 events
+// through a queue you run: a versioned envelope that carries either, a producer
+// sink, a delivery helper for push consumers such as Lambda, and a polling worker.
+// Standard Web APIs only. The queue itself is injected as a small driver, such as
+// ./redis.mjs.
 //
 // Delivery is at least once. The envelope stores one Idempotency-Key, which every
 // redelivery reuses, so the collector can drop repeats. An item leaves the queue
 // only after an explicit `{ ok: true }` for its delivery or its dead letter.
 // No URL, credential, header, body or error text reaches an error or diagnostic.
-import { canonicalizeEvent, formatTimestamp, validateEvent } from "./schema.mjs";
+import { canonicalizeAnalyticsEvent, formatTimestamp, validateAnalyticsEvent } from "./schema.mjs";
 
 export const QUEUE_ENVELOPE_SCHEMA = "marque.queue.v1";
 
@@ -246,7 +247,7 @@ function resolveKey(options, generate) {
 /**
  * Wrap one event for a queue. The key is created here, once, and stays with the
  * item for every redelivery.
- * @param {object} event a valid marque.response.v1 event
+ * @param {object} event a valid marque.response.v1 or marque.agent_observation.v1 event
  * @param {object} [options]
  * @param {string} [options.idempotencyKey] an unusable key gives null, not a new key
  * @param {() => string} [options.generateIdempotencyKey]
@@ -255,7 +256,7 @@ function resolveKey(options, generate) {
  * @returns {{ schema: string, idempotencyKey: string, enqueuedAt: string, event: object } | null}
  */
 export function createQueueEnvelope(event, options) {
-  const clone = canonicalizeEvent(event);
+  const clone = canonicalizeAnalyticsEvent(event);
   if (clone === null) return null;
   const generate = read(options, "generateIdempotencyKey");
   const key = resolveKey(options, typeof generate === "function" ? generate : randomIdempotencyKey);
@@ -291,7 +292,7 @@ export function validateQueueEnvelope(value) {
     if (value.schema !== QUEUE_ENVELOPE_SCHEMA) return invalid("invalid_schema");
     if (!isValidIdempotencyKey(value.idempotencyKey)) return invalid("invalid_idempotency_key");
     if (!isTimestamp(value.enqueuedAt)) return invalid("invalid_enqueued_at");
-    if (!validateEvent(value.event).ok) return invalid("invalid_event");
+    if (!validateAnalyticsEvent(value.event).ok) return invalid("invalid_event");
     return { ok: true };
   } catch {
     return invalid("not_plain_object");
@@ -304,7 +305,7 @@ function canonicalEnvelope(value) {
   if (!check.ok) return check;
   try {
     const envelope = Object.fromEntries(QUEUE_ENVELOPE_KEYS.map(key => [key, value[key]]));
-    envelope.event = canonicalizeEvent(envelope.event);
+    envelope.event = canonicalizeAnalyticsEvent(envelope.event);
     const recheck = validateQueueEnvelope(envelope);
     return recheck.ok ? { ok: true, envelope } : recheck;
   } catch {
@@ -488,13 +489,14 @@ export function createQueueSink(options) {
       return diagnostic;
     };
 
-    const clone = canonicalizeEvent(event);
+    const clone = canonicalizeAnalyticsEvent(event);
     if (clone === null) return finish(failure("invalid_event"));
     const key = resolveKey(callOptions, generateKey);
     if (key === null) return finish(failure("idempotency_key_unavailable"));
     idempotencyKey = key;
-    // Built once and frozen, `metrics` too: every attempt stores the same key and body.
+    // Built once and frozen, `metrics` and `agent` too: every attempt stores the same key and body.
     if (clone.metrics) Object.freeze(clone.metrics);
+    if (clone.agent) Object.freeze(clone.agent);
     const envelope = Object.freeze(buildEnvelope(Object.freeze(clone), key, startedAt));
     const item = Object.freeze({ envelope, body: JSON.stringify(envelope), idempotencyKey: key });
 

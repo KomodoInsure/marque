@@ -57,6 +57,7 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "core/optimize.mjs",
   "core/policy.mjs",
   "core/reader.mjs",
+  "core/agents.mjs",
   "core/README.md",
   "cache/index.mjs",
   "cache/policy.mjs",

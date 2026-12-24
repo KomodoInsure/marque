@@ -2,10 +2,13 @@
 //   rewrites.mjs  marqueRewrites(paths) → next.config.mjs `beforeFiles` (or vercel.json `rewrites`)
 //   handler.mjs   createHandler({ paths }) → { GET, HEAD, ... } for app/api/marque/[...path]/route.js
 //   middleware.mjs createMiddleware({ paths, loadPage }) → Routing Middleware for static sites (built by prebuilt.mjs)
+import { assertObservationOptions } from "./contracts.mjs";
 import { matchRewrite, marqueRewrites } from "./rewrites.mjs";
 import { createHandler } from "./handler.mjs";
 
-export { BYPASS_HEADER, FRAMEWORK_HEADERS, marqueHeaders, marqueRewrites, matchRewrite } from "./rewrites.mjs";
+export {
+  BYPASS_HEADER, FRAMEWORK_HEADERS, OBSERVABLE_UA_VALUE, buildUaValue, marqueHeaders, marqueRewrites, marqueSignalConditions, matchRewrite,
+} from "./rewrites.mjs";
 export { createHandler } from "./handler.mjs";
 export { DEFAULT_CACHE_OPTIONS, createCompactHtmlCache, isCompactHtmlCache } from "../../cache/index.mjs";
 export { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, createMiddleware } from "./middleware.mjs";
@@ -16,18 +19,21 @@ export { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, createMiddleware } fro
  * The handler's self-fetch goes back through `route`, exactly like the real
  * self-fetch goes back through Vercel routing, so the bypass header is what
  * terminates the loop.
- * Every option but `upstream` is as for createHandler().
- * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function, cache?: boolean | object | null, markdown?: boolean, metrics?: boolean, siteOrigin?: string | null, nowMs?: Function, readRegion?: Function, htmlToMarkdown?: Function, prefersMarkdown?: Function }} options
+ * Every option but `upstream` is as for createHandler(). The routing rules get the ones that bring more
+ * requests to the handler, too, as far as each has something to do.
+ * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function, cache?: boolean | object | null, markdown?: boolean, markdownByAccept?: boolean, observeAgents?: boolean, trustVercelVerifiedBot?: boolean, getAgentEvidence?: Function | null, metrics?: boolean, siteOrigin?: string | null, nowMs?: Function, readRegion?: Function, htmlToMarkdown?: Function, prefersMarkdown?: Function }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createHandleRequest({
   paths, upstream, loadPage, prefix = "/api/marque", analytics, waitUntil, cache,
-  markdown, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot, getAgentEvidence, metrics, siteOrigin, nowMs, readRegion,
+  htmlToMarkdown, prefersMarkdown,
 }) {
-  const rules = marqueRewrites(paths, { prefix });
+  const { markdown: isMarkdownOn, ...signals } = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
+  const rules = marqueRewrites(paths, { prefix, ...signals });
   const handlers = createHandler({
     paths, prefix, loadPage, analytics, waitUntil, cache, upstream: (request) => route(request),
-    markdown, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+    markdown: isMarkdownOn, ...signals, getAgentEvidence, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
   });
 
   // The handler's route (app/api/marque/[...path]/route.js) is directly

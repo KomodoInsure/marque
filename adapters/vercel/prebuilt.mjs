@@ -23,12 +23,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
-import { assertMarkdownHeadersKept, assertSiteOrigin } from "./contracts.mjs";
+import { assertMarkdownHeadersKept, assertObservationOptions, assertSiteOrigin } from "./contracts.mjs";
 import {
-  EDGE_BUNDLE_LIMIT_BYTES, PACKAGE_ROOT, STATIC_ADAPTER_DIR, assertMiddlewarePath, assertPlainDirectory, checkPaths,
-  POSTHOG_FLAGS, POSTHOG_USAGE, createFunctionBundle, createInternal404Route, createMiddlewareRoute, describeAnalytics,
+  EDGE_BUNDLE_LIMIT_BYTES, PACKAGE_ROOT, STATIC_ADAPTER_DIR, VERCEL_MAX_ROUTES, assertMiddlewarePath, assertPlainDirectory, checkPaths,
+  POSTHOG_FLAGS, POSTHOG_USAGE, createFunctionBundle, createInternal404Route, createMiddlewareRoutesForPaths, describeAnalytics,
   describeArgumentError, describeExtras, describePages, hasActiveMetrics, hasExactNames, listPublicFiles, lstatOrNull,
-  optimizeEnrolledHtml, postHogOptionsFromFlags, realTarget, resolvePostHog, within,
+  optimizeEnrolledHtml, postHogOptionsFromFlags, realTarget, resolveObservation, resolvePostHog, summarizeObservation, within,
 } from "./prebuilt-bundle.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, checkResponseHeaders } from "./prebuilt-runtime.mjs";
 import { assertExactPath, buildMarkdownResponseHeaders, conditionsMatch } from "./rewrites.mjs";
@@ -122,18 +122,27 @@ function headersForPath(rules, enrolledPath) {
  * @param {{ src: string, headers: Record<string, string> }[]} [options.headerRules]
  * @param {boolean} [options.markdown] also refuse header rules that Markdown responses cannot carry, as if every
  *   enrolled page had a Markdown version. buildStaticOutput() knows which ones do, and checks only those
+ * @param {boolean} [options.observeAgents] also route other known agents, and any request that asks for Markdown
+ * @param {boolean} [options.markdownByAccept] with `markdown`, also route requests whose Accept header names text/markdown
+ * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, also route bots that Vercel verified
  * @returns {{ version: 3, routes: object[] }}
  */
 export function buildConfig({
   paths = [], enabled = true, middlewarePath = DEFAULT_MIDDLEWARE_PATH, trailingSlash = false, cleanUrls = false, headerRules = [],
-  markdown = false,
+  markdown = false, observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
 } = {}) {
+  const { markdown: _, ...signalOptions } = assertObservationOptions({ markdown: markdown === true, markdownByAccept, observeAgents, trustVercelVerifiedBot });
+  return createConfig({ paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules, isAllMarkdown: Boolean(markdown), signalOptions });
+}
+
+/** buildConfig() with checked `signalOptions`, whether or not every enrolled page is held to the rules for Markdown. */
+function createConfig({ paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules, isAllMarkdown, signalOptions }) {
   assertMiddlewarePath(middlewarePath);
   const enrolled = enabled ? checkPaths(paths) : [];
   const routes = [];
   if (enabled) routes.push(createInternal404Route(middlewarePath));
   const rules = checkHeaderRules(headerRules, enrolled);
-  if (markdown) for (const enrolledPath of enrolled) assertMarkdownNosniff(rules, enrolledPath);
+  if (isAllMarkdown) for (const enrolledPath of enrolled) assertMarkdownNosniff(rules, enrolledPath);
   for (const rule of rules) routes.push({ ...rule, continue: true });
   // $1 is always plain path segments: no leading "/", no "\", no "//" and no control characters.
   // Otherwise a request for //other.example/index.html would redirect to another site, and so could
@@ -158,9 +167,12 @@ export function buildConfig({
     if (earlier) {
       throw new TypeError(`marque: ${enrolledPath} is answered with ${earlier.status} before Marque runs. Enroll the final URL of the page`);
     }
-    routes.push(createMiddlewareRoute(enrolledPath, middlewarePath));
   }
+  routes.push(...createMiddlewareRoutesForPaths(enrolled, middlewarePath, signalOptions));
   routes.push({ handle: "filesystem" });
+  if (routes.length > VERCEL_MAX_ROUTES) {
+    throw new Error(`marque: config.json would have ${routes.length} routes, over Vercel's ${VERCEL_MAX_ROUTES}. Enroll fewer pages`);
+  }
   return { version: 3, routes };
 }
 
@@ -328,6 +340,14 @@ function swapIntoPlace(vercelDir, stage) {
  *   `metrics` is false
  * @param {string | null} [options.siteOrigin] the site's public origin, such as "https://example.com". Markdown
  *   uses it for absolute links, and for the canonical URL of a page that names none
+ * @param {boolean} [options.observeAgents] route every agent core knows to the function, so that events can say which
+ *   agent made a request. No response changes. With every kind of analytics off it does nothing, and the summary's
+ *   `observeAgents` is false
+ * @param {boolean} [options.markdownByAccept] with `markdown`, also route requests whose Accept header names text/markdown
+ * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, take the word of Vercel's request headers for
+ *   which bot it verified. Only for a deployment that Vercel itself serves
+ * @param {object | null} [options.agentIpRanges] with `observeAgents`, the IP ranges that agents' operators publish, as
+ *   `{ expiresAt, families }`. See normalizeAgentIpRanges(). Always checked, even where it does nothing
  * @param {string} [options.middlewarePath]
  * @param {boolean} [options.trailingSlash]
  * @param {boolean} [options.cleanUrls]
@@ -337,7 +357,8 @@ function swapIntoPlace(vercelDir, stage) {
 export async function buildStaticOutput({
   staticDir, outDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
   profile = false, markdown = false, metrics = false, siteOrigin = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH,
-  trailingSlash = false, cleanUrls = false, headerRules = [], quiet = false,
+  trailingSlash = false, cleanUrls = false, headerRules = [], observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
+  agentIpRanges = null, quiet = false,
 } = {}) {
   for (const [name, value] of Object.entries({ markdown, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
@@ -348,8 +369,13 @@ export async function buildStaticOutput({
   if (!EVENT_ENVIRONMENTS.includes(resolvedAnalyticsEnv)) throw new TypeError(`marque: analyticsEnv must be one of ${EVENT_ENVIRONMENTS.join(", ")}`);
   if (enabled && (!Array.isArray(paths) || paths.length === 0)) throw new TypeError("marque: name at least one enrolled path, or turn Marque off");
   const isMeasured = hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
-  // Without `markdown`: which pages have a Markdown version is known only once they are optimized, below.
-  const config = buildConfig({ paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules });
+  const observation = resolveObservation({
+    markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog: posthog,
+  });
+  // Which pages have a Markdown version is known only once they are optimized, below.
+  const config = createConfig({
+    paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules, isAllMarkdown: false, signalOptions: observation.signals,
+  });
 
   const { source, vercelDir } = resolveOutput(staticDir, outDir);
   const files = listPublicFiles(source, { reserved: [middlewarePath, STATIC_ADAPTER_DIR] });
@@ -386,7 +412,7 @@ export async function buildStaticOutput({
     }
     bundle = createFunctionBundle({
       pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsPostHog: posthog,
-      analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, markdown, metrics: isMeasured, middlewarePath,
+      analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, markdown, metrics: isMeasured, ...observation.options, middlewarePath,
     });
   }
 
@@ -416,17 +442,18 @@ export async function buildStaticOutput({
     markdown: bundle !== null && markdown,
     metrics: bundle !== null && isMeasured,
     siteOrigin: origin,
+    ...summarizeObservation(observation, bundle !== null),
     staticFilesCount: files.length,
     funcBytes: bundle?.bytes ?? 0,
     funcGzipBytes: bundle?.gzipBytes ?? 0,
     edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
     enrolledSummary,
   };
-  if (!quiet) console.log(describeBuild(summary, { metricsRequested: metrics }));
+  if (!quiet) console.log(describeBuild(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges }));
   return summary;
 }
 
-function describeBuild(summary, { metricsRequested }) {
+function describeBuild(summary, requested) {
   const {
     outputDir, enabled, profile, staticFilesCount, funcBytes, funcGzipBytes, edgeLimitBytes, enrolledSummary,
   } = summary;
@@ -437,7 +464,7 @@ function describeBuild(summary, { metricsRequested }) {
       ...describePages(enrolledSummary),
       `  function      ${funcBytes} bytes, ${funcGzipBytes} after gzip (limit ${edgeLimitBytes})`,
       describeAnalytics(summary),
-      ...describeExtras(summary, { metricsRequested }),
+      ...describeExtras(summary, requested),
       ...(profile ? ["  profile       on, for previews only: compact pages carry Server-Timing and X-Marque-Region"] : []),
     ] : ["  Marque        off: no function and no Marque routes"]),
   ].join("\n");
@@ -583,6 +610,12 @@ ${POSTHOG_USAGE}
                            counts as analytics here too
   --site-origin <origin>   the site's public origin, such as https://example.com, for --markdown: absolute links,
                            and the canonical URL of a page that names none
+  --observe-agents         let analytics events say which known agent made a request (off by default). Routes those
+                           agents to the function. No response changes. Without analytics this has no effect
+  --markdown-by-accept     with --markdown, also route requests whose Accept header names text/markdown (off by default)
+  --trust-vercel-verified-bot
+                           with --observe-agents, take the word of Vercel's request headers for which bot it verified
+                           (off by default). Only for a deployment that Vercel itself serves
   --trailing-slash         redirect /a to /a/
   --clean-urls             redirect /a.html and /a/index.html to the page's own URL
   --headers-json <file>    JSON array of { "src": "<regex>", "headers": { ... } }
@@ -594,6 +627,7 @@ const FLAGS = {
   "static-dir": { type: "string" }, "out-dir": { type: "string" }, paths: { type: "string" }, off: { type: "boolean" },
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
   profile: { type: "boolean" }, markdown: { type: "boolean" }, metrics: { type: "boolean" }, "site-origin": { type: "string" },
+  "observe-agents": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
   "trailing-slash": { type: "boolean" },
   "clean-urls": { type: "boolean" }, "headers-json": { type: "string" }, "middleware-path": { type: "string" },
   quiet: { type: "boolean" }, help: { type: "boolean", short: "h" },
@@ -640,6 +674,9 @@ export async function main(argv = process.argv.slice(2), log = console) {
       markdown: flags.markdown,
       metrics: flags.metrics,
       siteOrigin: flags["site-origin"],
+      observeAgents: flags["observe-agents"],
+      markdownByAccept: flags["markdown-by-accept"],
+      trustVercelVerifiedBot: flags["trust-vercel-verified-bot"],
       middlewarePath: flags["middleware-path"],
       trailingSlash: flags["trailing-slash"],
       cleanUrls: flags["clean-urls"],

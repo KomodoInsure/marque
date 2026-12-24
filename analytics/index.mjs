@@ -1,20 +1,27 @@
 // Portable response analytics for Marque adapters: at most one
 // marque.response.v1 event per user-initiated reader request to an enrolled
-// page. Off unless a sink is configured. Standard Web APIs only, and nothing
+// page and, with `observeAgents`, at most one marque.agent_observation.v1 event
+// per request from any other known agent, client that asks for Markdown or
+// client whose known agents contradict each other. Off unless a sink is
+// configured. Standard Web APIs only, and nothing
 // here throws into, delays or changes the response being served.
+import { inspectAgent, isValidAgentClassification } from "../core/agents.mjs";
 import { readerFamily } from "../core/reader.mjs";
 import { requestEligibility } from "../core/policy.mjs";
 import {
   buildPageTable,
+  createAgentObservationEvent,
   createEvent,
   EVENT_METRICS_KEYS,
   INTERNAL_SUBREQUEST_HEADERS,
   isReasonForResult,
   normalizeAdapter,
+  normalizeAgentObservationReason,
   normalizeEnvironment,
   normalizeReason,
 } from "./schema.mjs";
 import {
+  createAgentObservationAnalyticsEngineSink,
   createAnalyticsEngineSink,
   createCallbackSink,
   createCompositeSink,
@@ -86,14 +93,25 @@ export function classifyErrorReason(error, fallbackReason = "upstream_error") {
   return normalizeReason(fallbackReason, "error");
 }
 
-function configuredSink({ sink, sinks, onEvent, jsonLog, analyticsEngine }) {
+/**
+ * The sink for each schema, or null when nothing configured can hold its events.
+ * An Analytics Engine dataset holds one schema only, so a request is not tracked
+ * just for its event to be dropped.
+ */
+function configuredSinks(config, observeAgents) {
+  const { sink, sinks, onEvent, jsonLog, analyticsEngine } = config;
   // Caller functions go through createCallbackSink, so each gets its own copy.
   const callbacks = [sink, ...(Array.isArray(sinks) ? sinks : []), onEvent];
-  return createCompositeSink([
+  const general = [
     ...callbacks.map(createCallbackSink),
     jsonLog === true ? createJsonLineSink() : typeof jsonLog === "function" ? createJsonLineSink(jsonLog) : null,
-    createAnalyticsEngineSink(analyticsEngine),
-  ]);
+  ];
+  return {
+    readerSink: createCompositeSink([...general, createAnalyticsEngineSink(analyticsEngine)]),
+    observationSink: observeAgents
+      ? createCompositeSink([...general, createAgentObservationAnalyticsEngineSink(config.agentAnalyticsEngine)])
+      : null,
+  };
 }
 
 /**
@@ -121,14 +139,64 @@ function readQuietly(source, key) {
   }
 }
 
-/** The metrics fields an adapter set. createEvent() checks them and adds `metrics` only if there is one. */
-const metricsFrom = meta => Object.fromEntries(METRICS_FIELDS.map(key => [key, readQuietly(meta, key)]));
+const MARKDOWN_TYPE = /^text\/markdown(?:\s*;|$)/i;
+
+/** The format of a rewritten response, from its media type only. */
+const formatFromContentType = response =>
+  MARKDOWN_TYPE.test(guarded(() => response.headers.get("content-type")) ?? "") ? "markdown" : "html";
+
+/** The value itself when it can be trusted evidence, else undefined. An async answer comes too late. */
+function usableEvidence(read) {
+  const value = guarded(read); // also contains the rejection of an async answer
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (typeof readQuietly(value, "then") === "function") return undefined;
+  // Core ignores an async field, such as the host of `{ host: lookup() }`, but its rejection has to be contained.
+  guarded(() => {
+    for (const key of Object.keys(value)) guarded(() => value[key]);
+  });
+  return value;
+}
+
+const isPlainObject = value => {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
+const unknownAgent = prefersMarkdown =>
+  Object.freeze({ family: null, kind: "unknown", verification: "unknown", prefersMarkdown });
+
+/** Whether the classification says anything: a known agent, or a client that asks for Markdown. */
+const hasSignal = agent => agent.family !== null || agent.prefersMarkdown;
+
+/**
+ * Core's classification of a request, as a fresh frozen object, and whether it
+ * is unknown because its identity signals contradict each other. One claim that
+ * the host disproved is not a conflict, and neither are malformed headers: then
+ * nobody knows who it is. Bad evidence costs the verification, never the
+ * classification from the headers.
+ * @returns {{ agent: object, conflicting: boolean }}
+ */
+function classify(request, evidence) {
+  const read = options => {
+    const { classification, conflictingSignals } = inspectAgent(request, options);
+    const { family, kind, verification, prefersMarkdown } = classification;
+    return {
+      agent: Object.freeze({ family, kind, verification, prefersMarkdown }),
+      conflicting: conflictingSignals === true,
+    };
+  };
+  const found = guarded(() => read(evidence)) ?? guarded(() => read());
+  return isValidAgentClassification(found?.agent) ? found : { agent: unknownAgent(false), conflicting: false };
+}
 
 /**
  * Create a collector once per deployment, then call startRequest() per request.
  *
  * It is disabled, and startRequest() always returns null, unless at least one
- * valid sink and one valid path are configured.
+ * valid sink and one valid path are configured. startRequest() also returns null
+ * for a request whose event no configured sink can hold: `analyticsEngine` alone
+ * takes reader events only, and `agentAnalyticsEngine` agent observations only.
  * @param {object} [options]
  * @param {string[] | string} [options.paths] exact enrolled paths
  * @param {Record<string, string> | Map<string, string>} [options.pageAliases]
@@ -139,27 +207,62 @@ const metricsFrom = meta => Object.fromEntries(METRICS_FIELDS.map(key => [key, r
  * @param {(event: object) => unknown} [options.onEvent]
  * @param {true | ((line: string) => unknown)} [options.jsonLog]
  * @param {{ writeDataPoint: Function }} [options.analyticsEngine]
+ * @param {{ writeDataPoint: Function }} [options.agentAnalyticsEngine] a separate
+ *   dataset for agent observations. Only used with `observeAgents`
  * @param {string[]} [options.internalHeaders] extra internal subrequest headers
  * @param {(request: Request) => boolean} [options.isInternalSubrequest]
  *   synchronous; only an exact `true` hides the request
  * @param {() => number | Date | string} [options.now] synchronous; any unusable
  *   value, such as a promise, means the current time
+ * @param {boolean} [options.observeAgents] exactly true adds `agent` and the
+ *   `format` served to every event, and also records other known agents, clients
+ *   that ask for Markdown and clients whose known agents contradict each other,
+ *   as marque.agent_observation.v1 events
+ * @param {(request: Request) => object | null | undefined} [options.getAgentEvidence]
+ *   synchronous; trusted evidence for core's classifyAgent(), such as an identity
+ *   the host verified, never copied from request headers. Anything unusable, such
+ *   as a promise, means no evidence. Only asked with `observeAgents`, for a GET to
+ *   an enrolled page
  */
 export function createAnalyticsCollector(options) {
   const config = options ?? {};
   const { internalHeaders, isInternalSubrequest: isCustomInternal, now } = config;
+  const observeAgents = config.observeAgents === true;
+  const getAgentEvidence = observeAgents ? config.getAgentEvidence : undefined;
+  // Observed events also take the fields nested in `metrics`.
+  const metaFields = observeAgents ? [...METRICS_FIELDS, "metrics"] : METRICS_FIELDS;
   const adapter = normalizeAdapter(config.adapter);
   const environment = normalizeEnvironment(config.environment);
   const pageTable = buildPageTable(config.paths, config.pageAliases);
-  const sink = configuredSink(config);
-  const enabled = sink !== null && pageTable.size > 0;
+  const { readerSink, observationSink } = configuredSinks(config, observeAgents);
+  const enabled = (readerSink !== null || observationSink !== null) && pageTable.size > 0;
 
+  /** The metrics fields an adapter set. createEvent() checks them and adds `metrics` only if there is one. */
+  const metricsFrom = meta => Object.fromEntries(metaFields.map(key => [key, readQuietly(meta, key)]));
   const timestamp = () => (typeof now === "function" ? guarded(now) : undefined);
   // Exactly true: the promise an async predicate returns must not hide every visit.
   const isCustomInternalRequest = request =>
     typeof isCustomInternal === "function" && guarded(() => isCustomInternal(request)) === true;
 
-  function createTracker(reader, page, waitUntil) {
+  const classifyRequest = (request, reqOptions) =>
+    classify(request, usableEvidence(() => {
+      const given = reqOptions?.agentEvidence;
+      if (given !== undefined) return given;
+      return typeof getAgentEvidence === "function" ? getAgentEvidence(request) : undefined;
+    }));
+
+  /**
+   * Without a reader this records an agent observation. `agent` is null unless
+   * agents are observed. An observed agent without a signal is a conflict: all
+   * there is to record is an original that core left alone for that reason.
+   */
+  function createTracker(reader, agent, page, waitUntil) {
+    const [sink, build, normalizeKnown] = reader === null
+      ? [observationSink, createAgentObservationEvent, normalizeAgentObservationReason]
+      : [readerSink, createEvent, normalizeReason];
+    const isConflict = reader === null && !hasSignal(agent);
+    const normalize = (value, result) =>
+      isConflict && result === "original" ? "ambiguous_agent" : normalizeKnown(value, result);
     let emitted = false;
     let coreDecision = null;
 
@@ -168,11 +271,15 @@ export function createAnalyticsCollector(options) {
       if (emitted) return null;
       emitted = true;
       return guarded(() => {
-        const event = createEvent({ ts: timestamp(), environment, adapter, page, reader, ...describe() });
+        const event = build({ ts: timestamp(), environment, adapter, page, reader, agent, ...describe() });
         if (event) dispatchToSink(sink, event, waitUntil);
         return event;
       });
     };
+
+    /** Nothing was delivered. An observed event says so with a null format. */
+    const describeError = (reason, metrics) =>
+      ({ result: "error", reason, ...metrics, ...(observeAgents && { format: null }) });
 
     const describeResponse = (response, meta) => {
       const metrics = metricsFrom(meta);
@@ -183,14 +290,14 @@ export function createAnalyticsCollector(options) {
         !response || typeof response !== "object" || type === "error" ||
         !Number.isInteger(status) || status < 100 || status > 599
       ) {
-        return { result: "error", reason: "invalid_response", ...metrics };
+        return describeError("invalid_response", metrics);
       }
       if (status >= 400) {
         // A bypass reason such as "query_string" says why Marque stood aside, not
         // why the origin failed.
         const statusReason = status >= 500 ? "upstream_5xx" : "upstream_4xx";
         const reason = isReasonForResult(meta.reason, "error") ? meta.reason : statusReason;
-        return { result: "error", reason, ...metrics };
+        return describeError(reason, metrics);
       }
 
       const measuredByAdapter = meta.htmlBytesBefore !== undefined || meta.htmlBytesAfter !== undefined;
@@ -202,18 +309,23 @@ export function createAnalyticsCollector(options) {
       // An adapter can discard a finished rewrite and serve the original. Core's
       // "optimized" decision, its byte saving and its format then describe nothing served.
       const decision = !compact && coreDecision?.outcome === "optimized" ? null : coreDecision;
-      if (metrics.format === undefined) metrics.format = decision?.format;
+      // A format nested in `metrics` is the adapter's own too; createEvent() reads it from there.
+      if (metrics.format === undefined && readQuietly(metrics.metrics, "format") === undefined) {
+        metrics.format = decision?.format;
+        // An observed event always has a format: null for an original of unknown type.
+        if (observeAgents) metrics.format ??= compact ? formatFromContentType(response) : null;
+      }
       const coreBytes = {
         htmlBytesBefore: byteCount(decision?.bytesBefore),
         htmlBytesAfter: byteCount(decision?.bytesAfter),
       };
 
       if (compact) {
-        const reason = normalizeReason(meta.reason ?? decision?.reason ?? "optimized", "compact");
+        const reason = normalize(meta.reason ?? decision?.reason ?? "optimized", "compact");
         return { result: "compact", reason, ...(measuredByAdapter ? adapterBytes : coreBytes), ...metrics };
       }
 
-      const reason = normalizeReason(
+      const reason = normalize(
         meta.reason ?? decision?.reason ?? (status !== 200 ? "status_not_200" : "not_optimized"),
         "original",
       );
@@ -227,6 +339,7 @@ export function createAnalyticsCollector(options) {
     // optimize() as onDecision.
     return {
       reader,
+      agent,
       page,
       get emitted() {
         return emitted;
@@ -253,20 +366,29 @@ export function createAnalyticsCollector(options) {
        *
        * On a 4xx/5xx or unusable response only an error reason, `processingUs`
        * and `region` are used.
+       *
+       * With `observeAgents` the event itself always has the format served, and
+       * `metrics` only for the other fields. It is `meta.format`, else the core
+       * decision's, else the media type of a rewritten response.
        */
       recordResponse(response, meta) {
         return emitOnce(() => describeResponse(response, meta ?? {}));
       },
       /**
        * Record a response served without calling optimize(), with core's reason
-       * for the bypass. `meta` may set the same metrics fields as recordResponse().
+       * for the bypass. `meta` may set the same metrics fields as recordResponse(),
+       * and `eligibilityOptions` with the options the adapter gave core, such as
+       * `{ markdown: true, markdownByAccept: true }`.
        */
       recordBypassResponse(response, request, enrolledPaths, meta) {
         return emitOnce(() => {
           let reason = meta?.reason;
           if (reason == null) {
             const paths = Array.isArray(enrolledPaths) ? enrolledPaths : [...pageTable.keys()];
-            const check = requestEligibility(request, paths);
+            const given = readQuietly(meta, "eligibilityOptions");
+            const check = guarded(() => isPlainObject(given)) === true
+              ? requestEligibility(request, paths, given)
+              : requestEligibility(request, paths);
             reason = check.ok ? (meta?.fallbackReason ?? "request_bypass") : check.reason;
           }
           return describeResponse(response, { rewritten: false, reason, ...metricsFrom(meta) });
@@ -274,11 +396,8 @@ export function createAnalyticsCollector(options) {
       },
       /** Record that no response could be served. `meta` may set `reason`, `processingUs` and `region`. */
       recordError(error, meta) {
-        return emitOnce(() => ({
-          result: "error",
-          reason: meta?.reason ? normalizeReason(meta.reason, "error") : classifyErrorReason(error),
-          ...metricsFrom(meta),
-        }));
+        return emitOnce(() =>
+          describeError(meta?.reason ? normalize(meta.reason, "error") : classifyErrorReason(error), metricsFrom(meta)));
       },
     };
   }
@@ -288,22 +407,34 @@ export function createAnalyticsCollector(options) {
     adapter,
     environment,
     pageTable,
+    observeAgents,
     /**
      * A tracker for this request, or null when it must not be counted. Cheapest
-     * checks first: other traffic is dismissed before its URL is parsed.
+     * checks first: unless agents are observed, other traffic is dismissed before
+     * its URL is parsed. A request is classified only once it is known to be a
+     * visit to an enrolled page.
+     *
+     * `agentEvidence` stands in for the collector's getAgentEvidence(request).
      * @param {Request} request
-     * @param {{ path?: string, waitUntil?: (promise: Promise<unknown>) => void }} [reqOptions]
+     * @param {{ path?: string, waitUntil?: (promise: Promise<unknown>) => void, agentEvidence?: object | null }} [reqOptions]
      */
     startRequest(request, reqOptions) {
       if (!enabled) return null;
       return guarded(() => {
         if (request == null || request.method !== "GET") return null;
         const reader = readerFamily(request.headers?.get?.("user-agent"));
-        if (reader === null) return null;
+        // Without observeAgents there is no observation sink.
+        if ((reader === null ? observationSink : readerSink) === null) return null;
         if (isInternalSubrequest(request, internalHeaders) || isCustomInternalRequest(request)) return null;
         const page = resolvePageId(request, pageTable, reqOptions?.path);
         if (page === null) return null;
-        return createTracker(reader, page, reqOptions?.waitUntil);
+        if (!observeAgents) return createTracker(reader, null, page, reqOptions?.waitUntil);
+        const { agent, conflicting } = classifyRequest(request, reqOptions);
+        // A browser or an unknown client that asks for nothing special is not an agent.
+        if (reader === null && !hasSignal(agent) && !conflicting) return null;
+        // Core never names another agent than the reader here, and an event must not either.
+        const contradicts = reader !== null && agent.family !== null && agent.family !== reader;
+        return createTracker(reader, contradicts ? unknownAgent(agent.prefersMarkdown) : agent, page, reqOptions?.waitUntil);
       });
     },
   };

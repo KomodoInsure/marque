@@ -10,6 +10,7 @@ import { createAnalyticsCollector } from "./index.mjs";
 import {
   classifyDeliveryOutcome, createQueueDeliverer, createQueueEnvelope, createQueueSink, createQueueWorker, serializeQueueEnvelope,
 } from "./queue.mjs";
+import { AGENT_FAMILIES } from "./schema.mjs";
 
 const {
   POSTHOG_EVENTS, POSTHOG_HOSTS, POSTHOG_SINK_DEFAULTS, WORKER_HEALTH_SCHEMA, WORKER_HEALTH_STATUSES,
@@ -45,6 +46,19 @@ const extended = (metrics = {}, overrides = {}) => event({
     schema: "marque.metrics.v1", format: "html", processingUs: 1234, region: "us-east-1",
     compression: "br", compressedBytesBefore: 1800, compressedBytesAfter: 700, ...metrics,
   },
+});
+/** The closed `agent` object. By default, one that only a User-Agent named. */
+const agentOf = (overrides = {}) => ({
+  schema: "marque.agent.v1", family: "Claude-User", kind: "reader", verification: "claimed", prefersMarkdown: false, ...overrides,
+});
+/** Nothing usable: core gives this for conflicting signals. */
+const UNKNOWN_AGENT = { family: null, kind: "unknown", verification: "unknown" };
+
+/** A marque.agent_observation.v1 event. */
+const observation = (overrides = {}) => ({
+  schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "vercel", page: "/pricing",
+  agent: agentOf({ family: "OAI-SearchBot", kind: "search" }), result: "original", reason: "crawler_not_eligible", format: null,
+  htmlBytesBefore: null, htmlBytesAfter: null, ...overrides,
 });
 const UNCOMPRESSED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
 
@@ -124,7 +138,9 @@ test("the module exports only its public API, and imports only the HTTP helpers 
 
 test("constants and defaults are frozen", () => {
   assert.deepEqual(POSTHOG_HOSTS, { us: "https://us.i.posthog.com", eu: "https://eu.i.posthog.com" });
-  assert.deepEqual(POSTHOG_EVENTS, { response: "marque_reader_response", workerHealth: "marque_worker_heartbeat" });
+  assert.deepEqual(POSTHOG_EVENTS, {
+    response: "marque_reader_response", agentObservation: "marque_agent_observation", workerHealth: "marque_worker_heartbeat",
+  });
   assert.equal(WORKER_HEALTH_SCHEMA, "marque.worker_health.v1");
   assert.deepEqual(WORKER_HEALTH_STATUSES, ["ok", "degraded", "error"]);
   assert.deepEqual(POSTHOG_SINK_DEFAULTS, {
@@ -277,6 +293,20 @@ test("toPostHogEvent gives exactly the documented event", async () => {
       marque_html_bytes_saved: 4067,
     },
   });
+});
+
+test("events without an agent are sent byte for byte as before", async () => {
+  const start = '{"event":"marque_reader_response","distinct_id":"marque:v1:example.com:production:Claude-User",' +
+    `"uuid":"${KEY}","timestamp":"2026-12-21T17:51:16Z","properties":{"$process_person_profile":false,"$geoip_disable":true,"$lib":"marque",` +
+    '"marque_schema":"marque.response.v1","marque_site":"example.com","marque_environment":"production","marque_is_test":false,' +
+    '"marque_adapter":"cloudflare","marque_page":"/pricing","marque_reader":"Claude-User","marque_result":"compact","marque_reason":"optimized",' +
+    '"marque_is_compact":true,"marque_is_original":false,"marque_is_error":false,"marque_bytes_measured":true,' +
+    '"marque_html_bytes_before":6412,"marque_html_bytes_after":2345,"marque_html_bytes_saved":4067';
+  assert.equal(JSON.stringify(await toPostHogEvent(event(), mapOptions())), `${start}}}`);
+  assert.equal(JSON.stringify(await toPostHogEvent(extended(), mapOptions())), `${start},"marque_metrics_schema":"marque.metrics.v1",` +
+    '"marque_format":"html","marque_processing_measured":true,"marque_processing_us":1234,"marque_region":"us-east-1",' +
+    '"marque_compressed_bytes_estimated":true,"marque_compression":"br","marque_compressed_bytes_before":1800,' +
+    '"marque_compressed_bytes_after":700,"marque_compressed_bytes_saved":1100}}');
 });
 
 test("saved bytes are signed, and unmeasured ones are left out", async () => {
@@ -435,6 +465,287 @@ test("anything invalid maps to null, also behind hostile getters", async () => {
   }
 });
 
+// --- Events with an agent ------------------------------------------------------
+
+const UNSIZED = { htmlBytesBefore: null, htmlBytesAfter: null };
+const UNMEASURED = { format: null, processingUs: null, region: null, ...UNCOMPRESSED };
+
+/** A reader response as an observing collector makes it: with `agent` and its own `format`, which any `metrics` repeat. */
+const observed = ({ agent = {}, format = null, metrics, ...overrides } = {}) => event({
+  ...overrides,
+  ...(metrics === undefined ? {} : { metrics: { ...extended().metrics, ...UNCOMPRESSED, ...metrics, format } }),
+  agent: agentOf(agent),
+  format,
+});
+
+test("an agent on a reader response adds exactly its own properties and the format, and changes no other", async () => {
+  const cases = [
+    ["compact HTML", { format: "html" }],
+    ["compact Markdown, verified", { format: "markdown", agent: { verification: "verified", prefersMarkdown: true } }],
+    ["original HTML", { format: "html", result: "original", reason: "no_change" }],
+    ["passthrough", { result: "original", reason: "query_string", ...UNSIZED }],
+    ["error", { result: "error", reason: "upstream_5xx", ...UNSIZED }],
+    ["conflicting signals", { format: "html", agent: UNKNOWN_AGENT }],
+    ["conflicting signals that ask for Markdown", { format: "markdown", agent: { ...UNKNOWN_AGENT, prefersMarkdown: true } }],
+  ];
+  for (const [label, given] of cases) {
+    for (const metrics of [undefined, { processingUs: 9 }, { processingUs: null, region: null }]) {
+      const sample = observed({ ...given, metrics });
+      const { agent, format, ...plain } = sample;
+      const [sent, without] = [await toPostHogEvent(sample, mapOptions()), await toPostHogEvent(plain, mapOptions())];
+      assert.equal(sent.event, "marque_reader_response", label);
+      assert.equal(sent.distinct_id, "marque:v1:example.com:production:Claude-User", label);
+      assert.deepEqual(sent, {
+        ...without,
+        properties: {
+          ...without.properties,
+          marque_agent_schema: "marque.agent.v1",
+          ...(agent.family === null ? {} : { marque_agent_family: agent.family }),
+          marque_agent_kind: agent.kind,
+          marque_agent_verification: agent.verification,
+          marque_prefers_markdown: agent.prefersMarkdown,
+          ...(format === null ? {} : { marque_format: format }),
+        },
+      }, label);
+      assert.equal(sent.properties.marque_reader, "Claude-User", label);
+      assert.equal("marque_format" in sent.properties, format !== null, label);
+      // A format alone is not a measurement.
+      const measured = Object.keys(sent.properties).filter(name => /metrics|processing|region|compress/.test(name));
+      assert.equal(measured.length > 0, metrics !== undefined, label);
+    }
+  }
+});
+
+test("a reader response whose agent names another family is refused", async () => {
+  for (const [reader, agent] of [
+    ["Claude-User", { family: "ChatGPT-User", verification: "verified" }],
+    ["ChatGPT-User", { family: "Claude-User" }],
+    ["Claude-User", { family: "GPTBot", kind: "training" }],
+  ]) {
+    const bad = observed({ reader, agent, format: "html" });
+    assert.equal(await toPostHogEvent(bad, mapOptions()), null);
+    const { sink, calls } = setup();
+    const diagnostic = await sink(bad, { idempotencyKey: KEY });
+    assert.deepEqual([...pick(diagnostic), action(diagnostic), calls.length], [false, "invalid_event", null, 0, false, "dead_letter", 0]);
+  }
+  for (const reader of ["Claude-User", "ChatGPT-User", "Perplexity-User"]) {
+    for (const agent of [{ family: reader }, UNKNOWN_AGENT]) assert.ok(await toPostHogEvent(observed({ reader, agent }), mapOptions()));
+  }
+});
+
+test("an agent observation gives exactly the documented event", async () => {
+  assert.deepEqual(await toPostHogEvent(observation({
+    agent: agentOf({ family: "FirecrawlAgent", kind: "fetcher", verification: "verified", prefersMarkdown: true }),
+    result: "compact", reason: "optimized", format: "markdown", htmlBytesBefore: 6412, htmlBytesAfter: 1200,
+  }), mapOptions()), {
+    event: "marque_agent_observation",
+    distinct_id: "marque:v1:example.com:production:agent:FirecrawlAgent",
+    uuid: KEY,
+    timestamp: "2026-12-21T17:51:16Z",
+    properties: {
+      $process_person_profile: false,
+      $geoip_disable: true,
+      $lib: "marque",
+      marque_schema: "marque.agent_observation.v1",
+      marque_site: "example.com",
+      marque_environment: "production",
+      marque_is_test: false,
+      marque_adapter: "vercel",
+      marque_page: "/pricing",
+      marque_agent_schema: "marque.agent.v1",
+      marque_agent_family: "FirecrawlAgent",
+      marque_agent_kind: "fetcher",
+      marque_agent_verification: "verified",
+      marque_prefers_markdown: true,
+      marque_result: "compact",
+      marque_reason: "optimized",
+      marque_is_compact: true,
+      marque_is_original: false,
+      marque_is_error: false,
+      marque_bytes_measured: true,
+      marque_html_bytes_before: 6412,
+      marque_html_bytes_after: 1200,
+      marque_html_bytes_saved: 5212,
+      marque_format: "markdown",
+    },
+  });
+});
+
+/** Observations of each kind, with the end of their distinct_id. */
+const OBSERVATIONS = [
+  ["OAI-SearchBot", observation()],
+  ["ChatGPT-Agent", observation({ agent: agentOf({ family: "ChatGPT-Agent", kind: "browser", verification: "verified" }), reason: "interactive_agent", format: "html" })],
+  ["ChatGPT-Agent", observation({ agent: agentOf({ family: "ChatGPT-Agent", kind: "browser" }), reason: "markdown_unavailable" })],
+  ["FirecrawlAgent", observation({ agent: agentOf({ family: "FirecrawlAgent", kind: "fetcher" }), result: "compact", reason: "prebuilt", format: "html", htmlBytesBefore: 9, htmlBytesAfter: 12 })],
+  ["GPTBot", observation({ agent: agentOf({ family: "GPTBot", kind: "training" }), result: "error", reason: "upstream_timeout" })],
+  // Known by evidence from the host alone, so its User-Agent named no reader.
+  ["Claude-User", observation({ agent: agentOf({ verification: "verified" }), reason: "not_optimized" })],
+  // Two names that contradict each other, neither a named reader.
+  ["unknown", observation({ agent: agentOf(UNKNOWN_AGENT), reason: "ambiguous_agent" })],
+  ["unknown", observation({ agent: agentOf({ ...UNKNOWN_AGENT, prefersMarkdown: true }), result: "compact", reason: "optimized", format: "markdown" })],
+];
+
+test("an observation is personless, names no reader and is never a reader response", async () => {
+  const ALLOWED = [
+    "$process_person_profile", "$geoip_disable", "$lib", "marque_schema", "marque_site", "marque_environment", "marque_is_test", "marque_adapter",
+    "marque_page", "marque_agent_schema", "marque_agent_family", "marque_agent_kind", "marque_agent_verification", "marque_prefers_markdown",
+    "marque_result", "marque_reason", "marque_is_compact", "marque_is_original", "marque_is_error", "marque_bytes_measured",
+    "marque_html_bytes_before", "marque_html_bytes_after", "marque_html_bytes_saved", "marque_format", "marque_test_run_id",
+  ];
+  for (const [source, sample] of OBSERVATIONS) {
+    for (const [environment, testRunId] of [["production"], ["test"], ["test", "run-1"]]) {
+      const sent = await toPostHogEvent({ ...sample, environment }, mapOptions({ testRunId }));
+      const { properties } = sent;
+      assert.equal(sent.event, "marque_agent_observation");
+      assert.equal(sent.distinct_id, `marque:v1:example.com:${environment}:agent:${source}`);
+      assert.deepEqual([properties.$process_person_profile, properties.$geoip_disable, properties.$lib], [false, true, "marque"]);
+      assert.deepEqual(Object.keys(properties).filter(name => !ALLOWED.includes(name)), []);
+      assert.ok(!("marque_reader" in properties));
+      assert.equal(properties.marque_agent_family, sample.agent.family ?? undefined);
+      assert.equal("marque_agent_family" in properties, sample.agent.family !== null);
+      assert.deepEqual(
+        [properties.marque_agent_kind, properties.marque_agent_verification, properties.marque_prefers_markdown],
+        [sample.agent.kind, sample.agent.verification, sample.agent.prefersMarkdown],
+      );
+      assert.deepEqual(["marque_format" in properties, properties.marque_format], [sample.format !== null, sample.format ?? undefined]);
+      assert.deepEqual([properties.marque_result, properties.marque_reason], [sample.result, sample.reason]);
+      assert.deepEqual(["compact", "original", "error"].map(name => properties[`marque_is_${name}`]), ["compact", "original", "error"].map(name => name === sample.result));
+      const measured = sample.htmlBytesBefore !== null;
+      assert.deepEqual([properties.marque_bytes_measured, properties.marque_html_bytes_saved], [measured, measured ? -3 : undefined]);
+      assert.deepEqual([properties.marque_is_test, properties.marque_test_run_id], [environment === "test", testRunId]);
+    }
+  }
+});
+
+test("metrics on an observation add the same properties as on a reader response", async () => {
+  for (const [, sample] of OBSERVATIONS) {
+    const isError = sample.result === "error";
+    const { metrics } = extended({ format: sample.format, processingUs: 0, ...(isError ? UNCOMPRESSED : {}) });
+    const base = await toPostHogEvent(sample, mapOptions());
+    assert.deepEqual(await toPostHogEvent({ ...sample, metrics }, mapOptions()), {
+      ...base,
+      properties: {
+        ...base.properties, // `marque_format` is the same with and without metrics
+        marque_metrics_schema: "marque.metrics.v1", marque_processing_measured: true, marque_processing_us: 0, marque_region: "us-east-1",
+        marque_compressed_bytes_estimated: !isError,
+        ...(isError ? {} : {
+          marque_compression: "br", marque_compressed_bytes_before: 1800, marque_compressed_bytes_after: 700, marque_compressed_bytes_saved: 1100,
+        }),
+      },
+    });
+  }
+});
+
+test("every agent's distinct_id is bounded and differs from those of readers and workers", async () => {
+  const siteId = "a".repeat(128);
+  const collector = createAnalyticsCollector({ paths: ["/a"], onEvent: () => {}, observeAgents: true });
+  const ids = new Set();
+  for (const family of AGENT_FAMILIES) {
+    const { agent } = collector.startRequest(new Request("https://site.example/a", { headers: { "User-Agent": `${family}/1.0` } }));
+    const { distinct_id: distinctId } = await toPostHogEvent(observation({ agent: agentOf(agent) }), mapOptions({ siteId }));
+    assert.ok(distinctId.length <= 200, `${distinctId.length}`);
+    assert.equal(distinctId, `marque:v1:${siteId}:production:agent:${family}`);
+    ids.add(distinctId);
+  }
+  assert.equal(ids.size, AGENT_FAMILIES.length);
+});
+
+test("invalid agents and observations are refused before any request, and none of their text gets out", async () => {
+  const canary = "s3cr3t-canary";
+  let reads = 0;
+  const shifting = observation();
+  // Valid while it is checked, then something else.
+  Object.defineProperty(shifting, "page", { get: () => (reads++ < 1 ? "/pricing" : `/x?${canary}`), enumerable: true });
+  const hostile = observation();
+  Object.defineProperty(hostile.agent, "family", { get: () => { throw new Error(canary); }, enumerable: true });
+  const { metrics } = extended({ format: "html", ...UNCOMPRESSED });
+  const { agent: dropped, ...withoutAgent } = observation();
+  const cases = {
+    "no signal": observation({ agent: agentOf(UNKNOWN_AGENT), reason: "not_optimized" }),
+    "no signal, with a reason only a known agent can have": observation({ agent: agentOf(UNKNOWN_AGENT) }),
+    "no signal, compact": observation({ agent: agentOf(UNKNOWN_AGENT), result: "compact", reason: "optimized", format: "html" }),
+    "no signal, error": observation({ agent: agentOf(UNKNOWN_AGENT), result: "error", reason: "adapter_error" }),
+    "unknown family": observation({ agent: agentOf({ family: canary, kind: "search" }) }),
+    "another family's kind": observation({ agent: agentOf({ family: "GPTBot", kind: "search" }) }),
+    "a family without a verification": observation({ agent: agentOf({ family: "GPTBot", kind: "training", verification: "unknown" }) }),
+    "a verified nobody": observation({ agent: agentOf({ ...UNKNOWN_AGENT, verification: "verified", prefersMarkdown: true }) }),
+    "extra agent key": observation({ agent: agentOf({ family: "GPTBot", kind: "training", userAgent: canary }) }),
+    "extra key": observation({ userAgent: canary }),
+    "a reader": observation({ reader: "Claude-User" }),
+    "no agent": withoutAgent,
+    "metrics.format differs": observation({ format: null, metrics }),
+    "Markdown original": observation({ format: "markdown" }),
+    "unknown reason": observation({ reason: canary }),
+    "sized error": observation({ result: "error", reason: "adapter_error", htmlBytesBefore: 1, htmlBytesAfter: 1 }),
+    "a URL as page": observation({ page: `/a?token=${canary}` }),
+    "unknown schema": observation({ schema: "marque.agent_observation.v2" }),
+    "a reader response with an observation's reason": observed({ result: "original", reason: "crawler_not_eligible" }),
+    "a reader response with a bad agent": observed({ agent: { family: canary } }),
+    "a reader response with a null agent": { ...observed(), agent: null },
+    "a reader response with a bad format": observed({ format: canary }),
+    "a reader response whose metrics have another format": { ...observed({ metrics: {}, format: "html" }), format: "markdown" },
+    "a reader response with a format and no agent": event({ format: "html" }),
+    shifting,
+    hostile,
+  };
+  for (const [label, bad] of Object.entries(cases)) {
+    if (label !== "shifting") assert.equal(await toPostHogEvent(bad, mapOptions()), null, label);
+    const { sink, calls, results } = setup();
+    const diagnostic = await sink(bad, { idempotencyKey: KEY });
+    assert.deepEqual(pick(diagnostic), [false, "invalid_event", null, 0, false], label);
+    assert.deepEqual([action(diagnostic), calls.length], ["dead_letter", 0], label);
+    assert.ok(!inspect([diagnostic, results]).includes("canary"), label);
+  }
+});
+
+test("agents with conflicting names are one unidentified observation", async () => {
+  const { event: name, distinct_id: distinctId, properties } = await toPostHogEvent(
+    observation({ agent: agentOf(UNKNOWN_AGENT), reason: "ambiguous_agent" }), mapOptions(),
+  );
+  assert.deepEqual([name, distinctId], ["marque_agent_observation", "marque:v1:example.com:production:agent:unknown"]);
+  assert.ok(!("marque_agent_family" in properties) && !("marque_reader" in properties));
+  assert.deepEqual(
+    [properties.marque_agent_kind, properties.marque_agent_verification, properties.marque_reason, properties.marque_prefers_markdown],
+    ["unknown", "unknown", "ambiguous_agent", false],
+  );
+});
+
+test("observations obey the same site, environment and test run rules", async () => {
+  const staged = observation({ environment: "test" });
+  for (const [options, sample, callOptions, reason] of [
+    [{ environment: "production" }, staged, {}, "environment_mismatch"],
+    [{ environment: "test" }, observation(), {}, "environment_mismatch"],
+    [{}, observation(), { testRunId: "run-1" }, "invalid_test_run_id"],
+    [{ testRunId: "run-1" }, observation(), {}, "invalid_test_run_id"],
+    [{}, staged, { testRunId: "bad run" }, "invalid_test_run_id"],
+    [{}, observation(), { siteId: "other.example" }, "site_id_mismatch"],
+    [{}, observation(), { siteId: "Bad Site" }, "invalid_site_id"],
+    [{}, observation(), { idempotencyKey: "short" }, "idempotency_key_unavailable"],
+  ]) {
+    const { sink, calls } = setup(ok, options);
+    const diagnostic = await sink(sample, { idempotencyKey: KEY, ...callOptions });
+    assert.deepEqual(pick(diagnostic), [false, reason, null, 0, false]);
+    assert.deepEqual([action(diagnostic), calls.length], ["defer", 0]);
+  }
+  assert.equal(await toPostHogEvent(observation(), mapOptions({ testRunId: "run-1" })), null);
+  const { sink, calls } = setup(ok, { environment: "test", testRunId: "run-1" });
+  assert.equal((await sink(staged)).ok, true);
+  assert.equal(calls[0].body.properties.marque_test_run_id, "run-1");
+});
+
+test("the sink sends an observation as it was at the call, and repeats its body and UUID when it retries", async () => {
+  const live = observation();
+  const { sink, calls, sleeps } = setup([fail(503), boom, ok]);
+  const sending = sink(live, { idempotencyKey: "outbox-row-1" });
+  live.agent.family = "GPTBot";
+  live.page = "/changed";
+  assert.deepEqual(pick(await sending), [true, "ack", 200, 3, false]);
+  assert.equal(sleeps.length, 2);
+  const expected = { api_key: TOKEN, ...await toPostHogEvent(observation(), mapOptions({ idempotencyKey: "outbox-row-1" })) };
+  assert.equal(expected.uuid, "c67d3b6c-13d1-51d3-9b1c-e32775dffd82");
+  assert.deepEqual(calls.map(({ body }) => body), Array(3).fill(expected));
+});
+
 // --- Worker health -------------------------------------------------------------
 
 const idle = (overrides = {}) => ({ site: SITE, status: "ok", ts: START, ...overrides });
@@ -520,6 +831,8 @@ test("POSTHOG.md documents every event and property", { skip: !existsSync(DOCS) 
   for (const sent of [
     await toPostHogEvent(event({ environment: "test" }), { ...options, siteId: SITE }),
     await toPostHogEvent(extended({}, { environment: "test" }), { ...options, siteId: SITE }),
+    await toPostHogEvent(observed({ environment: "test", format: "html" }), { ...options, siteId: SITE }),
+    await toPostHogEvent(observation({ environment: "test", format: "html" }), { ...options, siteId: SITE }),
     await toPostHogWorkerHealthEvent(createWorkerHealthSnapshot(idle({ environment: "test", ...gauges })), options),
   ]) {
     for (const name of [sent.event, ...Object.keys(sent.properties)]) assert.ok(new RegExp(`\`${name.replace("$", "\\$")}\\b`).test(docs), name);
@@ -1256,4 +1569,105 @@ test("a scheduled outbox worker settles its rows, then reports a heartbeat", asy
   );
   assert.equal(beat.outcome, "delivered");
   assert.equal(calls[2].body.event, "marque_worker_heartbeat");
+});
+
+// --- With a collector that observes agents -------------------------------------
+
+const CANARY = "s3cr3t-canary";
+/** A request full of text that must never get out. `family` is what the host says it verified. */
+const agentVisit = (userAgent, headers = {}) => new Request("https://site.example/pricing?", {
+  headers: { "User-Agent": `Mozilla/5.0 ${userAgent} (${CANARY})`, "X-Forwarded-For": "203.0.113.77", "X-Token": CANARY, Referer: `https://${CANARY}.example/`, ...headers },
+});
+const MARKDOWN = { Accept: "text/markdown, text/html;q=0.5" };
+const markdownPage = () => new Response("# hi", { headers: { "Content-Type": "text/markdown; charset=utf-8" } });
+const htmlPage = () => new Response("<p>hi</p>", { headers: { "Content-Type": "text/html" } });
+
+/** Each visit, and the one event it gives, as [event, end of distinct_id, kind, verification, asked for Markdown, format], or null. */
+const VISITS = [
+  ["a named reader", agentVisit("Claude-User/1.0"), tracker => tracker.recordResponse(htmlPage(), { rewritten: true }),
+    ["marque_reader_response", "Claude-User", "reader", "claimed", false, "html"]],
+  ["a named reader that gets Markdown", agentVisit("ChatGPT-User/1.0", MARKDOWN), tracker => tracker.recordResponse(markdownPage(), { rewritten: true }),
+    ["marque_reader_response", "ChatGPT-User", "reader", "claimed", true, "markdown"]],
+  ["a reader with conflicting names", agentVisit("Claude-User/1.0 GPTBot/1.0"), tracker => tracker?.recordResponse(htmlPage(), { rewritten: false }), "conflict"],
+  ["other agents with conflicting names", agentVisit("ExaUser/1.0 MistralAI-User/1.0"), tracker => tracker.recordResponse(htmlPage(), { rewritten: false, reason: "ambiguous_agent" }),
+    ["marque_agent_observation", "agent:unknown", "unknown", "unknown", false, undefined]],
+  ["a search crawler", agentVisit("OAI-SearchBot/1.0"), tracker => tracker.recordResponse(htmlPage(), { rewritten: false, reason: "crawler_not_eligible" }),
+    ["marque_agent_observation", "agent:OAI-SearchBot", "search", "claimed", false, undefined]],
+  ["an agent the host verified", agentVisit("ChatGPT-Agent/1.0", { "X-Test-Verified": "ChatGPT-Agent" }), tracker => tracker.recordResponse(htmlPage(), { rewritten: false, reason: "interactive_agent" }),
+    ["marque_agent_observation", "agent:ChatGPT-Agent", "browser", "verified", false, undefined]],
+  ["any client that asks for Markdown", agentVisit("curl/8.0", MARKDOWN), tracker => tracker.recordResponse(markdownPage(), { rewritten: true }),
+    ["marque_agent_observation", "agent:unknown", "unknown", "unknown", true, "markdown"]],
+  ["an error", agentVisit("FirecrawlAgent/1.0"), tracker => tracker.recordError(new Error(CANARY)),
+    ["marque_agent_observation", "agent:FirecrawlAgent", "fetcher", "claimed", false, undefined]],
+  ["an ordinary browser", agentVisit("Chrome/130.0", { Accept: "text/html,*/*;q=0.8" }), tracker => assert.equal(tracker, null), null],
+];
+
+/** Send each visit through a collector to `onEvent`, and wait for all of it. */
+async function collectVisits(onEvent, visits = VISITS) {
+  const pending = [];
+  const collector = createAnalyticsCollector({
+    paths: ["/pricing"], observeAgents: true, onEvent,
+    // Stands in for the host: a real one never copies a header.
+    getAgentEvidence: request => {
+      const family = request.headers.get("x-test-verified");
+      return family === null ? undefined : { host: { verified: true, family } };
+    },
+  });
+  for (const [, request, record] of visits) record(collector.startRequest(request, { waitUntil: promise => pending.push(promise) }));
+  await Promise.all(pending);
+}
+
+test("an observing collector gives one event per visit: a reader response for readers, an observation for the rest", async () => {
+  for (const [label, ...visit] of VISITS) {
+    const { sink, calls, results } = setup();
+    await collectVisits(sink, [[label, ...visit]]);
+    const expected = visit[2];
+    assert.equal(calls.length, expected === null ? 0 : 1, label);
+    assert.ok(results.every(({ ok: delivered }) => delivered), label);
+    if (expected === null) continue;
+    const [{ init, body }] = calls;
+    const { properties } = body;
+    if (expected === "conflict") {
+      // Two names contradict each other, but this is still the same reader's one visit.
+      assert.deepEqual([body.event, body.distinct_id, properties.marque_reader], ["marque_reader_response", "marque:v1:example.com:production:Claude-User", "Claude-User"]);
+      assert.deepEqual([properties.marque_agent_kind, properties.marque_agent_verification, "marque_agent_family" in properties], ["unknown", "unknown", false]);
+    } else {
+      assert.deepEqual([
+        body.event, body.distinct_id, properties.marque_agent_kind, properties.marque_agent_verification, properties.marque_prefers_markdown, properties.marque_format,
+      ], [expected[0], `marque:v1:example.com:production:${expected[1]}`, ...expected.slice(2)], label);
+    }
+    assert.equal("marque_reader" in properties, body.event === "marque_reader_response", label);
+    assert.ok(!("marque_metrics_schema" in properties), `${label}: nothing was measured`);
+    assert.doesNotMatch(init.body + inspect(results), /canary|Mozilla|203\.0\.113|site\.example|curl|Chrome|text\/markdown|https?:/i, label);
+  }
+});
+
+test("replaying every visit keeps its event, body and UUID, and never makes a second one", async () => {
+  // What a queue does: store each event with a key, then send it until it is confirmed.
+  const stored = [];
+  await collectVisits(recorded => { stored.push([structuredClone(recorded), `visit-row-${stored.length}`]); });
+  assert.equal(stored.length, VISITS.length - 1);
+  const { sink, calls } = setup([...stored.map(() => fail(503)), ok], { maxRetries: 0 });
+  for (let run = 0; run < 2; run++) for (const [recorded, idempotencyKey] of stored) await sink(recorded, { idempotencyKey });
+  const [first, second] = [calls.slice(0, stored.length), calls.slice(stored.length)].map(half => half.map(({ body }) => body));
+  assert.deepEqual(second, first);
+  assert.equal(new Set(first.map(({ uuid }) => uuid)).size, stored.length);
+  assert.equal(first.filter(({ event: name }) => name === "marque_reader_response").length, 3);
+});
+
+test("a queue worker redelivers every kind of visit with one UUID until PostHog confirms", async () => {
+  const queue = memoryQueue();
+  await collectVisits(createQueueSink({ queue }));
+  const count = VISITS.length - 1;
+  assert.equal(queue.waiting.length, count);
+  const envelopes = queue.waiting.map(({ body }) => JSON.parse(body));
+  assert.ok(!JSON.stringify(envelopes).includes("canary"));
+  const { sink, calls } = setup([...envelopes.map(() => fail(503)), ok], { maxRetries: 0 });
+  const worker = createQueueWorker({ queue, sink, waitTimeMs: 0 });
+  for (let run = 0; run < 2 * count; run++) await worker.drainOnce();
+  assert.deepEqual([queue.acked.length, queue.waiting, queue.dead], [count, [], []]);
+  const sent = calls.map(({ body }) => JSON.stringify(body)).sort();
+  const expected = await Promise.all(envelopes.map(async ({ event: item, idempotencyKey }) => (
+    JSON.stringify({ api_key: TOKEN, ...await toPostHogEvent(item, mapOptions({ idempotencyKey })) }))));
+  assert.deepEqual(sent, [...expected, ...expected].sort());
 });

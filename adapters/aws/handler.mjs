@@ -57,7 +57,10 @@ const inspectResponseEligibility = coreModule.inspectResponseEligibility ?? poli
   });
 
 /** The real core, as the default `deps.core`. */
-export const defaultCore = Object.freeze({ isReader, shouldOptimize, optimize, optimizeHtml: coreModule.optimizeHtml });
+export const defaultCore = Object.freeze({
+  isReader, shouldOptimize, optimize, optimizeHtml: coreModule.optimizeHtml,
+  inspectRequestDelivery: coreModule.inspectRequestDelivery, // undefined in an older core
+});
 
 // ---------------------------------------------------------------------------
 // Contract constants
@@ -82,6 +85,8 @@ export const LAMBDA_URL_MAX_ENVELOPE_BYTES = 6_000_000;
 /** Stamped by the Layer 1 CloudFront viewer-request router after it vetted the viewer request. */
 export const VARIANT_HEADER = "x-marque-variant";
 export const READER_VARIANT = "reader";
+/** Sent here only to be counted, by a router built with observeAgents. Never optimized. */
+export const OBSERVE_VARIANT = "observe";
 
 /** Viewer credentials, decided by classifyLambdaUrlAuth (never forwarded). */
 export const VIEWER_CREDENTIAL_HEADERS = Object.freeze([
@@ -206,6 +211,8 @@ export function validateLambdaUrlConfig({
   markdown = false,
   metrics = false,
   region = null,
+  observeAgents = false,
+  markdownByAccept = false,
 } = {}) {
   if (typeof originBaseUrl !== "string" || originBaseUrl === "") throw new TypeError("originBaseUrl is required");
   let base;
@@ -227,7 +234,7 @@ export function validateLambdaUrlConfig({
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0 || maxResponseBytes > MAX_RESPONSE_BYTES_LIMIT) {
     throw new TypeError(`maxResponseBytes must be an integer in 1..${MAX_RESPONSE_BYTES_LIMIT}`);
   }
-  for (const [name, value] of Object.entries({ requireServiceAuth, markdown, metrics })) {
+  for (const [name, value] of Object.entries({ requireServiceAuth, markdown, metrics, observeAgents, markdownByAccept })) {
     if (typeof value !== "boolean") throw new TypeError(`${name} must be a boolean`);
   }
   const publicOrigin = normalizeSiteOrigin(siteOrigin, functionUrlDomain);
@@ -249,6 +256,8 @@ export function validateLambdaUrlConfig({
     markdown,
     metrics,
     region,
+    observeAgents,
+    markdownByAccept: markdown && markdownByAccept, // does nothing without markdown
   });
 }
 
@@ -271,6 +280,11 @@ function parseIntegerEnv(name, value) {
  *                                Needs MARQUE_SITE_ORIGIN
  *   MARQUE_SITE_ORIGIN           https://www.example, the site's public origin, for the source and links in
  *                                Markdown. Unset or empty is null; any other invalid value is refused
+ *   MARQUE_MARKDOWN_BY_ACCEPT    exactly "true" also answers other clients whose Accept prefers Markdown.
+ *                                Does nothing without MARQUE_MARKDOWN
+ *   MARQUE_OBSERVE_AGENTS        exactly "true" also counts agents other than the named readers in
+ *                                analytics. It does nothing without analytics. Behind CloudFront, both of
+ *                                these need a viewer-request function built with the same options
  *   MARQUE_METRICS               exactly "true" adds the format, processing time and region to analytics
  *                                events. It does nothing without analytics
  *   AWS_REGION                   set by the Lambda runtime; the region in those metrics
@@ -311,6 +325,8 @@ export function configFromEnv(env = process.env) {
     markdown: env.MARQUE_MARKDOWN === "true",
     metrics: env.MARQUE_METRICS === "true",
     region: runtimeRegion(env),
+    observeAgents: env.MARQUE_OBSERVE_AGENTS === "true",
+    markdownByAccept: env.MARQUE_MARKDOWN_BY_ACCEPT === "true",
   };
   const timeoutMs = parseIntegerEnv("MARQUE_ORIGIN_TIMEOUT_MS", env.MARQUE_ORIGIN_TIMEOUT_MS);
   if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
@@ -344,7 +360,7 @@ function durableFromEnv(env) {
 }
 
 // ---------------------------------------------------------------------------
-// Optional response analytics (../../analytics/, marque.response.v1)
+// Optional response analytics (../../analytics/, marque.response.v1 and marque.agent_observation.v1)
 // ---------------------------------------------------------------------------
 
 function aliasEntries(aliases) {
@@ -371,12 +387,63 @@ function writeStdoutLine(line) {
   process.stdout.write(line + "\n");
 }
 
+// The only options an evidence hook may set, as core's classifyAgent() takes them.
+const EVIDENCE_KEYS = ["host", "verifiedSignature", "verifySignature", "clientIp", "ipRanges"];
+
+/**
+ * `verifySignature` as a function that runs the caller's at most once, when core first asks. A check
+ * with replay protection would refuse the same signature the second time. A failure is no answer.
+ */
+function verifyOnce(verify, evidence) {
+  let isDone = false;
+  let answer;
+  return (request) => {
+    if (isDone) return answer;
+    isDone = true;
+    try {
+      const result = Reflect.apply(verify, evidence, [request]);
+      if (typeof result?.then === "function") Promise.resolve(result).catch(() => {});
+      else answer = result;
+    } catch { /* no answer */ }
+    return answer;
+  };
+}
+
+/**
+ * The `getAgentEvidence` hook as a function that never throws and asks it once per request, so that
+ * core and analytics see one answer: an object of EVIDENCE_KEYS, or null when the hook threw or
+ * returned a promise. Undefined without a hook. There is no default, because nothing in the event
+ * verifies the viewer: `authorizer.iam` is CloudFront's own identity, and any header can be sent by anyone.
+ */
+function agentEvidenceSource(getAgentEvidence) {
+  if (typeof getAgentEvidence !== "function") return undefined;
+  const answers = new WeakMap();
+  const ask = (request) => {
+    try {
+      const evidence = getAgentEvidence(request);
+      if (typeof evidence?.then === "function") {
+        Promise.resolve(evidence).catch(() => {});
+        return null;
+      }
+      const kept = Object.fromEntries(EVIDENCE_KEYS.map((key) => [key, evidence?.[key]]).filter(([, value]) => value !== undefined));
+      if (typeof kept.verifySignature === "function") kept.verifySignature = verifyOnce(kept.verifySignature, evidence);
+      return kept;
+    } catch {
+      return null;
+    }
+  };
+  return (request) => {
+    if (!answers.has(request)) answers.set(request, ask(request));
+    return answers.get(request);
+  };
+}
+
 /**
  * The collector for one handler, or null when analytics is off. `analytics` is a function that
  * receives each event, or createAnalyticsCollector() options; `analyticsEnv` comes from
  * configFromEnv() and its labels win. JSON lines always go through writeLine, never console.log.
  */
-function createCollector({ analytics, analyticsEnv, writeLine }, cfg, durable) {
+function createCollector({ analytics, analyticsEnv, writeLine }, cfg, durable, evidenceFor) {
   const base = typeof analytics === "function" ? { onEvent: analytics }
     : analytics !== null && typeof analytics === "object" ? analytics : null;
   if (base === null && !analyticsEnv?.jsonLog && !durable) return null;
@@ -394,6 +461,8 @@ function createCollector({ analytics, analyticsEnv, writeLine }, cfg, durable) {
     pageAliases: new Map([...aliasEntries(base?.pageAliases), ...(analyticsEnv?.pageAliases ?? [])]),
     paths: cfg.paths,
     adapter: "aws",
+    observeAgents: cfg.observeAgents || base?.observeAgents === true,
+    getAgentEvidence: evidenceFor ? (request) => evidenceFor(request) ?? {} : base?.getAgentEvidence,
   });
   return collector.enabled ? collector : null;
 }
@@ -425,15 +494,40 @@ const withoutFormat = (snapshot) => {
   return { outcome, reason, bytesBefore, bytesAfter };
 };
 
+/** Core's reasons for refusing a request that a named reader's event can carry. */
+const READER_BYPASS_REASONS = new Set(["query_string", "unsafe_request_header", "request_cache_control_malformed", "request_no_transform"]);
+
+/**
+ * Why a request was not optimized: core's own reason, also when this adapter stopped it first, or
+ * `request_bypass` when core would have allowed it. The collector records a reason that no event
+ * carries, `not_reader`, as `not_optimized`. A named reader's event keeps the reasons it has always
+ * had, so core's newer ones, such as `ambiguous_agent`, become `request_bypass` there.
+ */
+function bypassReason(tracker, coreRequest, cfg, core, evidenceFor) {
+  const fallbackReason = "request_bypass";
+  if (typeof core.inspectRequestDelivery !== "function") return { fallbackReason }; // the collector asks core's policy
+  const options = { markdown: cfg.markdown, markdownByAccept: cfg.markdownByAccept };
+  if (evidenceFor) {
+    const evidence = evidenceFor(coreRequest);
+    if (evidence === null) options.markdownByAccept = false; // as it was served
+    else Object.assign(options, evidence);
+  }
+  let delivery;
+  try { delivery = core.inspectRequestDelivery(coreRequest, cfg.paths, options); } catch { /* no reason from core */ }
+  const isUsable = delivery?.ok === false && (tracker.reader === null || READER_BYPASS_REASONS.has(delivery.reason));
+  return { reason: isUsable ? delivery.reason : fallbackReason };
+}
+
 /** Record the request's single event from what serveFromOrigin() says it served, and return it (or null). */
 function recordOutcome(
-  tracker, { failure, bypassed, response, rewritten, reason, format = null, processingUs = null }, coreRequest, cfg,
+  tracker, { failure, bypassed, response, rewritten, reason, format = null, processingUs = null }, coreRequest, cfg, core, evidenceFor,
 ) {
   const metrics = cfg.metrics
     ? { format, processingUs, region: cfg.region, compression: null, compressedBytesBefore: null, compressedBytesAfter: null }
     : {};
   if (failure) return tracker.recordError(null, { reason: FAILURE_EVENT_REASONS[failure], ...metrics });
-  if (bypassed) return tracker.recordBypassResponse(response, coreRequest, cfg.paths, { fallbackReason: "request_bypass", ...metrics });
+  if (bypassed) return tracker.recordBypassResponse(response, coreRequest, cfg.paths, { ...bypassReason(tracker, coreRequest, cfg, core, evidenceFor), ...metrics });
+  // Only Markdown can be served to anyone but a named reader, so without it there is no format to lose.
   return tracker.recordResponse(response, { rewritten, reason, ...(cfg.markdown ? { format } : {}), ...metrics });
 }
 
@@ -750,20 +844,26 @@ async function readCappedBody(response, maxBytes, signal) {
   return bytes;
 }
 
+/**
+ * Core's view of the viewer's request. `isComplete` is false when a header has a value that Headers
+ * refuses, such as one outside Latin-1: core cannot see it, so the request must not be optimized.
+ */
 function buildCoreRequest(event, headers, cfg, auth, method) {
   const h = new Headers();
+  let isComplete = true;
   for (const [k, v] of Object.entries(headers)) {
     if (auth.serviceAuth && (k === "authorization" || k.startsWith("x-amz-"))) continue;
     if (k === "host" || k === "content-length") continue;
     if (HOP_BY_HOP_HEADERS.includes(k) && k !== "proxy-authorization") continue;
-    try { h.append(k, v); } catch { /* invalid value: adapter gates already saw it */ }
+    try { h.append(k, v); } catch { isComplete = false; }
   }
   if (Array.isArray(event.cookies) && event.cookies.length) {
-    h.set("cookie", [h.get("cookie"), ...event.cookies].filter(Boolean).join("; "));
+    try { h.set("cookie", [h.get("cookie"), ...event.cookies].filter(Boolean).join("; ")); } catch { isComplete = false; }
   }
   // Viewer-facing path (no origin prefix) so core's exact-path match sees rawPath. Core writes this
   // URL into Markdown, which is why Markdown requires siteOrigin. The outbound fetch never uses it.
-  return new Request((cfg.siteOrigin ?? cfg.origin) + event.rawPath + querySuffix(event.rawQueryString), { method, headers: h });
+  const request = new Request((cfg.siteOrigin ?? cfg.origin) + event.rawPath + querySuffix(event.rawQueryString), { method, headers: h });
+  return { request, isComplete };
 }
 
 /**
@@ -811,8 +911,8 @@ export function isRawEncodedBody(contentEncoding, bytes) {
 
 /**
  * @param {{ rewritten: boolean, privatePartition: boolean }} mode
- * privatePartition: behind CloudFront OAC (or a request stamped x-marque-variant: reader) the
- * response lands in the `reader` cache partition, so even an unoptimized fallback must be
+ * privatePartition: behind CloudFront OAC (or a request stamped x-marque-variant: reader or observe)
+ * the response lands in the `reader` or `observe` cache partition, so even an unoptimized fallback must be
  * `private, no-store` with no shared-cache lifetimes.
  */
 async function toLambdaResponse(response, method, cfg, signal, { rewritten, privatePartition }) {
@@ -879,7 +979,7 @@ function upstreamFailure(error, signal, method) {
 // Handler
 // ---------------------------------------------------------------------------
 
-async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably) {
+async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably, evidenceFor) {
   if (!isLambdaUrlV2Event(event)) return failSafe("invalid-event");
   const method = event.requestContext.http.method.toUpperCase();
   const headers = normalizeEventHeaders(event.headers);
@@ -897,20 +997,32 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
   if (cfg.requireServiceAuth && !auth.serviceAuth) return failSafe("service-auth-required", method);
 
   // 5. Eligibility: adapter gates first (credentials, bypass and conditional headers), then real core.
-  const coreRequest = buildCoreRequest(event, headers, cfg, auth, method);
-  // Responses that can land in CloudFront's `reader` partition are never shared-cacheable.
-  const privatePartition = cfg.requireServiceAuth || headers[VARIANT_HEADER] === READER_VARIANT;
+  const { request: coreRequest, isComplete } = buildCoreRequest(event, headers, cfg, auth, method);
+  // Responses that can land in CloudFront's `reader` or `observe` partition are never shared-cacheable.
+  const privatePartition = cfg.requireServiceAuth || headers[VARIANT_HEADER] === READER_VARIANT || headers[VARIANT_HEADER] === OBSERVE_VARIANT;
+  // What core gets besides the request: markdownByAccept, and the evidence hook's answer, which can
+  // only turn a request down. Null when there is neither. A failed hook also turns markdownByAccept
+  // off, because then nobody knows who is asking.
+  let delivery = null;
   let eligible = false;
   try {
-    eligible = method === "GET" && !event.rawQueryString && auth.credentialReasons.length === 0 &&
+    eligible = isComplete && method === "GET" && !event.rawQueryString && auth.credentialReasons.length === 0 &&
       !NON_CREDENTIAL_BYPASS_HEADERS.some((n) => n in headers) &&
       !CONDITIONAL_REQUEST_HEADERS.some((n) => n in headers) &&
       !hasUnsafeRequestCacheControl(headers["cache-control"]) &&
       // Behind OAC, Layer 1's viewer-request router must have vetted the request (its origin
       // request policy strips cookies, range and framework headers before Lambda sees them).
-      (headers[VARIANT_HEADER] === undefined ? !cfg.requireServiceAuth : headers[VARIANT_HEADER] === READER_VARIANT) &&
-      (typeof core.isReader !== "function" || core.isReader(headers["user-agent"] ?? "") === true) &&
-      core.shouldOptimize(coreRequest, cfg.paths) === true;
+      // An `observe` request therefore always gets the origin's page.
+      (headers[VARIANT_HEADER] === undefined ? !cfg.requireServiceAuth : headers[VARIANT_HEADER] === READER_VARIANT);
+    if (eligible) {
+      const evidence = evidenceFor ? evidenceFor(coreRequest) : {};
+      const byAccept = cfg.markdownByAccept && evidence !== null;
+      if (byAccept || Object.keys(evidence ?? {}).length > 0) delivery = { ...(byAccept ? { markdownByAccept: true } : {}), ...evidence };
+      eligible = (byAccept || typeof core.isReader !== "function" || core.isReader(headers["user-agent"] ?? "") === true) &&
+        (delivery
+          ? core.shouldOptimize(coreRequest, cfg.paths, { ...(cfg.markdown ? { markdown: true } : {}), ...delivery })
+          : core.shouldOptimize(coreRequest, cfg.paths)) === true;
+    }
   } catch { eligible = false; }
 
   // 6. Fixed origin URL. This is the last early rejection; none of them is counted.
@@ -922,9 +1034,9 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
   // and never core's onDecision, is where the request's one analytics event is recorded.
   const tracker = collector ? collector.startRequest(coreRequest, { path: event.rawPath }) : null;
   const { envelope, outcome } = await serveFromOrigin({
-    originUrl, originHeaders: buildOriginHeaders(headers, { passThrough: !eligible }), method, coreRequest, eligible, privatePartition, tracker,
+    originUrl, originHeaders: buildOriginHeaders(headers, { passThrough: !eligible }), method, coreRequest, eligible, delivery, privatePartition, tracker,
   }, cfg, core, fetchImpl);
-  const recorded = tracker ? recordOutcome(tracker, outcome, coreRequest, cfg) : null;
+  const recorded = tracker ? recordOutcome(tracker, outcome, coreRequest, cfg, core, evidenceFor) : null;
   // Lambda freezes once the response is returned, so a durable event is queued first. This is the
   // only analytics the page ever waits for, briefly, and nothing it does can change the envelope.
   if (enqueueDurably && recorded) await enqueueDurably(recorded, context);
@@ -938,7 +1050,7 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
  * x-marque-fail-safe, so the envelope itself cannot.
  */
 async function serveFromOrigin(
-  { originUrl, originHeaders, method, coreRequest, eligible, privatePartition, tracker }, cfg, core, fetchImpl,
+  { originUrl, originHeaders, method, coreRequest, eligible, delivery, privatePartition, tracker }, cfg, core, fetchImpl,
 ) {
   // The ref'd timer bounds fetch, core and body reads.
   const controller = new AbortController();
@@ -980,6 +1092,7 @@ async function serveFromOrigin(
       const original = origin.clone();
       const options = { maxBytes: optimizeMaxBytes };
       if (cfg.markdown) options.markdown = true;
+      Object.assign(options, delivery);
       let decidedFormat = null;
       // Only remembered: core can still decide after a timeout has already answered 504.
       if (tracker) {
@@ -1022,7 +1135,11 @@ async function serveFromOrigin(
  * Production factory. Validates configuration once.
  * deps: { originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?,
  *         functionUrlDomain?, siteOrigin? (public https origin; required with markdown),
- *         markdown? (default false), metrics? (default false),
+ *         markdown? (default false), markdownByAccept? (default false; nothing without markdown),
+ *         metrics? (default false), observeAgents? (default false; nothing without analytics),
+ *         getAgentEvidence? (synchronous (request) => evidence for core's classifyAgent(), such as
+ *         { host: { verified: true, family } }. Never take a family from a request header. It applies
+ *         to serving whatever the other options are; analytics.getAgentEvidence only informs events),
  *         region? (for metrics; default: the runtime's AWS_REGION), core? (default: real core), fetch? (default: globalThis.fetch),
  *         analytics? (default: off; a function receiving each event, or
  *         createAnalyticsCollector() options), writeLine? (JSON line writer, default: stdout),
@@ -1050,9 +1167,10 @@ export function createHandler(deps = {}) {
   }
   const fetchImpl = deps.fetch ?? ((url, init) => globalThis.fetch(url, init));
   const enqueueDurably = createDurableEnqueue(durableOptions(deps.durableAnalytics, deps.analyticsEnv?.durable));
-  const collector = createCollector(deps, cfg, enqueueDurably !== null);
+  const evidenceFor = agentEvidenceSource(deps.getAgentEvidence);
+  const collector = createCollector(deps, cfg, enqueueDurably !== null, evidenceFor);
   return async function marqueLambdaUrlHandler(event, context = undefined) {
-    return handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably);
+    return handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably, evidenceFor);
   };
 }
 
@@ -1063,6 +1181,7 @@ const ENV_KEYS = [
   "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_ANALYTICS_SQS_QUEUE_URL", "MARQUE_ANALYTICS_SNS_TOPIC_ARN",
   "MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS", "MARQUE_ANALYTICS_AWS_REGION", "MARQUE_ANALYTICS_AWS_ENDPOINT",
   "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
+  "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT",
 ];
 let cached = { key: null, handler: null, error: null };
 

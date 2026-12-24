@@ -32,6 +32,8 @@ import {
   CONSUMER_ZIP_NAME,
   FUNCTION_CODE_PLACEHOLDER,
   LAMBDA_PACKAGE_JSON,
+  MARKDOWN_BY_ACCEPT_PLACEHOLDER,
+  OBSERVE_AGENTS_PLACEHOLDER,
   PUBLIC_PATHS_PLACEHOLDER,
   PUBLIC_PATH_PLACEHOLDER,
   READER_RUNTIME_PACKAGES,
@@ -39,7 +41,9 @@ import {
   buildAwsPackage,
   coreRuntimeClosure,
   extractFunctionCode,
+  renderTemplate,
   templatePathPatterns,
+  templatePinnedParameter,
   templatePublicPathsParameter,
   verifySelfContained,
 } from "./scripts/build.mjs";
@@ -74,7 +78,7 @@ import {
   hasAmzHeader,
 } from "./lambda-url-v2.fixtures.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
-import { optimize as repoOptimize } from "../../core/index.mjs";
+import * as repoCore from "../../core/index.mjs";
 import { parseEventLine } from "../../analytics/index.mjs";
 
 const ADAPTER_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -86,13 +90,13 @@ const BROWSER_UA = NON_READER_USER_AGENTS.Chrome;
 const SPDX = "AGPL-3.0-only";
 const EXPECTED_BUNDLE = [
   "LICENSE", "analytics/aws.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-  "core/actions.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+  "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
   "handler.mjs", "package.json",
 ];
 /** The consumer never sees HTML, so it has no page optimizer. */
 const EXPECTED_CONSUMER_BUNDLE = [
   "LICENSE", "analytics/aws.mjs", "analytics/http.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs",
-  "analytics/sinks.mjs", "consumer.mjs", "core/policy.mjs", "core/reader.mjs", "package.json",
+  "analytics/sinks.mjs", "consumer.mjs", "core/agents.mjs", "core/negotiation.mjs", "core/policy.mjs", "core/reader.mjs", "package.json",
 ];
 /** Independent literal regression list (not read from core). */
 const FRAMEWORK_HEADERS = Object.freeze([
@@ -378,7 +382,7 @@ describe("1. isolated local build and artifacts", () => {
   test("analyticsRuntimeClosure follows ./ siblings and ../core/ files, and refuses everything else", () => {
     const { files, coreFiles } = analyticsRuntimeClosure(undefined, { entries: ["index.mjs", "queue.mjs", "aws.mjs"], runtimePackages: READER_RUNTIME_PACKAGES });
     assert.deepEqual(files.map((f) => `analytics/${f}`), EXPECTED_BUNDLE.filter((f) => f.startsWith("analytics/")));
-    assert.deepEqual(coreFiles, ["policy.mjs", "reader.mjs"]);
+    assert.deepEqual(coreFiles, ["agents.mjs", "policy.mjs", "reader.mjs"]);
     assert.deepEqual(analyticsRuntimeClosure().files, ["index.mjs", "schema.mjs", "sinks.mjs"], "nothing durable is reachable from index.mjs");
     assert.throws(() => analyticsRuntimeClosure(undefined, { entries: ["aws.mjs"] }), /imports @aws-sdk\//, "the SDK is allowed only where it is named");
     assert.deepEqual(coreRuntimeClosure(undefined, coreFiles).map((f) => `core/${f}`), EXPECTED_BUNDLE.filter((f) => f.startsWith("core/")));
@@ -497,12 +501,120 @@ describe("2. CloudFront Function code: byte limit and template parity", () => {
 
   test("the source template keeps clean placeholders; the rendered one has none", () => {
     const source = readFileSync(path.join(ADAPTER_DIR, "template.yaml"), "utf8");
-    for (const ph of [FUNCTION_CODE_PLACEHOLDER, PUBLIC_PATHS_PLACEHOLDER, PUBLIC_PATH_PLACEHOLDER, BEHAVIOR_BEGIN_MARKER]) {
+    for (const ph of [FUNCTION_CODE_PLACEHOLDER, PUBLIC_PATHS_PLACEHOLDER, PUBLIC_PATH_PLACEHOLDER, BEHAVIOR_BEGIN_MARKER,
+      MARKDOWN_BY_ACCEPT_PLACEHOLDER, OBSERVE_AGENTS_PLACEHOLDER]) {
       assert.ok(source.includes(ph), `source keeps ${ph}`);
       assert.ok(!templateText.includes(ph), `rendered has no ${ph}`);
     }
     assert.doesNotMatch(templateText, /__MARQUE_[A-Z_]+__/);
   });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. Opt-in builds: --markdown-by-accept and --observe-agents
+// ---------------------------------------------------------------------------
+
+const PINNED_FLAGS = [
+  ["MarkdownByAccept", "MARQUE_MARKDOWN_BY_ACCEPT", "markdownByAccept"],
+  ["ObserveAgents", "MARQUE_OBSERVE_AGENTS", "observeAgents"],
+];
+
+async function inTempDir(run) {
+  const dir = mkdtempSync(path.join(TMP, "marque-aws-optin-"));
+  try {
+    return await run(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("2b. opt-in builds", () => {
+  test("the default build pins both off, and its function has no opt-in code", () => {
+    assert.deepEqual([build.markdownByAccept, build.observeAgents], [false, false]);
+    const fn = resource("ReaderFunction");
+    for (const [name, env, option] of PINNED_FLAGS) {
+      assert.deepEqual(templatePinnedParameter(templateText, name), { default: "false", allowedValues: ["false"] }, name);
+      assert.equal(scalar(parameter(name), "Default"), "'false'", `${name} stays a quoted YAML string`);
+      assert.match(fn, new RegExp(`^          ${env}: !Ref ${name}$`, "m"));
+      assert.notEqual(parameterProblem(templateText, name, "true"), null, `${name} cannot be turned on without a build`);
+      assert.equal(extracted.configFromEnv({ [env]: "false" })[option], false);
+    }
+    assert.doesNotMatch(readFileSync(p("cloudfront-viewer-request.js"), "utf8"), /observe|signature-agent|sec-fetch|markdown/i);
+    assert.doesNotMatch(readFileSync(path.join(ADAPTER_DIR, "parameters.example.json"), "utf8"), /MarkdownByAccept|ObserveAgents/, "pinned, so omitted");
+  });
+
+  test("markdownByAccept: the template pins it on, with the matching function and the same Lambda", () => inTempDir(async (dir) => {
+    const r = await buildAwsPackage({ quiet: true, outDir: path.join(dir, "dist"), markdownByAccept: true });
+    const text = readFileSync(r.template.path, "utf8");
+    const code = generateCloudFrontViewerRequestCode({ publicPaths: ENROLLED_PATHS, lambdaOriginId: DEFAULT_LAMBDA_ORIGIN_ID, markdownByAccept: true });
+    assert.deepEqual([r.markdownByAccept, r.observeAgents], [true, false]);
+    assert.deepEqual(templatePinnedParameter(text, "MarkdownByAccept"), { default: "true", allowedValues: ["true"] });
+    assert.deepEqual(templatePinnedParameter(text, "ObserveAgents"), { default: "false", allowedValues: ["false"] });
+    assert.equal(readFileSync(r.cloudFrontFunction.path, "utf8"), code);
+    assert.notEqual(r.cloudFrontFunction.sha256, build.cloudFrontFunction.sha256);
+    assert.ok(r.cloudFrontFunction.bytes <= MAX_CLOUDFRONT_FUNCTION_BYTES);
+    assertYamlStructure(text, [...ENROLLED_PATHS], code);
+    assert.deepEqual([r.zip.sha256, r.consumer.zip.sha256], [build.zip.sha256, build.consumer.zip.sha256], "flags reach the Lambda as variables only");
+  }));
+
+  test("observeAgents, alone or with markdownByAccept: pinned on, with the matching function and the same Lambda", () => inTempDir(async (dir) => {
+    const outDir = path.join(dir, "dist");
+    for (const markdownByAccept of [false, true]) {
+      const r = await buildAwsPackage({ quiet: true, outDir, observeAgents: true, markdownByAccept });
+      const text = readFileSync(r.template.path, "utf8");
+      assert.equal(templatePinnedParameter(text, "ObserveAgents").default, "true");
+      assert.equal(templatePinnedParameter(text, "MarkdownByAccept").default, String(markdownByAccept));
+      assert.ok(r.cloudFrontFunction.bytes <= MAX_CLOUDFRONT_FUNCTION_BYTES);
+      assertYamlStructure(text, [...ENROLLED_PATHS], readFileSync(r.cloudFrontFunction.path, "utf8"));
+      assert.equal(r.zip.sha256, build.zip.sha256);
+    }
+  }));
+
+  test("renderTemplate pins each flag on its own; anything but a boolean is refused", async () => {
+    const source = readFileSync(path.join(ADAPTER_DIR, "template.yaml"), "utf8");
+    const code = extractFunctionCode(templateText);
+    const render = (flags) => renderTemplate(source, { publicPaths: ENROLLED_PATHS, code, ...flags });
+    assert.equal(render({}), templateText);
+    assert.equal(render({ markdownByAccept: false, observeAgents: false }), templateText);
+    for (const [name, , option] of PINNED_FLAGS) {
+      const text = render({ [option]: true });
+      for (const [other] of PINNED_FLAGS) assert.equal(templatePinnedParameter(text, other).default, String(other === name), `${name}: ${other}`);
+      for (const bad of ["true", "false", 1, null]) {
+        assert.throws(() => render({ [option]: bad }), TypeError, `${option}: ${bad}`);
+        await assert.rejects(buildAwsPackage({ quiet: true, outDir: path.join(TMP, "marque-aws-never-written", "dist"), [option]: bad }), TypeError);
+      }
+    }
+    assert.throws(() => renderTemplate(source.replace(`'${OBSERVE_AGENTS_PLACEHOLDER}'`, "'false'"), { publicPaths: ENROLLED_PATHS, code }), /exactly twice \(ObserveAgents/);
+  });
+
+  test("the command line: --markdown-by-accept and --observe-agents, with =true or =false", () => inTempDir(async (dir) => {
+    const out = path.join(dir, "dist");
+    const run = (...args) => spawnSync(process.execPath, [path.join(ADAPTER_DIR, "scripts", "build.mjs"), "--out", out, ...args], { encoding: "utf8" });
+    const pinned = () => PINNED_FLAGS.map(([name]) => templatePinnedParameter(readFileSync(path.join(out, "template.yaml"), "utf8"), name).default);
+    for (const [args, expected] of [
+      [[], ["false", "false"]],
+      [["--markdown-by-accept"], ["true", "false"]],
+      [["--markdown-by-accept=true", "--observe-agents=false"], ["true", "false"]],
+      [["--markdown-by-accept=false"], ["false", "false"]],
+    ]) {
+      const r = run(...args);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, new RegExp(`opt-ins +markdown by Accept ${expected[0] === "true" ? "on" : "off"}, observe agents off`));
+      assert.doesNotMatch(r.stdout, /NOTE:/);
+      assert.deepEqual(pinned(), expected, args.join(" "));
+    }
+    const observed = run("--observe-agents");
+    assert.equal(observed.status, 0, observed.stderr);
+    for (const effect of [/NOTE: --observe-agents/, /MaxResponseBytes.*6 MB.*502 response-too-large/, /OriginTimeoutMs.*504 upstream-timeout/, /private, no-store.*CDN cache headers/, /Marque-Origin-Fetch\/1/, /not observed/, /CloudFront logs or AWS WAF Bot Control logs/]) {
+      assert.match(observed.stdout, effect);
+    }
+    assert.deepEqual(pinned(), ["false", "true"]);
+    for (const bad of ["--observe-agents=yes", "--markdown-by-accept=", "--observe-agent"]) {
+      const r = run(bad);
+      assert.equal(r.status, 1, bad);
+      assert.match(r.stderr, /unknown argument/);
+    }
+  }));
 });
 
 // ---------------------------------------------------------------------------
@@ -700,8 +812,8 @@ describe("3. rendered template.yaml structure", () => {
       assert.notEqual(parameterProblem(templateText, name, "yes"), null);
       assert.equal(templateText.split(`!Ref ${name}\n`).length - 1, 1, `${name} changes nothing but the variable`);
     }
-    // Besides that, Markdown only appears in the rule that asks for the public origin.
-    assert.equal(templateText.split("!Ref Markdown").length - 1, 2);
+    // Besides that, Markdown only appears in two rules: it needs the public origin, and MarkdownByAccept needs it.
+    assert.equal(templateText.match(/!Ref Markdown\b/g).length, 3);
     assert.doesNotMatch(fn, /AWS_REGION:/, "Lambda reserves it and sets it itself");
   });
 
@@ -782,6 +894,22 @@ describe("3. rendered template.yaml structure", () => {
     const names = [...block(templateText, /^Parameters:\s*$/).matchAll(/^  (\w+):\s*$/gm)].map((m) => m[1]);
     assert.deepEqual(names.filter((n) => /token|secret|password|key/i.test(n)), ["AnalyticsCollectorTokenSecretArn"]);
     assert.doesNotMatch(templateText, /\{\{resolve:|NoEcho|SecretString:/);
+  });
+
+  test("opt-in builds are refused without what they need: Markdown for MarkdownByAccept, analytics for ObserveAgents", () => {
+    const rules = block(templateText, /^Rules:\s*$/);
+    for (const [id, name, asserted] of [
+      ["MarkdownByAcceptNeedsMarkdown", "MarkdownByAccept", "!Equals [!Ref Markdown, 'true']"],
+      ["ObserveAgentsNeedsAnalytics", "ObserveAgents", "!Or [!Equals [!Ref AnalyticsJson, 'true'], !Equals [!Ref AnalyticsDurable, 'true']]"],
+    ]) {
+      const rule = block(rules, new RegExp(`^  ${id}:\\s*$`));
+      assert.equal(scalar(rule, "RuleCondition"), `!Equals [!Ref ${name}, 'true']`);
+      assert.deepEqual([...rule.matchAll(/^      - Assert: (.+)$/gm)].map((m) => m[1]), [asserted]);
+      assert.match(rule, /^        AssertDescription: \S/m);
+    }
+    assert.match(parameter("MarkdownByAccept"), /Needs Markdown=true/);
+    assert.match(parameter("AnalyticsJson"), /marque\.agent_observation\.v1/);
+    for (const effect of [/MaxResponseBytes/, /502/, /OriginTimeoutMs/, /504/, /private, no-store/, /Marque-Origin-Fetch\/1/, /AWS WAF logs/]) assert.match(parameter("ObserveAgents"), effect);
   });
 
   test("AnalyticsDurable=true is refused without the collector URL and the secret ARN", () => {
@@ -1020,7 +1148,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     const root = pathToFileURL(extractDir + path.sep).href;
     const fileUrls = out.seen.map((s) => s.url).filter((u) => u.startsWith("file:"));
     const modules = new Set(fileUrls);
-    assert.equal(modules.size, 12, `expected handler + 8 core + 3 analytics modules, saw ${[...modules].join(", ")}`);
+    assert.equal(modules.size, READER_COLD_START.length, `expected the handler and each core and analytics module it imports, saw ${[...modules].join(", ")}`);
     for (const u of fileUrls) assert.ok(u.startsWith(root), `module resolved outside the extract dir: ${u}`);
     for (const u of out.seen.map((s) => s.url)) assert.ok(u.startsWith("file:") || u.startsWith("node:"), u);
     assert.ok(!JSON.stringify(out.seen).includes(REPO_ROOT), "no reference back into the checkout");
@@ -1094,7 +1222,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     return { statusCode, sent };`;
 
   test("the reader loads the queue modules only with durable analytics on, and then from inside the zip", () => {
-    assert.equal(READER_COLD_START.length, 12);
+    assert.equal(READER_COLD_START.length, 13);
     const off = runExtracted(extractDir, serve("undefined"));
     assert.deepEqual([off.result, off.files], [{ statusCode: 200, sent: [] }, READER_COLD_START]);
 
@@ -1132,7 +1260,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
   test("in this process too, the extracted handler uses the extracted core, not the repo core", async () => {
     const extractedCore = await import(pathToFileURL(path.join(extractDir, "core", "index.mjs")).href);
     assert.equal(extracted.defaultCore.optimize, extractedCore.optimize);
-    assert.notEqual(extracted.defaultCore.optimize, repoOptimize);
+    assert.notEqual(extracted.defaultCore.optimize, repoCore.optimize);
   });
 
   test("the Layer 2 contract suite passes against the extracted handler.mjs", () => {
@@ -1328,7 +1456,7 @@ describe("4b. response analytics from the extracted zip", () => {
 /** What real core does to the real Kestrel page for a reader (expected Lambda body). */
 async function coreOptimized(route, headers = {}) {
   const req = new Request(ORIGIN_URL + route, { headers: { "user-agent": READER_UA, ...headers } });
-  const res = await repoOptimize(req, await fetchOrigin(req), ENROLLED_PATHS);
+  const res = await repoCore.optimize(req, await fetchOrigin(req), ENROLLED_PATHS);
   assert.equal(res.headers.get("cache-control"), "private, no-store", "core rewrote the page");
   return res.text();
 }
@@ -1389,9 +1517,11 @@ function toLambdaUrlEvent(invocation) {
  * @param {object} [options.core] core override for the extracted Lambda (fault injection)
  * @param {(request: Request) => Promise<Response>} [options.site] the site origin, by default Kestrel
  * @param {Function} [options.wrapRouter] negative-control wrapper around the generated router
+ * @param {string} [options.code] function code from another build, by default this run's
+ * @param {object} [options.lambdaOptions] more createHandler options
  */
-function createDistribution({ enrolledPolicy, core, wrapRouter, site } = {}) {
-  const run = compileCloudFrontViewerRequest(readFileSync(p("cloudfront-viewer-request.js"), "utf8"));
+function createDistribution({ enrolledPolicy, core, wrapRouter, site, code, lambdaOptions } = {}) {
+  const run = compileCloudFrontViewerRequest(code ?? readFileSync(p("cloudfront-viewer-request.js"), "utf8"));
   const router = (event, cf) => run(event, cf);
   const enrolled = templatePathPatterns(templateText);
 
@@ -1407,7 +1537,7 @@ function createDistribution({ enrolledPolicy, core, wrapRouter, site } = {}) {
   }
 
   const kestrel = createOriginHandlerFetch(fetchOrigin);
-  const lambdaFn = extracted.createHandler({ originBaseUrl: ORIGIN_URL, paths: [...ENROLLED_PATHS], fetch: kestrel, ...(core ? { core } : {}) });
+  const lambdaFn = extracted.createHandler({ originBaseUrl: ORIGIN_URL, paths: [...ENROLLED_PATHS], fetch: kestrel, ...(core ? { core } : {}), ...lambdaOptions });
   const lambdaEvents = [];
   async function lambdaOrigin(invocation) {
     const event = toLambdaUrlEvent(invocation);
@@ -1647,6 +1777,64 @@ describe("5. viewer -> cloudfront-js-2.0 -> template policies -> OAC -> extracte
     assert.equal(dist.siteCalls[0].headers[VARIANT_HEADER], "origin");
     assert.equal(spoof.response.body, (await kestrelDirect("/pricing")).body);
     assert.equal(dist.lambdaEvents.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5b. Opt-in routing through the whole distribution
+// ---------------------------------------------------------------------------
+
+describe("5b. opt-in functions with the extracted Lambda", () => {
+  const generate = (flags) => generateCloudFrontViewerRequestCode({
+    publicPaths: ENROLLED_PATHS, lambdaOriginId: DEFAULT_LAMBDA_ORIGIN_ID, ...flags,
+  });
+  const GPTBOT = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.3; +https://openai.com/gptbot";
+  const assertOriginalFromLambda = (entry, direct, label) => {
+    assert.equal(entry.servedBy, DEFAULT_LAMBDA_ORIGIN_ID, label);
+    assert.equal(entry.stored, false, label);
+    assert.equal(entry.response.status, direct.status, label);
+    assert.equal(entry.response.body, direct.body, `${label}: the original page`);
+    assert.equal(entry.response.headers["cache-control"], "private, no-store", label);
+  };
+
+  for (const [mode, enrolledPolicy] of [["CachingDisabled", undefined], ["a cache partitioned by x-marque-variant", PARTITIONED_CACHE_BEHAVIOR_POLICY]]) {
+    test(`observeAgents with ${mode}: agents get the original page from the Lambda, people never reach it`, async () => {
+      const dist = createDistribution({ code: generate({ observeAgents: true }), lambdaOptions: { observeAgents: true }, enrolledPolicy });
+      const direct = await kestrelDirect("/pricing");
+      for (const userAgent of [GPTBOT, BROWSER_UA, GPTBOT, BROWSER_UA]) {
+        const entry = await dist.request({ uri: "/pricing", userAgent });
+        if (userAgent === GPTBOT) {
+          assert.equal(entry.variant, "observe");
+          assertOriginalFromLambda(entry, direct, "agent");
+        } else {
+          assert.equal(entry.variant, "origin");
+          assert.ok([DEFAULT_SITE_ORIGIN_ID, "cache"].includes(entry.servedBy), "the site, or its own cache partition");
+          assert.equal(entry.response.body, direct.body);
+          assert.equal(entry.response.headers["cache-control"], direct.headers["cache-control"]);
+        }
+      }
+      assert.deepEqual(dist.lambdaEvents.map((e) => e.headers[VARIANT_HEADER]), ["observe", "observe"]);
+      const reader = await dist.request({ uri: "/pricing", userAgent: READER_UA });
+      assertReaderResponse(reader, await coreOptimized("/pricing"), "reader");
+      for (const input of [{ cookies: { session: "1" } }, { headers: { authorization: "Bearer x" } }, { uri: "/pricing?a=1" }, { method: "POST" }, { headers: { "if-none-match": '"x"' } }]) {
+        const entry = await dist.request({ uri: "/pricing", userAgent: GPTBOT, ...input });
+        assert.equal(entry.variant, "origin", JSON.stringify(input));
+        assert.notEqual(entry.servedBy, DEFAULT_LAMBDA_ORIGIN_ID, JSON.stringify(input));
+      }
+      assert.equal(dist.lambdaEvents.length, 3);
+      assertCleanLambdaFetches(dist);
+    });
+  }
+
+  test("markdownByAccept without markdown: the Lambda answers with the original page, private", async () => {
+    const dist = createDistribution({ code: generate({ markdownByAccept: true }), lambdaOptions: { markdownByAccept: true } });
+    const direct = await kestrelDirect("/pricing");
+    const entry = await dist.request({ uri: "/pricing", userAgent: "some-client/1.0", headers: { accept: "text/markdown" } });
+    assert.equal(entry.variant, "reader");
+    assertOriginalFromLambda(entry, direct, "client");
+    const person = await dist.request({ uri: "/pricing", userAgent: BROWSER_UA, headers: { accept: "text/html,application/xhtml+xml,*/*;q=0.8" } });
+    assertBrowserResponse(person, direct, "browser");
+    assert.equal(dist.lambdaEvents.length, 1);
   });
 });
 

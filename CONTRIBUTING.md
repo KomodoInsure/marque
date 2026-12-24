@@ -12,20 +12,41 @@ Serving, compact-page cache storage and analytics are three independent choices.
 
 Markdown lives in `core/` under the same rules. `core/negotiation.mjs` decides whether an `Accept` header prefers Markdown, following RFC 9110 strictly: a missing, malformed or tied header means HTML. It imports nothing, not even another core module, so a small runtime can load it alone. `core/markdown.mjs` converts the page, and returns nothing when in doubt so the reader gets compact HTML. `core/actions.mjs` reads the page's forms from the same token stream. It alone decides which ones a reader can submit, for the Markdown and for `marque check`, and rejects a form with a reason code when in doubt.
 
+Agent detection lives in `core/agents.mjs`, separate from delivery. `classifyAgent(request, options)` returns `family`, `kind`, `verification` and `prefersMarkdown`, and says nothing about what to serve. `core/policy.mjs` decides that. Keep these rules:
+
+- **Headers are claims.** `User-Agent`, `Signature`, `Signature-Agent`, `X-Verified-Bot` and every other raw header yield `claimed` at most. `verified` needs trusted evidence from the caller: a `host` identity from the platform, `clientIp` with published `ipRanges`, or a completed signature check.
+- **Conflicts identify nobody.** When sources disagree or an identity header is malformed, the family is `null` and both `kind` and `verification` are `unknown`.
+- **Doubt serves the original.** Core turns a request down when it has navigation headers, or malformed or conflicting agent evidence. That includes a named reader's request with every option off, for example one that also carries signature headers or names a crawler or browser agent. The one exception is a `User-Agent` with two reader names, which stays eligible as in `0.3.0`. nginx and Caddy cannot run core, so their rules repeat these checks. Keep them in step with `core/agents.mjs` and `core/policy.mjs`.
+- **`User-Agent` never proves a browser.** Some real agents send a browser-like one. Core recognizes a page load by its navigation headers: `Sec-Fetch-User`, `Upgrade-Insecure-Requests`, `Sec-Purpose`, `Purpose`, or a `Sec-Fetch-Mode`, `Sec-Fetch-Dest` or `Sec-Fetch-Site` value that a programmatic `fetch()` would not send.
+- **Only listed crawlers are excluded.** Core knows the search and training crawlers in `AGENT_FAMILIES` by name. With `markdownByAccept`, any other crawler that prefers Markdown and sends no navigation headers is an unknown client and can get it. Do not write that all crawlers are excluded.
+- **Evidence never earns a page.** While serving, it can only turn a request down.
+- **`isReader` keeps its three names.** `READER_FAMILIES` holds `ChatGPT-User`, `Claude-User` and `Perplexity-User`. Add a new agent to `core/agents.mjs`, never there.
+
 `cache/` is the place for portable compact-page caching: the HTTP caching policy, an in-memory store, and an optional local cache that stays coherent with a shared store, all on Web APIs. Each shared backend, such as the Redis and Valkey store in `marque/cache/redis`, gets its own opt-in entry point. None of it depends on a host adapter, an analytics module or an npm package; a shared store accepts a client the operator passes in. The Vercel adapter's `cache` option uses these modules. [`cache/README.md`](cache/README.md) documents the store contract and the Redis and Valkey setup, and [`adapters/vercel/CACHE.md`](adapters/vercel/CACHE.md) documents the caching rules. The site's own static and origin caching stays unchanged, and compact responses always carry `Cache-Control: private, no-store` and `User-Agent` in `Vary`.
 
 The cache holds compact HTML only. With `markdown: true`, a request that prefers Markdown, as judged by `core/negotiation.mjs`, bypasses it completely. Every entry stored or replayed must be UTF-8 HTML, so a store filled before Markdown was turned on, or shared with a deployment that has it off, never serves one format as the other.
 
 `adapters/` connects each kind of host to core. An adapter owns routing, shared-cache isolation and the translation to and from the provider's request and response formats. Eligibility and rewriting logic for every adapter stays in the `core/` modules, which include `core/index.mjs` and the internal helpers alongside it. An adapter may wire in a cache and analytics, but its default serving path runs without Redis, Valkey, Postgres, SQS, SNS or any third-party package. An adapter that builds its pages ahead of time may serve those verified bytes directly. The npm package ships one piece of adapter code, the build-only `marque/vercel/overlay`, limited to an exact list of five files under `adapters/vercel/`. `core/`, `cache/` and `analytics/` never import it.
 
-Two adapter options are off by default:
+These adapter options are off by default:
 
 - **`markdown: true`** uses core's negotiation and conversion. Never write a second `Accept` parser, least of all in proxy config. nginx and Caddy serve compact HTML only, and their guide says so. When the option is on, every rewritten response, HTML or Markdown, has both `User-Agent` and `Accept` in `Vary`.
+- **`markdownByAccept: true`** extends Markdown to clients that are not named readers. It does nothing without `markdown: true`. Pass it to core, which decides who qualifies. Such a client gets Markdown or the original page, never compact HTML. Listed crawlers, browser agents and page navigations get the original.
+- **`observeAgents: true`** lets analytics count more agents. It never changes the page content and never depends on `markdownByAccept`. With it off, only the three readers are counted, even when another client was served Markdown.
+- **`getAgentEvidence(request)`** is where an operator supplies trusted evidence. It is synchronous and asked at most once per request. If it throws or returns a promise, there is no evidence and only named readers are served. An adapter verifies nobody by default, and never builds a family from a header the client could have sent.
 - **`metrics: true`** reports only what the host can really measure. Take time from a monotonic clock, and record `null`, never `0`, when it did not advance. Take `region` from the runtime's own metadata, never from a request header.
 
 `analytics/` records which version of a page each reader was served. It stays off until an operator configures a destination, and they can replace that destination at any time. If it throws, rejects or times out, the reader still gets the same response. HTTP delivery, durable backends and vendor destinations each get their own opt-in entry point, so a transport nobody uses is never loaded. The durable backends are Redis or Valkey, Postgres (`marque/analytics/postgres`, with the HTTP intake `marque/analytics/ingress`), and AWS SQS with optional SNS fan-out. PostHog (`marque/analytics/posthog`) is a destination.
 
-A `marque.response.v1` event has ten keys, and may carry one more, `metrics`, holding a `marque.metrics.v1` object: `format`, `processingUs`, `region`, `compression`, `compressedBytesBefore` and `compressedBytesAfter`. Unknown values are `null`. Events without `metrics` stay valid everywhere. Neither form ever records raw request headers or private data.
+A `marque.response.v1` event has ten keys, and may carry one more, `metrics`, holding a `marque.metrics.v1` object: `format`, `processingUs`, `region`, `compression`, `compressedBytesBefore` and `compressedBytesAfter`. Unknown values are `null`. With `observeAgents`, it also carries `agent`, a `marque.agent.v1` object, and its own `format`. Events without either stay valid everywhere.
+
+Other observed agents get their own event, `marque.agent_observation.v1`, with `agent` in place of `reader`. In PostHog it is `marque_agent_observation`, personless and with its own `distinct_id`, beside `marque_reader_response`. Never add the two together: reader totals and compact share cover the three named readers only. Neither event ever records raw request headers or private data.
+
+Three details are easy to get wrong:
+
+- **Reasons.** The reason list of `marque.response.v1` is closed and unchanged since `0.3.0`. When core turns a named reader down for `navigation_request`, `interactive_agent`, `crawler_not_eligible`, `ambiguous_agent` or `signed_browser_hint`, the event says `request_bypass`. `marque.agent_observation.v1` carries those five as they are, plus `markdown_not_preferred` and `markdown_unavailable`.
+- **Conflicting agents are recorded, without a name.** If a request names no reader and its agent signals conflict, such as two crawler names or a named agent contradicted by host or other trusted evidence, `agent` is `{ family: null, kind: "unknown", verification: "unknown" }` with `prefersMarkdown` as sent. Even without Markdown preference it emits one `original` observation with the reason `ambiguous_agent`. A genuinely unidentified client with no conflict and no Markdown preference gives no event.
+- **`observeAgents` does not turn on `metrics`.** It gives each event its own `format`, which is `null` for an error and for an original of unknown type. The `metrics` object appears only when an adapter reports serving metrics, and its `format` then repeats the event's.
 
 ## Adding an adapter
 
@@ -34,8 +55,9 @@ Put the adapter's JavaScript entrypoint directly inside `adapters/<name>/` and r
 Every adapter follows this checklist.
 
 - Route the exact enrolled paths only.
-- Pass browsers, crawlers, non-`GET` requests, query strings, unsafe headers and ineligible responses through unchanged.
+- Pass browser page loads, listed crawlers, non-`GET` requests, query strings, unsafe headers and ineligible responses through unchanged.
 - Send compact pages with `Cache-Control: private, no-store` and `User-Agent` in `Vary`, plus `Accept` when Markdown is on, so shared caches store only the original.
+- Leave `markdownByAccept` and `observeAgents` off by default, and emit at most one event per request. Ordinary browsers emit none.
 - Create analytics with `createAnalyticsCollector`, off by default. Pass `waitUntil` along when the host has one, and skip internal subrequests.
 - Add the name to `EVENT_ADAPTERS` in `analytics/schema.mjs`, or its events will be labeled `custom`.
 - Run `registerAcceptanceSuite` from `integration/acceptance/harness.mjs` in the adapter's own tests if it takes a Web `Request`.
@@ -45,11 +67,11 @@ Document setup, caveats and rollback in the adapter's README, and its routes and
 
 ## Adding an analytics destination
 
-Every destination starts from the `marque.response.v1` event in `analytics/schema.mjs` and stores it in the form that suits the host.
+Every destination starts from the events in `analytics/schema.mjs` and stores them in the form that suits the host. If it cannot hold `marque.agent_observation.v1`, it drops those events and its guide says so.
 
 - Callbacks and JSON lines receive the flat event directly.
-- Host-native bindings map its fields into their own columns. For Cloudflare Workers Analytics Engine, `toAnalyticsEngineDataPoint` produces ordered index, blob and double columns, and the dataset supplies the timestamp.
-- nginx and Caddy write their own log lines, which `adapters/static/access-log.mjs` normalizes to `marque.response.v1`.
+- Host-native bindings map its fields into their own columns. For Cloudflare Workers Analytics Engine, `toAnalyticsEngineDataPoint` produces ordered index, blob and double columns, and the dataset supplies the timestamp. The columns have fixed positions, so they hold `marque.response.v1` only, without `agent`, `format` or `metrics`. Observations go to a second dataset with columns of its own, through `agentAnalyticsEngine`.
+- nginx and Caddy write their own log lines, which `adapters/static/access-log.mjs` normalizes to `marque.response.v1`. It drops lines that name any other agent.
 
 Keep the destination opt-in, and isolate its failures. Thrown errors, rejected promises and timeouts never break or alter the served response. How remote delivery finishes depends on the host.
 

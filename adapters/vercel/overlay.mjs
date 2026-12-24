@@ -30,12 +30,14 @@ import { parseHtmlContentType } from "../../core/policy.mjs";
 import { assertMarkdownHeadersKept, assertSiteOrigin } from "./contracts.mjs";
 import {
   EDGE_BUNDLE_LIMIT_BYTES, PACKAGE_ROOT, POSTHOG_FLAGS, POSTHOG_USAGE, STATIC_ADAPTER_DIR, VERCEL_MAX_ROUTES,
-  assertMiddlewarePath, assertPlainDirectory, checkPaths, createFunctionBundle, createInternal404Route, createMiddlewareRoute,
+  assertMiddlewarePath, assertPlainDirectory, checkPaths, createFunctionBundle, createInternal404Route, createMiddlewareRoutesForPaths,
   describeAnalytics, describeArgumentError, describeExtras, describePages, hasActiveMetrics, hasExactNames, listPublicFiles,
-  lstatOrNull, optimizeEnrolledHtml, postHogOptionsFromFlags, realTarget, resolvePostHog, within,
+  lstatOrNull, optimizeEnrolledHtml, postHogOptionsFromFlags, realTarget, resolveObservation, resolvePostHog, summarizeObservation, within,
 } from "./prebuilt-bundle.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, checkResponseHeaders } from "./prebuilt-runtime.mjs";
-import { READER_UA_VALUE, assertExactPath, buildMarkdownResponseHeaders } from "./rewrites.mjs";
+import {
+  ACCEPT_MARKDOWN_VALUE, BYPASS_HEADER, OBSERVABLE_UA_VALUE, READER_UA_VALUE, assertExactPath, buildMarkdownResponseHeaders, isMarqueSignalCondition,
+} from "./rewrites.mjs";
 
 export {
   EDGE_BUNDLE_LIMIT_BYTES, MIDDLEWARE_MAX_MISSING, MIDDLEWARE_MISSING_HEADERS, MIDDLEWARE_RUNTIME_ONLY_HEADERS, VERCEL_MAX_ROUTES,
@@ -223,10 +225,12 @@ function findFunctionFor(functionsDir, enrolledPath, owned) {
  * Without a valid state file it means that config.json is not the site's original.
  */
 function findOrphanedMarqueMiddleware(routes, functionsDir) {
-  const isReaderCondition = (condition) => isPlainObject(condition) && condition.type === "header" &&
-    String(condition.key).toLowerCase() === "user-agent" && condition.value === READER_UA_VALUE;
-  const route = routes.find(({ middlewarePath, middlewareRawSrc, has }) =>
-    typeof middlewarePath === "string" && Array.isArray(middlewareRawSrc) && Array.isArray(has) && has.some(isReaderCondition));
+  const keyOf = (condition) => (isPlainObject(condition) && condition.type === "header" ? String(condition.key).toLowerCase() : null);
+  // A site's own middleware may well match on Accept, Signature-Agent or verified bots. Only Marque's also has its loop guard.
+  const isMarques = ({ has, missing }) => has.some((condition) => isMarqueSignalCondition(condition) &&
+    (keyOf(condition) === "user-agent" || (Array.isArray(missing) && missing.some((item) => keyOf(item) === BYPASS_HEADER))));
+  const route = routes.find((candidate) => typeof candidate.middlewarePath === "string" &&
+    Array.isArray(candidate.middlewareRawSrc) && Array.isArray(candidate.has) && isMarques(candidate));
   if (route) return route.middlewarePath;
   const functionName = entriesOf(functionsDir).filter((name) => name.endsWith(".func")).find((name) => {
     const file = path.join(functionsDir, name, "package.json");
@@ -294,8 +298,14 @@ function splitRoutes(routes) {
   };
 }
 
-/** Whether a route can never apply to a request that Marque may answer with a compact page. */
-function excludesReaders({ methods, has = [], missing = [] }) {
+/**
+ * Whether a route can never apply to a request that Marque may answer with a compact page or its Markdown.
+ * @param {{ methods?: string[], has?: object[], missing?: object[] }} route
+ * @param {{ markdownByAccept?: boolean }} [options] with `markdownByAccept` any client may get Markdown, so a route
+ *   that leaves out the readers must also leave out every request whose Accept header names it
+ * @returns {boolean}
+ */
+function excludesReaders({ methods, has = [], missing = [] }, { markdownByAccept = false } = {}) {
   if (methods !== undefined && !methods.some((method) => String(method).toUpperCase() === "GET")) return true;
   const nameOf = (condition) => (condition.type === "header" ? String(condition.key).toLowerCase() : null);
   // A value that is an object may also match when the item is absent, so only plain ones prove anything.
@@ -305,8 +315,9 @@ function excludesReaders({ methods, has = [], missing = [] }) {
     const name = nameOf(condition);
     return name !== null && (UNSAFE_REQUEST_HEADERS.includes(name) || LOOP_GUARD_HEADERS.includes(name) || name.startsWith("cf-access-"));
   });
-  return needsUnsafe || missing.some((condition) =>
-    nameOf(condition) === "user-agent" && (condition.value === undefined || condition.value === READER_UA_VALUE));
+  const leavesOut = (name, ...values) => missing.some((condition) =>
+    nameOf(condition) === name && (condition.value === undefined || values.includes(condition.value)));
+  return needsUnsafe || (leavesOut("user-agent", READER_UA_VALUE, OBSERVABLE_UA_VALUE) && (!markdownByAccept || leavesOut("accept", ACCEPT_MARKDOWN_VALUE)));
 }
 
 /**
@@ -314,11 +325,12 @@ function excludesReaders({ methods, has = [], missing = [] }) {
  * route that would answer or rewrite the page before Marque, or set a header a compact page must not carry.
  * @param {{ before: object[], hit: object[] }} phases
  * @param {string[]} paths
+ * @param {{ markdownByAccept?: boolean }} [routeOptions]
  * @returns {{ responseHeaders: Record<string, Record<string, string>>, sniffedBy: Map<string, string> }} each enrolled
  *   path's own response headers, and by path the `src` of the first route that sets anything but nosniff as
  *   X-Content-Type-Options. Only a page with a Markdown version may not have one
  */
-function responseHeadersFor({ before, hit }, paths) {
+function responseHeadersFor({ before, hit }, paths, routeOptions = {}) {
   const responseHeaders = Object.fromEntries(paths.map((p) => [p, {}]));
   const sniffedBy = new Map();
   const stoppedInHit = new Set(); // paths whose hit phase is over: Vercel applies no later route to them
@@ -336,7 +348,7 @@ function responseHeadersFor({ before, hit }, paths) {
     const { methods, has = [], missing = [], headers } = route;
     if (methods !== undefined && !Array.isArray(methods)) throw fail("has methods that are not an array");
     if (![has, missing].every((list) => Array.isArray(list) && list.every(isPlainObject))) throw fail("has invalid has or missing conditions");
-    if (excludesReaders(route)) return;
+    if (excludesReaders(route, routeOptions)) return;
 
     const on = `matches enrolled path ${matched[0]}`;
     if (route.middlewarePath !== undefined) throw fail(`${on} and already runs middleware there`);
@@ -624,6 +636,14 @@ function removeOverlay(output, { baseConfigBytes, priorConfigBytes, previousFunc
  *   `metrics` is false
  * @param {string | null} [options.siteOrigin] the site's public origin, such as "https://example.com". Markdown
  *   uses it for absolute links, and for the canonical URL of a page that names none
+ * @param {boolean} [options.observeAgents] route every agent core knows to the function, so that events can say which
+ *   agent made a request. No response changes. With every kind of analytics off it does nothing, and the summary's
+ *   `observeAgents` is false
+ * @param {boolean} [options.markdownByAccept] with `markdown`, also route requests whose Accept header names text/markdown
+ * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, take the word of Vercel's request headers for
+ *   which bot it verified. Only for a deployment that Vercel itself serves
+ * @param {object | null} [options.agentIpRanges] with `observeAgents`, the IP ranges that agents' operators publish, as
+ *   `{ expiresAt, families }`. See normalizeAgentIpRanges(). Always checked, even where it does nothing
  * @param {string} [options.middlewarePath] function name under functions/
  * @param {boolean} [options.quiet]
  * @returns {Promise<object>} a summary. `changed` is false when the output already was as asked.
@@ -632,8 +652,8 @@ function removeOverlay(output, { baseConfigBytes, priorConfigBytes, previousFunc
  */
 export async function overlayBuildOutput({
   outputDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
-  previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null,
-  middlewarePath = DEFAULT_MIDDLEWARE_PATH, quiet = false,
+  previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null, observeAgents = false,
+  markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH, quiet = false,
 } = {}) {
   if (typeof outputDir !== "string" || outputDir === "") throw new TypeError("marque: outputDir is required");
   if (typeof enabled !== "boolean") throw new TypeError("marque: enabled must be true or false");
@@ -651,6 +671,9 @@ export async function overlayBuildOutput({
   const enrolled = enabled ? checkPaths(paths) : [];
   if (enabled && enrolled.length === 0) throw new TypeError("marque: name at least one enrolled path, or turn Marque off");
   const isMeasured = hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
+  const observation = resolveObservation({
+    markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog: posthog,
+  });
 
   const output = resolveOutput(outputDir);
   const { root, staticDir, functionsDir, stateFile } = output;
@@ -663,12 +686,12 @@ export async function overlayBuildOutput({
     analytics: enabled && analytics === true, analyticsHttp: enabled && analyticsHttp === true,
     analyticsPostHog: enabled && posthog !== null ? { ...posthog } : false, analyticsEnv: resolvedAnalyticsEnv,
     previewOidcSelfAccess: enabled && previewOidcSelfAccess, profile: enabled && profile === true,
-    markdown: enabled && markdown, metrics: enabled && isMeasured, siteOrigin: origin, routesBefore, routesAfter: routesBefore,
+    markdown: enabled && markdown, metrics: enabled && isMeasured, siteOrigin: origin, ...summarizeObservation(observation, enabled), routesBefore, routesAfter: routesBefore,
     funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
   };
   const finish = (changes) => {
     Object.assign(summary, changes);
-    if (!quiet) console.log(describeOverlay(summary, { metricsRequested: metrics }));
+    if (!quiet) console.log(describeOverlay(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges }));
     return summary;
   };
 
@@ -701,8 +724,10 @@ export async function overlayBuildOutput({
   if (reserved !== undefined) throw new TypeError(`marque: ${reserved} is reserved for the middleware function`);
 
   const phases = splitRoutes(routes);
-  const { responseHeaders, sniffedBy } = responseHeadersFor(phases, enrolled);
-  const augmentedRoutes = [internalRoute, ...phases.before, ...enrolled.map((p) => createMiddlewareRoute(p, middlewarePath)), ...phases.rest];
+  const { responseHeaders, sniffedBy } = responseHeadersFor(phases, enrolled, { markdownByAccept: observation.signals.markdownByAccept });
+  const augmentedRoutes = [
+    internalRoute, ...phases.before, ...createMiddlewareRoutesForPaths(enrolled, middlewarePath, observation.signals), ...phases.rest,
+  ];
   if (augmentedRoutes.length > VERCEL_MAX_ROUTES) {
     throw new Error(`marque: config.json would have ${augmentedRoutes.length} routes, over Vercel's ${VERCEL_MAX_ROUTES}. Enroll fewer pages`);
   }
@@ -732,7 +757,8 @@ export async function overlayBuildOutput({
   }
   const bundle = createFunctionBundle({
     pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsPostHog: posthog,
-    analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, previewOidcSelfAccess, markdown, metrics: isMeasured, middlewarePath, generator: "adapters/vercel/overlay.mjs",
+    analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, previewOidcSelfAccess, markdown, metrics: isMeasured, ...observation.options, middlewarePath,
+    generator: "adapters/vercel/overlay.mjs",
   });
 
   const configText = `${json({ ...baseConfig, routes: augmentedRoutes })}\n`;
@@ -753,7 +779,7 @@ export async function overlayBuildOutput({
   return finish({ changed, routesAfter: augmentedRoutes.length, funcBytes: bundle.bytes, funcGzipBytes: bundle.gzipBytes, enrolledSummary });
 }
 
-function describeOverlay(summary, { metricsRequested }) {
+function describeOverlay(summary, requested) {
   const {
     outputDir, enabled, changed, previewOidcSelfAccess, profile, funcBytes, funcGzipBytes, edgeLimitBytes, enrolledSummary,
   } = summary;
@@ -763,7 +789,7 @@ function describeOverlay(summary, { metricsRequested }) {
     ...describePages(enrolledSummary),
     `  function      ${funcBytes} bytes, ${funcGzipBytes} after gzip (limit ${edgeLimitBytes})`,
     describeAnalytics(summary),
-    ...describeExtras(summary, { metricsRequested }),
+    ...describeExtras(summary, requested),
     ...(previewOidcSelfAccess ? ["  self-access   on, for previews only: events may go to this same protected deployment"] : []),
     ...(profile ? ["  profile       on, for previews only: compact pages carry Server-Timing and X-Marque-Region"] : []),
   ].join("\n");
@@ -979,7 +1005,7 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
  * @param {string} options.staticDir absolute path of the built files; never modified
  * @param {string[]} [options.paths] exact enrolled paths; ignored when `enabled` is false
  * @param {boolean} [options.enabled] whether readers get compact pages
- * @param {boolean} [options.analytics] as in overlayBuildOutput(), like the next nine
+ * @param {boolean} [options.analytics] as in overlayBuildOutput(), like the next thirteen
  * @param {boolean} [options.analyticsHttp]
  * @param {object | false} [options.analyticsPostHog]
  * @param {string} [options.analyticsEnv]
@@ -988,6 +1014,10 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
  * @param {boolean} [options.markdown]
  * @param {boolean} [options.metrics]
  * @param {string | null} [options.siteOrigin]
+ * @param {boolean} [options.observeAgents]
+ * @param {boolean} [options.markdownByAccept]
+ * @param {boolean} [options.trustVercelVerifiedBot]
+ * @param {object | null} [options.agentIpRanges]
  * @param {string} [options.middlewarePath]
  * @param {{ src: string, headers: Record<string, string> }[]} [options.headerRules] the header rules
  *   vercel.json sets, as regular expressions. They are checked and carried by compact pages, and left out
@@ -1001,8 +1031,8 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
  */
 export async function buildNativeStaticOutput({
   siteDir, staticDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
-  previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null,
-  middlewarePath = DEFAULT_MIDDLEWARE_PATH, headerRules = [], assetRoutes = [], crons = [], quiet = false,
+  previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null, observeAgents = false,
+  markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH, headerRules = [], assetRoutes = [], crons = [], quiet = false,
 } = {}) {
   for (const [name, dir] of Object.entries({ siteDir, staticDir })) {
     if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new TypeError(`marque: ${name} must be an absolute path`);
@@ -1018,6 +1048,9 @@ export async function buildNativeStaticOutput({
   if (previewOidcSelfAccess && !(analyticsHttp && resolvedAnalyticsEnv === "test")) {
     throw new TypeError('marque: previewOidcSelfAccess needs analyticsHttp and analyticsEnv "test"');
   }
+  const observation = resolveObservation({
+    markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog: posthog,
+  });
   const assets = checkHeaderRoutes(assetRoutes, "assetRoutes", { isRoute: true });
   const siteHeaders = checkHeaderRoutes(headerRules, "headerRules", { isRoute: false });
   const checkedCrons = checkCrons(crons);
@@ -1035,12 +1068,13 @@ export async function buildNativeStaticOutput({
     analyticsPostHog: enabled && posthog !== null ? { ...posthog } : false, analyticsEnv: resolvedAnalyticsEnv,
     previewOidcSelfAccess: enabled && previewOidcSelfAccess, profile: enabled && profile,
     markdown: enabled && markdown, metrics: enabled && hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog }), siteOrigin: origin,
+    ...summarizeObservation(observation, enabled),
     overrideCount: 0, routesCount: 0, crons: checkedCrons,
     funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
   };
   const finish = (changes) => {
     Object.assign(summary, changes);
-    if (!quiet) console.log(describeNative(summary, { metricsRequested: metrics }));
+    if (!quiet) console.log(describeNative(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges }));
     return summary;
   };
 
@@ -1097,9 +1131,11 @@ export async function buildNativeStaticOutput({
       writeFileSync(stagedConfig, `${json({ version: 3, routes: [...assets, ...siteHeaders, filesystem], overrides, crons: [] })}\n`);
       overlay = await overlayBuildOutput({
         outputDir: staged, paths: enrolled, analytics, analyticsHttp, analyticsPostHog: posthog, analyticsEnv: resolvedAnalyticsEnv,
-        previewOidcSelfAccess, profile, markdown, metrics, siteOrigin: origin, middlewarePath, quiet: true,
+        previewOidcSelfAccess, profile, markdown, metrics, siteOrigin: origin, ...observation.options, middlewarePath, quiet: true,
       });
-      routes = withoutSiteHeaders(parseConfig(readFileSync(stagedConfig)).routes, { middlewarePath, assets, siteHeaders, enrolled, filesystem });
+      routes = withoutSiteHeaders(parseConfig(readFileSync(stagedConfig)).routes, {
+        middlewarePath, assets, siteHeaders, enrolled, filesystem, signalOptions: observation.signals,
+      });
       rmSync(overlay.stateFile);
     }
     const configText = `${json({ version: 3, routes, overrides, crons: checkedCrons })}\n`;
@@ -1141,15 +1177,18 @@ export async function buildNativeStaticOutput({
   });
 }
 
-/** The overlay's routes without the site's own header rules, after checking that all of them are as this build made them. */
-function withoutSiteHeaders(routes, { middlewarePath, assets, siteHeaders, enrolled, filesystem }) {
+/**
+ * The overlay's routes without the site's own header rules, after checking that all of them are as this build made
+ * them. `signalOptions` are the ones the overlay gave createMiddlewareRoutesForPaths().
+ */
+function withoutSiteHeaders(routes, { middlewarePath, assets, siteHeaders, enrolled, filesystem, signalOptions }) {
   const before = [createInternal404Route(middlewarePath), ...assets];
-  const after = [...enrolled.map((p) => createMiddlewareRoute(p, middlewarePath)), filesystem];
+  const after = [...createMiddlewareRoutesForPaths(enrolled, middlewarePath, signalOptions), filesystem];
   if (!isDeepStrictEqual(routes, [...before, ...siteHeaders, ...after])) throw new Error("marque: the staged config.json does not have the routes this build wrote");
   return [...before, ...after];
 }
 
-function describeNative(summary, { metricsRequested }) {
+function describeNative(summary, requested) {
   const { outputDir, emitted, cleaned, enabled, overrideCount, routesCount, crons, funcGzipBytes, enrolledSummary } = summary;
   if (!emitted) return cleaned ? `marque: off, removed the output it built in ${outputDir}` : "marque: off, nothing to build or remove";
   return [
@@ -1157,7 +1196,7 @@ function describeNative(summary, { metricsRequested }) {
     ...describePages(enrolledSummary),
     enabled ? `  function      ${funcGzipBytes} bytes after gzip` : "  Marque        off: no function and no Marque routes",
     ...(summary.analyticsPostHog ? [describeAnalytics(summary)] : []),
-    ...describeExtras(summary, { metricsRequested }),
+    ...describeExtras(summary, requested),
   ].join("\n");
 }
 
@@ -1191,6 +1230,12 @@ ${POSTHOG_USAGE}
                            counts as analytics here too
   --site-origin <origin>   the site's public origin, such as https://example.com, for --markdown: absolute links,
                            and the canonical URL of a page that names none
+  --observe-agents         let analytics events say which known agent made a request (off by default). Routes those
+                           agents to the function. No response changes. Without analytics this has no effect
+  --markdown-by-accept     with --markdown, also route requests whose Accept header names text/markdown (off by default)
+  --trust-vercel-verified-bot
+                           with --observe-agents, take the word of Vercel's request headers for which bot it verified
+                           (off by default). Only for a deployment that Vercel itself serves
   --middleware-path <name> function name (default ${DEFAULT_MIDDLEWARE_PATH})
   --quiet                  print nothing on success
   --help                   show this help`;
@@ -1200,6 +1245,7 @@ const FLAGS = {
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
   "preview-oidc-self-access": { type: "boolean" }, profile: { type: "boolean" }, markdown: { type: "boolean" },
   metrics: { type: "boolean" }, "site-origin": { type: "string" }, "middleware-path": { type: "string" },
+  "observe-agents": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
   quiet: { type: "boolean" }, help: { type: "boolean", short: "h" },
 };
 
@@ -1251,10 +1297,16 @@ export async function main(argv = process.argv.slice(2), log = console) {
       markdown: flags.markdown,
       metrics: flags.metrics,
       siteOrigin: flags["site-origin"],
+      observeAgents: flags["observe-agents"],
+      markdownByAccept: flags["markdown-by-accept"],
+      trustVercelVerifiedBot: flags["trust-vercel-verified-bot"],
       middlewarePath: flags["middleware-path"],
       quiet: true,
     });
-    if (!flags.quiet) log.log(describeOverlay(summary, { metricsRequested: flags.metrics }));
+    if (!flags.quiet) log.log(describeOverlay(summary, {
+      metrics: flags.metrics, observeAgents: flags["observe-agents"], markdownByAccept: flags["markdown-by-accept"],
+      trustVercelVerifiedBot: flags["trust-vercel-verified-bot"],
+    }));
     return 0;
   } catch (error) {
     log.error(error.message);

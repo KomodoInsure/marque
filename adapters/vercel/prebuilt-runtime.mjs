@@ -2,16 +2,20 @@
 // optimized and verified at build time, or with its Markdown version when a build has one and the request
 // prefers it. It never parses or optimizes HTML, so core's optimizer is not part of the function. A page's
 // HTML is encoded and checked once, on its first compact response in either format, and its Markdown once,
-// on its first Markdown response.
+// on its first Markdown response. Other clients that ask for Markdown can get that too when a build allows it, but
+// never compact HTML.
 //
 // Standard Web APIs only. It imports core's policy, which decides eligibility on every request, and the
 // adapter's shared contracts.
 // Analytics, content negotiation, the clock and the region are passed in, so a build without them carries
 // none of that code. Anything ineligible, and any failure, continues to the site's own static file.
-import { CDN_CACHE_HEADERS, shouldOptimize } from "../../core/policy.mjs";
+import { CDN_CACHE_HEADERS, inspectRequestDelivery } from "../../core/policy.mjs";
 import {
-  CACHE_STATUS_HEADERS, assertExactPath, computeProcessingUs, mergeVaryHeader, normalizeRegion, selectCompression,
+  CACHE_STATUS_HEADERS, CONDITIONAL_REQUEST_HEADERS, NO_EVIDENCE, assertExactPath, assertObservationOptions, computeProcessingUs, copyForTelemetry,
+  createServingEvidenceReader, hasConditionalHeader, mergeVaryHeader, normalizeRegion, selectCompression,
 } from "./contracts.mjs";
+
+export { CONDITIONAL_REQUEST_HEADERS, hasConditionalHeader };
 
 /** A middleware response carrying this header with "1" continues to the next route. */
 export const MIDDLEWARE_NEXT_HEADER = "x-middleware-next";
@@ -87,15 +91,6 @@ export function hasCfAccessHeader(request) {
   return false;
 }
 
-/** Request headers that ask about one exact version of a page (lowercase). */
-export const CONDITIONAL_REQUEST_HEADERS = Object.freeze(["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"]);
-
-/**
- * A conditional request, even one with an empty value. A prebuilt page has no ETag or Last-Modified to
- * compare, so only the site's own static file can answer it properly: with 304, 412 or the whole page.
- */
-export const hasConditionalHeader = (request) => CONDITIONAL_REQUEST_HEADERS.some((name) => request.headers.has(name));
-
 /** Continue to the next route: the site's own static file. */
 export const nextResponse = () => new Response(null, { status: 200, headers: { [MIDDLEWARE_NEXT_HEADER]: "1" } });
 
@@ -104,6 +99,30 @@ export const notFoundResponse = () => new Response("Not found", {
   status: 404,
   headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "private, no-store" },
 });
+
+/**
+ * Core's reasons that only a marque.agent_observation.v1 event has a name for. They are listed in
+ * analytics/schema.mjs too, which this file must not import: a build without analytics has none of it.
+ */
+const NON_LEGACY_REASONS = new Set([
+  "markdown_unavailable", "markdown_not_preferred", "ambiguous_agent", "interactive_agent", "signed_browser_hint", "navigation_request",
+  "crawler_not_eligible",
+]);
+
+/** The reasons core gives before it looks at a request's headers. They stand even with a `cf-access-*` header core does not list. */
+const BEFORE_UNSAFE_HEADER = new Set(["invalid_input", "method_not_get", "path_not_enrolled", "query_string"]);
+
+/** Core's reason as the tracker's event can say it: a request that names a reader but is refused is a bypass. */
+const bypassReason = (reason, tracker) => (tracker?.reader != null && NON_LEGACY_REASONS.has(reason) ? "request_bypass" : reason);
+
+/** What `read` returns, or undefined: a clock, region or negotiation that fails never costs a reader the page. */
+function attempt(read) {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
 
 const encoder = new TextEncoder();
 const isPositiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
@@ -238,12 +257,26 @@ function analyticsOptions(analytics, createCollector) {
  *   ran, and the page's estimated compressed sizes. No response changes
  * @param {() => number | undefined} [options.nowMs] a monotonic clock in milliseconds, for `metrics`
  * @param {() => string | undefined} [options.readRegion] the region the function runs in, for `metrics`
+ * @param {boolean} [options.markdownByAccept] off by default, and nothing without `markdown`: also answer other
+ *   clients whose Accept header prefers Markdown, unless they may be a browser or a crawler. They get a page's
+ *   Markdown or the static file, never compact HTML. The routes must bring their requests here
+ * @param {boolean} [options.observeAgents] off by default: events also say which agent made the request, and other
+ *   known agents and clients that ask for Markdown get marque.agent_observation.v1 events
+ * @param {((request: Request) => object | undefined) | null} [options.getAgentEvidence] none by default:
+ *   trusted evidence about a request's agent, as core's classifyAgent() takes it, never copied from headers a client
+ *   can write. Synchronous, and asked once for each GET to an enrolled path. It is used whatever the other options say,
+ *   `observeAgents`, `markdownByAccept` and `analytics` included, and can only have a request refused: it never gets one
+ *   a rewritten page. Events use it too, with `observeAgents`, unless `analytics` has a `getAgentEvidence` of its own,
+ *   which is for events alone and never changes a response. A `verifySignature` in it runs at most once for each
+ *   request. When the function throws or returns a promise, `markdownByAccept` is off for that request, and named
+ *   readers are served as always
  * @returns {(request: Request, context?: { waitUntil?: Function }) => Promise<Response>}
  * @throws {TypeError} on invalid options
  */
 export function createPrebuiltMiddleware({
   paths, pages, responseHeaders, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, analytics, analyticsForRequest, createCollector,
   isInternalSubrequest, waitUntil, markdown = false, prefersMarkdown, markdownHeaders, metrics = false, nowMs, readRegion,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence = null,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createPrebuiltMiddleware needs a non-empty array of exact paths");
   for (const path of paths) assertExactPath(path);
@@ -253,6 +286,8 @@ export function createPrebuiltMiddleware({
   for (const [name, value] of Object.entries({ markdown, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
+  const { markdownByAccept: effectiveMarkdownByAccept } = assertObservationOptions({ markdown, markdownByAccept, observeAgents });
+  const readEvidence = createServingEvidenceReader({ getAgentEvidence });
   if (markdown && typeof prefersMarkdown !== "function") throw new TypeError("marque: markdown needs a prefersMarkdown function");
 
   assertExactPath(internalPath);
@@ -260,9 +295,20 @@ export function createPrebuiltMiddleware({
   const isInternalPath = (pathname) => pathname === internalPath || pathname.startsWith(`${internalPath}/`);
   if (enrolled.some(isInternalPath)) throw new TypeError(`marque: ${internalPath} is reserved for the middleware function`);
 
+  /**
+   * The collector for one `analytics` value, or null when that is off. With `sharesEvidence` its events get the
+   * evidence the request was judged by. Otherwise it asks the analytics' own `getAgentEvidence`, if there is one:
+   * that is for events alone, and nothing here ever calls it.
+   */
   const collectorFor = (value) => {
     const options = analyticsOptions(value, createCollector);
-    return options && createCollector({ ...options, paths: enrolled, adapter: "vercel" });
+    if (options === null) return null;
+    const hasAnalyticsEvidence = observeAgents && typeof options.getAgentEvidence === "function";
+    return {
+      collector: createCollector({ ...options, paths: enrolled, adapter: "vercel", ...(observeAgents ? { observeAgents: true } : {}) }),
+      hasAnalyticsEvidence,
+      sharesEvidence: observeAgents && readEvidence !== null && !hasAnalyticsEvidence,
+    };
   };
   const isPerRequest = analyticsForRequest !== undefined && analyticsForRequest !== null;
   if (isPerRequest) {
@@ -270,7 +316,7 @@ export function createPrebuiltMiddleware({
     if (![undefined, null, false].includes(analytics)) throw new TypeError("marque: give analytics or analyticsForRequest, not both");
     if (typeof createCollector !== "function") throw new TypeError("marque: analyticsForRequest needs a createCollector function");
   }
-  const sharedCollector = isPerRequest ? null : collectorFor(analytics);
+  const shared = isPerRequest ? null : collectorFor(analytics);
   const isInternal = typeof isInternalSubrequest === "function"
     ? isInternalSubrequest
     : ({ headers }) => headers.has("x-marque-bypass") || headers.has("x-marque-origin-fetch");
@@ -298,14 +344,6 @@ export function createPrebuiltMiddleware({
   }));
   const compiledPages = new Map(enrolled.map((path) => [path, checkPage(() => (pages instanceof Map ? pages.get(path) : pages[path]))]));
 
-  /** What `read` returns, or undefined: a clock, region or negotiation that fails never costs a reader the page. */
-  const attempt = (read) => {
-    try {
-      return read();
-    } catch {
-      return undefined;
-    }
-  };
   const readClock = () => (metrics && typeof nowMs === "function" ? attempt(nowMs) : undefined);
   const servingRegion = () => (typeof readRegion === "function" ? normalizeRegion(attempt(readRegion)) : null);
   const wantsMarkdown = (request) => markdown && attempt(() => prefersMarkdown(request.headers.get("accept"))) === true;
@@ -334,23 +372,23 @@ export function createPrebuiltMiddleware({
     };
   }
 
-  function respond(request, pathname, tracker, startedMs) {
+  function respond(request, pathname, tracker, startedMs, evidenceState) {
     if (request.method !== "GET") return nextResponse();
     // Whenever this continues, what answers is not seen here, so the event's format is null: unknown.
-    if (!shouldOptimize(request, enrolled) || hasCfAccessHeader(request)) {
-      // Core names the reason. The fallback covers `cf-access-*` headers core does not list.
-      tracker?.recordBypassResponse(new Response(null), request, enrolled, {
-        fallbackReason: "unsafe_request_header", ...extendedMeta(startedMs, null),
-      });
+    const continueBecause = (reason) => {
+      tracker?.recordBypassResponse(new Response(null), request, enrolled, { reason, ...extendedMeta(startedMs, null) });
       return nextResponse();
-    }
-    // Before the choice of a format: neither version of the page has a validator to compare.
-    if (hasConditionalHeader(request)) {
-      tracker?.recordBypassResponse(new Response(null), request, enrolled, {
-        fallbackReason: "request_bypass", ...extendedMeta(startedMs, null),
-      });
-      return nextResponse();
-    }
+    };
+    // When the site's own function failed nobody knows who is asking, so only named readers are served.
+    const allowMarkdownByAccept = effectiveMarkdownByAccept && !evidenceState.failed;
+    // The evidence goes first, so that it can never stand in for one of this build's own options.
+    const delivery = inspectRequestDelivery(request, enrolled, { ...evidenceState.serving, markdown, markdownByAccept: allowMarkdownByAccept });
+    // Core lists only some of the `cf-access-*` headers. Any other one refuses the request here, at the same point.
+    if (hasCfAccessHeader(request) && (delivery.ok || !BEFORE_UNSAFE_HEADER.has(delivery.reason))) return continueBecause("unsafe_request_header");
+    if (!delivery.ok) return continueBecause(bypassReason(delivery.reason, tracker));
+    // Before the choice of a format: neither version of the page has an ETag or Last-Modified to compare, so only
+    // the site's own static file can answer properly: with 304, 412 or the whole page.
+    if (hasConditionalHeader(request)) return continueBecause("request_bypass");
 
     let entry = compiledPages.get(pathname);
     const keep = (encoded) => {
@@ -370,22 +408,31 @@ export function createPrebuiltMiddleware({
       return response;
     };
 
+    const continueWithout = (reason) => {
+      tracker?.recordResponse(new Response(null), { rewritten: false, reason, ...extendedMeta(startedMs, null) });
+      return nextResponse();
+    };
+
     // The HTML is checked first for either format: Markdown made from a damaged page is never served.
     if (entry.state === "pending") keep(encodeHtml(entry));
-    if (entry.state === "missing") {
-      tracker?.recordResponse(new Response(null), { rewritten: false, reason: "variant_unavailable", ...extendedMeta(startedMs, null) });
-      return nextResponse();
-    }
+    if (entry.state === "missing") return continueWithout("variant_unavailable");
     if (entry.state !== "ready") {
       tracker?.recordError(new TypeError("invalid prebuilt page"), { reason: "adapter_error", ...extendedMeta(startedMs, null) });
       return nextResponse();
     }
 
-    if (wantsMarkdown(request)) {
+    if (delivery.allowMarkdown && wantsMarkdown(request)) {
       if (entry.markdownState === "pending") keep(encodeMarkdown(entry));
       if (entry.markdownState === "ready") return serve("markdown", entry.markdownBytes, entry.markdownBytesAfter, markdownTuples.get(pathname));
-      // No Markdown for this page, or a damaged one: the compact HTML answers.
+      if (!delivery.allowCompactHtml) {
+        if (entry.markdownState !== "invalid") return continueWithout("markdown_unavailable");
+        tracker?.recordError(new TypeError("invalid prebuilt markdown"), { reason: "adapter_error", ...extendedMeta(startedMs, null) });
+        return nextResponse();
+      }
+      // A reader, and no Markdown for this page or a damaged one: the compact HTML answers.
     }
+    // Only a reader gets compact HTML. Core says that anyone else here prefers Markdown, but `prefersMarkdown` has the last word.
+    if (!delivery.allowCompactHtml) return continueWithout("markdown_not_preferred");
     return serve("html", entry.bytes, entry.bytesAfter, headerTuples.get(pathname));
   }
 
@@ -399,16 +446,21 @@ export function createPrebuiltMiddleware({
     if (isInternalPath(pathname)) return notFoundResponse();
     if (!compiledPages.has(pathname)) return nextResponse();
 
-    const startedMs = isPerRequest || sharedCollector ? readClock() : undefined; // only events carry the time
-    let tracker = null; // stays null for anything not counted: analytics off, non-GET, non-reader
+    const startedMs = isPerRequest || shared ? readClock() : undefined; // only events carry the time
+    // Stays null for anything not counted: analytics off, non-GET, and a client that is not a reader or, with
+    // `observeAgents`, not a known agent and not asking for Markdown.
+    let tracker = null;
     try {
       if (isInternal(request)) return nextResponse();
-      const collector = isPerRequest ? collectorFor(analyticsForRequest(request)) : sharedCollector;
-      tracker = collector?.startRequest(request, {
+      const evidenceState = readEvidence && request.method === "GET" ? readEvidence(request) : NO_EVIDENCE;
+      const counting = isPerRequest ? collectorFor(analyticsForRequest(request)) : shared;
+      tracker = counting?.collector?.startRequest(counting.hasAnalyticsEvidence ? copyForTelemetry(request) : request, {
         path: pathname,
         waitUntil: waitUntil ?? (typeof context?.waitUntil === "function" ? (promise) => context.waitUntil(promise) : undefined),
+        // Null for none: the answer is known, and the collector has nobody to ask.
+        ...(counting.sharesEvidence ? { agentEvidence: evidenceState.analytics ?? null } : {}),
       });
-      return respond(request, pathname, tracker, startedMs);
+      return respond(request, pathname, tracker, startedMs, evidenceState);
     } catch (error) {
       // Marque failed, not the site: record it and let the static file answer.
       try {

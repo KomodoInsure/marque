@@ -2,9 +2,10 @@
 // code generator, plus a node:vm runner that executes the generated code string
 // for tests.
 //
-// The reader regex and the unsafe-request-header policy are NOT defined here.
-// They are read from core at module load and inlined into the generated
-// function, so CloudFront and core cannot drift.
+// The reader and agent regexes and the unsafe-request-header policy are NOT
+// defined here. They are read from core and inlined into the generated function,
+// so CloudFront and core cannot drift. The Accept parser is an ES5 rewrite of
+// core/negotiation.mjs, which this runtime cannot load; the tests hold the two equal.
 //
 // Node 22+. No dependencies.
 
@@ -20,8 +21,12 @@ export const MAX_PUBLIC_PATH_LENGTH = 255;
 /** Internal cache-partition header. The Cache Policy MUST whitelist it. */
 export const VARIANT_HEADER = "x-marque-variant";
 
-/** The only two values the function ever writes. */
-export const VARIANTS = Object.freeze({ READER: "reader", ORIGIN: "origin" });
+/**
+ * The only values the function ever writes. `reader` and `observe` go to the
+ * Lambda, `origin` to the site. The Lambda never optimizes `observe`, which only
+ * a build with observeAgents writes.
+ */
+export const VARIANTS = Object.freeze({ READER: "reader", OBSERVE: "observe", ORIGIN: "origin" });
 
 /** Loop guard set by Lambda on its upstream fetch; forces the default origin. */
 export const LOOP_HEADER = "x-marque-origin-fetch";
@@ -34,6 +39,19 @@ export const CONDITIONAL_REQUEST_HEADERS = Object.freeze([
   "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
 ]);
 
+/** Web Bot Auth: signed agents name themselves here. Cloud browsers, such as ChatGPT's, do so nowhere else. */
+export const SIGNED_AGENT_HEADER = "signature-agent";
+
+/**
+ * Request headers that rule out Markdown for a client that is not a named reader: only
+ * a browser loading or prefetching a page sends them. This keeps people off the Lambda.
+ * Core makes the real decision there, on more signals. Signature headers are not listed,
+ * because known fetchers sign too: core serves those and refuses signed browsers.
+ */
+export const BROWSER_REQUEST_HEADERS = Object.freeze([
+  "sec-fetch-user", "upgrade-insecure-requests", "sec-purpose", "purpose",
+]);
+
 /** Exact, case-sensitive enrolled public paths (Kestrel sample site). */
 export const DEFAULT_PUBLIC_PATHS = Object.freeze(["/pricing", "/guides/migration"]);
 
@@ -41,10 +59,15 @@ export const DEFAULT_PUBLIC_PATHS = Object.freeze(["/pricing", "/guides/migratio
 export const DEFAULT_LAMBDA_ORIGIN_ID = "marque-reader-lambda";
 
 /**
- * Viewer headers the Lambda origin may receive (Origin Request Policy
- * HeadersConfig whitelist). Never `host`; no cookies.
+ * Viewer headers that a custom Origin Request Policy must forward to the Lambda
+ * (HeadersConfig whitelist). Never `host`; no cookies. Ten is CloudFront's default
+ * quota for one policy, so BROWSER_REQUEST_HEADERS are checked at the edge only.
  */
-export const LAMBDA_ORIGIN_REQUEST_HEADERS = Object.freeze(["user-agent", "accept", "accept-language", VARIANT_HEADER]);
+export const LAMBDA_ORIGIN_REQUEST_HEADERS = Object.freeze([
+  "user-agent", "accept", "accept-language", VARIANT_HEADER,
+  "signature", "signature-input", SIGNED_AGENT_HEADER,
+  "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-site",
+]);
 
 const CF_IMPORT = "import cf from 'cloudfront';";
 
@@ -62,17 +85,46 @@ const NON_READER_PROBES = [
   "NotChatGPT-User/1.0", "Claude-UserPreview/1.0",
 ];
 
+// People's browsers. An agent regex that matched one would send every visitor to the Lambda.
+const BROWSER_PROBES = [
+  "", "Mozilla/5.0",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+  "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0",
+];
+
+/**
+ * Core's agent regex, checked, or null when this core does not export one. `noMarkdown` holds the
+ * lowercase names of the families whose kind (browser, search, training) never gets Markdown by Accept.
+ */
+function agentPattern({ AGENT_PATTERN_SOURCE: source, AGENT_PATTERN_FLAGS: flags = "", AGENT_FAMILIES = [], classifyAgent }) {
+  if (source === undefined) return null;
+  if (typeof source !== "string" || source.length === 0) throw new Error("Marque: core AGENT_PATTERN_SOURCE must be a non-empty string");
+  if (typeof flags !== "string" || !/^[im]*$/.test(flags)) throw new Error(`Marque: unsupported agent regex flags "${flags}"`);
+  if (/\(\?<|\\[pP]\{/.test(source)) throw new Error("Marque: core AGENT_PATTERN_SOURCE must be ES5: no lookbehind, named group or \\p{...}");
+  const regex = new RegExp(source, flags);
+  for (const ua of BROWSER_PROBES) {
+    if (regex.test(ua)) throw new Error(`Marque: core AGENT_PATTERN_SOURCE matches an ordinary browser: "${ua}"`);
+  }
+  const kindOf = (family) => classifyAgent({ headers: new Headers({ "user-agent": family }) }).kind;
+  const noMarkdown = AGENT_FAMILIES.filter((family) => !["reader", "fetcher"].includes(kindOf(family))).map((family) => family.toLowerCase());
+  return Object.freeze({ source, flags, noMarkdown: Object.freeze(noMarkdown) });
+}
+
 let cachedPolicy = null;
 
 /**
  * Read the routing policy from core/index.mjs (the only source). Throws if core
- * does not provide it; there is no fallback regex or header list.
- * @returns {{ readerSource: string, readerFlags: string, unsafeRequestHeaders: readonly string[], isReader: Function, provenance: { reader: string, headers: string } }}
+ * does not provide it; there is no fallback regex or header list. `agents` is null
+ * for a core without an agent regex, and only observeAgents needs it.
+ * @param {object} [source] a core module namespace, for tests
+ * @returns {{ readerSource: string, readerFlags: string, agents: { source: string, flags: string, noMarkdown: readonly string[] } | null, unsafeRequestHeaders: readonly string[], isReader: Function, provenance: { reader: string, headers: string, agents: string | null } }}
  */
-export function loadCoreRoutingPolicy() {
-  if (cachedPolicy) return cachedPolicy;
+export function loadCoreRoutingPolicy(source = core) {
+  if (source === core && cachedPolicy) return cachedPolicy;
 
-  const { READER_PATTERN_SOURCE, READER_PATTERN_FLAGS = "", UNSAFE_REQUEST_HEADERS, isReader } = core;
+  const { READER_PATTERN_SOURCE, READER_PATTERN_FLAGS = "", UNSAFE_REQUEST_HEADERS, isReader } = source;
   if (typeof READER_PATTERN_SOURCE !== "string" || READER_PATTERN_SOURCE.length === 0) {
     throw new Error("Marque: core/index.mjs must export READER_PATTERN_SOURCE");
   }
@@ -97,14 +149,20 @@ export function loadCoreRoutingPolicy() {
     throw new Error("Marque: core UNSAFE_REQUEST_HEADERS must include authorization and cookie (OAC would overwrite viewer Authorization)");
   }
 
-  cachedPolicy = Object.freeze({
+  const agents = agentPattern(source);
+  const policy = Object.freeze({
     readerSource: READER_PATTERN_SOURCE,
     readerFlags: READER_PATTERN_FLAGS,
+    agents,
     unsafeRequestHeaders: Object.freeze([...UNSAFE_REQUEST_HEADERS]),
     isReader,
-    provenance: Object.freeze({ reader: "core/index.mjs READER_PATTERN_SOURCE", headers: "core/index.mjs UNSAFE_REQUEST_HEADERS" }),
+    provenance: Object.freeze({
+      reader: "core/index.mjs READER_PATTERN_SOURCE", headers: "core/index.mjs UNSAFE_REQUEST_HEADERS",
+      agents: agents && "core/index.mjs AGENT_PATTERN_SOURCE",
+    }),
   });
-  return cachedPolicy;
+  if (source === core) cachedPolicy = policy;
+  return policy;
 }
 
 // ---------------------------------------------------------------------------
@@ -127,12 +185,82 @@ function validatePublicPaths(publicPaths) {
   }
 }
 
+// core/negotiation.mjs prefersMarkdown() in ES5, one regex per grammar step instead of one per
+// character. It returns before parsing when "text/markdown" is nowhere in the value, as in every
+// ordinary browser's Accept. "[ \\t,]+" skips the empty list elements RFC 9110 allows.
+const TOKEN = "[!#$%&'*+\\-.^_\\x60|~0-9A-Za-z]+";
+const PREFERS_MARKDOWN = `var AR=/^(${TOKEN}\\/${TOKEN})[ \\t]*/;
+var AP=/^;[ \\t]*(${TOKEN})(?:=(?:"((?:[^"\\\\]|\\\\[\\s\\S])*)"|(${TOKEN})))?[ \\t]*/;
+function prefersMarkdown(s){var g,t,p,n,x,q,c,m=null,w={};
+if(s.length>4096||/[^\\t\\x20-\\x7e\\x80-\\xff]/.test(s)||!/text\\/markdown/i.test(s))return false;
+while((s=s.replace(/^[ \\t,]+/,''))){
+g=AR.exec(s);if(!g)return false;
+t=g[1].toLowerCase();if(/^\\*\\/(?!\\*$)/.test(t))return false;
+s=s.slice(g[0].length);q=null;c=null;
+while(s.charAt(0)===';'){
+p=AP.exec(s);if(!p)return false;
+s=s.slice(p[0].length);n=p[1].toLowerCase();x=p[2]!==undefined?p[2].replace(/\\\\([\\s\\S])/g,'$1'):p[3];
+if(x===undefined){if(q===null||n==='q'||n==='charset')return false;}
+else if(n==='q'){if(q!==null||p[2]!==undefined||!/^(?:0(?:\\.\\d{0,3})?|1(?:\\.0{0,3})?)$/.test(x))return false;q=Number(x);}
+else if(n==='charset'){if(c!==null)return false;c=x.trim().toLowerCase();}
+}
+if(s&&s.charAt(0)!==',')return false;
+if(q===null)q=1;
+if(t==='text/markdown'){if(c===null||/^(?:utf-?8|unicode-1-1-utf-8|unicode11utf8|(?:x-)?unicode20utf8)$/.test(c))m=m===null?q:Math.min(m,q);}
+else if(t==='text/html'||t==='text/*'||t==='*/*')w[t]=own(w,t)?Math.max(w[t],q):q;
+}
+if(!m)return false;
+if(own(w,'text/html'))return m>w['text/html'];
+return m>=(own(w,'text/*')?w['text/*']:own(w,'*/*')?w['*/*']:0);
+}`;
+
+/**
+ * variant(r) for a build with an opt-in on. browser(h) is core's isNavigationRequest() in ES5,
+ * with the Fetch Metadata values that a programmatic fetch() sends; the tests hold the two equal. Human page loads end at `origin`: they carry neither
+ * a reader or agent token nor Signature-Agent, and never prefer Markdown.
+ */
+function variantCode({ observeAgents, markdownByAccept, agents }) {
+  const browser = markdownByAccept ? `var B=${JSON.stringify(BROWSER_REQUEST_HEADERS)};
+var F={'sec-fetch-mode':/^(?:cors|no-cors|same-origin|websocket)$/i,'sec-fetch-dest':/^empty$/i,'sec-fetch-site':/^(?:same-origin|same-site|cross-site)$/i};
+function browser(h){for(var i=0;i<B.length;i++){if(own(h,B[i]))return true;}
+for(var k in F){if(own(h,k)&&!F[k].test(val(h,k).trim()))return true;}
+return false;}
+` : "";
+  const agent = agents ? `var A=new RegExp(${JSON.stringify(agents.source)},${JSON.stringify(agents.flags)});\n` : "";
+  // Without core's agent regex the Lambda alone turns these agents away.
+  const isRefused = markdownByAccept && agents;
+  // One refused name anywhere in the User-Agent is enough. The global regex is local to the call,
+  // so no lastIndex outlives a request.
+  const refused = isRefused ? `var X=${JSON.stringify(Object.fromEntries(agents.noMarkdown.map((name) => [name, 1])))};
+function refused(ua){var g,re=new RegExp(A.source,${JSON.stringify(agents.flags + "g")});
+while((g=re.exec(ua))!==null){if(own(X,g[0].replace(/^[\\s(;]/,'').toLowerCase()))return true;if(re.lastIndex===g.index)re.lastIndex++;}
+return false;}
+` : "";
+  return `${PREFERS_MARKDOWN}
+${browser}${agent}${refused}function variant(r){
+if(!eligible(r))return 'origin';
+var h=r.headers,ua=val(h,'user-agent');
+if(ua.length>0&&R.test(ua))return 'reader';
+var m=prefersMarkdown(val(h,'accept'));
+${markdownByAccept ? `if(m&&!browser(h)${isRefused ? "&&!refused(ua)" : ""})return 'reader';\n` : ""}${observeAgents ? `if(m||own(h,${JSON.stringify(SIGNED_AGENT_HEADER)})||A.test(ua))return 'observe';\n` : ""}return 'origin';
+}`;
+}
+
 /**
  * Generate the production `cloudfront-js-2.0` viewer-request function.
+ *
+ * Both opt-ins widen only which safe anonymous GETs go to the Lambda. Cookies,
+ * credentials, queries, conditional and unsafe headers, and other methods always
+ * stay on the site origin: OAC replaces Authorization, and the Lambda fetches
+ * pages anonymously, so it could not answer those correctly.
  *
  * @param {object} [options]
  * @param {readonly string[]} [options.publicPaths]
  * @param {string} [options.lambdaOriginId]
+ * @param {boolean} [options.observeAgents] send agents other than the named readers as `observe`.
+ *   Throws when core exports no agent regex
+ * @param {boolean} [options.markdownByAccept] send other clients that prefer Markdown as `reader`
+ * @param {ReturnType<typeof loadCoreRoutingPolicy>} [options.policy] tests only
  *
  * Routing uses only `cf.selectRequestOriginById(lambdaOriginId)`, which
  * inherits the distribution's Lambda origin and its OAC configuration.
@@ -141,11 +269,20 @@ function validatePublicPaths(publicPaths) {
 export function generateCloudFrontViewerRequestCode({
   publicPaths = DEFAULT_PUBLIC_PATHS,
   lambdaOriginId = DEFAULT_LAMBDA_ORIGIN_ID,
+  observeAgents = false,
+  markdownByAccept = false,
+  policy = loadCoreRoutingPolicy(),
 } = {}) {
   validatePublicPaths(publicPaths);
+  for (const [name, value] of Object.entries({ observeAgents, markdownByAccept })) {
+    if (typeof value !== "boolean") throw new TypeError(`${name} must be a boolean`);
+  }
   if (typeof lambdaOriginId !== "string" || lambdaOriginId.trim().length === 0) throw new TypeError("lambdaOriginId must be a non-empty string");
 
-  const policy = loadCoreRoutingPolicy();
+  if (observeAgents && !policy.agents) {
+    throw new Error("Marque: observeAgents needs AGENT_PATTERN_SOURCE and AGENT_PATTERN_FLAGS from core/index.mjs, which this core does not export");
+  }
+  const isExtended = observeAgents || markdownByAccept;
   // Core UNSAFE_REQUEST_HEADERS (incl. framework headers) + conditional requests + the loop guard.
   const bypass = [...new Set([...policy.unsafeRequestHeaders, ...CONDITIONAL_REQUEST_HEADERS, LOOP_HEADER])];
 
@@ -172,16 +309,18 @@ if(!none(r.querystring)||!none(r.cookies))return false;
 var h=r.headers;if(h==null||typeof h!=='object')return false;
 for(var i=0;i<H.length;i++){if(own(h,H[i]))return false;}
 if(noTransform(val(h,'cache-control')))return false;
-var ua=val(h,'user-agent');return ua.length>0&&R.test(ua);
+${isExtended ? `return true;
 }
+${variantCode({ observeAgents, markdownByAccept, agents: policy.agents })}` : `var ua=val(h,'user-agent');return ua.length>0&&R.test(ua);
+}`}
 function handler(event){
 var r=null,v='origin';
 try{r=event.request;}catch(e){r=null;}
 if(r==null||typeof r!=='object')r={};
 try{if(r.headers==null||typeof r.headers!=='object')r.headers={};}catch(e){}
-try{if(eligible(r))v='reader';}catch(e){v='origin';}
+try{${isExtended ? "v=variant(r);" : "if(eligible(r))v='reader';"}}catch(e){v='origin';}
 try{r.headers[V]={value:v};}catch(e){return r;}
-if(v==='reader'){try{cf.selectRequestOriginById(O);}catch(e){r.headers[V]={value:'origin'};}}
+if(${isExtended ? "v!=='origin'" : "v==='reader'"}){try{cf.selectRequestOriginById(O);}catch(e){r.headers[V]={value:'origin'};}}
 return r;
 }
 `;

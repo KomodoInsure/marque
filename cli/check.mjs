@@ -35,6 +35,7 @@ export const DEFAULT_TIMEOUT_MS = 10_000;
 const MIN_TIMEOUT_MS = 100;
 const MAX_TIMEOUT_MS = 60_000;
 const MAX_MAX_BYTES = 64 * 1024 * 1024;
+const MAX_ACCEPT_LENGTH = 1024;
 
 export const HELP = `Usage:
   marque check <http(s)-url> [options]
@@ -59,6 +60,10 @@ Input:
   --max-bytes <n>            Max response bytes (default ${core.DEFAULT_MAX_BYTES})
   --markdown                 Check what a reader that asks for Markdown would get
                              (converted locally; the live request is unchanged)
+  --markdown-by-accept       With --markdown, also check non-reader clients that
+                             prefer Markdown (they never get compact HTML)
+  --accept <value>           (file) Local Accept header, e.g. "text/html"
+                             (replaces the one --markdown implies)
 
 Assertions (repeatable):
   --expect-text <text>       Visible text that must survive the rewrite
@@ -95,6 +100,7 @@ const VALUE_OPTIONS = new Set([
   "status",
   "url",
   "user-agent",
+  "accept",
   "timeout-ms",
   "max-bytes",
   "preview-out",
@@ -110,7 +116,7 @@ const LIST_OPTIONS = new Map([
   ["expect-action", "expectAction"],
   ["verified-equivalent", "verifiedEquivalent"],
 ]);
-const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown"]);
+const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-by-accept"]);
 
 function parseIntStrict(raw, name, min, max) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`--${name} must be an integer`);
@@ -138,6 +144,7 @@ export function parseArgs(argv) {
     force: false,
     verbose: false,
     markdown: false,
+    "markdown-by-accept": false,
     help: false,
     seen: new Set(),
   };
@@ -198,13 +205,18 @@ export function buildPlan(opts) {
   if (opts.force && opts["preview-out"] === undefined) throw new UsageError("--force only applies to --preview-out");
 
   if (!fileMode) {
-    for (const name of ["public", "header", "status", "url"]) {
+    for (const name of ["public", "header", "status", "url", "accept"]) {
       if (opts.seen.has(name)) throw new UsageError(`--${name} is only allowed with --file (a live URL is never simulated)`);
     }
   }
 
   const userAgent = opts["user-agent"] ?? DEFAULT_USER_AGENT;
   if (!userAgent || /[\u0000-\u001f\u007f]/.test(userAgent)) throw new UsageError("--user-agent must be non-empty printable text");
+  const { accept } = opts;
+  // The value itself is never echoed, here or in the report.
+  if (accept !== undefined && (accept.trim() === "" || accept.length > MAX_ACCEPT_LENGTH || /[^\x20-\x7e]/.test(accept))) {
+    throw new UsageError(`--accept must be 1 to ${MAX_ACCEPT_LENGTH} printable ASCII characters`);
+  }
   const timeoutMs =
     opts["timeout-ms"] === undefined
       ? DEFAULT_TIMEOUT_MS
@@ -272,6 +284,8 @@ export function buildPlan(opts) {
     force: opts.force,
     verbose: opts.verbose,
     markdown: opts.markdown,
+    markdownByAccept: opts["markdown-by-accept"],
+    accept,
   };
 }
 
@@ -316,6 +330,18 @@ const NEXT_ACTIONS = {
   unsafe_request_header: "Skipped by policy: the request carried a personalization or bypass header.",
   request_cache_control_malformed: "Skipped by policy: the request Cache-Control was malformed.",
   request_no_transform: "Skipped by policy: the request asked for Cache-Control: no-transform.",
+  // Core tells agents apart by User-Agent, Accept and signature headers.
+  markdown_not_preferred:
+    'Skipped by policy: a client that is not a named reader needs an Accept that prefers Markdown to HTML; try --accept "text/markdown".',
+  ambiguous_agent:
+    "Skipped by policy: the request's agent signals conflict or are malformed, so it gets the original HTML; name one agent in --user-agent.",
+  interactive_agent:
+    "Skipped by policy: the request names an interactive browser agent, which works on the page itself and always gets the original HTML.",
+  signed_browser_hint:
+    "Skipped by policy: the request carries signature headers that may come from an interactive browser agent, so it gets the original HTML.",
+  navigation_request:
+    "Skipped by policy: the request looks like a browser loading a page for a person, so it gets the original HTML.",
+  crawler_not_eligible: "Skipped by policy: search and training crawlers always get the original HTML.",
   // Response side.
   redirect: `Skipped by policy: the target redirects; check the final URL directly or ${LEAVE}`,
   status_not_200: `Skipped by policy: only 200 responses are rewritten; ${LEAVE}`,
@@ -341,6 +367,8 @@ const NEXT_ACTIONS = {
   invalid_utf8: `Kept original: the body is not valid UTF-8; ${LEAVE}`,
   stream_error: "Kept original: the body stream failed; re-run, and leave the path unenrolled if it repeats.",
   runtime_error: "Kept original: core hit an internal error and failed safe; re-run, and report it if it repeats.",
+  markdown_unavailable:
+    "Kept original: this page can't be converted to Markdown safely, and a client that is not a named reader falls back to the original HTML, never to compact HTML.",
   not_smaller: `No reduction: the rewrite would not shrink this page; ${LEAVE}`,
   no_decision: "Skipped: core reported no decision; leave this path unenrolled.",
 };
@@ -391,13 +419,18 @@ function reviewNextAction(report) {
   return `Before enrolling: ${parts.join("; ")}. Otherwise leave the path unenrolled; re-run after any change.`;
 }
 
-function nextActionFor(report) {
+const MARKDOWN_ONLY_NOTE =
+  "This check simulated an anonymous non-navigating Markdown request (User-Agent and Accept only, without browser Sec-Fetch-* headers).";
+
+function nextActionFor(report, plan) {
   const path = report.target?.path ?? "this path";
   switch (report.verdict) {
-    case "pass":
-      return report.simulated
+    case "pass": {
+      const passed = report.simulated
         ? `Fixture passed under a labelled simulation (markup only); confirm the live URL at ${path} with \`marque check <url>\` before enrolling.`
         : `Checks passed for this exact path (${path}). They verify markup only: confirm live cache isolation and staging behavior before enrolling, and re-run whenever the page changes.`;
+      return report.agent?.deliveryMode === "markdown_only" ? `${passed} ${MARKDOWN_ONLY_NOTE}` : passed;
+    }
     case "blocked":
       return "Do not enroll yet: resolve the blocked assertions/findings above, then re-run.";
     case "review":
@@ -405,7 +438,7 @@ function nextActionFor(report) {
     case "error":
       return "Nothing was evaluated: fix the error above and re-run; do not enroll on this result.";
     case "bypass":
-      return withReasonCode(bypassNextAction(report), report.decision?.reason);
+      return withReasonCode(bypassNextAction(report, plan), report.decision?.reason);
     default:
       return "Fix the command line and re-run (see marque check --help).";
   }
@@ -417,12 +450,18 @@ function withReasonCode(message, reason) {
   return `${message} [${reason}]`;
 }
 
-function bypassNextAction(report) {
+function bypassNextAction(report, plan) {
   const reason = report.decision?.reason;
   if (report.mode === "file" && !report.simulated && reason === "cache_control_not_public") {
     return 'Local file is not a public HTTP response: re-run with --public (or --header "Cache-Control: public, max-age=300") for a labelled simulation.';
   }
   if (reason === "status_not_200" && report.status >= 300 && report.status < 400) return NEXT_ACTIONS.redirect;
+  if (reason === "not_reader" && plan.markdownByAccept && !plan.markdown) {
+    return "Skipped by policy: --markdown-by-accept has no effect without --markdown; add --markdown to check Markdown for clients that are not named readers.";
+  }
+  if (reason === "no_change" && report.agent?.deliveryMode === "markdown_only") {
+    return "Kept original: Markdown would not shrink this page, and a client that is not a named reader never gets compact HTML.";
+  }
   return NEXT_ACTIONS[reason] ?? `Skipped by core (${reason ?? "unknown"}): verify the page is public, 200 and text/html, or ${LEAVE}`;
 }
 
@@ -432,6 +471,44 @@ function withSavings(decision) {
   const bytesSaved = known ? bytesBefore - bytesAfter : null;
   const percentSaved = known && bytesBefore > 0 ? Math.round((bytesSaved / bytesBefore) * 1000) / 10 : null;
   return { ...decision, bytesSaved, percentSaved };
+}
+
+/** Whether a diagnostic option asks for report.agent. */
+const wantsAgent = plan => plan.accept !== undefined || plan.markdownByAccept === true;
+
+/** The core options that decide what a request may be served. */
+const deliveryOptions = plan => ({
+  ...(plan.markdown && { markdown: true }),
+  ...(plan.markdownByAccept && { markdownByAccept: true }),
+});
+
+/** Where the local request's Accept header comes from. */
+function acceptSource(plan) {
+  if (plan.accept !== undefined) return "explicit";
+  return plan.markdown ? "implied_markdown" : "none";
+}
+
+/**
+ * How core sees the local request, and which headers it was given. Only closed
+ * enums, booleans, header names and fixed codes: the User-Agent and Accept
+ * values themselves are never reported.
+ */
+function agentReport(request, paths, plan, headerNames) {
+  const { family, kind, verification, prefersMarkdown } = core.classifyAgent(request);
+  const delivery = core.inspectRequestDelivery(request, paths, deliveryOptions(plan));
+  return {
+    family,
+    kind,
+    verification,
+    prefersMarkdown,
+    deliveryMode: delivery.mode,
+    allowCompactHtml: delivery.allowCompactHtml,
+    allowMarkdown: delivery.allowMarkdown,
+    deliveryReason: delivery.reason,
+    simulatedRequestHeaders: headerNames,
+    acceptSource: acceptSource(plan),
+    browserSignalsSimulated: false, // never Sec-Fetch-*, Upgrade-Insecure-Requests, (Sec-)Purpose or Signature-*
+  };
 }
 
 function baseReport(plan) {
@@ -468,6 +545,7 @@ function baseReport(plan) {
         percentSaved: null,
       },
     }),
+    ...(wantsAgent(plan) && { agent: null }), // set by check() before any input is read
     assertions: [],
     findings: [],
     actions: null,
@@ -477,10 +555,11 @@ function baseReport(plan) {
   };
 }
 
-function finish(report, verdict) {
+/** `plan` is needed for a bypass only. */
+function finish(report, verdict, plan) {
   report.verdict = verdict;
   report.exitCode = EXIT_CODES[verdict];
-  report.nextAction = nextActionFor(report);
+  report.nextAction = nextActionFor(report, plan);
   if (report.markdown && !report.markdown.served) {
     report.markdown.fallbackReason ??= report.error?.code ?? report.decision?.reason ?? null;
   }
@@ -505,7 +584,9 @@ function compareMarkdown(report, { served, output, originalBytes, originalHtml, 
   let fallbackReason = null;
   if (!served) {
     const { markdown, reason } = inspectMarkdown(compactHtml, { url: plan.url.href, maxBytes: plan.maxBytes, originalHtml });
-    if (markdown === null) fallbackReason = reason;
+    // Only --accept can turn Markdown down for a reader; then nothing failed.
+    if (report.agent?.prefersMarkdown === false) fallbackReason = "markdown_not_preferred";
+    else if (markdown === null) fallbackReason = reason;
     else fallbackReason = Buffer.byteLength(markdown, "utf8") >= htmlBytesAfter ? "not_smaller" : "not_served";
   }
   const html = withSavings({ bytesBefore: decision.bytesBefore, bytesAfter: htmlBytesAfter });
@@ -530,11 +611,11 @@ export async function check(plan, io = {}) {
   const report = baseReport(plan);
   const pathname = plan.url.pathname;
   const paths = [pathname];
-  const request = new Request(plan.url.href, {
-    method: "GET",
-    // Read by core only: fetchTarget() still sends just the User-Agent.
-    headers: { "user-agent": plan.userAgent, ...(plan.markdown && { accept: "text/markdown" }) },
-  });
+  const accept = plan.accept ?? (plan.markdown ? "text/markdown" : null);
+  // Read by core only: fetchTarget() still sends just the User-Agent.
+  const localHeaders = { "user-agent": plan.userAgent, ...(accept !== null && { accept }) };
+  const request = new Request(plan.url.href, { method: "GET", headers: localHeaders });
+  if (wantsAgent(plan)) report.agent = agentReport(request, paths, plan, Object.keys(localHeaders));
 
   let response;
   let originalBytes = null;
@@ -558,6 +639,7 @@ export async function check(plan, io = {}) {
         userAgent: plan.userAgent,
         timeoutMs: plan.timeoutMs,
         maxBytes: plan.maxBytes,
+        eligibilityOptions: deliveryOptions(plan),
         fetch: io.fetch,
       });
       response = fetched.response;
@@ -590,7 +672,7 @@ export async function check(plan, io = {}) {
   try {
     result = await core.optimize(request, response, paths, {
       maxBytes: plan.maxBytes,
-      ...(plan.markdown && { markdown: true }),
+      ...deliveryOptions(plan),
       onDecision,
     });
   } catch {
@@ -640,12 +722,12 @@ export async function check(plan, io = {}) {
     report.decision.bytesAfter < report.decision.bytesBefore;
   if (decision.outcome !== "optimized" || !rewritten) {
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: no rewrite", plan.url.href);
-    return { report: finish(report, "bypass"), transformedOutput: null };
+    return { report: finish(report, "bypass", plan), transformedOutput: null };
   }
   if (!smaller) {
     report.decision.reason = "not_smaller";
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: rewrite not smaller", plan.url.href);
-    return { report: finish(report, "bypass"), transformedOutput: null };
+    return { report: finish(report, "bypass", plan), transformedOutput: null };
   }
 
   if (!originalBytes) {
@@ -703,30 +785,85 @@ function describeOmissions(omissions) {
  * Markdown, or null when the reader gets compact HTML after all.
  */
 function withMarkdown(analysis, report, markdown, input) {
-  const findings = [...analysis.findings];
+  const markdownOnly = report.agent?.deliveryMode === "markdown_only";
+  let findings = [...analysis.findings];
   if (markdown === null) {
     findings.push({
       code: "markdown_fallback_to_html",
       severity: "review",
-      message: `Markdown conversion fell back to compact HTML (${report.markdown.fallbackReason}).`,
+      message:
+        report.markdown.fallbackReason === "markdown_not_preferred"
+          ? "The reader's Accept does not prefer Markdown, so it gets compact HTML."
+          : `Markdown conversion fell back to compact HTML (${report.markdown.fallbackReason}).`,
     });
     return { ...analysis, findings };
   }
   const { omittedForms, omissions, assertions: actions } = compareMarkdownActions({ analysis, markdown });
-  if (omittedForms > 0) {
+  const omitted = omittedForms > 0 ? `${omittedForms} visible form${omittedForms === 1 ? "" : "s"} ${describeOmissions(omissions)}` : null;
+  if (markdownOnly) {
+    // A form listed as an action is still no form for --expect-form, and there is no HTML to fall back on.
+    if (omitted !== null || analysis.actions.forms.length > 0) {
+      findings.push({
+        code: "markdown_omits_forms",
+        severity: "info",
+        message:
+          "Markdown has no forms, and markdown_only clients never receive compact HTML." +
+          (omitted === null ? "" : ` It offers no action for ${omitted}.`),
+      });
+    }
+  } else if (omitted !== null) {
     findings.push({
       code: "markdown_omits_forms",
       severity: "info",
-      message:
-        `Markdown leaves out ${omittedForms} visible form${omittedForms === 1 ? "" : "s"} ${describeOmissions(omissions)}, ` +
-        "so form and tool checks describe the compact HTML only.",
+      message: `Markdown leaves out ${omitted}, so form and tool checks describe the compact HTML only.`,
     });
   }
   // The HTML results for text, links and the canonical URL are replaced, so the
   // verdict is derived again from what is left.
-  const structural = analysis.assertions.filter(a => a.kind === "expect-form" || a.kind === "expect-tool");
-  const assertions = [...analyzeMarkdownAssertions({ markdown, ...input }), ...structural, ...actions];
-  return { ...analysis, status: "pass", findings, assertions };
+  let structural = analysis.assertions.filter(a => a.kind === "expect-form" || a.kind === "expect-tool");
+  const markdownAssertions = analyzeMarkdownAssertions({ markdown, ...input });
+  if (markdownOnly) {
+    const checked = markdownOnlyStructural(structural, markdownAssertions, input.assertions);
+    structural = checked.assertions;
+    // These describe tools in compact HTML, which this client never receives.
+    findings = findings.filter(f => f.code !== "missing_required_tool" && f.code !== "declarative_tool_result_unverified");
+    findings.push(...checked.findings);
+  }
+  return { ...analysis, status: "pass", findings, assertions: [...markdownAssertions, ...structural, ...actions] };
+}
+
+/**
+ * Judge the form and tool assertions for a client that only ever gets Markdown.
+ * Markdown has neither, so a form always fails, and a tool passes only through an
+ * operator-verified equivalent backed by a link that is in the Markdown itself.
+ * A GET form that Markdown lists as an action is --expect-action's to check.
+ */
+function markdownOnlyStructural(structural, markdownAssertions, { expectTool, verifiedEquivalents }) {
+  const linkPassed = markdownAssertions.some(a => a.kind === "expect-link" && a.ok === true);
+  const findings = [];
+  const block = (code, message) => findings.push({ code, severity: "block", message });
+  let toolIndex = 0; // analyzeHtml() returns one result per --expect-tool, in order
+  const assertions = structural.map(({ kind, target }) => {
+    if (kind === "expect-form") {
+      block(
+        "missing_required_form",
+        `Required form "${target}" is not in the Markdown: Markdown omits forms, and markdown_only clients never receive compact HTML. ` +
+          "To check a GET form that Markdown lists as an action, use --expect-action instead.",
+      );
+      return { kind, target, ok: false, reason: "form_not_in_markdown" };
+    }
+    const name = expectTool[toolIndex++]; // as typed; `target` is a redacted echo
+    const verified = verifiedEquivalents.includes(name);
+    // As in analyzeHtml(), a name without any identifier character never passes.
+    if (verified && linkPassed && /[\w.:-]/.test(name)) return { kind, target, ok: true, reason: "verified_plain_html_equivalent" };
+    block(
+      "missing_required_tool",
+      `Required tool "${target}" is not in the Markdown: Markdown omits forms and tools, and markdown_only clients never receive compact HTML. ` +
+        "If a Markdown link provides a verified equivalent, pass --expect-link for it with --verified-equivalent.",
+    );
+    return { kind, target, ok: false, reason: verified ? "equivalent_not_present" : "tool_not_in_markdown" };
+  });
+  return { assertions, findings };
 }
 
 function internalErrorReport() {

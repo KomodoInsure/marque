@@ -1,4 +1,6 @@
 import { isReader } from "./reader.mjs";
+import { inspectAgent } from "./agents.mjs";
+import { prefersMarkdown } from "./negotiation.mjs";
 
 export const DEFAULT_MAX_BYTES = 1_048_576; // 1 MiB
 
@@ -152,56 +154,182 @@ const ALLOW = Object.freeze({ ok: true });
 const deny = reason => ({ ok: false, reason });
 
 /**
- * Request-side eligibility with a reason. Never throws.
+ * What an eligible request may be served: "reader" gets compact HTML, or
+ * Markdown when enabled and preferred; "markdown_only" gets Markdown or the
+ * original page, never compact HTML; "none" gets the original page.
+ */
+export const DELIVERY_MODES = Object.freeze(["none", "reader", "markdown_only"]);
+
+const delivery = (mode, allowCompactHtml, allowMarkdown, reason) =>
+  Object.freeze({ ok: mode !== "none", mode, allowCompactHtml, allowMarkdown, reason });
+const noDelivery = reason => delivery("none", false, false, reason);
+
+// Fetch Metadata values that a programmatic fetch() sends. Anything else,
+// malformed values included, counts as a navigation or a subresource load.
+const FETCH_MODES = ["cors", "no-cors", "same-origin", "websocket"];
+const FETCH_DESTS = ["empty"];
+const FETCH_SITES = ["same-origin", "same-site", "cross-site"];
+// Headers that only browsers send, for navigations and speculative loads.
+const NAVIGATION_HEADERS = ["sec-fetch-user", "upgrade-insecure-requests", "sec-purpose", "purpose"];
+
+/**
+ * True when request headers look like a browser loading a page (or part of
+ * one), where Markdown would replace what a person is about to see. Unknown
+ * and malformed values count as navigations. Never throws.
+ * @param {Request} request
+ * @returns {boolean}
+ */
+export function isNavigationRequest(request) {
+  try {
+    const { headers } = request;
+    const deviates = (name, allowed) => {
+      const value = headers.get(name) ?? null;
+      return value !== null && !allowed.includes(value.trim().toLowerCase());
+    };
+    return deviates("sec-fetch-mode", FETCH_MODES) || deviates("sec-fetch-dest", FETCH_DESTS) ||
+      deviates("sec-fetch-site", FETCH_SITES) || NAVIGATION_HEADERS.some(name => headers.has(name));
+  } catch {
+    return true;
+  }
+}
+
+const DEFENSIVE_KEYS = ["host", "verifiedSignature", "verifySignature"];
+
+/**
+ * The trusted evidence that may matter while serving: it can reveal that an
+ * interactive agent or a crawler sent the request, or disprove the identity it
+ * claims, which only ever denies a rewrite. clientIp and ipRanges are left out, because an address only confirms
+ * a family that is already named and so cannot change the decision.
+ *
+ * Returns undefined without any of the keys, so that nothing is verified by
+ * default. A getter that throws counts as a missing key.
+ * @param {unknown} options
+ * @returns {{ host?: unknown, verifiedSignature?: unknown, verifySignature?: unknown } | undefined}
+ */
+export function defensiveAgentOptions(options) {
+  let evidence;
+  for (const key of DEFENSIVE_KEYS) {
+    try {
+      if (options != null && Object.hasOwn(options, key)) evidence = { ...evidence, [key]: options[key] };
+    } catch {
+      // Unreadable evidence is no evidence.
+    }
+  }
+  return evidence;
+}
+
+/** Why a request that names a reader is refused, or null. */
+function readerConflict(agent, request) {
+  const kinds = agent.matchedKinds;
+  if (agent.malformedUserAgent || agent.malformedSignatureAgent) return "ambiguous_agent";
+  if (agent.hasInteractiveConflict || kinds.includes("browser")) return "interactive_agent";
+  if (agent.hasCrawlerConflict || kinds.includes("search") || kinds.includes("training")) return "crawler_not_eligible";
+  if (agent.hasSignatureHeaders) return "signed_browser_hint";
+  if (kinds.some(kind => kind !== "reader")) return "ambiguous_agent";
+  // The host disproved a named reader, or two signature checks disagree.
+  if (agent.verificationFailed) return "ambiguous_agent";
+  if (isNavigationRequest(request)) return "navigation_request";
+  return null; // two readers in one User-Agent stay eligible to preserve v0.3 reader behavior
+}
+
+/** Why a request without a reader token is refused Markdown, or null. */
+function nonReaderExclusion(agent, request) {
+  const kinds = agent.matchedKinds;
+  if (kinds.includes("browser") || agent.hasSignedBrowserHint) return "interactive_agent";
+  if (kinds.includes("search") || kinds.includes("training")) return "crawler_not_eligible";
+  if (agent.ambiguous) return "ambiguous_agent";
+  if (agent.hasSignatureHeaders && !agent.hasKnownFetcherSignature) return "signed_browser_hint";
+  if (isNavigationRequest(request)) return "navigation_request";
+  return null;
+}
+
+/**
+ * What a request may be served, with a reason when that is only the original
+ * page. Never throws, and returns a frozen object with exactly five keys.
+ *
+ * The three named readers are always considered. With `markdown: true` and
+ * `markdownByAccept: true` (both exactly true), any other client whose Accept
+ * prefers Markdown is too, unless it may be a browser or a crawler.
+ *
+ * `host`, `verifiedSignature` and `verifySignature` are optional trusted
+ * evidence, described in agents.mjs. They can only turn a request down: they
+ * never make a client a reader.
  *
  * Reasons are stable, short snake_case codes that never carry request data
  * (no URL, header value, user agent, credential or error message):
  * invalid_input, method_not_get, path_not_enrolled, query_string,
  * unsafe_request_header, request_cache_control_malformed,
- * request_no_transform, not_reader.
+ * request_no_transform, not_reader, markdown_not_preferred, interactive_agent,
+ * signed_browser_hint, crawler_not_eligible, ambiguous_agent,
+ * navigation_request.
  * @param {Request} request
  * @param {string[]} paths exact URL paths, e.g. ["/pricing"]
- * @returns {{ ok: true } | { ok: false, reason: string }}
+ * @param {{ markdown?: boolean, markdownByAccept?: boolean } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
+ * @returns {Readonly<{ ok: boolean, mode: "none" | "reader" | "markdown_only", allowCompactHtml: boolean, allowMarkdown: boolean, reason: string | null }>}
  */
-export function requestEligibility(request, paths) {
+export function inspectRequestDelivery(request, paths, options = {}) {
   try {
-    if (!isRequestLike(request) || !Array.isArray(paths) || paths.length === 0) return deny("invalid_input");
-    if (request.method !== "GET") return deny("method_not_get");
+    if (!isRequestLike(request) || !Array.isArray(paths) || paths.length === 0) return noDelivery("invalid_input");
+    // A getter that throws is caught below, as invalid_input.
+    const markdown = options?.markdown === true;
+    const markdownByAccept = markdown && options?.markdownByAccept === true;
+    if (request.method !== "GET") return noDelivery("method_not_get");
 
     let url;
     try {
       url = new URL(request.url);
     } catch {
-      return deny("invalid_input");
+      return noDelivery("invalid_input");
     }
-    if (!paths.some(p => typeof p === "string" && p === url.pathname)) return deny("path_not_enrolled");
+    if (!paths.some(p => typeof p === "string" && p === url.pathname)) return noDelivery("path_not_enrolled");
     // Any query parameter disables the rewrite. An empty trailing "?" counts as
     // no parameters (url.search is ""), matching upstreams such as CloudFront
     // Functions that cannot tell "/pricing?" from "/pricing".
-    if (url.search !== "") return deny("query_string");
+    if (url.search !== "") return noDelivery("query_string");
 
     const headers = request.headers;
-    if (UNSAFE_REQUEST_HEADERS.some(h => headers.has(h))) return deny("unsafe_request_header");
+    if (UNSAFE_REQUEST_HEADERS.some(h => headers.has(h))) return noDelivery("unsafe_request_header");
     // Request Cache-Control: no-transform, or malformed (fail closed).
     const cc = parseDirectives(headers.get("cache-control"));
-    if (cc.malformed) return deny("request_cache_control_malformed");
-    if (cc.names.has("no-transform")) return deny("request_no_transform");
+    if (cc.malformed) return noDelivery("request_cache_control_malformed");
+    if (cc.names.has("no-transform")) return noDelivery("request_no_transform");
 
-    if (!isReader(headers.get("user-agent"))) return deny("not_reader");
-    return ALLOW;
+    if (isReader(headers.get("user-agent"))) {
+      const reason = readerConflict(inspectAgent(request, defensiveAgentOptions(options)), request);
+      return reason === null ? delivery("reader", true, markdown, null) : noDelivery(reason);
+    }
+    if (!markdownByAccept) return noDelivery("not_reader");
+    // Browsers leave here, before any agent is looked up.
+    if (!prefersMarkdown(headers.get("accept"))) return noDelivery("markdown_not_preferred");
+    const reason = nonReaderExclusion(inspectAgent(request, defensiveAgentOptions(options)), request);
+    return reason === null ? delivery("markdown_only", false, true, null) : noDelivery(reason);
   } catch {
-    return deny("invalid_input");
+    return noDelivery("invalid_input");
   }
+}
+
+/**
+ * Request-side eligibility with a reason: inspectRequestDelivery() without the
+ * delivery mode. Never throws.
+ * @param {Request} request
+ * @param {string[]} paths exact URL paths, e.g. ["/pricing"]
+ * @param {Parameters<typeof inspectRequestDelivery>[2]} [options]
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function requestEligibility(request, paths, options = {}) {
+  const result = inspectRequestDelivery(request, paths, options);
+  return result.ok ? ALLOW : deny(result.reason);
 }
 
 /**
  * Request-side eligibility. Never throws.
  * @param {Request} request
  * @param {string[]} paths exact URL paths, e.g. ["/pricing"]
+ * @param {Parameters<typeof inspectRequestDelivery>[2]} [options]
  * @returns {boolean}
  */
-export function shouldOptimize(request, paths) {
-  return requestEligibility(request, paths).ok;
+export function shouldOptimize(request, paths, options = {}) {
+  return requestEligibility(request, paths, options).ok;
 }
 
 const UTF8_LABELS = new Set(["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"]);

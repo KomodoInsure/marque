@@ -1,4 +1,4 @@
-// The opt-in `markdown` and `onProcessingStart` options of optimize().
+// The opt-in `markdown`, `markdownByAccept` and `onProcessingStart` options of optimize().
 // Behaviour without them is covered by optimize.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -654,4 +654,240 @@ test("onOriginalHtml gets the page that a compact result was made from, and cann
   const failing = await optimize(request({ accept: "text/html" }), page(PAGE), PATHS, { onOriginalHtml: () => { throw new Error("no"); } });
   assert.equal(await failing.text(), optimizeHtml(PAGE));
   await optimize(request(), page(PAGE), PATHS, { markdown: true, onOriginalHtml: () => assert.fail("Markdown was served") });
+});
+
+// --- markdownByAccept ----------------------------------------------------------
+
+const BY_ACCEPT = { markdown: true, markdownByAccept: true };
+const CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+const HIDDEN = '<div aria-hidden="true"><p>A paragraph that assistive technology never sees at all.</p></div>';
+
+/** request() for a client that is not a reader; agent: null sends no User-Agent. */
+function clientRequest({ agent = CHROME, ...rest } = {}) {
+  const req = request({ agent: agent ?? "", ...rest });
+  if (agent === null) req.headers.delete("user-agent");
+  return req;
+}
+
+/** The original Response comes back with its body unread, and processing starts only on a fallback or no change. */
+async function assertOriginal(req, res, body, expected, label, options = BY_ACCEPT) {
+  let starts = 0;
+  const { result, decision } = await decide(req, res, { ...options, onProcessingStart: () => { starts++; } });
+  assert.equal(result, res, `${label}: the original Response object`);
+  assert.deepEqual(decision, { ...expected, format: null }, label);
+  assert.equal(starts, expected.outcome === "bypass" || expected.reason === "too_large" ? 0 : 1, `${label}: onProcessingStart`);
+  assert.equal(res.bodyUsed, false, `${label}: unread`);
+  assert.equal(await res.text(), body, label);
+}
+
+const bypass = reason => ({ outcome: "bypass", reason, bytesBefore: null, bytesAfter: null });
+const kept = (outcome, reason, body) => ({ outcome, reason, bytesBefore: utf8Bytes(body), bytesAfter: utf8Bytes(body) });
+
+test("markdownByAccept without markdown: true, or not exactly true, leaves non-readers alone", async () => {
+  for (const [options, keys] of [
+    [{ markdownByAccept: true }, 4], [{ markdown: false, markdownByAccept: true }, 4], [{ markdown: 1, markdownByAccept: true }, 4],
+    [{ markdown: "true", markdownByAccept: true }, 4],
+    // With markdown: true every snapshot has a format.
+    [{ markdown: true }, 5], [{ markdown: true, markdownByAccept: "true" }, 5], [{ markdown: true, markdownByAccept: 1 }, 5],
+  ]) {
+    for (const agent of [CHROME, "curl/8.7.1", "ExaUser/1.0", null]) {
+      const label = `${JSON.stringify(options)} ${agent}`;
+      const decisions = [];
+      const res = page();
+      assert.equal(await optimize(clientRequest({ agent }), res, PATHS, { ...options, onDecision: d => decisions.push(d) }), res, label);
+      assert.deepEqual(decisions, [keys === 4 ? bypass("not_reader") : { ...bypass("not_reader"), format: null }], label);
+      assert.equal(res.bodyUsed, false, label);
+      assert.equal(await res.text(), PAGE, label);
+    }
+  }
+});
+
+test("markdownByAccept serves Markdown to unnamed clients and known fetchers that prefer it", async () => {
+  const body = html(`${HEAVY}${robotsMeta("noindex, noai")}${canonical(CANONICAL)}`);
+  const want = htmlToMarkdown(optimizeHtml(body), { url: URL_ });
+  for (const agent of [
+    CHROME, "curl/8.7.1", null, "Google-GeminiNotebook", "Google-NotebookLM", "MistralAI-User/1.0", "ExaUser/1.0", "FirecrawlAgent/1.0",
+    "Shap-User/1.0", "DuckAssistBot/1.0",
+  ]) {
+    const label = String(agent);
+    const { result, decision } = await decide(clientRequest({ agent }), page(body, { "X-Robots-Tag": "noarchive", ETag: '"v1"' }), BY_ACCEPT);
+    assert.equal(await result.text(), want, label);
+    for (const [name, value] of [
+      ["content-type", "text/markdown; charset=utf-8"], ["x-content-type-options", "nosniff"], ["cache-control", "private, no-store"],
+      ["vary", "Accept-Encoding, Accept, User-Agent"], ["x-robots-tag", "noarchive, noindex, noai"],
+      ["link", `<${CANONICAL}>; rel="canonical"`], ["etag", null],
+    ]) assert.equal(result.headers.get(name), value, `${label}: ${name}`);
+    assert.deepEqual(decision, {
+      outcome: "optimized", reason: "optimized", bytesBefore: utf8Bytes(body), bytesAfter: utf8Bytes(want), format: "markdown",
+    }, label);
+  }
+});
+
+test("a non-reader gets the original, never compact HTML, when a page has no Markdown", async () => {
+  const body = html(HEAVY, HIDDEN);
+  assert.ok(utf8Bytes(optimizeHtml(body)) < utf8Bytes(body), "compact HTML would be smaller");
+  for (const agent of [CHROME, "ExaUser/1.0"]) {
+    await assertOriginal(clientRequest({ agent }), page(body), body, kept("fallback", "markdown_unavailable", body), agent);
+  }
+  const { result, decision } = await decide(request(), page(body), BY_ACCEPT);
+  assert.equal(decision.format, "html");
+  assert.equal(await result.text(), optimizeHtml(body), "a reader still gets compact HTML");
+});
+
+test("a non-reader gets the original, never compact HTML, when Markdown is not smaller", async () => {
+  // One has nothing to strip; the other would be served to a reader as compact HTML.
+  for (const [body, format] of [[html("", LINKS), null], [html(HEAVY, LINKS), "html"]]) {
+    assert.ok(utf8Bytes(htmlToMarkdown(optimizeHtml(body), { url: URL_ })) >= utf8Bytes(body));
+    await assertOriginal(clientRequest(), page(body), body, kept("unchanged", "no_change", body), String(format));
+    assert.equal((await decide(request(), page(body), BY_ACCEPT)).decision.format, format);
+  }
+});
+
+test("a non-reader gets Markdown that is smaller than the original, even if compact HTML is smaller still", async () => {
+  const body = html(`${HEAVY}<style>${"h1 { color: navy } ".repeat(400)}</style>`, LINKS);
+  const markdown = htmlToMarkdown(optimizeHtml(body), { url: URL_ });
+  assert.ok(utf8Bytes(optimizeHtml(body)) < utf8Bytes(markdown) && utf8Bytes(markdown) < utf8Bytes(body));
+  const { result, decision } = await decide(clientRequest(), page(body), BY_ACCEPT);
+  assert.equal(await result.text(), markdown);
+  assert.deepEqual(decision, {
+    outcome: "optimized", reason: "optimized", bytesBefore: utf8Bytes(body), bytesAfter: utf8Bytes(markdown), format: "markdown",
+  });
+  assert.equal((await decide(request(), page(body), BY_ACCEPT)).decision.format, "html", "a reader gets the smallest version");
+});
+
+test("excluded non-readers get the original response unread, before any processing", async () => {
+  for (const [reason, input, options] of [
+    ["interactive_agent", { agent: "Claude-Agent/1.0" }],
+    ["interactive_agent", { agent: "Google-Agent/1.0" }],
+    ["interactive_agent", { input: { "Signature-Agent": '"https://chatgpt.com"' } }],
+    ["interactive_agent", {}, { host: { verified: true, family: "ChatGPT-Agent" } }],
+    ["signed_browser_hint", { input: { Signature: "sig1=:YQ==:" } }],
+    ["signed_browser_hint", { input: { "Signature-Input": 'sig1=("@authority")' } }],
+    ["navigation_request", { input: { "Sec-Fetch-Mode": "navigate" } }],
+    ["navigation_request", { input: { "Sec-Fetch-Dest": "document" } }],
+    ["navigation_request", { input: { "Sec-Fetch-User": "?1" } }],
+    ["navigation_request", { input: { "Upgrade-Insecure-Requests": "1" } }],
+    ["crawler_not_eligible", { agent: "GPTBot/1.0" }],
+    ["crawler_not_eligible", { agent: "OAI-SearchBot/1.0" }],
+    ["ambiguous_agent", { agent: "FirecrawlAgent ExaUser" }],
+    ["markdown_not_preferred", { accept: "text/markdown, text/html" }],
+  ]) {
+    const label = `${reason} ${JSON.stringify(input)}`;
+    await assertOriginal(clientRequest(input), page(), PAGE, bypass(reason), label, { ...BY_ACCEPT, ...options });
+  }
+});
+
+test("a reader token beside a browser, crawler, fetcher or navigation gets the original, with or without markdownByAccept", async () => {
+  for (const [reason, input] of [
+    ["interactive_agent", { agent: "ChatGPT-User/1.0 Claude-Agent/1.0" }],
+    ["crawler_not_eligible", { agent: "ChatGPT-User/1.0 GPTBot/1.0" }],
+    ["interactive_agent", { input: { "Signature-Agent": '"https://chatgpt.com"' } }],
+    ["ambiguous_agent", { agent: "ChatGPT-User/1.0 ExaUser/1.0" }],
+    ["navigation_request", { agent: "Claude-User/1.0", input: { "Sec-Fetch-Mode": "navigate" } }],
+    ["navigation_request", { agent: "ChatGPT-User/1.0", input: { "Sec-Fetch-Dest": "document" } }],
+    ["navigation_request", { agent: "Perplexity-User/1.0", input: { "Sec-Fetch-User": "?1" } }],
+    ["navigation_request", { agent: "Claude-User/1.0", input: { "Upgrade-Insecure-Requests": "1" } }],
+  ]) {
+    for (const markdownByAccept of [undefined, false, true]) {
+      for (const accept of [MARKDOWN, "text/html"]) {
+        await assertOriginal(request({ ...input, accept }), page(), PAGE, bypass(reason),
+          `${JSON.stringify(input)} ${markdownByAccept} ${accept}`, { markdown: true, markdownByAccept });
+      }
+    }
+  }
+});
+
+test("a reader the host disproves gets the original unread; a failed check on an unsigned reader changes nothing", async () => {
+  const claude = () => request({ agent: "Claude-User/1.0" });
+  const host = { verified: false, family: "Claude-User" };
+  const verifySignature = () => ({ verified: false });
+  for (const options of [{}, BY_ACCEPT]) {
+    const label = JSON.stringify(options);
+    await assertOriginal(claude(), page(), PAGE, bypass("ambiguous_agent"), label, { ...options, host });
+    const { result, decision } = await decide(claude(), page(), { ...options, verifySignature });
+    assert.equal(decision.format, "markdown", label);
+    assert.equal(await result.text(), htmlToMarkdown(optimizeHtml(PAGE), { url: URL_ }), label);
+  }
+  // The same without the markdown option.
+  const res = page();
+  assert.equal(await optimize(claude(), res, PATHS, { host }), res);
+  assert.equal(res.bodyUsed, false);
+  assert.equal(await (await optimize(claude(), page(), PATHS, { verifySignature })).text(), optimizeHtml(PAGE));
+});
+
+test("request and response safety guards apply to non-readers", async () => {
+  for (const [reason, input, output] of [
+    ["unsafe_request_header", { input: { Cookie: "session=1" } }],
+    ["query_string", { path: "/pricing?plan=team" }],
+    ["path_not_enrolled", { path: "/account" }],
+    ["response_set_cookie", {}, { "Set-Cookie": "a=1" }],
+    ["cache_control_forbidden", {}, { "Cache-Control": "private" }],
+    ["cache_control_forbidden", {}, { "Cache-Control": "no-store" }],
+  ]) await assertOriginal(clientRequest(input), page(PAGE, output), PAGE, bypass(reason), `${reason} ${JSON.stringify(output)}`);
+
+  const suspense = html("", '<main><h1>Pricing</h1><p>Compare plans and pick the right one.</p><template id="B:0"></template><p>Loading…</p></main>' +
+    '<div hidden id="S:0"><p>Team: $49</p></div><script>$RC("B:0","S:0")</script>');
+  for (const [body, reason] of [[SHELL, "html_shell"], [suspense, "streamed_suspense"], [`${PAGE}<script>unclosed(`, "malformed_html"]]) {
+    await assertOriginal(clientRequest(), page(body), body, kept("fallback", reason, body), reason);
+  }
+
+  const size = utf8Bytes(PAGE);
+  await assertOriginal(clientRequest(), page(), PAGE, { outcome: "fallback", reason: "too_large", bytesBefore: size, bytesAfter: null },
+    "maxBytes", { ...BY_ACCEPT, maxBytes: size - 1 });
+});
+
+test("options.url works for non-readers, and does not change which paths are enrolled", async () => {
+  const markdown = async url => (await decide(clientRequest(), page(), { ...BY_ACCEPT, url })).result.text();
+  const out = await markdown("https://public.example/pricing");
+  assert.ok(out.includes("Source: https://public.example/pricing") && out.includes("(https://public.example/guides/migration)"));
+  assert.ok(!out.includes("aster.example"));
+  const anonymous = await markdown(null);
+  assert.ok(anonymous.includes("(/guides/migration)"));
+  assert.doesNotMatch(anonymous, /Source:|aster\.example/);
+  await assertOriginal(clientRequest({ path: "/account" }), page(), PAGE, bypass("path_not_enrolled"), "url",
+    { ...BY_ACCEPT, url: URL_ });
+});
+
+test("a throwing markdownByAccept getter reports runtime_error and leaves the response unread", async () => {
+  for (const req of [clientRequest(), request()]) {
+    const decisions = [];
+    const options = { markdown: true, onDecision: d => decisions.push(d), get markdownByAccept() { throw new Error("s3cr3t"); } };
+    const res = page();
+    assert.equal(await optimize(req, res, PATHS, options), res);
+    assert.equal(res.bodyUsed, false);
+    assert.equal(await res.text(), PAGE);
+    assert.deepEqual(decisions, [{ outcome: "fallback", reason: "runtime_error", bytesBefore: null, bytesAfter: null, format: null }]);
+  }
+});
+
+test("markdownByAccept clients get form actions in Markdown or the original page, and never trigger onOriginalHtml", async () => {
+  let calls = 0; // optimize() swallows what the callback throws, so count instead
+  const options = { ...BY_ACCEPT, onOriginalHtml: () => { calls++; } };
+  const markdown = async (body, url) => {
+    const { result, decision } = await decide(clientRequest({ agent: null }), page(body), { ...options, url });
+    assert.equal(decision.format, "markdown");
+    return result.text();
+  };
+  const source = renderPlanFitForm({ agentHead: true, origin: "https://aster.example" });
+  for (const [url, endpoint] of [
+    [undefined, "https://aster.example/plan-fit/result"], ["https://public.example/plan-fit", "https://public.example/plan-fit/result"],
+    [null, "/plan-fit/result"],
+  ]) assert.deepEqual(parseMarkdownActions(await markdown(source, url)).map(a => a.endpoint), [endpoint]);
+
+  // Only the original HTML still has the stylesheet that hides the form.
+  const filler = "<p>Every plan includes support, exports and a full audit log for your team.</p>".repeat(4);
+  const withForm = css => html(`${HEAVY}<style>${css}</style>`,
+    `<main><h1>Plans</h1>${filler}<form action="/secret-form" class="hide"><input name="q"><button>Go</button></form></main>${"<div class='spacer-element-with-a-long-name'></div>".repeat(20)}`);
+  for (const [css, isListed] of [["", true], [".hide{display:none}", false]]) {
+    for (const url of [undefined, null]) assert.equal(/## Actions|secret-form/.test(await markdown(withForm(css), url)), isListed, css);
+  }
+
+  const large = html(HEAVY, `<main><h1>Find</h1><p>Search every guide we publish here.</p>${[1, 2, 3, 4].map(n => `<form action=/s${n}><input name=q><button>Go</button></form>`).join("")}</main>`);
+  const compact = optimizeHtml(large);
+  const projected = htmlToMarkdown(compact, { url: URL_, originalHtml: large });
+  assert.equal(parseMarkdownActions(projected).length, 4);
+  assert.ok(utf8Bytes(compact) < utf8Bytes(large) && utf8Bytes(large) < utf8Bytes(projected));
+  assert.ok(utf8Bytes(projected.split("## Actions")[0]) < utf8Bytes(large), "the actions alone make it larger");
+  await assertOriginal(clientRequest({ agent: null }), page(large), large, kept("unchanged", "no_change", large), "large actions", options);
+  assert.equal(calls, 0, "onOriginalHtml");
 });

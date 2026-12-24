@@ -1,9 +1,9 @@
 // A PostHog dashboard for the events ./posthog.mjs sends, as plain data: one
 // dashboard and twelve SQL insights for one site and environment, or eleven
-// without the one for outbox workers. Pure functions on standard Web APIs.
-// Nothing here talks to PostHog;
+// without the one for outbox workers, and four more about other agents if you
+// ask for them. Pure functions on standard Web APIs. Nothing here talks to PostHog;
 // examples/analytics-posthog/provision-dashboard.mjs does that.
-import { EVENT_ENVIRONMENTS, READER_FAMILIES } from "./schema.mjs";
+import { AGENT_KINDS, EVENT_ENVIRONMENTS, READER_FAMILIES } from "./schema.mjs";
 import { POSTHOG_EVENTS, isValidSiteId } from "./posthog.mjs";
 
 export const POSTHOG_DASHBOARD_SCHEMA = "marque.posthog_dashboard.v1";
@@ -21,6 +21,14 @@ export const POSTHOG_DASHBOARD_PANEL_KEYS = Object.freeze([
   "telemetry_coverage_by_version",
   "estimated_compressed_savings_totals",
   "estimated_compressed_savings_by_page",
+]);
+
+/** The panels that `includeAgentObservations` adds, after the others. */
+export const POSTHOG_AGENT_OBSERVATION_PANEL_KEYS = Object.freeze([
+  "agent_observations_over_time",
+  "agent_visits_by_family_and_verification",
+  "agent_requested_vs_actual_format",
+  "agent_observations_by_page",
 ]);
 
 /** The one panel that reads worker heartbeats, which direct delivery never sends. */
@@ -116,6 +124,15 @@ const DAY = "toStartOfDay(timestamp) AS day";
 const readerColumn = reader => reader.toLowerCase().replaceAll("-", "_");
 
 const lineSettings = columns => ({ xAxis: { column: "day" }, yAxis: columns.map(column => ({ column })) });
+// Every detected visit: those of the named readers, which stay reader responses, and those of all other agents. Each is one
+// event. Only events with an `agent` count, so reader responses sent without agent observation are not in these panels.
+const DETECTED_VISITS = Object.freeze({
+  events: Object.freeze([POSTHOG_EVENTS.response, POSTHOG_EVENTS.agentObservation]),
+  where: "properties.marque_agent_schema = 'marque.agent.v1'",
+});
+const PREFERS_MARKDOWN = "coalesce(toString(properties.marque_prefers_markdown), 'false') = 'true'";
+const IS_VERIFIED = "properties.marque_agent_verification = 'verified'";
+const FAMILY = `${orElse("marque_agent_family", "unidentified")} AS family`;
 const daily = { groupBy: "day", orderBy: "day ASC", limit: MAX_DAY_ROWS };
 
 /**
@@ -357,12 +374,98 @@ const PANELS = Object.freeze({
     orderBy: "est_compressed_bytes_saved DESC, page ASC, encoding ASC, format ASC",
     limit: MAX_TABLE_ROWS,
   },
+  agent_observations_over_time: {
+    ...DETECTED_VISITS,
+    label: "Agent visits over time",
+    legacyTitles: [],
+    description: "Daily detected agent visits on enrolled pages by kind, with the named assistants as reader and clients that asked for " +
+      "Markdown or sent conflicting names as unknown.",
+    display: "ActionsLineGraph",
+    chartSettings: lineSettings(AGENT_KINDS),
+    columns: [
+      DAY,
+      ...AGENT_KINDS.map(kind => `countIf(properties.marque_agent_kind = '${kind}') AS ${kind}`),
+      `countIf(event = '${POSTHOG_EVENTS.response}') AS reader_response_events`,
+      `countIf(event = '${POSTHOG_EVENTS.agentObservation}') AS agent_observation_events`,
+      "count() AS total_visits",
+    ],
+    ...daily,
+  },
+  agent_visits_by_family_and_verification: {
+    ...DETECTED_VISITS,
+    label: "Detected agents and verification",
+    legacyTitles: [],
+    description: "Detected agents by family, kind and verification, where claimed is a name that anyone can send and verified is one your host " +
+      "or a signature check confirmed.",
+    display: "ActionsTable",
+    columns: [
+      FAMILY,
+      "properties.marque_agent_kind AS kind",
+      "properties.marque_agent_verification AS verification",
+      "event AS event_stream",
+      "count() AS requests",
+      `countIf(${PREFERS_MARKDOWN}) AS prefers_markdown`,
+      `${countResult("compact")} AS compact`,
+      `${countResult("original")} AS original`,
+      `${countResult("error")} AS errors`,
+      "uniqExact(properties.marque_page) AS pages_seen",
+      "max(timestamp) AS last_seen",
+    ],
+    groupBy: "family, kind, verification, event_stream",
+    orderBy: "requests DESC, family ASC, kind ASC, verification ASC, event_stream ASC",
+    limit: MAX_TABLE_ROWS,
+  },
+  agent_requested_vs_actual_format: {
+    ...DETECTED_VISITS,
+    label: "Requested vs actual format",
+    legacyTitles: [],
+    description: "Whether each agent asked for Markdown and what it got, with the reason, where (passthrough/unknown) means that no format was " +
+      "reported.",
+    display: "ActionsTable",
+    columns: [
+      FAMILY,
+      "properties.marque_agent_kind AS kind",
+      `if(${PREFERS_MARKDOWN}, 'markdown', 'default') AS requested_format`,
+      "properties.marque_result AS actual_result",
+      `${orElse("marque_format", "passthrough/unknown")} AS actual_format`,
+      "properties.marque_reason AS reason",
+      "count() AS requests",
+      `countIf(${IS_VERIFIED}) AS verified_requests`,
+      "uniqExact(properties.marque_page) AS pages_affected",
+      "max(timestamp) AS last_seen",
+    ],
+    groupBy: "family, kind, requested_format, actual_result, actual_format, reason",
+    orderBy: "requests DESC, family ASC, kind ASC, requested_format ASC, actual_result ASC, actual_format ASC, reason ASC",
+    limit: MAX_TABLE_ROWS,
+  },
+  agent_observations_by_page: {
+    ...DETECTED_VISITS,
+    label: "Agent visits by page",
+    legacyTitles: [],
+    description: "Enrolled pages by detected agent visits, with how many asked for Markdown and how many got Markdown, compact HTML or the " +
+      "original page.",
+    display: "ActionsTable",
+    columns: [
+      "properties.marque_page AS page",
+      "count() AS requests",
+      "uniqExact(nullIf(toString(properties.marque_agent_family), '')) AS identified_families", // uniqExact skips NULL
+      `countIf(${IS_VERIFIED}) AS verified_requests`,
+      `countIf(${PREFERS_MARKDOWN}) AS markdown_requested`,
+      "countIf(properties.marque_result = 'compact' AND properties.marque_format = 'markdown') AS served_markdown",
+      "countIf(properties.marque_result = 'compact' AND properties.marque_format = 'html') AS served_compact_html",
+      `${countResult("original")} AS passthrough_original`,
+      `${countResult("error")} AS errors`,
+    ],
+    groupBy: "page",
+    orderBy: "requests DESC, page ASC",
+    limit: MAX_TABLE_ROWS,
+  },
 });
 
-/** One panel's query. `timeFilter` is {filters}, which PostHog fills in, or a fixed interval. */
-function renderSql({ event = POSTHOG_EVENTS.response, columns, where, groupBy, orderBy, limit }, siteId, environment, timeFilter) {
+/** One panel's query, over its one `event` or any of its `events`. `timeFilter` is {filters}, which PostHog fills in, or a fixed interval. */
+function renderSql({ event = POSTHOG_EVENTS.response, events, columns, where, groupBy, orderBy, limit }, siteId, environment, timeFilter) {
   const conditions = [
-    `event = '${event}'`,
+    events ? `event IN (${events.map(name => `'${name}'`).join(", ")})` : `event = '${event}'`,
     `properties.marque_site = '${siteId}'`,
     `properties.marque_environment = '${environment}'`,
     ...(where ? [where] : []),
@@ -398,20 +501,28 @@ function renderSql({ event = POSTHOG_EVENTS.response, columns, where, groupBy, o
  * @param {number | string | null} [options.projectId] the PostHog project this is meant for
  * @param {boolean} [options.includeWorkerHealth] false leaves out the delivery_health panel, for direct delivery
  *   without an outbox worker (default true)
+ * @param {boolean} [options.includeAgentObservations] true adds the POSTHOG_AGENT_OBSERVATION_PANEL_KEYS panels at the
+ *   end, for a collector with `observeAgents` (default false)
  * @returns {{ schema: string, siteId: string, environment: string, days: number, projectId: string | null,
  *   dashboard: { name: string, description: string, tags: string[], filters: object },
  *   panels: { key: string, name: string, legacyNames: string[], description: string, tags: string[], query: object, standaloneSql: string }[] }}
  */
 export function buildPostHogDashboardBlueprint(options) {
   if (options === null || typeof options !== "object") throw new TypeError("marque: PostHog dashboard options must be an object");
-  const { siteId, environment = "production", title, days = DEFAULT_DAYS, projectId, includeWorkerHealth = true } = options;
+  const {
+    siteId, environment = "production", title, days = DEFAULT_DAYS, projectId, includeWorkerHealth = true, includeAgentObservations = false,
+  } = options;
   checkScope(siteId, environment);
   if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) fail("days", `an integer from 1 to ${MAX_DAYS}`);
   const project = normalizeProjectId(projectId);
   if (typeof includeWorkerHealth !== "boolean") fail("includeWorkerHealth", "true or false");
+  if (typeof includeAgentObservations !== "boolean") fail("includeAgentObservations", "true or false");
   const name = title === undefined ? defaultDashboardTitle(siteId, environment) : checkTitle(title);
   const tags = ["marque:managed", "marque:dashboard:reader-delivery:v1", `marque:site:${siteId}`, `marque:env:${environment}`];
-  const panelKeys = POSTHOG_DASHBOARD_PANEL_KEYS.filter(key => includeWorkerHealth || key !== WORKER_PANEL_KEY);
+  const panelKeys = [
+    ...POSTHOG_DASHBOARD_PANEL_KEYS.filter(key => includeWorkerHealth || key !== WORKER_PANEL_KEY),
+    ...(includeAgentObservations ? POSTHOG_AGENT_OBSERVATION_PANEL_KEYS : []),
+  ];
   const pairWith = includeWorkerHealth
     ? "runtime error log alerts and, if you run a queue or outbox worker, an external monitor on it"
     : "runtime error log alerts and periodic live checks";
