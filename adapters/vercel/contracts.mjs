@@ -57,15 +57,15 @@ export function normalizeRegion(value) {
 }
 
 /**
- * The time between two clock readings, in whole microseconds from 0 to MAX_PROCESSING_US. Two equal
- * readings are 0: a coarse clock may not move while a page is served.
+ * The time between two clock readings, in whole microseconds from 1 to MAX_PROCESSING_US. Any time that
+ * passed is at least 1.
  * @param {unknown} startedMs
  * @param {unknown} endedMs
- * @returns {number | null} null, never 0, for a reading that is not a finite number or a clock that went backwards
+ * @returns {number | null} null, never 0, for a reading that is not a finite number or a clock that did not advance
  */
 export function computeProcessingUs(startedMs, endedMs) {
-  if (!Number.isFinite(startedMs) || !Number.isFinite(endedMs) || endedMs < startedMs) return null;
-  return Math.min(MAX_PROCESSING_US, Math.round((endedMs - startedMs) * 1000));
+  if (!Number.isFinite(startedMs) || !Number.isFinite(endedMs) || endedMs <= startedMs) return null;
+  return Math.min(MAX_PROCESSING_US, Math.max(1, Math.round((endedMs - startedMs) * 1000)));
 }
 
 // ---------------------------------------------------------------- Accept-Encoding
@@ -211,30 +211,30 @@ const robotsRuleKey = (rule) => rule.toLowerCase().replace(/\s*:\s*/, ":");
 
 /**
  * An X-Robots-Tag that also says what the page's own robots `<meta>` says, for a format that cannot
- * carry the tag itself. It never adds a rule that neither of them has. A rule for all crawlers that the
- * page contradicts is dropped, as core/optimize.mjs does.
+ * carry the tag itself. It never adds a rule that neither of them has. Among the rules for all crawlers a
+ * restriction wins over a permission, whichever of the two states it. Rules for one crawler are neither
+ * changed nor applied to the others. The same as mergeRobotsTag() in core/optimize.mjs.
  * @param {string | null | undefined} existingHeader the site's own X-Robots-Tag
  * @param {string[] | null | undefined} metaDirectives rules from a restrictive `<meta name="robots">`
  * @returns {string | null} null for no header at all
  */
 export function mergeRobotsTag(existingHeader, metaDirectives) {
-  if (!metaDirectives || metaDirectives.length === 0) return existingHeader || null;
+  const pageRules = (metaDirectives ?? []).map((rule) => rule.trim()).filter(Boolean);
+  if (pageRules.length === 0) return existingHeader || null;
   const rules = listMembers(existingHeader);
   // Rules after "googlebot:" are for that crawler alone, so the page's own go in front of the first name.
   const crawlerAt = rules.findIndex(isCrawlerRule);
   const forCrawlers = crawlerAt === -1 ? [] : rules.splice(crawlerAt);
-  const stated = new Set(metaDirectives.map(robotsRuleKey));
-  const contradicted = new Set();
-  if (stated.has("noindex") || stated.has("none")) contradicted.add("index").add("all");
-  if (stated.has("nofollow") || stated.has("none")) contradicted.add("follow");
-  const general = rules.filter((rule) => !contradicted.has(rule.toLowerCase()));
-  const present = new Set(general.map(robotsRuleKey));
-  for (const directive of metaDirectives) {
-    if (present.has(robotsRuleKey(directive))) continue;
-    present.add(robotsRuleKey(directive));
-    general.push(directive);
+  const general = new Map(); // by key, each rule as it was first stated
+  for (const rule of [...rules, ...pageRules]) {
+    const key = robotsRuleKey(rule);
+    if (!general.has(key)) general.set(key, rule);
   }
-  return [...general, ...forCrawlers].join(", ");
+  const contradicted = []; // "all" means "index, follow", so either restriction contradicts it
+  if (general.has("none") || general.has("noindex")) contradicted.push("index", "all");
+  if (general.has("none") || general.has("nofollow")) contradicted.push("follow", "all");
+  for (const key of contradicted) general.delete(key);
+  return [...general.values(), ...forCrawlers].join(", ");
 }
 
 /** The headers a page's Markdown version may need more in than the site's own value. */

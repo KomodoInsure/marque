@@ -245,6 +245,43 @@ test("page robots rules and the canonical URL reach a Markdown response with a c
   assert.equal(headers.get("link"), `<${CANONICAL}>; rel="canonical"`);
 });
 
+/** [the site's X-Robots-Tag, the page's robots meta, X-Robots-Tag on Markdown] */
+const ROBOTS_CASES = [
+  // The site's restriction and the page's permission.
+  ["nofollow", "noindex, follow", "nofollow, noindex"],
+  ["none", "noarchive, index, follow", "none, noarchive"],
+  ["noindex", "index, nofollow", "noindex, nofollow"],
+  ["noindex", "all, noarchive", "noindex, noarchive"],
+  ["NOFOLLOW", "noindex, follow", "NOFOLLOW, noindex"],
+  ["NoIndex", "INDEX, NOFOLLOW", "NoIndex, nofollow"],
+  // The other way round.
+  ["all", "nofollow", "nofollow"],
+  ["ALL", "NOFOLLOW", "nofollow"],
+  ["all", "NOINDEX", "noindex"],
+  ["index, follow", "none", "none"],
+  // Both in the page, or in the site's header.
+  [null, "all, nofollow", "nofollow"],
+  ["all, nofollow", "noarchive", "nofollow, noarchive"],
+  // What does not contradict stays.
+  [null, "noindex, follow", "noindex, follow"],
+  ["follow", "noindex", "follow, noindex"],
+  ["nosnippet, unavailable_after: 2030-01-01", "none, noai, max-snippet:0", "nosnippet, unavailable_after: 2030-01-01, none, noai, max-snippet:0"],
+  // Rules for one crawler are kept as they are, and are nobody else's.
+  ["nofollow, googlebot: follow", "noindex, follow", "nofollow, noindex, googlebot: follow"],
+  ["googlebot: follow", "none", "none, googlebot: follow"],
+  ["none, googlebot: index, follow, all", "noarchive, follow", "none, noarchive, googlebot: index, follow, all"],
+  ["googlebot: nofollow", "noindex, follow", "noindex, follow, googlebot: nofollow"],
+  ["googlebot: noindex", "index, noarchive", "index, noarchive, googlebot: noindex"],
+  ["googlebot: noarchive, none", "all, noarchive", "all, noarchive, googlebot: noarchive, none"],
+];
+
+test("a Markdown response never both restricts and permits the same thing to all crawlers", async () => {
+  for (const [existing, meta, expected] of ROBOTS_CASES) {
+    const headers = await headersFor(robotsMeta(meta), { "X-Robots-Tag": existing });
+    assert.equal(headers.get("x-robots-tag"), expected, `${existing} + ${meta}`);
+  }
+});
+
 test("X-Robots-Tag merging drops contradicted general rules and never widens or narrows a crawler's", async () => {
   for (const [meta, existing, expected] of [
     ["noindex", "index, follow", "follow, noindex"],
@@ -424,7 +461,15 @@ test("mergeRobotsTag, hasCanonicalLinkHeader and formatCanonicalLink", () => {
     ["index, follow, all", ["none"], "none"],
     ["index, follow", ["nofollow"], "index, nofollow"],
     ["NoIndex, max-snippet : 0", ["noindex", "max-snippet:0"], "NoIndex, max-snippet : 0"],
+    // Rules that contradict one another, given as they are.
+    ["", ["all", "nofollow"], "nofollow"], ["", ["index", "noindex"], "noindex"], ["", ["follow", "nofollow"], "nofollow"],
+    ["", ["none", "index", "follow", "all"], "none"], ["", [" All ", "NoFollow", "nofollow"], "NoFollow"],
+    ["all, nofollow", ["noarchive"], "nofollow, noarchive"],
+    ["googlebot: nofollow", ["all"], "all, googlebot: nofollow"],
+    // Nothing from the page: the site's value, untouched.
+    ["all, nofollow", [], "all, nofollow"], ["all, nofollow", null, "all, nofollow"], ["Index,NoIndex", ["", " "], "Index,NoIndex"],
   ]) assert.equal(mergeRobotsTag(existing, meta), expected, `${existing} + ${meta}`);
+  for (const [existing, meta, expected] of ROBOTS_CASES) assert.equal(mergeRobotsTag(existing, meta.split(", ")).toLowerCase(), expected.toLowerCase(), `${existing} + ${meta}`);
 
   for (const [value, expected] of [
     [null, false], [undefined, false], ["", false], [7, false],

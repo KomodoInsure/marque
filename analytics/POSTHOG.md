@@ -180,10 +180,16 @@ them, and do not turn a missing property into `0` in your own queries.
   compresses with settings of its own.
 - **Processing time is the adapter's own part.** It is not time to first byte, and it leaves out
   sending analytics. Each adapter times its own span, so compare a number only within one
-  `marque_adapter`.
-- **`0` is a reading, not a gap.** It means less time than the timer can show. Cloudflare Workers
-  stop the clock between I/O, so there a time covers waits rather than CPU work. The bundled
-  Cloudflare adapter reports a clock that did not move as unmeasured instead of `0`.
+  `marque_adapter`. On AWS and Cloudflare it starts once the origin's whole body has been read, so
+  it includes neither the wait for the response headers nor the download.
+- **The built-in adapters never report `0`.** Vercel, AWS, Cloudflare and Node static all round a
+  positive interval to whole microseconds, at least `1`. When the clock is unavailable, moves
+  backwards or does not advance, `marque_processing_us` is left out and
+  `marque_processing_measured` is `false`.
+- **An explicit `0` from a custom or external producer is still a sample.** The PostHog sink sends
+  it and the dashboard counts it, apart from unmeasured events. Many of them can pull quantiles low.
+- **Expect no processing time from Cloudflare Workers in production.** Workers stop the clock
+  between I/O, and the timed work has none, so it is normally unmeasured.
 
 To tell old and new events apart in HogQL:
 

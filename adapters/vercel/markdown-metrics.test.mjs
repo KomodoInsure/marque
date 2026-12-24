@@ -15,8 +15,9 @@ import { brotliCompressSync, constants as zlib, gzipSync } from "node:zlib";
 import { EVENT_EXTENDED_KEYS, EVENT_KEYS, EVENT_METRICS_KEYS, createAnalyticsCollector, validateEvent } from "../../analytics/index.mjs";
 import { createCompactHtmlCache, createMemoryCacheStore } from "../../cache/index.mjs";
 import { htmlToMarkdown, optimizeHtml, prefersMarkdown } from "../../core/index.mjs";
+import { mergeRobotsTag as coreMergeRobotsTag } from "../../core/optimize.mjs";
 import { USER_AGENTS } from "../../integration/fixtures/cases.mjs";
-import { computeProcessingUs, hasCanonicalLinkHeader, normalizeRegion, selectCompression } from "./contracts.mjs";
+import { computeProcessingUs, hasCanonicalLinkHeader, mergeRobotsTag, normalizeRegion, selectCompression } from "./contracts.mjs";
 import { MIDDLEWARE_NEXT_HEADER, createHandleRequest, createMiddleware } from "./index.mjs";
 import { buildNativeStaticOutput, overlayBuildOutput } from "./overlay.mjs";
 import { assertPortableBundle, createFunctionBundle, estimateCompressedBytes, optimizeEnrolledHtml } from "./prebuilt-bundle.mjs";
@@ -764,6 +765,19 @@ const HEAD_CASES = [
     "unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT, noindex, otherbot: noarchive"],
   ["a site header that already says it", robotsTag("noindex"), { "x-robots-tag": "NoIndex, nofollow" }, OWN, null, "NoIndex, nofollow"],
   ["the site's index gives way to the page's noindex", robotsTag("noindex"), { "x-robots-tag": "index" }, OWN, null, "noindex"],
+  ...[
+    ["nofollow", "noindex, follow", "nofollow, noindex"],
+    ["none", "noarchive, index, follow", "none, noarchive"],
+    ["noindex", "index, nofollow", "noindex, nofollow"],
+    ["NOFOLLOW", "NOINDEX, FOLLOW", "NOFOLLOW, noindex"],
+    ["all", "nofollow", "nofollow"],
+    ["index, follow", "none", "none"],
+    [null, "all, nofollow", "nofollow"],
+    ["nofollow, googlebot: follow", "noindex, follow", "nofollow, noindex, googlebot: follow"],
+    ["googlebot: follow", "none", "none, googlebot: follow"],
+    ["googlebot: nofollow", "noindex, follow", "noindex, follow, googlebot: nofollow"],
+    ["googlebot: noindex", "index, noarchive", "index, noarchive, googlebot: noindex"],
+  ].map(([own, meta, expected]) => [`the site's ${own} with the page's ${meta}`, robotsTag(meta), own === null ? {} : { "x-robots-tag": own }, OWN, null, expected]),
 ];
 const CASES = HEAD_CASES.map(([label, head, siteHeaders, linkWithOrigin, linkWithout, robots], i) => {
   const pathname = `/case-${String(i).padStart(2, "0")}/`;
@@ -841,6 +855,21 @@ describe("vercel markdown and metrics: canonical, robots and nosniff headers", (
       assert.deepEqual(await snapshot(await send(requestTo("/a/", { headers: WANTS_MARKDOWN }))), {
         status: 200, headers: { "content-type": MARKDOWN_TYPE, ...BASIC, "x-content-type-options": "nosniff" }, body: "# Coverage",
       });
+    }
+  });
+
+  test("mergeRobotsTag never contradicts itself, whatever it is given, and agrees with core's", () => {
+    for (const [own, rules, expected] of [
+      ["", ["all", "nofollow"], "nofollow"], ["", ["index", "noindex"], "noindex"], ["", ["follow", "nofollow"], "nofollow"],
+      ["", ["none", "index", "follow", "all"], "none"], ["", [" All ", "NoFollow", "nofollow"], "NoFollow"], ["", ["noindex", "follow"], "noindex, follow"],
+      ["all, nofollow", ["noarchive"], "nofollow, noarchive"], ["NoIndex, Max-Snippet : 0", ["index", "max-snippet:0"], "NoIndex, Max-Snippet : 0"],
+      ["nosnippet, unavailable_after: 2030-01-01", ["none", "noai"], "nosnippet, unavailable_after: 2030-01-01, none, noai"],
+      ["none, googlebot: index, follow, all", ["follow", "noarchive"], "none, noarchive, googlebot: index, follow, all"],
+      ["googlebot: noarchive, none", ["all", "noarchive"], "all, noarchive, googlebot: noarchive, none"],
+      ["all, nofollow", [], "all, nofollow"], ["all, nofollow", null, "all, nofollow"], ["Index,NoIndex", ["", " "], "Index,NoIndex"], ["", [], null], [null, null, null],
+    ]) {
+      assert.equal(mergeRobotsTag(own, rules), expected, `${own} + ${rules}`);
+      assert.equal(coreMergeRobotsTag(own, rules), expected, `core: ${own} + ${rules}`);
     }
   });
 
@@ -1117,34 +1146,35 @@ const directPaths = (options) => {
 describe("vercel markdown and metrics: processing time", () => {
   test("a pair of clock readings", () => {
     for (const [started, ended, expected] of [
-      [10, 11.5, 1500], [0, 0, 0], [5, 5, 0], [1, 1.0004, 0], [1, 1.0006, 1], [0, 1e9, 600_000_000],
+      [10, 11.5, 1500], [0, 0, null], [5, 5, null], [1, 1.0002, 1], [1, 1.0004, 1], [1, 1.0006, 1], [1, 1.0016, 2], [0, 1e9, 600_000_000],
       [5, 4.999, null], [NaN, 5, null], [5, NaN, null], [-Infinity, 5, null], [5, Infinity, null], [undefined, 5, null], [5, undefined, null], ["1", "2", null], [null, 5, null],
     ]) assert.equal(computeProcessingUs(started, ended), expected, `${started} to ${ended}`);
   });
 
-  test("exactly the time that passed while Marque worked, 0 when the clock stood still, and null when it cannot be trusted", async () => {
-    /** A clock that moves only when `work` says so. */
-    const steppedClock = () => {
+  test("exactly the time that passed while Marque worked, at least 1, and null when the clock stood still or cannot be trusted", async () => {
+    /** A clock that moves only while Marque works, by as much as `by` says. */
+    const steppedClock = (by) => () => {
       let ms = 1000;
-      return { nowMs: () => ms, work: (by) => { ms += by; } };
+      return { nowMs: () => ms, work: () => { ms += by; } };
     };
     let reading = 1e6;
     const scripted = (nowMs) => () => ({ nowMs, work: () => {} });
     // [label, a new clock, the time in microseconds]
     const clocks = [
-      ["2.25 ms of work", steppedClock, 2250],
-      ["no time at all", scripted(() => 1000), 0],
+      ["2.25 ms of work", steppedClock(2.25), 2250],
+      ["a tenth of a microsecond of work", steppedClock(0.0001), 1],
+      ["no time at all", scripted(() => 1000), null],
       ["going backwards", scripted(() => reading--), null],
       ["NaN", scripted(() => NaN), null], ["Infinity", scripted(() => Infinity), null], ["text", scripted(() => "1000"), null],
       ["throwing", scripted(() => { throw new Error("no clock"); }), null], ["missing", scripted(() => undefined), null],
     ];
     for (const [label, createClock, processingUs] of clocks) {
       for (const name of ["prebuilt", "handler", "handler with a cache", "middleware"]) {
-        const { nowMs, work: advance } = createClock();
+        const { nowMs, work } = createClock();
         const events = [];
         const send = directPaths({
           nowMs, readRegion: () => "sfo1", analytics: eventsInto(events),
-          prefersMarkdown: (accept) => { advance(2.25); return prefersMarkdown(accept); },
+          prefersMarkdown: (accept) => { work(); return prefersMarkdown(accept); },
         })[name];
         for (const format of ["html", "markdown", "html"]) {
           const response = await send(requestTo("/coverage/", { headers: { accept: `text/${format}` } }));
@@ -1171,7 +1201,8 @@ describe("vercel markdown and metrics: processing time", () => {
     };
     const sequence = (...values) => () => values.shift();
     assert.equal(await processingOf(sequence(100, 101.5)), 1500);
-    assert.equal(await processingOf(sequence(100, 100)), 0);
+    assert.equal(await processingOf(sequence(100, 100.0001)), 1);
+    assert.equal(await processingOf(sequence(100, 100)), null);
     assert.equal(await processingOf(sequence(100, 99)), null);
     assert.equal(await processingOf(sequence(100, NaN)), null);
     assert.equal(await processingOf(() => { throw new Error("no clock"); }), null);

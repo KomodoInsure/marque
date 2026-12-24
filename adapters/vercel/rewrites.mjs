@@ -5,7 +5,7 @@
 // One exact `beforeFiles` rewrite per enrolled path. Browsers never match the
 // user-agent clause, so they never reach Marque code. The rule is only a
 // prefilter: core's shouldOptimize/optimize make the final decision.
-import { commentEnd, parseTag } from "../../core/html.mjs";
+import { inspectHtml } from "../../core/html.mjs";
 import { UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import {
   CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath, assertSiteOrigin, formatCanonicalLink, hasCanonicalLinkHeader, mergeRobotsTag,
@@ -210,61 +210,41 @@ export function matchRewrite(rules, request) {
 
 // ---------------------------------------------------------------- a page's own metadata
 
-/** Elements whose content is text, up to their end tag. */
-const RAW_TEXT_ELEMENTS = new Set(["script", "style", "textarea", "title", "iframe", "xmp", "noembed", "noframes"]);
 /** Elements whose content is markup, but not the page's own metadata. */
 const INERT_ELEMENTS = new Set(["template", "noscript", "svg", "math"]);
 const FOREIGN_ELEMENTS = new Set(["svg", "math"]);
 
-/** Index of the end tag that closes a raw-text element, or -1. */
-function rawTextEnd(html, from, name) {
-  const match = new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, "gi");
-  match.lastIndex = from;
-  return match.exec(html)?.index ?? -1;
-}
-
 /**
- * Every start tag of a page that is really part of it: nothing in a comment, in raw text, or in an
- * inert element. Stops at markup that never closes.
+ * Every `<link>`, `<meta>` and `<base>` that is really part of a page: nothing in a comment, in raw text, or
+ * in an inert element. Core's tokenizer decides what is a tag, so a page's headers and its compact version
+ * read the same markup. Ends at markup that never closes.
+ * @param {string} html
+ * @returns {Array<{ name: string, attrs: Record<string, string> }>}
  */
-function* pageTags(html) {
+function metadataTags(html) {
+  const tags = [];
+  if (typeof html !== "string" || html.length === 0) return tags;
   const open = []; // the inert elements around this point
-  let i = 0;
-  while ((i = html.indexOf("<", i)) !== -1) {
-    if (html.startsWith("<!--", i)) {
-      i = commentEnd(html, i);
-      if (i === -1) return;
-      continue;
+  const onToken = (token) => {
+    if (token.kind === "link") {
+      if (open.length === 0) tags.push({ name: "link", attrs: token.attrs });
+      return;
     }
-    if (html.startsWith("<![CDATA[", i) && open.some((name) => FOREIGN_ELEMENTS.has(name))) {
-      const close = html.indexOf("]]>", i);
-      if (close === -1) return;
-      i = close + 3;
-      continue;
-    }
-    if (!/^<\/?[a-z]/i.test(html.slice(i, i + 3))) {
-      // A doctype or another "<!...>", "<?...>" or "</...>" is skipped whole; a bare "<" is text.
-      const close = /[!?/]/.test(html[i + 1] ?? "") ? html.indexOf(">", i) : i;
-      if (close === -1) return;
-      i = close + 1;
-      continue;
-    }
-    const tag = parseTag(html, i);
-    if (!tag || tag.name === "plaintext") return;
-    i = tag.next;
-    if (tag.end) {
-      const at = open.lastIndexOf(tag.name);
+    if (token.kind !== "tag") return;
+    const { name, attrs } = token;
+    if (token.end) {
+      const at = INERT_ELEMENTS.has(name) ? open.lastIndexOf(name) : -1;
       if (at !== -1) open.length = at;
-      continue;
+      return;
     }
-    const isForeign = FOREIGN_ELEMENTS.has(tag.name) || open.some((name) => FOREIGN_ELEMENTS.has(name));
-    if (isForeign && tag.selfClosing) continue;
-    if (RAW_TEXT_ELEMENTS.has(tag.name)) {
-      i = rawTextEnd(html, tag.next, tag.name);
-      if (i === -1) return;
-    } else if (INERT_ELEMENTS.has(tag.name)) open.push(tag.name);
-    else if (open.length === 0) yield tag;
-  }
+    const isForeign = FOREIGN_ELEMENTS.has(name) || open.some((outer) => FOREIGN_ELEMENTS.has(outer));
+    if (isForeign && token.selfClosing) return;
+    if (INERT_ELEMENTS.has(name)) open.push(name);
+    else if (open.length === 0 && (name === "meta" || name === "base")) tags.push({ name, attrs });
+  };
+  // Only the tokens matter here: whether the page can be made compact is not this function's question.
+  inspectHtml(html, { maxBytes: Number.MAX_SAFE_INTEGER, minTextLength: 1, onToken });
+  return tags;
 }
 
 const NAMED_ENTITIES = { amp: "&", quot: '"', apos: "'", lt: "<", gt: ">" };
@@ -276,7 +256,7 @@ const decodeAttribute = (value) => value.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6
   return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : reference;
 });
 
-const attributeOf = (tag, name) => decodeAttribute(tag.attrs.get(name) ?? "").trim();
+const attributeOf = (tag, name) => (Object.hasOwn(tag.attrs, name) ? decodeAttribute(tag.attrs[name]).trim() : "");
 
 /** A URL reference resolved against `base`, or null. */
 function resolveUrl(reference, base) {
@@ -312,7 +292,7 @@ function restrictiveRobotsRules(rules) {
   const overruled = new Set();
   const isNone = rules.includes("none");
   if (isNone || rules.includes("noindex")) overruled.add("index").add("all");
-  if (isNone || rules.includes("nofollow")) overruled.add("follow");
+  if (isNone || rules.includes("nofollow")) overruled.add("follow").add("all"); // "all" is "index, follow"
   return [...new Set(rules)].filter((rule) => !overruled.has(rule));
 }
 
@@ -335,13 +315,13 @@ export function extractHtmlMarkdownMetadata(html, { enrolledPath, siteOrigin } =
   const hrefs = [];
   const rules = [];
   let base = null;
-  for (const tag of pageTags(html)) {
+  for (const tag of metadataTags(html)) {
     if (tag.name === "link") {
       const href = attributeOf(tag, "href");
       if (href !== "" && attributeOf(tag, "rel").toLowerCase().split(/\s+/).includes("canonical")) hrefs.push(href);
     } else if (tag.name === "meta") {
       if (attributeOf(tag, "name").toLowerCase() === "robots") rules.push(...robotsRules(attributeOf(tag, "content")));
-    } else if (tag.name === "base" && tag.attrs.has("href")) base ??= attributeOf(tag, "href");
+    } else if (tag.name === "base" && Object.hasOwn(tag.attrs, "href")) base ??= attributeOf(tag, "href");
   }
 
   const pageUrl = origin && resolveUrl(enrolledPath || "/", origin);

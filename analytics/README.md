@@ -145,12 +145,17 @@ value that does not fit becomes `null` without losing the event.
 
 - **`processingUs` is handler time only.** It is not the reader's time to first byte (TTFB)
   and leaves out delivery. Each adapter times a different piece of work, so compare within
-  one adapter. On AWS and Cloudflare it starts after the origin's response headers and
-  includes reading the rest of the body.
-- **`0` is a real sample**, shorter than the host's clock can show. Many of them mean the
-  percentiles can be too low.
-- **Cloudflare Workers move their clock only on I/O.** The adapter reports `null` when it
-  did not move. Any other value there is mostly waiting, not computing.
+  one adapter. On AWS and Cloudflare it starts once the origin's whole body has been read,
+  so it includes neither the wait for the response headers nor the download. It is `null`
+  when processing never started, such as for a bypass or an empty or oversized page.
+- **The built-in adapters never report `0`.** Vercel, AWS, Cloudflare and Node static all
+  round a positive interval to whole microseconds, at least `1`. They report `null` when the
+  clock is unavailable, moves backwards or does not advance.
+- **An explicit `0` from a custom or external producer is still a sample.** The wire format and
+  `marque report` accept and count it, apart from `null`. Many of them can pull the percentiles
+  low.
+- **Expect `null` on Cloudflare Workers in production.** Workers move their clock only on
+  I/O, and the timed work has none. That means unknown, never `0`.
 - **`region` must come from the host's own runtime**, such as an environment variable the
   platform sets. Never copy it from a request or response header: a client can send
   anything, and an edge location is not where the handler ran.
@@ -421,8 +426,10 @@ tables below. The JSON report always has the same figures for every row, and als
 - **formats** counts `html`, `markdown` and `unreported`. An event without a format is
   never assumed to be HTML.
 - **latency** is the p50 and p95 of `processingUs` over compact, original and failed
-  responses. Events without a time are `unmeasured` and left out. `at 0 us` counts the
-  samples below the clock's resolution.
+  responses. Events without a time are `unmeasured` and left out. A clock that did
+  not advance is `unmeasured` on every built-in adapter, so expect no latency from Cloudflare
+  Workers in production. `at 0 us` counts the explicit `0` samples, which come from custom or
+  external producers. Many of them can pull the percentiles low.
 - **est. compressed** sums the estimated sizes, separately for `br` and `gzip`. Delivered
   responses without an estimate are `unestimated`. Savings are negative when the served
   version is larger.

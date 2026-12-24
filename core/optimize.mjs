@@ -241,30 +241,29 @@ const robotsRuleKey = rule => rule.toLowerCase().replace(/\s*:\s*/, ":");
 /**
  * X-Robots-Tag with the page's own <meta name="robots"> rules added, since
  * Markdown has no place for them. Rules after "googlebot:" are for that crawler
- * alone, so the page's go in front of the first crawler name. General rules
- * that the page contradicts are dropped.
+ * alone, so the page's go in front of the first crawler name, and those after
+ * it are neither changed nor applied to anyone else. Among the general rules a
+ * restriction wins over a permission, whichever of the two sources states it.
  * @param {string | null | undefined} existingHeader
- * @param {string[] | null | undefined} metaDirectives lowercase
+ * @param {string[] | null | undefined} metaDirectives
  * @returns {string | null} null for no header at all
  */
 export function mergeRobotsTag(existingHeader, metaDirectives) {
-  if (!metaDirectives || metaDirectives.length === 0) return existingHeader || null;
+  const pageRules = (metaDirectives ?? []).map(rule => rule.trim()).filter(Boolean);
+  if (pageRules.length === 0) return existingHeader || null;
   const rules = (existingHeader || "").split(",").map(rule => rule.trim()).filter(Boolean);
   const crawlerAt = rules.findIndex(isCrawlerRule);
   const forCrawlers = crawlerAt === -1 ? [] : rules.splice(crawlerAt);
-  const contradicted = new Set();
-  const none = metaDirectives.includes("none");
-  if (none || metaDirectives.includes("noindex")) contradicted.add("index").add("all");
-  if (none || metaDirectives.includes("nofollow")) contradicted.add("follow");
-  const general = rules.filter(rule => !contradicted.has(rule.toLowerCase()));
-  const present = new Set(general.map(robotsRuleKey));
-  for (const directive of metaDirectives) {
-    const key = robotsRuleKey(directive);
-    if (present.has(key)) continue;
-    present.add(key);
-    general.push(directive);
+  const general = new Map(); // by key, each rule as it was first stated
+  for (const rule of [...rules, ...pageRules]) {
+    const key = robotsRuleKey(rule);
+    if (!general.has(key)) general.set(key, rule);
   }
-  return [...general, ...forCrawlers].join(", ");
+  const contradicted = []; // "all" means "index, follow", so either restriction contradicts it
+  if (general.has("none") || general.has("noindex")) contradicted.push("index", "all");
+  if (general.has("none") || general.has("nofollow")) contradicted.push("follow", "all");
+  for (const key of contradicted) general.delete(key);
+  return [...general.values(), ...forCrawlers].join(", ");
 }
 
 /** Headers that carry what the page said in its <head> and Markdown cannot. */

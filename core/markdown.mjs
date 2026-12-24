@@ -311,8 +311,11 @@ function robotsRules(content) {
 function effectiveRobots(rules) {
   if (rules.every(rule => PERMISSIVE_ROBOTS.has(rule))) return [];
   const stated = new Set(rules);
-  if (stated.has("none") || stated.has("noindex")) for (const rule of ["index", "all"]) stated.delete(rule);
-  if (stated.has("none") || stated.has("nofollow")) stated.delete("follow");
+  const none = stated.has("none");
+  const overruled = []; // "all" means "index, follow", so either restriction overrules it
+  if (none || stated.has("noindex")) overruled.push("index", "all");
+  if (none || stated.has("nofollow")) overruled.push("follow", "all");
+  for (const rule of overruled) stated.delete(rule);
   return [...stated];
 }
 

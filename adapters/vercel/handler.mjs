@@ -8,9 +8,9 @@
 //
 // Standard Request/Response only. The HTML and Markdown work is core's: nothing here parses HTML.
 import * as core from "../../core/index.mjs";
-import { DEFAULT_MAX_BYTES, optimize, shouldOptimize, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
+import { optimize, shouldOptimize, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
-import { CDN_CACHE_HEADERS, inspectResponseEligibility, parseHtmlContentType } from "../../core/policy.mjs";
+import { CDN_CACHE_HEADERS, parseHtmlContentType } from "../../core/policy.mjs";
 import { createAnalyticsCollector } from "../../analytics/index.mjs";
 import { createCompactHtmlCache, isCompactHtmlCache } from "../../cache/index.mjs";
 import { assertSiteOrigin, computeProcessingUs, hasConditionalHeader, mergeVaryHeader, normalizeRegion } from "./contracts.mjs";
@@ -152,39 +152,6 @@ function createStopwatch(nowMs) {
 }
 
 /**
- * A copy of a page with its whole body already here, so that core never waits for the network while it is
- * timed. It is the page itself, with its body still readable, when core would refuse it anyway or when the
- * body fails or is over core's limit. Core then finds that out for itself.
- */
-async function drainPage(page) {
-  if (!inspectResponseEligibility(page, DEFAULT_MAX_BYTES).ok) return page;
-  let reader;
-  try {
-    reader = page.clone().body.getReader();
-    const chunks = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!(value instanceof Uint8Array)) throw new TypeError("not bytes");
-      size += value.byteLength;
-      if (size > DEFAULT_MAX_BYTES) throw new RangeError("too large");
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return new Response(bytes, { status: page.status, statusText: page.statusText, headers: page.headers });
-  } catch {
-    reader?.cancel().catch(() => {}); // not awaited: it settles only with the other branch
-    return page;
-  }
-}
-
-/**
  * The headers core.optimize() removes from a page it rewrites. A page it leaves alone keeps them all, and
  * none of them describes that page's Markdown. Core does not export its list; vercel.test.mjs compares the two.
  */
@@ -254,22 +221,23 @@ export function createServingExtras({
     createStopwatch: (tracker) => (metrics && tracker ? createStopwatch(nowMs ?? monotonicNow) : IDLE_STOPWATCH),
 
     /**
-     * core.optimize(), with its decision, and with the wait for the body left out of the measured time.
+     * core.optimize(), with its decision, and with the wait for the body left out of the measured time: core
+     * says when it has the whole body. It gives up on a binary or oversized one before the end, and so does this.
      * The stopwatch is running when it returns.
-     * @returns {Promise<{ response: Response, rewritten: boolean, decision: object | null, source: Response }>}
-     *   `response` is `page` itself unless `rewritten`. `source` is what core read, with its body still
-     *   readable unless `rewritten`: `page`, or a copy whose whole body is here
+     * @returns {Promise<{ response: Response, rewritten: boolean, decision: object | null }>}
+     *   `response` is `page` itself, with its body still readable, unless `rewritten`
      */
     async optimizePage(request, page, paths, stopwatch) {
-      stopwatch.pause();
-      const isTimed = stopwatch !== IDLE_STOPWATCH && shouldOptimize(request, paths);
-      const source = isTimed ? await drainPage(page) : page;
-      stopwatch.resume();
       let decision = null;
-      const result = await optimize(request, source, paths, { onDecision: (snapshot) => { decision = snapshot; } });
-      if (result === source) return { response: page, rewritten: false, decision, source };
-      if (source !== page) release(page); // core released only the copy
-      return { response: result, rewritten: true, decision, source };
+      const options = { onDecision: (snapshot) => { decision = snapshot; } };
+      if (stopwatch !== IDLE_STOPWATCH) options.onProcessingStart = () => { stopwatch.resume(); };
+      stopwatch.pause();
+      try {
+        const response = await optimize(request, page, paths, options);
+        return { response, rewritten: response !== page, decision };
+      } finally {
+        stopwatch.resume(); // does nothing if core already said that it has the body
+      }
     },
 
     /**
@@ -297,25 +265,25 @@ export function createServingExtras({
      * The Markdown of a page in which core found nothing to remove, or null when the original answers, with
      * its body and headers untouched. "no_change" is the last thing core says, after it has checked the
      * request, the response and the whole page. After any other answer the page is never converted.
-     * @param {{ response: Response, decision: object | null, source: Response }} unchanged what optimizePage()
-     *   returned for a request that wants Markdown
+     * Core has read that page to its end, so its body is already here and reading it again waits for nothing.
+     * @param {{ response: Response, decision: object | null }} unchanged what optimizePage() returned for a
+     *   request that wants Markdown
      * @param {{ path: string, finishHeaders: (headers: Headers) => void }} options the page's own path, and
      *   what the adapter does to the headers of every page that core rewrites
      * @returns {Promise<{ response: Response, format: "markdown", facts: object } | null>} as for represent()
      */
-    async representUnchanged({ response: page, decision, source }, { path, finishHeaders }) {
+    async representUnchanged({ response: page, decision }, { path, finishHeaders }) {
       if (!markdown || decision?.outcome !== "unchanged" || decision.reason !== "no_change") return null;
       const readHeaders = () => {
-        const headers = new Headers(source.headers);
+        const headers = new Headers(page.headers);
         for (const name of STALE_HEADERS) headers.delete(name);
         finishHeaders(headers);
         varyOnAccept(headers);
         return headers;
       };
-      const converted = await toMarkdown(source, readHeaders, { path, ...decision });
+      const converted = await toMarkdown(page, readHeaders, { path, ...decision });
       if (converted === null) return null;
-      release(source);
-      if (source !== page) release(page);
+      release(page);
       return converted;
     },
 

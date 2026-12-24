@@ -216,8 +216,15 @@ test("robots: overruled rules are dropped, and a page with only permissive ones 
   assert.deepEqual(robotsOf(robotsMeta("index, noindex")), ["noindex"]);
   assert.deepEqual(robotsOf(robotsMeta("index, follow") + robotsMeta("noindex")), ["follow", "noindex"]);
   assert.deepEqual(robotsOf(robotsMeta("noindex, follow")), ["noindex", "follow"]);
-  assert.deepEqual(robotsOf(robotsMeta("all, follow, nofollow")), ["all", "nofollow"]);
+  assert.deepEqual(robotsOf(robotsMeta("all, nofollow")), ["nofollow"]);
+  assert.deepEqual(robotsOf(robotsMeta("all") + robotsMeta("NOFOLLOW")), ["nofollow"]);
+  assert.deepEqual(robotsOf(robotsMeta("all, follow, nofollow")), ["nofollow"]);
+  assert.deepEqual(robotsOf(robotsMeta("all, index, nofollow")), ["index", "nofollow"]);
+  assert.deepEqual(robotsOf(robotsMeta("all, noindex, follow")), ["noindex", "follow"]);
   assert.deepEqual(robotsOf(robotsMeta("index, follow, all, none")), ["none"]);
+  assert.deepEqual(robotsOf(robotsMeta("none, index, follow, all")), ["none"]);
+  assert.deepEqual(robotsOf(robotsMeta("all, noarchive, nofollow, noai, max-snippet:5")), ["noarchive", "nofollow", "noai", "max-snippet:5"]);
+  assert.deepEqual(robotsOf(robotsMeta("all, noarchive")), ["all", "noarchive"]);
   assert.deepEqual(robotsOf(robotsMeta("index, follow, max-snippet:-1")), ["index", "follow", "max-snippet:-1"]);
 });
 

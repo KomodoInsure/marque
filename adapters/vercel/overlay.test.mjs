@@ -2100,7 +2100,7 @@ describe("vercel overlay: --markdown and --metrics", () => {
         assertOriginal(await ask(router, "/coverage/", { ua: BROWSER_UA, headers: ACCEPTS.markdown }));
       });
       assert.deepEqual(lines.map((line) => parseEventLine(line)).map(({ htmlBytesAfter, metrics: { processingUs, ...metrics } }) => {
-        assert.ok(Number.isSafeInteger(processingUs) && processingUs >= 0);
+        assert.ok(processingUs === null || (Number.isSafeInteger(processingUs) && processingUs >= 1), String(processingUs));
         return [htmlBytesAfter, metrics];
       }), ["html", "markdown"].map((format) => [Buffer.byteLength(expected[format]), {
         schema: "marque.metrics.v1", format, region: reported, compression: "br", compressedBytesBefore: expected.compressed.raw.br, compressedBytesAfter: expected.compressed[format].br,
@@ -2272,6 +2272,19 @@ describe("vercel overlay: a site header that could replace one the Markdown need
         const { "x-robots-tag": robots, link } = await markdownOf(site);
         assert.deepEqual([robots, link], expected, JSON.stringify(routes));
       }
+    }
+  });
+
+  test("tags quoted in a double-escaped script are not the page's own", async () => {
+    const quoted = '<script><!--<script>inner</script><link rel="canonical" href="https://demo.example/doc"><meta name="robots" content="noindex, nofollow">--></script>';
+    for (const [real, expected] of [
+      ["", [undefined, CANONICAL]],
+      ['<link rel="canonical" href="/sale"><meta name="robots" content="nosnippet">', ["nosnippet", `<${SITE_ORIGIN}/sale>; rel="canonical"`]],
+    ]) {
+      const site = smallSite({}, { [PAGE]: COVERAGE.replace("<title>", () => `${quoted}${real}<title>`) });
+      await overlay(site, { markdown: true, siteOrigin: SITE_ORIGIN });
+      const { "x-robots-tag": robots, link } = await markdownOf(site);
+      assert.deepEqual([robots, link], expected);
     }
   });
 

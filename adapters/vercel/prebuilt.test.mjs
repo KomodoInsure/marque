@@ -32,7 +32,9 @@ import {
   EDGE_BUNDLE_LIMIT_BYTES, MIDDLEWARE_MAX_MISSING, MIDDLEWARE_MISSING_HEADERS, MIDDLEWARE_RUNTIME_ONLY_HEADERS,
   assertPortableBundle, buildConfig, buildStaticOutput, createOutputRouter, findStaticSource, main,
 } from "./prebuilt.mjs";
-import { CACHE_STATUS_HEADERS, HANDLER_ONLY_HEADERS, MISSING_HEADERS, assertExactPath } from "./rewrites.mjs";
+import {
+  CACHE_STATUS_HEADERS, HANDLER_ONLY_HEADERS, MISSING_HEADERS, assertExactPath, buildMarkdownResponseHeaders, extractHtmlMarkdownMetadata,
+} from "./rewrites.mjs";
 import * as rewritesModule from "./rewrites.mjs";
 
 const { FORBIDDEN_RESPONSE_HEADERS } = middlewareModule;
@@ -892,11 +894,11 @@ describe("vercel prebuilt runtime: markdown and metrics", () => {
     }
   });
 
-  test("a serving time is null for a clock that is broken or runs backwards, and 0 only within one tick", async () => {
+  test("a serving time is null for a clock that is broken, stands still or runs backwards, and never 0", async () => {
     const { MAX_PROCESSING_US, computeProcessingUs } = contractsModule;
     assert.equal(MAX_PROCESSING_US, 600_000_000);
     const cases = [
-      [5, 5, 0], [0, 0, 0], [10, 11.2345678, 1235], [10, 10.0001, 0], [-2, -1, 1000], [0, 600_000, MAX_PROCESSING_US], [0, 1e21, MAX_PROCESSING_US],
+      [5, 5, null], [0, 0, null], [10, 11.2345678, 1235], [10, 10.0001, 1], [0, Number.MIN_VALUE, 1], [-2, -1, 1000], [0, 600_000, MAX_PROCESSING_US], [0, 1e21, MAX_PROCESSING_US],
       [-Number.MAX_VALUE, Number.MAX_VALUE, MAX_PROCESSING_US],
       [10, 9.9999, null], [10, 2, null], [Number.MAX_VALUE, -Number.MAX_VALUE, null],
       ...[undefined, null, NaN, Infinity, -Infinity, "1", 1n, {}].flatMap((bad) => [[bad, 5, null], [5, bad, null], [bad, bad, null]]),
@@ -1968,7 +1970,7 @@ describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
         });
         const { result, htmlBytesBefore, htmlBytesAfter, metrics: { processingUs, region, ...metrics } } = parseEventLine(lines[0]);
         assert.deepEqual([result, htmlBytesBefore, htmlBytesAfter], ["compact", Buffer.byteLength(COVERAGE), Buffer.byteLength(expected[format])]);
-        assert.ok(Number.isSafeInteger(processingUs) && processingUs >= 0, String(processingUs));
+        assert.ok(processingUs === null || (Number.isSafeInteger(processingUs) && processingUs >= 1), String(processingUs));
         assert.deepEqual(metrics, {
           schema: "marque.metrics.v1", format, compression: codec, compressedBytesBefore: expected.compressed.raw[codec], compressedBytesAfter: expected.compressed[format][codec],
         });
@@ -2031,6 +2033,72 @@ describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
         }
       }
     }
+  });
+
+  // Tags that a page only quotes, or never renders, say nothing about the page itself.
+  describe("canonical and robots tags that are not the page's own", () => {
+    const FAKE = '<link rel="canonical" href="https://demo.example/doc"><meta name="robots" content="noindex, nofollow">';
+    const REAL = '<link rel="canonical" href="/sale"><meta name="robots" content="nosnippet">';
+    const DOUBLE_ESCAPED = `<!--<script>inner</script>${FAKE}-->`;
+    const QUOTED = {
+      "a double-escaped script": `<script>${DOUBLE_ESCAPED}</script>`,
+      "a double-escaped JSON-LD script, which the compact page keeps": `<script type="application/ld+json">${DOUBLE_ESCAPED}</script>`,
+      "a script": `<script>const tags = '${FAKE}';</script>`,
+      "a comment": `<!-- ${FAKE} -->`,
+      "a style": `<style>/* ${FAKE} */</style>`,
+      "a template": `<template>${FAKE}</template>`,
+      "a declarative shadow root": `<template shadowrootmode="open">${FAKE}</template>`,
+      "a noscript": `<noscript>${FAKE}</noscript>`,
+      "an svg": `<svg>${FAKE}</svg>`,
+      "an svg with self-closing elements": `<svg><template/><svg/>${FAKE}</svg>`,
+      "CDATA in an svg": `<svg><![CDATA[</svg>${FAKE}]]></svg>`,
+      "a math": `<math>${FAKE}</math>`,
+    };
+    const OWN = { link: `<${ORIGIN}/coverage/>; rel="canonical"` };
+    const NAMED = { link: `<${ORIGIN}/sale>; rel="canonical"`, "x-robots-tag": "nosnippet" };
+    const metadataOf = (html) => extractHtmlMarkdownMetadata(html, { enrolledPath: "/coverage/", siteOrigin: ORIGIN });
+    const page = (markup) => `<!DOCTYPE html><html><head>${markup}<title>Plans</title></head><body><p>Plans</p></body></html>`;
+
+    test("are left out of the headers, and the page's own are kept on either side of them", () => {
+      for (const [label, quoted] of Object.entries(QUOTED)) {
+        for (const [markup, expected] of [[quoted, OWN], [quoted + REAL, NAMED], [REAL + quoted, NAMED]]) {
+          const metadata = metadataOf(page(markup));
+          assert.equal(metadata.ambiguousCanonical, false, label);
+          assert.deepEqual(buildMarkdownResponseHeaders({}, metadata), { "x-content-type-options": "nosniff", ...expected }, label);
+        }
+      }
+    });
+
+    test("a page's own tags count after a self-closing svg and inside a hidden element", () => {
+      for (const markup of [`<svg/>${REAL}`, `<div hidden>${REAL}</div>`, `<base href="${ORIGIN}/">${REAL}`]) {
+        assert.deepEqual(buildMarkdownResponseHeaders({}, metadataOf(page(markup))), { "x-content-type-options": "nosniff", ...NAMED }, markup);
+      }
+    });
+
+    test("a permissive robots rule gives way only to one that contradicts it", () => {
+      for (const [content, expected] of [
+        ["all, nofollow", ["nofollow"]], ["nofollow, all", ["nofollow"]], ["all, follow, nofollow", ["nofollow"]],
+        ["noindex, follow", ["noindex", "follow"]], ["index, nofollow", ["index", "nofollow"]], ["all, noindex", ["noindex"]], ["all, nosnippet", ["all", "nosnippet"]],
+      ]) {
+        const tags = content.split(", ").map((rule) => `<meta name="robots" content="${rule}">`).join("");
+        for (const markup of [`<meta name="robots" content="${content}">`, tags]) {
+          assert.deepEqual(metadataOf(page(markup)).metaRobotsDirectives, expected, markup);
+        }
+      }
+    });
+
+    test("a built folder sends the same headers", async () => {
+      for (const label of ["a double-escaped script", "a double-escaped JSON-LD script, which the compact page keeps", "a declarative shadow root"]) {
+        for (const [real, expected] of [["", OWN], [REAL, NAMED]]) {
+          const site = siteWith({ "coverage/index.html": COVERAGE.replace("<title>", () => `${QUOTED[label]}${real}<title>`) });
+          const { dir } = await build({ ...ON, analytics: false, headerRules: [], staticDir: site, markdown: true, siteOrigin: ORIGIN });
+          const { headers } = await ask(await createOutputRouter(dir), "/coverage/", { headers: ACCEPTS.markdown });
+          assert.deepEqual(headers, {
+            "content-type": "text/markdown; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept", "x-content-type-options": "nosniff", ...expected,
+          }, label);
+        }
+      }
+    });
   });
 
   // Vercel may put a route's header over the function's own, so what the <head> says must survive that.

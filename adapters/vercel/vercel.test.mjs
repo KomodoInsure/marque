@@ -1836,7 +1836,7 @@ describe("vercel: opt-in Markdown", () => {
       assert.equal(response.headers.get("link"), `<${ORIGIN_URL}${path}>; rel="canonical"`);
       assert.equal(await response.text(), markdownOf(kestrelPage(), ORIGIN_URL + path));
     }
-    assert.deepEqual(events.map((e) => [e.page, e.metrics]), ["/", "/pricing"].map((page) => [page, measured({ format: "markdown", processingUs: 0, region: "fra1" })]));
+    assert.deepEqual(events.map((e) => [e.page, e.metrics]), ["/", "/pricing"].map((page) => [page, measured({ format: "markdown", processingUs: null, region: "fra1" })]));
     const browser = { path: "/pricing", ua: BROWSER_UA, headers: WANTS_MARKDOWN };
     assert.deepEqual(await bytesOf(await route(makeRequest(browser))), await bytesOf(await respondWith(kestrelPage())()));
   });
@@ -1934,13 +1934,13 @@ describe("vercel: opt-in serving metrics", () => {
     assert.equal(region, null);
   });
 
-  test("a clock that fails, is not a number or goes backwards gives null, and the page all the same", async () => {
+  test("a clock that fails, is not a number, stands still or goes backwards gives null, and the page all the same", async () => {
     const want = await bytesOf(await markdownHandler().get(WANTS_MARKDOWN));
     let ms = 1e6;
     let reads = 0;
     for (const [label, nowMs] of Object.entries({
       throws: () => { throw new Error("x"); }, undefined: () => undefined, null: () => null, NaN: () => NaN, infinite: () => Infinity,
-      text: () => "12", bigint: () => 12n, promise: async () => 12, "not a function": 12, backwards: () => ms--,
+      text: () => "12", bigint: () => 12n, promise: async () => 12, "not a function": 12, frozen: () => 12, backwards: () => ms--,
       "one bad reading": () => (++reads === 4 ? NaN : reads),
     })) {
       for (const cache of [undefined, true]) {
@@ -1951,6 +1951,15 @@ describe("vercel: opt-in serving metrics", () => {
         assert.deepEqual(events.map((e) => e.metrics.processingUs).slice(0, 1), [null], label);
         for (const event of events) assert.deepEqual(validateEvent(event), { ok: true }, label);
       }
+    }
+  });
+
+  test("any time that passed is at least 1 microsecond", async () => {
+    for (const [workMs, processingUs] of [[0, null], [0.0001, 1], [0.0004, 1], [0.0016, 2]]) {
+      const clock = virtualClock();
+      const { events, get } = timed(clock, { prefersMarkdown: () => { clock.wait(workMs); return false; } });
+      await get();
+      assert.deepEqual(events.map((e) => e.metrics.processingUs), [processingUs], `${workMs} ms`);
     }
   });
 
@@ -1993,12 +2002,16 @@ describe("vercel: opt-in serving metrics", () => {
       ["loadPage", { loadPage: fail(timeout) }, {}, timeout, { result: "error", reason: "adapter_error" }, null],
     ]) {
       for (const markdown of [true, false]) {
-        const clock = virtualClock();
-        const { events, get } = timed(clock, { markdown, ...options });
-        if (thrown) await assert.rejects(get(headers), (error) => error === thrown, label);
-        else await get(headers);
-        assert.deepEqual(events, [v1Event(fields, measured({ format, processingUs: 0, region: "iad1" }))], label);
-        assert.deepEqual(validateEvent(events[0]), { ok: true }, label);
+        let ms = 1000;
+        for (const [nowMs, isMoving] of [[() => ms, false], [() => ++ms, true]]) {
+          const { events, get } = timed({ nowMs }, { markdown, ...options });
+          if (thrown) await assert.rejects(get(headers), (error) => error === thrown, label);
+          else await get(headers);
+          const { processingUs } = events[0].metrics;
+          assert.ok(isMoving ? processingUs >= 1000 : processingUs === null, `${label}: ${processingUs}`);
+          assert.deepEqual(events, [v1Event(fields, measured({ format, processingUs, region: "iad1" }))], label);
+          assert.deepEqual(validateEvent(events[0]), { ok: true }, label);
+        }
       }
     }
   });
@@ -2202,7 +2215,7 @@ describe("vercel: a page with nothing to remove still has a smaller Markdown ver
           const got = await bytesOf(response);
           assert.equal(Buffer.from(got.body, "hex").toString("utf8"), MARKDOWN);
           assert.deepEqual(got, await bytesOf(rewritten));
-          assert.deepEqual(events, [MARKDOWN_EVENT(metrics ? { processingUs: 0, region: "iad1" } : {})]);
+          assert.deepEqual(events, [MARKDOWN_EVENT(metrics ? { processingUs: null, region: "iad1" } : {})]);
           assert.deepEqual(validateEvent(events[0]), { ok: true });
         }
       }
@@ -2222,19 +2235,28 @@ describe("vercel: a page with nothing to remove still has a smaller Markdown ver
         for (const [name, [headers, converter = () => "# Never asked for"]] of Object.entries(cases)) {
           const { events, get } = place(respond, { metrics, nowMs: () => 7, readRegion: () => "iad1", htmlToMarkdown: converter });
           assert.deepEqual(await bytesOf(await get(headers)), want, name);
-          assert.deepEqual(events, [HTML_EVENT(metrics ? { processingUs: 0, region: "iad1" } : {})], name);
+          assert.deepEqual(events, [HTML_EVENT(metrics ? { processingUs: null, region: "iad1" } : {})], name);
         }
         const smaller = place(respond, { metrics, htmlToMarkdown: () => "x".repeat(SIZE - 1) });
         assert.equal((await smaller.get(WANTS_MARKDOWN)).headers.get("content-type"), MARKDOWN_TYPE, "one byte less is enough");
       }
     });
 
-    test(`${label}: the wait for a slow page or body is not in the time, and the conversion is`, async () => {
-      for (const [converter, wanted, processingUs] of [[(html, given) => htmlToMarkdown(html, given), MARKDOWN_EVENT, 1750], [() => null, HTML_EVENT, 1750]]) {
-        const clock = virtualClock();
+    test(`${label}: the wait for a slow page or body is not in the time, and core's work and the conversion are`, async (t) => {
+      let clock;
+      const { decode } = TextDecoder.prototype;
+      t.mock.method(TextDecoder.prototype, "decode", function (...args) {
+        if (this.fatal) clock.wait(2); // core's decoder, not the one behind Response.text()
+        return decode.apply(this, args);
+      });
+      for (const [converter, wanted, body] of [
+        [htmlToMarkdown, MARKDOWN_EVENT, MARKDOWN], [() => null, HTML_EVENT, CLEAN], [(html) => `${html} `, HTML_EVENT, CLEAN],
+      ]) {
+        clock = virtualClock();
+        let pulls = 0;
         const respond = async () => {
           clock.wait(50);
-          return new Response(slowBody(CLEAN, async () => { clock.wait(50); }), { headers: PUBLIC });
+          return new Response(slowBody(CLEAN, async () => { pulls++; clock.wait(50); }), { headers: PUBLIC });
         };
         const { events, get } = place(respond, {
           metrics: true, nowMs: clock.nowMs, readRegion: () => "iad1",
@@ -2242,9 +2264,12 @@ describe("vercel: a page with nothing to remove still has a smaller Markdown ver
           htmlToMarkdown: (html, given) => { clock.wait(1.5); return converter(html, given); },
         });
         const started = clock.ms;
-        await (await get(WANTS_MARKDOWN)).text();
-        assert.ok(clock.ms - started > 200, "the waits were real");
-        assert.deepEqual(events, [wanted({ processingUs, region: "iad1" })]);
+        const response = await get(WANTS_MARKDOWN);
+        assert.equal(clock.ms - started, 203.75, "the page, its two chunks and its end were waited for once");
+        assert.deepEqual(events, [wanted({ processingUs: 3750, region: "iad1" })]);
+        if (isMiddleware && body === CLEAN) assert.equal(response.headers.get("x-middleware-next"), "1");
+        else assert.equal(await response.text(), body);
+        assert.equal(pulls, 3);
       }
     });
 
@@ -2331,6 +2356,133 @@ describe("vercel: a page with nothing to remove still has a smaller Markdown ver
   });
 });
 
+// ---------------------------------------------------------------- bodies that core gives up on
+
+/**
+ * A page body that sends `chunks` when asked for them, and then stays open: only finish() sends `tail` and
+ * closes it. So whatever settles before finish() did not wait for the end.
+ */
+function openBody(chunks, tail, onChunk = () => {}) {
+  let finish;
+  const finished = new Promise((resolve) => { finish = resolve; });
+  const queue = [...chunks];
+  const body = { pulls: 0, finish };
+  body.stream = new ReadableStream({
+    async pull(controller) {
+      body.pulls++;
+      if (queue.length > 0) {
+        onChunk();
+        controller.enqueue(new Uint8Array(queue.shift()));
+        return;
+      }
+      await finished;
+      controller.enqueue(new Uint8Array(tail));
+      controller.close();
+    },
+  });
+  return body;
+}
+
+/** What `answer` gives. It fails, and does not hang, when the answer waits for a body that is still open. */
+async function beforeTheEnd(answer, label) {
+  let timer;
+  const late = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}: waited for the end of the body`)), 2000);
+  });
+  try {
+    return await Promise.race([answer, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+describe("vercel: a body that core gives up on is passed on before it ends", () => {
+  const HEADERS = { "cache-control": "public, max-age=300", "content-type": HTML_TYPE, etag: '"v1"', vary: "Accept-Encoding" };
+  const TAIL = Buffer.from("the end</p></body></html>");
+  const FILLER = Buffer.alloc(64 * 1024, "x");
+  const OPENING = Buffer.from("<!doctype html><html><body><h1>Plans</h1><p>".padEnd(FILLER.length, "x"));
+  const LIMIT_CHUNKS = core.DEFAULT_MAX_BYTES / FILLER.length;
+  /** [label, the chunks up to the one that decides, the reason] */
+  const BODIES = [
+    ["gzip", [gzipSync(PRICING_HTML)], "binary_body"],
+    ["zstd, its signature in two chunks", [[0x28, 0xb5], [0x2f, 0xfd, 0x24]], "binary_body"],
+    ["a leading NUL", [[0x00, 0x63, 0x02]], "binary_body"],
+    ["a control byte in the second chunk", [Buffer.from("<!doctype html><p>Plans"), [0x0c, 0x01]], "binary_body"],
+    ["over core's limit", [OPENING, ...Array(LIMIT_CHUNKS).fill(FILLER)], "too_large"],
+  ].map(([label, chunks, reason]) => [label, chunks.map((chunk) => Buffer.from(chunk)), reason]);
+  /** [label, (respond, options) => a function that answers requests, whether it is the middleware] */
+  const PLACES = [
+    ["createHandleRequest", (respond, options) => createHandleRequest({ upstream: respond, ...options })],
+    ["createHandleRequest, cache", (respond, options) => createHandleRequest({ upstream: respond, cache: true, ...options })],
+    ["createHandleRequest, loadPage", (respond, options) => createHandleRequest({ upstream: () => assert.fail("no self-fetch"), loadPage: () => respond(), ...options })],
+    ["createMiddleware", (respond, options) => createMiddleware({ loadPage: () => respond(), ...options }), true],
+  ];
+  const ask = (place, body, events, options) => place(async () => new Response(body.stream, { headers: HEADERS }), {
+    paths: ENROLLED_PATHS, markdown: true, htmlToMarkdown: () => assert.fail("converted"), readRegion: () => "iad1",
+    analytics: { onEvent: (event) => { events.push(event); }, now: () => EVENT_TS }, ...options,
+  });
+  const sizeOf = (chunks) => chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+
+  test("the fixtures are what they say", () => {
+    const [, big] = BODIES.at(-1);
+    assert.equal(sizeOf(big.slice(0, -1)), core.DEFAULT_MAX_BYTES);
+    assert.equal(sizeOf(big), core.DEFAULT_MAX_BYTES + FILLER.length);
+  });
+
+  for (const [label, place, isMiddleware] of PLACES) {
+    test(`${label}: the same early answer with metrics on or off, from one read of the body`, async (t) => {
+      const clones = t.mock.method(Response.prototype, "clone").mock;
+      const reads = t.mock.method(ReadableStreamDefaultReader.prototype, "read").mock;
+      for (const [name, decisive, reason] of BODIES) {
+        const chunks = [...decisive, ...Array(8).fill(FILLER)]; // more is there at once, for anyone who asks
+        for (const headers of [{}, WANTS_MARKDOWN]) { // Markdown never goes through the cache
+          const pulls = [];
+          for (const metrics of [false, true]) {
+            const what = `${name}, metrics ${metrics}, ${JSON.stringify(headers)}`;
+            const body = openBody(chunks, TAIL);
+            const events = [];
+            const route = ask(place, body, events, { metrics, nowMs: metrics ? () => 7 : () => assert.fail("read the clock") });
+            clones.resetCalls();
+            reads.resetCalls();
+            const response = await beforeTheEnd(route(makeRequest({ path: "/pricing", ua: READER_UA, headers })), what);
+            assert.deepEqual([clones.callCount(), reads.callCount()], [1, decisive.length], `${what}: only core reads, and only up to the chunk that decides`);
+            assert.ok(body.pulls < chunks.length, `${what}: ${body.pulls} pulls`);
+            pulls.push(body.pulls);
+            assert.deepEqual(events, [
+              v1Event({ result: "original", reason }, measured({ format: "html", ...(metrics && { processingUs: null, region: "iad1" }) })),
+            ], what);
+            assert.deepEqual(validateEvent(events[0]), { ok: true }, what);
+
+            body.finish();
+            if (isMiddleware) {
+              assert.deepEqual([[...response.headers], response.body], [[["x-middleware-next", "1"]], null], what);
+            } else {
+              assert.deepEqual([response.status, Object.fromEntries(response.headers)], [200, HEADERS], what);
+              assert.ok(Buffer.from(await response.arrayBuffer()).equals(Buffer.concat([...chunks, TAIL])), `${what}: every byte of the original`);
+            }
+          }
+          assert.equal(pulls[0], pulls[1], `${name}: measuring asks for nothing more`);
+        }
+      }
+    });
+
+    test(`${label}: the wait for such a body is not in the time`, async () => {
+      for (const [name, chunks] of BODIES) {
+        const clock = virtualClock();
+        const events = [];
+        const body = openBody(chunks, TAIL, () => clock.wait(50));
+        const route = ask(place, body, events, {
+          metrics: true, nowMs: clock.nowMs, prefersMarkdown: () => { clock.wait(0.25); return false; },
+        });
+        await beforeTheEnd(route(makeRequest({ path: "/pricing", ua: READER_UA })), name);
+        body.finish();
+        assert.equal(clock.ms, 1000 + chunks.length * 50 + 0.25, `${name}: the waits were real`);
+        assert.deepEqual(events.map((event) => event.metrics.processingUs), [250], name);
+      }
+    });
+  }
+});
+
 // ---------------------------------------------------------------- headers that Markdown needs
 
 describe("vercel: nosniff, robots and canonical headers of Markdown", () => {
@@ -2363,7 +2515,7 @@ describe("vercel: nosniff, robots and canonical headers of Markdown", () => {
   const ROBOTS = [
     ["index, follow", ["nofollow"], "index, nofollow"], ["index, follow", ["none"], "none"], ["all, FOLLOW", ["noindex", "nofollow"], "noindex, nofollow"],
     ["index, follow", ["noindex"], "follow, noindex"], ["follow", ["noindex", "follow"], "follow, noindex"],
-    ["all", ["nofollow"], "all, nofollow"], // core keeps "all" here too: crawlers obey the stricter rule
+    ["all", ["nofollow"], "nofollow"],
     ["Follow, noarchive", ["nofollow"], "noarchive, nofollow"], ["nofollow", ["none"], "nofollow, none"], ["NoFollow", ["nofollow"], "NoFollow"],
     // A crawler's own rules, and everything after its name, stay as they are.
     ["googlebot: follow", ["nofollow"], "nofollow, googlebot: follow"], ["googlebot: follow", ["none"], "none, googlebot: follow"],
@@ -2516,10 +2668,15 @@ describe("vercel middleware: opt-in Markdown and metrics", () => {
       ["loadPage gives a number", () => 42, {}, { result: "error", reason: "adapter_error" }, null],
     ]) {
       for (const markdown of [true, false]) {
-        const { events, get } = middlewareWith({ markdown, metrics: true, nowMs: () => 7, loadPage });
-        assert.ok(continues(await get({ ...WANTS_MARKDOWN, ...headers })), label);
-        assert.deepEqual(events, [v1Event(fields, measured({ format, processingUs: 0, region: "iad1" }))], label);
-        assert.deepEqual(validateEvent(events[0]), { ok: true }, label);
+        let ms = 7;
+        for (const [nowMs, isMoving] of [[() => ms, false], [() => ++ms, true]]) {
+          const { events, get } = middlewareWith({ markdown, metrics: true, nowMs, loadPage });
+          assert.ok(continues(await get({ ...WANTS_MARKDOWN, ...headers })), label);
+          const { processingUs } = events[0].metrics;
+          assert.ok(isMoving ? processingUs >= 1000 : processingUs === null, `${label}: ${processingUs}`);
+          assert.deepEqual(events, [v1Event(fields, measured({ format, processingUs, region: "iad1" }))], label);
+          assert.deepEqual(validateEvent(events[0]), { ok: true }, label);
+        }
       }
       const { events, get } = middlewareWith({ metrics: true, nowMs: () => NaN, readRegion: () => "nowhere", loadPage });
       await get(headers);
