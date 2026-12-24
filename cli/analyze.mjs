@@ -22,7 +22,10 @@
 //   possible_counter_placeholder  a standalone zero ("0K") with animation or
 //     counter evidence loses the script that would have counted it up.
 
-import { compareActionContracts, controlRole, cssHiding, extractActionsFromTokens, hidesElement, parseMarkdownActions, submitProblem } from "../core/actions.mjs";
+import {
+  compareActionContracts, controlRole, cssHiding, extractActionsFromTokens, hidesElement, parseMarkdownActions, prepareActions, previewActions,
+  submitProblem,
+} from "../core/actions.mjs";
 import { decodeAttribute, hasUnknownReference, inspectHtml } from "../core/html.mjs";
 
 const DEFAULT_BASE = "https://example.invalid/";
@@ -568,7 +571,7 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
     canonical: [], // resolve keys
     links: [], // { key, raw, usable }
     forms: [], // see the <form> branch of onStartTag
-    controls: [], // { role, owner, formAttr, hidden, disabled }, given to their forms after the walk
+    controls: [], // { role, owner, formAttr, hidden, disabled, named }, given to their forms after the walk
     jsonLdCount: 0,
     hasAgentSearchMeta: false,
     suspenseMarkers: [],
@@ -892,6 +895,9 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
           method,
           actionKey: resolveKey(actionRef, baseUrl),
           action: redactUrlPath(actionRef, baseUrl),
+          hasExplicitAction: safeActionRef.trim() !== "",
+          hasExplicitMethod: decodeAttribute(attrs.get("method") ?? "").trim() !== "",
+          placeholderAction: safeActionRef.trim().startsWith("#"), // left for script to handle, as in core
           toolname: attrs.has("toolname") ? safeIdent(decodeAttribute(attrs.get("toolname"))) || null : null,
           visible: !effHidden,
           domId: attrs.has("id") ? decodeAttribute(attrs.get("id")) : null, // matching only, never output
@@ -910,6 +916,7 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
           formAttr: attrs.has("form") ? attrs.get("form") : null,
           hidden: effHidden,
           disabled,
+          named: decodeAttribute(attrs.get("name") ?? "") !== "", // a control without a name is never submitted
         });
       }
       if (!effHidden) {
@@ -1053,18 +1060,53 @@ function removedFrom(a, b, key = (x) => x) {
   return out;
 }
 
-/**
- * Why a visible form cannot be submitted without JavaScript, or null when it
- * can: its action is not HTTP(S), or core's submitProblem().
- */
-function formBlocker(f) {
-  if (f.actionKey === null) return "form_inert_action"; // javascript:, data:, mailto:, invalid URL
-  const problem = submitProblem(f.controls);
-  if (problem === null) return null;
-  return problem === "submit_disabled" ? "form_controls_disabled" : `form_${problem}`;
+/** Whether a form shows fields but gives none of them a name, so that whatever a reader picks is never sent. */
+function hasOnlyUnnamedFields(f) {
+  const fields = f.controls.filter((c) => c.role === "field" && !c.hidden);
+  return fields.length > 0 && !fields.some((c) => c.named);
 }
 
-const BLOCKER_PRIORITY = ["form_inert_action", "form_controls_disabled", "form_submit_hidden", "form_missing_native_submit"];
+/** What makes a form useless without JavaScript, as codes: the first one is the reason an assertion gives. */
+function formIssues(f) {
+  const issues = [];
+  if (f.actionKey === null || f.placeholderAction) issues.push("inert_action"); // javascript:, data:, mailto:, invalid URL, "#"
+  const problem = submitProblem(f.controls);
+  if (problem !== null) issues.push(problem === "submit_disabled" ? "controls_disabled" : problem);
+  if (!f.hasExplicitAction) issues.push("missing_action");
+  if (hasOnlyUnnamedFields(f)) issues.push("unnamed_controls");
+  return issues;
+}
+
+/** Why a visible form is no use without JavaScript, or null when a reader can submit it. */
+function formBlocker(f) {
+  const [issue] = formIssues(f);
+  return issue === undefined ? null : `form_${issue}`;
+}
+
+const BLOCKER_PRIORITY = [
+  "form_inert_action", "form_controls_disabled", "form_submit_hidden", "form_missing_native_submit", "form_missing_action", "form_unnamed_controls",
+];
+
+/** A visible form as report.actions.forms lists it. Only one that needs JavaScript says so, and why. */
+function describeForm(f) {
+  const { method, action, toolname } = f;
+  const issues = formIssues(f);
+  if (issues.length === 0) return { method, action, toolname };
+  // Without a method a form still means GET, so this never makes one unusable by itself.
+  if (!f.hasExplicitMethod) issues.push("missing_method");
+  return { method, action, toolname, usable: false, issues: FORM_ISSUES.map(([code]) => code).filter((code) => issues.includes(code)) };
+}
+
+/** Every code in `issues`, in the order they are reported, with its wording. */
+const FORM_ISSUES = [
+  ["missing_action", "no action"],
+  ["inert_action", "an action only script handles"],
+  ["missing_method", "no method"],
+  ["unnamed_controls", "no named fields"],
+  ["controls_disabled", "disabled controls"],
+  ["submit_hidden", "a hidden submit button"],
+  ["missing_native_submit", "no native submit button"],
+];
 
 /** Name the first few items of a list, then "+N more", so messages stay short. */
 function brief(items, shown = LIST_SHOWN) {
@@ -1165,25 +1207,105 @@ function contractProblem(expected, candidates, layer) {
   return `${layer}_${nearest === -1 ? "action_missing" : problems[nearest]}`;
 }
 
-/** Check one --expect-action between the original page and the compact HTML. `matched` holds the original's contracts. */
-function checkAction(spec, original, compact, base) {
-  const before = matchActions(original, spec, base);
-  if (before.actions.length === 0) {
-    if (original.reason !== "ok") return { matched: [], ok: false, reason: `action_${original.reason}` };
-    if (before.rejected.length > 0) return { matched: [], ok: false, reason: `action_${before.rejected[0].reason}` };
-    return { matched: [], ok: false, reason: before.otherMethod ? "action_method_mismatch" : "action_not_found" };
+/**
+ * `actions` without those of forms whose fields all lack a name. Core reads such
+ * a form as an action without fields, but it is not one: a reader's choices are
+ * lost. An action only has its endpoint and tool name in common with `forms`,
+ * so as many are left out as there are such forms.
+ */
+function withoutUnnamed(actions, forms, base) {
+  const keyOf = (key, toolname) => JSON.stringify([key, toolname]);
+  const unnamed = new Map();
+  for (const f of forms) {
+    if (!f.visible || f.method !== "GET" || !hasOnlyUnnamedFields(f)) continue;
+    const key = keyOf(f.actionKey, f.toolname);
+    unnamed.set(key, (unnamed.get(key) ?? 0) + 1);
   }
-  for (const action of before.actions) {
-    const problem = contractProblem(action, compact.actions, "html");
-    if (problem) return { matched: before.actions, ok: false, reason: problem };
+  return actions.filter((x) => {
+    if (x.fields.some((field) => field.type !== "hidden" && field.type !== "submit")) return true;
+    const key = keyOf(resolveKey(x.endpoint, base), x.toolname);
+    const left = unnamed.get(key) ?? 0;
+    if (left > 0) unnamed.set(key, left - 1);
+    return left === 0;
+  });
+}
+
+/**
+ * The forms of `after` that `before` does not have, one for one. A form that only
+ * changed on the way is not a new one, so its endpoint and tool name pair it up too.
+ */
+function addedActions(before, after) {
+  const added = [...after];
+  const take = (test) => {
+    const at = added.findIndex(test);
+    if (at !== -1) added.splice(at, 1);
+    return at !== -1;
+  };
+  const changed = before.filter((x) => !take((y) => compareActionContracts(x, y) === null));
+  for (const x of changed) take((y) => y.endpoint === x.endpoint && y.toolname === x.toolname);
+  return added;
+}
+
+/**
+ * Check each configured action in the compact HTML: { problems, added }. It counts
+ * only as an equal form of the page's own that a reader could use before and after
+ * the rewrite, or as a form that the rewrite added. `added` has the latter.
+ *
+ * The original page's CSS never applied to an added form, so those are looked for in
+ * `raw`, both pages read without it. That alone would also show forms the CSS hid,
+ * so there must be more of them than the original had. `coreAppliedHtml` is false
+ * when core says it added none; then none is looked for.
+ */
+function checkConfigured(configured, { readOriginal, readCompact, raw, coreAppliedHtml }) {
+  if (raw.compact.reason !== "ok") return { problems: configured.map(() => `html_${raw.compact.reason}`), added: [] };
+  const mayAdd = coreAppliedHtml !== false && raw.original.reason === "ok";
+  const equals = (action, { actions }) => actions.filter((x) => compareActionContracts(action, x) === null).length;
+  const added = mayAdd ? configured.filter((action) => equals(action, raw.compact) > equals(action, raw.original)) : [];
+  const candidates = [...readCompact().actions, ...(mayAdd ? addedActions(raw.original.actions, raw.compact.actions) : [])];
+  const problems = configured.map((action) => {
+    if (added.includes(action) || (equals(action, readOriginal()) > 0 && equals(action, readCompact()) > 0)) return null;
+    return contractProblem(action, candidates, "html") ?? "html_action_missing";
+  });
+  return { problems, added };
+}
+
+/**
+ * Check one --expect-action. A form of the original page and a configured action
+ * can both match it; then both must be in the compact HTML. `matched` holds the
+ * contracts it stands for, which the Markdown must keep too: `native` ones, whose
+ * state in the HTML is `nativeOk`, and `declared` ones.
+ */
+function checkAction(spec, { original, forms, readCompact, configured, configuredProblems }, base) {
+  const found = matchActions(original, spec, base);
+  const native = withoutUnnamed(found.actions, forms, base);
+  const declared = matchActions({ actions: configured, rejected: [] }, spec, base);
+  const matched = { native, declared: declared.actions, nativeOk: true };
+  const fail = (reason) => ({ matched, ok: false, reason });
+  if (native.length === 0 && declared.actions.length === 0) {
+    if (found.actions.length > 0) return fail("action_unnamed_controls");
+    if (original.reason !== "ok") return fail(`action_${original.reason}`);
+    if (found.rejected.length > 0) return fail(`action_${found.rejected[0].reason}`);
+    return fail(found.otherMethod || declared.otherMethod ? "action_method_mismatch" : "action_not_found");
   }
-  return { matched: before.actions, ok: true, reason: "action_contract_kept" };
+  for (const action of native) {
+    const problem = contractProblem(action, readCompact().actions, "html");
+    if (problem) {
+      matched.nativeOk = false;
+      return fail(problem);
+    }
+  }
+  for (const action of declared.actions) {
+    const problem = configuredProblems[configured.indexOf(action)];
+    if (problem) return fail(problem);
+  }
+  return { matched, ok: true, reason: native.length > 0 ? "action_contract_kept" : "configured_action_contract_kept" };
 }
 
 /**
  * What analyzeHtml() knows about a page's actions, for compareMarkdownActions()
- * only: { expected, readCompact() }. It holds page content and full URLs, so it is
- * kept beside the result, where no report or JSON can pick it up.
+ * only: { expected, configured, addedInHtml, readOriginal(), readCompact() }.
+ * It holds page content and full URLs, so it is kept beside the result, where no
+ * report or JSON can pick it up.
  */
 const actionState = new WeakMap();
 
@@ -1200,11 +1322,36 @@ function parseFormTarget(target, baseUrl) {
   return { method, key: resolveKey(path, baseUrl), path };
 }
 
+/** How a finding names a configured action: its endpoint's path, and its tool name when it has one. */
+const actionLabel = (action, base) => `${redactUrlPath(action.endpoint, base)}${action.toolname ? ` (${safeIdent(action.toolname)})` : ""}`;
+
+/** The findings for configured actions a format lacks or changes. `problems` has a reason or null for each one. */
+function configuredFindings(configured, problems, base, code, format) {
+  return configured.flatMap((action, i) =>
+    problems[i] ? [{ code, severity: "block", message: `Configured action ${actionLabel(action, base)} is missing or changed in the ${format} (${problems[i]}).` }] : [],
+  );
+}
+
+/** Goes with any passing assertion about a link, form, tool or action. */
+export const STRUCTURAL_CHECK_ONLY = Object.freeze({
+  code: "structural_check_only",
+  severity: "info",
+  message: "Structural HTML checks verify surviving markup only and do not prove a live server-side result.",
+});
+
 /**
  * Compare an original page with its transformed copy.
- * @param {{ originalHtml: string, transformedHtml: string, assertions?: object, baseUrl?: string }} input
+ *
+ * `configuredActions` are the contracts of the site's own actions for this page
+ * (readConfiguredActions()). Core adds them to the transformed page only, so each
+ * must be there as a visible form with exactly that contract: one that was added, or
+ * the page's own when its CSS clearly shows it (checkConfigured()). What the form's
+ * markup claims about itself, such as a data-* attribute, counts for nothing. The
+ * result then has `configuredActions`: for each one null, or what is wrong.
+ * `coreAppliedHtml` is whether core reports that it added any, if that is known.
+ * @param {{ originalHtml: string, transformedHtml: string, assertions?: object, baseUrl?: string, configuredActions?: object[], coreAppliedHtml?: boolean }} input
  */
-export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, baseUrl = DEFAULT_BASE } = {}) {
+export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, baseUrl = DEFAULT_BASE, configuredActions = [], coreAppliedHtml } = {}) {
   const base = validBase(baseUrl);
   const findings = [];
   const results = [];
@@ -1280,7 +1427,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   const declarativeTools = [...new Set(usableForms.map((f) => f.toolname).filter(Boolean))];
   const usableLinks = trans.links.filter((l) => l.usable);
   const actions = {
-    forms: visibleForms.map((f) => ({ method: f.method, action: f.action, toolname: f.toolname })),
+    forms: visibleForms.map(describeForm),
     declarativeTools,
     linksCount: usableLinks.length,
     hasCanonical: trans.canonical.length > 0,
@@ -1295,6 +1442,30 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   const isHidden = (name, attrs) => (hidesByCss ??= cssHiding(original.tokens))(name, attrs);
   const readOriginal = () => (originalActions ??= readActions(original, { url: base }));
   const readCompact = () => (compactActions ??= readActions(compact, { url: base, isHidden }));
+
+  // ---- the site's configured actions
+  let configuredProblems = [];
+  let addedInHtml = [];
+  if (configuredActions.length > 0) {
+    const withoutCss = { doc: orig, tokens: original.tokens.filter((t) => t.kind !== "style") };
+    const raw = { original: readActions(withoutCss, { url: base }), compact: readActions(compact, { url: base }) };
+    ({ problems: configuredProblems, added: addedInHtml } = checkConfigured(configuredActions, { readOriginal, readCompact, raw, coreAppliedHtml }));
+    findings.push(...configuredFindings(configuredActions, configuredProblems, base, "configured_action_not_delivered", "compact HTML"));
+  }
+
+  // ---- the page's own forms that only work with script, also when a configured action stands in for one
+  const scriptOnly = visibleForms.filter(hasOnlyUnnamedFields);
+  if (scriptOnly.length) {
+    const words = (f) => {
+      const { issues } = describeForm(f);
+      return `${f.action} (${FORM_ISSUES.filter(([code]) => issues.includes(code)).map(([, text]) => text).join(", ")})`;
+    };
+    add(
+      "js_only_form",
+      "review",
+      `${scriptOnly.length} visible form${scriptOnly.length === 1 ? " depends" : "s depend"} on JavaScript, so a reader can't use ${scriptOnly.length === 1 ? "it" : "them"} as a GET lookup: ${brief(scriptOnly.map(words))}.`,
+    );
+  }
 
   // ---- OPT-03: unfinished React Suspense streaming
   const suspense = [
@@ -1517,50 +1688,76 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
 
   const expectedActions = [];
   if (want.expectAction.length > 0) {
-    const origActions = readOriginal();
+    const input = { original: readOriginal(), forms: orig.forms, readCompact, configured: configuredActions, configuredProblems };
     for (const t of want.expectAction) {
-      const { matched, ok, reason } = checkAction(t, origActions, readCompact(), base);
+      const { matched, ok, reason } = checkAction(t, input, base);
       expectedActions.push(matched);
       results.push({ kind: "expect-action", target: echoTarget("expect-action", t, base), ok, reason });
     }
   }
 
   if (results.some((r) => r.ok && ["expect-link", "expect-form", "expect-tool", "expect-action"].includes(r.kind))) {
-    add(
-      "structural_check_only",
-      "info",
-      "Structural HTML checks verify surviving markup only and do not prove a live server-side result.",
-    );
+    findings.push({ ...STRUCTURAL_CHECK_ONLY });
   }
 
   const analysis = finish(findings, results, actions, removedAssets, {
     visibleCharsBefore: orig.visibleChars,
     visibleCharsAfter: trans.visibleChars,
   });
-  actionState.set(analysis, { expected: expectedActions, readOriginal, readCompact });
+  if (configuredActions.length > 0) analysis.configuredActions = configuredProblems;
+  actionState.set(analysis, {
+    expected: expectedActions, base, readOriginal, readCompact,
+    configured: configuredActions, addedInHtml,
+  });
   return analysis;
 }
 
 const LIMIT_REASONS = new Set(["limit_exceeded", "too_many_actions"]);
 
 /**
+ * What core read in the compact HTML without the forms it added for configured
+ * actions, so that only the page's own forms are left. The original page's CSS may
+ * seem to hide an added form, so it can be among the rejected ones.
+ */
+function withoutConfigured({ actions, rejected, reason }, addedInHtml) {
+  const own = { actions: [...actions], rejected: [...rejected], reason };
+  const take = (items, test) => {
+    const at = items.findLastIndex(test);
+    if (at !== -1) items.splice(at, 1);
+    return at !== -1;
+  };
+  for (const added of addedInHtml) {
+    if (take(own.actions, (x) => compareActionContracts(added, x) === null)) continue;
+    const isHiddenCopy = (x) => /^form_(?:hidden|visibility_unclear)$/.test(x.reason);
+    take(own.rejected, (x) => isHiddenCopy(x) && x.endpoint === added.endpoint && x.toolname === added.toolname);
+  }
+  return own;
+}
+
+/**
  * Compare the actions of the compact HTML with those the served Markdown lists.
- * `omittedForms` counts the visible forms the Markdown does not offer, and
+ * `omittedForms` counts the page's own visible forms the Markdown does not offer, and
  * `omissions`, present when there are any, says how many of them are `unsafe` to
  * offer, went over a `limit` of core's, or are `damaged`: an action that the
  * Markdown lacks or changes. `assertions` are the expect-action results of
- * `analysis`, the very object analyzeHtml() returned, updated: one that failed in
- * the HTML keeps its reason.
+ * `analysis`, the very object analyzeHtml() returned, updated: one whose native form
+ * failed in the HTML keeps its reason, but a configured action only has to be in the
+ * Markdown, which a page may have room for when its HTML has none. When analyzeHtml() was given configured actions,
+ * `configuredActions` says for each one what is wrong with it in the Markdown, or
+ * null, and `findings` has a block for each that is missing or changed.
  * @param {{ analysis: object, markdown: string }} input
  */
 export function compareMarkdownActions({ analysis, markdown }) {
   const listed = parseMarkdownActions(markdown);
-  const { expected, readOriginal, readCompact } = actionState.get(analysis) ?? {
+  const { expected, base, readOriginal, readCompact, configured, addedInHtml } = actionState.get(analysis) ?? {
     expected: [],
-    readOriginal: () => ({ reason: "not_read" }),
-    readCompact: () => ({ reason: "not_read" }),
+    base: DEFAULT_BASE,
+    readOriginal: () => ({ actions: [], rejected: [], reason: "not_read" }),
+    readCompact: () => ({ actions: [], rejected: [], reason: "not_read" }),
+    configured: [],
+    addedInHtml: [],
   };
-  const compact = readCompact();
+  const compact = withoutConfigured(readCompact(), addedInHtml);
   const missing = (action) => contractProblem(action, listed, "markdown");
   const omissions = { unsafe: 0, limit: 0, damaged: 0 };
   if (compact.reason === "ok") {
@@ -1574,17 +1771,79 @@ export function compareMarkdownActions({ analysis, markdown }) {
         else omissions.damaged++;
       }
     }
-  } else omissions.limit = analysis.actions.forms.length;
+  } else omissions.limit = Math.max(0, analysis.actions.forms.length - addedInHtml.length);
   const omittedForms = omissions.unsafe + omissions.limit + omissions.damaged;
   const assertions = analysis.assertions
     .filter((r) => r.kind === "expect-action")
     .map((r, i) => {
-      if (!r.ok) return r;
-      const problem = expected[i] ? expected[i].map(missing).find((x) => x !== null) : "markdown_not_compared";
-      return problem ? { ...r, ok: false, reason: problem } : { ...r, reason: "action_contract_kept_in_markdown" };
+      if (!expected[i]) return r.ok ? { ...r, ok: false, reason: "markdown_not_compared" } : r;
+      const { native, declared, nativeOk } = expected[i];
+      if (!r.ok && (!nativeOk || declared.length === 0)) return r;
+      const problem = [...native, ...declared].map(missing).find((x) => x !== null);
+      if (problem) return { ...r, ok: false, reason: problem };
+      return { ...r, ok: true, reason: `${native.length > 0 ? "" : "configured_"}action_contract_kept_in_markdown` };
     });
-  return { omittedForms, ...(omittedForms > 0 && { omissions }), assertions };
+  const problems = configured.map(missing);
+  return {
+    omittedForms,
+    ...(omittedForms > 0 && { omissions }),
+    assertions,
+    ...(configured.length > 0 && {
+      configuredActions: problems,
+      findings: configuredFindings(configured, problems, base, "configured_action_not_in_markdown", "Markdown"),
+    }),
+  };
 }
+
+// ---------------------------------------------------------------------------
+// Configured actions (--actions)
+//
+// Core decides what a valid configuration is and what contract each entry stands
+// for, as it does for every adapter. This only words its answer for a report.
+
+/** The place core's refusals start with. Their text has positions and names of keys, never a configured value. */
+const REFUSED_AT = /^actions\[(\d+)\](?:\.fields\[(\d+)\])?/;
+
+/**
+ * Validate a whole --actions configuration for the page at `url`: every entry, not
+ * only those for that page, as an adapter would refuse the file as a whole. Never
+ * throws and sends nothing.
+ *
+ * `problem` is null, or says what is wrong without repeating a configured value.
+ * `entries` then has only the entry it names, if any: `index` and `field` are
+ * positions. Otherwise `entries` has for each action its `index`, whether it is for
+ * this page (`matched`), and `path`, `endpoint` and `toolname` as they may be shown.
+ * `actions` is what core takes, and `contracts` are those of the matched entries, in
+ * their order; neither may be shown.
+ * @param {unknown} config
+ * @param {{ url: URL }} options
+ */
+export function readConfiguredActions(config, { url }) {
+  const refuse = (problem) => {
+    const [, index, field] = REFUSED_AT.exec(problem) ?? [];
+    const entry = { index: Number(index), matched: false, field: field === undefined ? null : Number(field), path: null, endpoint: null, toolname: null };
+    return { problem, entries: index === undefined ? [] : [entry], actions: null, contracts: [] };
+  };
+  if (!Array.isArray(config)) return refuse("it must be a JSON array of actions");
+  let actions;
+  try {
+    actions = prepareActions(config);
+  } catch (error) {
+    return refuse(error.message.replace(/^Invalid actions: /, ""));
+  }
+  // Core can't know this until it gets the page: a reader would get a rewritten page for an answer.
+  const loop = actions.actions.findIndex((action) => action.endpoint === url.pathname);
+  if (loop !== -1) return refuse(`actions[${loop}].endpoint must not be the checked page`);
+  const page = previewActions(actions, url.pathname, { url });
+  if (!page.ok) return refuse("the page's address must be its public https URL, or a loopback one");
+  const entries = actions.actions.map(({ path, endpoint }, index) => ({
+    index, matched: path === url.pathname, field: null, path: redactUrlPath(path, url.href), endpoint: redactUrlPath(endpoint, url.href), toolname: null,
+  }));
+  return { problem: null, entries, actions, contracts: page.actions };
+}
+
+/** Whether a URL is on a host that never exists (RFC 2606), such as the default --url. */
+export const isPlaceholderHost = (url) => /(?:^|\.)invalid\.?$/i.test(url.hostname);
 
 // ---------------------------------------------------------------------------
 // Markdown output (core/markdown.mjs)

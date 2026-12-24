@@ -26,9 +26,9 @@ npm pack                          # optional: marque-0.4.0.tgz in the current di
 Every curated file is required, including the whole CLI (`cli/check.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`, `README.md`,
 `MEASURE.md`),
-the Markdown converter (`core/markdown.mjs`), the form reader (`core/actions.mjs`), the `Accept` negotiation module
+the Markdown converter (`core/markdown.mjs`), the form reader and configured actions (`core/actions.mjs`), the `Accept` negotiation module
 (`core/negotiation.mjs`), agent detection (`core/agents.mjs`) and
-their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`,
+their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `declared-actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`,
 `agents.test.mjs`),
 the portable cache and its guide (`cache/index.mjs`, `policy.mjs`, `memory.mjs`, `front.mjs`, `redis.mjs`,
 `README.md`) with its store conformance suite and tests (`conformance.mjs`, `cache.test.mjs`,
@@ -39,18 +39,21 @@ the analytics modules and guides (`analytics/index.mjs`, `schema.mjs`,
 (`analytics.test.mjs`, `http.test.mjs`, `queue.test.mjs`, `redis.test.mjs`, `aws.test.mjs`,
 `postgres.test.mjs`, `ingress.test.mjs`, `posthog.test.mjs`), the unexported PostHog dashboard blueprint and its
 tests (`analytics/posthog-dashboard.mjs`, `posthog-dashboard.test.mjs`), the SQS
-consumer and its tests (`adapters/aws/consumer.mjs`, `consumer.test.mjs`), `adapters/cloudflare/verify.mjs`, the Vercel cache, prebuilt, overlay and
-pilot verification files (`adapters/vercel/CACHE.md`, `agent-observation.test.mjs`, `cache.mjs`, `cache.test.mjs`, `contracts.mjs`,
+consumer and its tests (`adapters/aws/consumer.mjs`, `consumer.test.mjs`), `adapters/cloudflare/verify.mjs`, the static action tests
+(`adapters/static/actions.test.mjs`), the Vercel cache, prebuilt, overlay and
+pilot verification files (`adapters/vercel/CACHE.md`, `PREBUILT-ACTIONS.md`, `agent-observation.test.mjs`, `cache.mjs`, `cache.test.mjs`, `contracts.mjs`,
 `markdown-metrics.test.mjs`, `middleware.mjs`, `rewrites.mjs`, `overlay.mjs`, `overlay.test.mjs`, `prebuilt.mjs`, `prebuilt-bundle.mjs`,
 `prebuilt-runtime.mjs`, `prebuilt.test.mjs`, `verify-pilot.mjs`,
-`verify-pilot.test.mjs`), the self-hosted event collector
+`verify-pilot.test.mjs`) and action tests (`adapters/vercel/actions-dynamic.test.mjs`, `overlay-actions.test.mjs`,
+`prebuilt-actions.test.mjs`), the self-hosted event collector
 (`examples/analytics-collector/collector.mjs`, `README.md`), the Redis/Valkey queue tools
 (`examples/analytics-queue/ingress.mjs`, `worker.mjs`, `redis-client.mjs`, `README.md`), the Postgres functions
 (`examples/analytics-postgres/ingress-handler.mjs`, `forwarder.mjs`, `maintenance.mjs`, `schema.sql`, `roles.sql`,
 `README.md`, and the opt-in live suite `postgres.live.mjs`), the PostHog dashboard command
 (`examples/analytics-posthog/provision-dashboard.mjs`, `dashboard-template.json`, `queries.sql`, `README.md`),
 the agent observation lab (`examples/agent-observation/README.md`, `schema.mjs`, `handler.mjs`, `server.mjs`,
-`observation.test.mjs`),
+`observation.test.mjs`), the copyable configured actions file
+(`examples/configured-actions/actions.json`),
 `integration/analytics-demo.mjs`, the integration suites (including the HTTP sink across every
 adapter, `integration/analytics-http-adapters.test.mjs`, the collector,
 `integration/analytics-collector.test.mjs`, the Redis/Valkey queue,
@@ -61,7 +64,9 @@ the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and P
 `integration/measure.test.mjs`, `marque check --markdown`,
 `integration/check-markdown.test.mjs`, agent observation on every adapter,
 `integration/agent-observation.test.mjs`, the agent flags of `marque check`,
-`integration/check-agents.test.mjs`, and the import boundaries,
+`integration/check-agents.test.mjs`, `marque check --actions`,
+`integration/check-configured-actions.test.mjs`, configured actions on every adapter,
+`integration/configured-actions.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
 (`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md` and the
 eight `assets/hosts/` files (seven icons and their `README.md`). If any is missing the
@@ -72,7 +77,7 @@ ones as `npm pack`. It requires every file listed under
 [Install the npm tarball offline](#install-the-npm-tarball-offline) (`PACKAGE_REQUIRED_FILES` in
 `scripts/release-package.mjs`) and every `exports` and `bin` target. It refuses:
 
-- tests, development modules, examples, release tooling, any adapter file beyond the five of the Vercel overlay,
+- tests, development modules, examples, release tooling, any adapter file beyond the Vercel overlay's five modules and `PREBUILT-ACTIONS.md`,
   and any other file outside the package layout
 - a symlink among the packed files or in the directories it walks
 - any dependency in `package.json` or `package-lock.json`
@@ -139,6 +144,15 @@ npm run release:package -- --out /tmp/marque-rebuilt   # same SHA-256 on the sam
 Everything above runs offline on a current Node 22 or 24 patch release. Runtime modules support Node `>=22.0.0`.
 The full test suite builds an AWS Lambda package, so it needs system `zip` and `unzip`. Some minimal Linux images omit `zip`. Bun is optional for the extra Worker test. Serving Marque needs no runtime npm dependencies.
 
+To also try the configured-actions example, which is only in the source archive, first save an HTML copy of
+your `/products` page as `products.html`. The archive does not include one. The check never calls the endpoint:
+
+```sh
+node cli/check.mjs check --file products.html --public --url https://example.com/products --actions examples/configured-actions/actions.json --expect-action GET:/api/availability --preview
+```
+
+Add `--markdown` to check the Markdown variant too.
+
 `npm run test:cache:redis` and `npm run test:analytics:redis` are opt-in suites that start a real local
 Redis or Valkey server. They stay outside `npm test` and CI. Set `MARQUE_REDIS_BIN` to the server binary
 and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package.
@@ -161,19 +175,22 @@ node -e 'import("marque/analytics/posthog").then((m) => console.log(typeof m.cre
 node -e 'import("marque/vercel/overlay").then((m) => console.log(typeof m.overlayBuildOutput))' # function
 npx marque --help
 npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review, 3 bypass
+# products.html: a saved HTML copy of your page. actions.json: copy the JSON example under
+# "Optional configured actions" in node_modules/marque/README.md (examples are not in the npm tarball).
+npx marque check --file products.html --public --url https://example.com/products --actions actions.json --expect-action GET:/api/availability --preview
 npx marque report events.jsonl               # summarize recorded events
 npx marque measure --help                    # options for measuring a live URL
 ```
 
 The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICENSE`, `core/*.mjs`
-(including `actions.mjs` and `agents.mjs`),
+(including `actions.mjs`, with `prepareActions` and `previewActions`, and `agents.mjs`),
 `core/README.md`, `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), `cache/README.md`,
 `analytics/*.mjs` (`index`, `schema`, `sinks`, `http`, `queue`, `redis`, `aws`, `postgres`, `ingress`,
 `posthog`), `analytics/README.md`,
 `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/*.mjs`,
-`cli/README.md`, `cli/MEASURE.md`, the five Vercel overlay files (`adapters/vercel/overlay.mjs`,
+`cli/README.md`, `cli/MEASURE.md`, the five Vercel overlay modules (`adapters/vercel/overlay.mjs`,
 `adapters/vercel/prebuilt-bundle.mjs`, `adapters/vercel/prebuilt-runtime.mjs`, `adapters/vercel/rewrites.mjs`,
-`adapters/vercel/contracts.mjs`), and the host icons and their credits, listed by exact name in
+`adapters/vercel/contracts.mjs`) and their guide `adapters/vercel/PREBUILT-ACTIONS.md`, and the host icons and their credits, listed by exact name in
 `package.json` (`assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
 `cloudflare.svg`, `nextjs.svg`, `nginx.svg`, `nodejs.svg`, `vercel.svg`): no tests, store conformance or live-service harnesses, other adapter files, examples, integration suite or release
 tooling. The only `bin` is `marque`; `cli/measure.mjs` is packed as an executable but is not a second `bin`. `import "marque"` and `import "marque/core"` load the Web-API-only core
@@ -256,7 +273,8 @@ nothing else.
 
 - The three named readers, the pages they get and the events they produce, with the two exceptions below.
 - `marque.response.v1` and `marque.metrics.v1`. Events recorded by `0.3.0` stay valid.
-- No runtime dependencies, and the same five files behind `marque/vercel/overlay`.
+- No runtime dependencies, and the same five modules behind `marque/vercel/overlay`. The package also has their guide
+  to actions, `adapters/vercel/PREBUILT-ACTIONS.md`.
 
 **Forms in Markdown:** if you already serve Markdown, a page with forms that a reader can submit with a plain `GET`
 request now ends with an [`## Actions` section](../core/README.md#actions-extractactions) that lists them. `0.3.0` left
@@ -334,21 +352,24 @@ in `scripts/release-source.mjs`), not `git archive`, so approved files that are 
 committed yet are included and nothing else is:
 
 - root: `LICENSE`, `README.md`, `CONTRIBUTING.md`, `package.json`, `package-lock.json`, `.gitignore`
-- `core/` (runtime, including `actions.mjs` and `agents.mjs`, tests, including `actions.test.mjs` and `agents.test.mjs`, `scripts/run-tests.mjs`), `cache/` (portable cache modules,
+- `core/` (runtime, including `actions.mjs` and `agents.mjs`, tests, including `actions.test.mjs`, `declared-actions.test.mjs` and `agents.test.mjs`, `scripts/run-tests.mjs`), `cache/` (portable cache modules,
   the Redis and Valkey store `redis.mjs`, the store conformance suite `conformance.mjs`, tests, the opt-in
   live suite `redis-live.mjs`, and `README.md`), `analytics/` (runtime, including
   `postgres.mjs`, `ingress.mjs` and `posthog.mjs`, the source-only dashboard blueprint
   `posthog-dashboard.mjs`, tests including `posthog-dashboard.test.mjs`, `README.md`, `QUEUE.md` and `POSTHOG.md`), `cli/`
 - `adapters/aws/`, `adapters/cloudflare/`, `adapters/static/`, `adapters/vercel/`
   (sources, including the SQS consumer `adapters/aws/consumer.mjs` and `consumer.test.mjs`, and the Vercel
-  overlay `overlay.mjs`, `prebuilt-bundle.mjs` and `rewrites.mjs`, tests including `overlay.test.mjs` and
-  `agent-observation.test.mjs`, docs and config templates)
+  overlay `overlay.mjs`, `prebuilt-bundle.mjs` and `rewrites.mjs`, tests including `overlay.test.mjs`,
+  `agent-observation.test.mjs`, `adapters/static/actions.test.mjs`, `actions-dynamic.test.mjs`,
+  `overlay-actions.test.mjs` and `prebuilt-actions.test.mjs`, docs including `adapters/vercel/PREBUILT-ACTIONS.md`, and config templates)
 - `integration/`, including `analytics-queue.test.mjs`, the opt-in live suite
   `analytics-queue-redis.live.mjs`, `aws-queue.test.mjs`, `analytics-overlay-postgres-posthog.test.mjs`,
-  `analytics-vercel-posthog-direct.test.mjs`, `agent-observation.test.mjs` and `check-agents.test.mjs`
+  `analytics-vercel-posthog-direct.test.mjs`, `agent-observation.test.mjs`, `check-agents.test.mjs`,
+  `check-configured-actions.test.mjs` and `configured-actions.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
 - `examples/agent-observation/`: only `README.md`, `schema.mjs`, `handler.mjs`, `server.mjs` and
   `observation.test.mjs`, by exact name. Trial outputs, manifests and logs never ship
+- `examples/configured-actions/`: only `actions.json`, by exact name. It is a config example to copy, with no server or scripts
 - `examples/analytics-collector/`: only `collector.mjs` and its `README.md`, by exact name
 - `examples/analytics-queue/`: only `ingress.mjs`, `worker.mjs`, `redis-client.mjs` and their `README.md`, by exact name
 - `examples/analytics-postgres/`: only `README.md`, `forwarder.mjs`, `ingress-handler.mjs`, `maintenance.mjs`,

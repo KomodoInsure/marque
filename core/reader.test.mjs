@@ -144,6 +144,6 @@ test("the reader pattern and the core public exports are unchanged", () => {
     "DEFAULT_MAX_BYTES", "DELIVERY_MODES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS",
     "agentKindForFamily", "classifyAgent", "extractActions", "htmlToMarkdown", "inspectRequestDelivery", "isReader",
     "isValidAgentClassification", "isValidAgentFamily", "isValidAgentKind", "isValidAgentVerification",
-    "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize",
+    "optimize", "optimizeHtml", "prefersMarkdown", "prepareActions", "previewActions", "shouldOptimize",
   ]);
 });

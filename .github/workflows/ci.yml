@@ -104,6 +104,15 @@ jobs:
 
           event='{"schema":"marque.response.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":1000,"htmlBytesAfter":400}'
           export EVENT="$event"
+          # One operator-declared action, for the core and CLI checks below.
+          cat > actions.json <<'JSON'
+          [{ "path": "/products", "title": "Check availability", "endpoint": "/api/availability", "fields": [
+            { "name": "sku", "label": "Product", "type": "select", "required": true, "options": [{ "value": "desk", "label": "Desk" }, { "value": "chair", "label": "Chair" }] },
+            { "name": "store", "label": "Store", "type": "select", "required": true, "options": [{ "value": "north", "label": "North" }, { "value": "south", "label": "South" }] }
+          ] }]
+          JSON
+          ACTIONS="$(cat actions.json)"
+          export ACTIONS
 
           # smoke <entry point> "<paths to hide>" '<checks on m>': import one entry point, as m, with
           # the modules it must not need renamed away and fetch disabled.
@@ -121,7 +130,7 @@ jobs:
             for f in $hidden; do mv "node_modules/marque/$f.hidden" "node_modules/marque/$f"; done
           }
           core='
-            const expected = ["AGENT_FAMILIES", "AGENT_KINDS", "AGENT_PATTERN_FLAGS", "AGENT_PATTERN_SOURCE", "AGENT_VERIFICATIONS", "DEFAULT_MAX_BYTES", "DELIVERY_MODES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "agentKindForFamily", "classifyAgent", "extractActions", "htmlToMarkdown", "inspectRequestDelivery", "isReader", "isValidAgentClassification", "isValidAgentFamily", "isValidAgentKind", "isValidAgentVerification", "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize"];
+            const expected = ["AGENT_FAMILIES", "AGENT_KINDS", "AGENT_PATTERN_FLAGS", "AGENT_PATTERN_SOURCE", "AGENT_VERIFICATIONS", "DEFAULT_MAX_BYTES", "DELIVERY_MODES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "agentKindForFamily", "classifyAgent", "extractActions", "htmlToMarkdown", "inspectRequestDelivery", "isReader", "isValidAgentClassification", "isValidAgentFamily", "isValidAgentKind", "isValidAgentVerification", "optimize", "optimizeHtml", "prefersMarkdown", "prepareActions", "previewActions", "shouldOptimize"];
             check(JSON.stringify(Object.keys(m).sort()) === JSON.stringify(expected), "exports " + Object.keys(m));
             const out = m.optimizeHtml("<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p><a href=/contact>Contact sales</a></main></body></html>");
             check(!out.includes("<script") && !out.includes("<style") && out.includes("$15 per seat"), "optimizeHtml did not strip page weight: " + out);
@@ -132,6 +141,13 @@ jobs:
             const agent = m.classifyAgent(request), delivery = m.inspectRequestDelivery(request, ["/pricing"]);
             check(agent.family === "Claude-User" && agent.kind === "reader" && agent.verification === "claimed", "classifyAgent misread a reader: " + JSON.stringify(agent));
             check(delivery.mode === "reader" && delivery.allowCompactHtml === true, "inspectRequestDelivery refused a reader: " + JSON.stringify(delivery));
+            const prepared = m.prepareActions(JSON.parse(process.env.ACTIONS), { paths: ["/products"] });
+            const preview = m.previewActions(prepared, "/products", { url: "https://site.example/products" });
+            check(preview.ok === true, "previewActions refused a valid action: " + preview.reason);
+            for (const text of ["Check availability", "/api/availability"]) check(preview.html.includes(text) && preview.markdown.includes(text), "previewActions lost " + text);
+            let refused = false;
+            try { m.prepareActions(null); } catch (error) { refused = error instanceof TypeError; }
+            check(refused, "prepareActions(null) did not throw a TypeError");
           '
           smoke marque "cli cache analytics adapters" "$core"
           smoke marque/core "cli cache analytics adapters" "$core"
@@ -212,6 +228,24 @@ jobs:
           </html>
           HTML
           ./node_modules/.bin/marque check --file fixture.html --public --expect-text '$15 per seat per month'
+          # A products page with enough CSS to remove that it is still smaller with the declared action added,
+          # and enough markup that its Markdown is smaller than the compact HTML.
+          bloat="$(printf '.card-%s{margin:0 auto;padding:24px}' {1..60})"
+          items="$(printf '<li class="product-feature-list__item product-feature-list__item--included"><span class="product-feature-list__label">%s</span></li>' 'Solid oak' 'Steel frame' 'Adjustable height' 'Cable tray' 'Flat packed' 'Spare parts')"
+          cat > actions-fixture.html <<HTML
+          <!doctype html>
+          <html lang="en">
+          <head><title>Products</title><style>$bloat</style></head>
+          <body><main><h1>Products</h1><p>Every desk and chair ships with a five-year warranty.</p><ul class="product-feature-list">$items</ul></main></body>
+          </html>
+          HTML
+          ./node_modules/.bin/marque check --file actions-fixture.html --public --url https://site.example/products --actions actions.json --preview-out actions-preview.html
+          ./node_modules/.bin/marque check --file actions-fixture.html --public --url https://site.example/products --actions actions.json --markdown --preview-out actions-preview.md
+          for f in actions-preview.html actions-preview.md; do
+            grep -qF '/api/availability' "$f"
+            grep -qF 'Check availability' "$f"
+          done
+          grep -qF '## Actions' actions-preview.md
 
       - name: Reproducible npm package release (vendored, pinned, offline)
         shell: bash
@@ -282,6 +316,14 @@ jobs:
           node --test examples/agent-discovery/discovery.test.mjs
           node examples/agent-discovery/transform-check.mjs
           node --test examples/agent-observation/observation.test.mjs
+          # The shipped actions file works as it is on a local page, in both formats. Nothing calls its endpoint.
+          cp "$RUNNER_TEMP/consumer/actions-fixture.html" "$RUNNER_TEMP/products-fixture.html"
+          node cli/check.mjs check --file "$RUNNER_TEMP/products-fixture.html" --public --url https://site.example/products --actions examples/configured-actions/actions.json --preview-out "$RUNNER_TEMP/src-actions.html"
+          node cli/check.mjs check --file "$RUNNER_TEMP/products-fixture.html" --public --url https://site.example/products --actions examples/configured-actions/actions.json --markdown --preview-out "$RUNNER_TEMP/src-actions.md"
+          for f in "$RUNNER_TEMP/src-actions.html" "$RUNNER_TEMP/src-actions.md"; do
+            grep -qF '/api/availability' "$f"
+            grep -qF 'Check availability' "$f"
+          done
           # The queue tools are executable and print clean help without the optional redis package.
           ./examples/analytics-queue/ingress.mjs --help > "$RUNNER_TEMP/ingress.txt" 2> "$RUNNER_TEMP/ingress.err"
           ./examples/analytics-queue/worker.mjs --help > "$RUNNER_TEMP/worker.txt" 2> "$RUNNER_TEMP/worker.err"

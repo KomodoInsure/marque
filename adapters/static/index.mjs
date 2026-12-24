@@ -7,8 +7,11 @@
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
+import {
+  admitDeclaredActions, compareActionContracts, parseMarkdownActions, selectDeclaredActions, toDeclaredActionContracts,
+} from "../../core/actions.mjs";
 import { inspectHtml } from "../../core/html.mjs";
-import { inspectRequestDelivery, isReader, optimize } from "../../core/index.mjs";
+import { extractActions, inspectRequestDelivery, isReader, optimize, optimizeHtml, prepareActions } from "../../core/index.mjs";
 import { htmlToMarkdown as coreHtmlToMarkdown, inspectMarkdown } from "../../core/markdown.mjs";
 import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
 import { formatCanonicalLink, mergeRobotsTag } from "../../core/optimize.mjs";
@@ -244,6 +247,59 @@ function isResponseLike(value) {
 }
 
 /**
+ * What core's onActions says when a page may have every configured action. For the two about duplicates, core left an
+ * endpoint to a form the page already has, whatever that form asks for and even if CSS may hide it, so
+ * checkActionPage() has to look.
+ */
+const DELIVERED = new Set(["applied", "applied_partial", "duplicate_native_action"]);
+
+/** Why `found`, read back from a finished variant, does not have every action of `expected` unchanged, or null when it does. */
+function actionProblem(expected, found) {
+  for (const action of expected) {
+    const problems = found.map(candidate => compareActionContracts(action, candidate));
+    if (problems.includes(null)) continue;
+    return problems[found.findIndex(({ endpoint }) => endpoint === action.endpoint)] ?? "action_missing";
+  }
+  return null;
+}
+
+/**
+ * Why the page's own forms cannot stand in for the actions core left to them, or null when they can. They are read
+ * from the original, because the compact page no longer has the CSS that says which are shown. Actions that core
+ * added are not looked for here: that CSS is gone from the page they are on, so it says nothing about them.
+ */
+function nativeFormProblem({ options, contracts }, originalHtml) {
+  const native = extractActions(originalHtml, { url: options.url });
+  const added = new Set(admitDeclaredActions(selectDeclaredActions(options), native).contracts.map(({ endpoint }) => endpoint));
+  for (const action of contracts) {
+    if (added.has(action.endpoint)) continue;
+    const problem = actionProblem([action], native.actions);
+    if (problem === null) continue;
+    const refused = native.rejected.find(({ visible, endpoint }) => visible && endpoint === action.endpoint);
+    return problem === "action_missing" ? (refused?.reason ?? problem) : problem;
+  }
+  return null;
+}
+
+/**
+ * Compact HTML for a page with configured actions, or an error: a compact page without them is never served.
+ * It is read back, so that what counts is what the file says, and it must be smaller than the original.
+ */
+function checkActionPage(declared, { html, rawBytes, changed, originalHtml }, snapshot, coreReason) {
+  const fail = reason => new Error(`could not deliver the configured actions in compact HTML (${reason})`);
+  if (!changed || !DELIVERED.has(snapshot?.reason)) {
+    const reasons = [snapshot?.reason, coreReason].filter(reason => reason && reason !== "optimized");
+    throw fail([...new Set(reasons)].join(": ") || "unknown");
+  }
+  let problem = actionProblem(declared.contracts, extractActions(html, { url: declared.options.url }).actions);
+  const isAllAdded = snapshot.skippedDuplicate === 0 && snapshot.applied === declared.contracts.length;
+  if (problem === null && !isAllAdded) problem = nativeFormProblem(declared, originalHtml);
+  if (problem !== null) throw fail(problem);
+  if (Buffer.byteLength(html, "utf8") >= rawBytes) throw fail("over_budget");
+  return { html, rawBytes, changed, originalHtml };
+}
+
+/**
  * Turn whatever `read` produced into HTML core has checked and the UTF-8 size of
  * the page it came from, or throw with a reason.
  * - string: a prebuilt file's contents. It must be non-empty and core must be
@@ -255,13 +311,22 @@ function isResponseLike(value) {
  * `allowUnchanged` also accepts a page that passed every one of those checks and
  * simply had nothing to remove (core's "no_change"). It comes back as it was, with
  * `changed: false`, and is only good for making Markdown.
+ *
+ * `declared` is the page's entry from declareActions(). Such a page needs compact HTML
+ * that has every one of its actions, so `allowUnchanged` does not apply to it.
  * @returns {Promise<{ html: string, rawBytes: number, changed: boolean, originalHtml: string }>} `originalHtml`
  *   is the page before core changed it, whose <style> elements say which of its forms are hidden
  */
-async function toVariant(p, source, { allowUnchanged = false } = {}) {
+async function toVariant(p, source, { allowUnchanged = false, declared } = {}) {
   if (source == null) throw new Error("source page is missing");
   if (typeof source === "string") {
     if (source.length === 0) throw new Error("source page is empty");
+    if (declared) {
+      let snapshot = null;
+      const html = optimizeHtml(source, { ...declared.options, onActions: s => { snapshot = s; } });
+      const page = { html, rawBytes: Buffer.byteLength(source, "utf8"), changed: html !== source, originalHtml: source };
+      return checkActionPage(declared, page, snapshot);
+    }
     const { html, changed, reason } = inspectHtml(source);
     const isUnchanged = html !== null && !changed && reason === "no_change";
     // A null html is a page core refuses (a shell, malformed...), never a clean one.
@@ -278,11 +343,19 @@ async function toVariant(p, source, { allowUnchanged = false } = {}) {
     const probe = new Request(PROBE_ORIGIN + p, { headers: { "user-agent": PROBE_UA } });
     let decision = null;
     let original = null;
+    let snapshot = null;
     const result = await optimize(probe, source, [p], {
+      ...(declared && { actions: declared.options.actions, url: declared.options.url, onActions: s => { snapshot = s; } }),
       onDecision: d => { decision = d; },
       onOriginalHtml: text => { original = text; },
     });
     const changed = result !== source;
+    if (declared) {
+      if (!changed) source.body?.cancel?.().catch(() => {});
+      const html = changed ? await result.text() : "";
+      const page = { html, rawBytes: decision?.bytesBefore ?? 0, changed, originalHtml: original ?? html };
+      return checkActionPage(declared, page, snapshot, decision?.reason);
+    }
     // Core reports "no_change" only after every response and HTML check has passed.
     if (!changed && !(allowUnchanged && decision?.outcome === "unchanged" && decision.reason === "no_change")) {
       source.body?.cancel?.().catch(() => {});
@@ -323,6 +396,47 @@ function assertSiteOrigin(siteOrigin, caller) {
   return new URL(siteOrigin).origin;
 }
 
+/** Whether a browser would trust forms on this origin: https:, or http: on the machine itself. */
+function isActionOrigin(origin) {
+  const { protocol, hostname } = new URL(origin);
+  return protocol === "https:" || /^(?:(?:[^.]+\.)*localhost|127\.0\.0\.1|\[::1\])$/.test(hostname);
+}
+
+/** True for a URL path in one of these folders of the site, in any case, as every server here answers them with 404. */
+const isInFolder = (urlPath, folders) => folders.some(folder => `${urlPath}/`.toLowerCase().startsWith(`/${folder.toLowerCase()}/`));
+
+/**
+ * The `actions` option of `caller`, checked by core against the enrolled paths. Throws before anything is
+ * read or written. Null when it is undefined or empty, which builds every page exactly as without the option.
+ */
+function assertActions(actions, { paths, origin, outDir = DEFAULT_OUT_DIR, caller }) {
+  if (actions === undefined) return null;
+  const prepared = prepareActions(actions); // refuses null, and any bad entry, whatever `paths` is
+  if (prepared.actions.length === 0) return null;
+  if (!Array.isArray(paths)) throw new TypeError(`${caller}: paths must be an array`);
+  // A path that cannot be enrolled is still one page's error, unless an action is for it.
+  const checked = prepareActions(prepared, { paths: [...new Set(paths.filter(isEnrollablePath))] });
+  if (checked.actions.some(({ endpoint }) => isInFolder(endpoint, [DEFAULT_OUT_DIR, outDir]))) {
+    throw new TypeError(`${caller}: an action's endpoint cannot be in the folder that holds the variants`);
+  }
+  if (origin === null) throw new TypeError(`${caller}: actions need siteOrigin (--site-origin), the site's exact public origin`);
+  if (!isActionOrigin(origin)) throw new TypeError(`${caller}: actions need an https: siteOrigin, or http: on localhost`);
+  return checked;
+}
+
+/**
+ * For each path with an action: `options`, what core needs to add them, and `contracts`, what a variant must then
+ * say. The URL is always the public one, never where the build read the page.
+ */
+function declareActions(prepared, origin) {
+  const declared = new Map();
+  for (const p of prepared?.paths ?? []) {
+    const { href: url } = new URL(p, origin);
+    declared.set(p, { options: { actions: prepared, url, path: p }, contracts: toDeclaredActionContracts(prepared, p, url) });
+  }
+  return declared;
+}
+
 const withoutTrailingSlashes = origin => String(origin).replace(/\/+$/, "");
 
 /** Why inspectMarkdown can decline a page after it has read all of the page's <head>. */
@@ -342,15 +456,24 @@ function pageHeaders({ robotsDirectives, canonical, ambiguousCanonical }) {
  * Convert a compact page with core's converter or an override. Throws a reason when there is no
  * Markdown to serve. Without a siteOrigin the converter gets no URL, so nothing is made absolute.
  * Core reads the page's robots rules and canonical URL whichever converter wrote the text.
+ * For a page with configured actions the converter gets them too, and its Markdown must have every one.
  * @returns {Promise<{ markdown: string, headers: Record<string, string> }>}
  */
-async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrigin) {
+async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrigin, declared) {
   if (typeof convert !== "function") throw new Error("no HTML to Markdown converter is available");
-  const options = { originalHtml, ...(siteOrigin !== null && { url: siteOrigin + p }) };
+  const options = { originalHtml, ...(siteOrigin !== null && { url: siteOrigin + p }), ...declared?.options };
   const inspected = inspectMarkdown(html, options);
   const markdown = convert === coreHtmlToMarkdown ? inspected.markdown : await convert(html, options);
   if (typeof markdown !== "string" || markdown.trim() === "") throw new Error("this page could not be converted to Markdown");
   if (!HEAD_WAS_READ.has(inspected.reason)) throw new Error("this page's robots rules could not be read");
+  if (declared) {
+    const problem = actionProblem(declared.contracts, parseMarkdownActions(markdown));
+    if (problem !== null) {
+      const { applied = 0, reason } = inspected.declaredActions ?? {};
+      const why = applied > 0 || !reason ? problem : `${problem}: ${reason}`; // core's own reason, when it added none
+      throw new Error(`the Markdown does not have the configured actions unchanged (${why})`);
+    }
+  }
   if (Buffer.byteLength(markdown, "utf8") >= Math.min(rawBytes, Buffer.byteLength(html, "utf8"))) {
     throw new Error("the Markdown is not smaller than the compact HTML");
   }
@@ -376,6 +499,12 @@ async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrig
  * names one canonical URL. Store it with the Markdown and pass it to
  * variantResponse() as `headers`, or the Markdown loses those rules.
  *
+ * `actions` adds the GET forms an operator declared to the compact HTML and Markdown
+ * of their pages. A bad configuration throws a TypeError before the first read. When
+ * a page's compact HTML cannot have its actions and still be smaller than the
+ * original, the page is an error and loses both variants. When only its Markdown
+ * cannot, the page keeps the HTML and is in `markdownSkipped`.
+ *
  * @param {object} options
  * @param {string[]} options.paths exact enrolled paths
  * @param {(path: string) => Promise<string | Response | null | undefined>} options.read
@@ -384,8 +513,12 @@ async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrig
  * @param {() => Iterable<string> | Promise<Iterable<string>>} [options.listExisting] paths that currently have a variant
  * @param {boolean} [options.markdown] also build Markdown variants
  * @param {string | null} [options.siteOrigin] the site's exact public origin, such as "https://example.com".
- *   Markdown names its source and resolves links with it. Without it, links stay as written
- * @param {(html: string, options: { url?: string, originalHtml?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
+ *   Markdown names its source and resolves links with it. Without it, links stay as written. Required with `actions`,
+ *   and then https:, or http: on localhost
+ * @param {object[] | object} [options.actions] core's prepareActions() input or result. Undefined or [] adds none
+ * @param {(html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null} [options.htmlToMarkdown]
+ *   defaults to core's. `path` and `actions` are there only for a page with configured actions, whose Markdown must list
+ *   them as core's does. Passing the options on to core's converter is enough
  * @param {(path: string, markdown: string) => unknown} [options.writeMarkdown]
  * @param {(path: string) => unknown} [options.removeMarkdown] like remove, for the Markdown variant
  * @param {() => Iterable<string> | Promise<Iterable<string>>} [options.listExistingMarkdown]
@@ -398,11 +531,12 @@ async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrig
 export async function buildVariants({
   read, write, remove, listExisting, paths,
   markdown = false, siteOrigin = null, htmlToMarkdown, writeMarkdown, removeMarkdown, listExistingMarkdown,
-  writeMarkdownHeaders, removeMarkdownHeaders, listExistingMarkdownHeaders,
+  writeMarkdownHeaders, removeMarkdownHeaders, listExistingMarkdownHeaders, actions,
 }) {
   if (typeof read !== "function") throw new TypeError("buildVariants: read is required");
   if (!Array.isArray(paths)) throw new TypeError("buildVariants: paths must be an array");
   const publicOrigin = assertSiteOrigin(siteOrigin, "buildVariants");
+  const declaredByPath = declareActions(assertActions(actions, { paths, origin: publicOrigin, caller: "buildVariants" }), publicOrigin);
   const convert = htmlToMarkdown ?? coreHtmlToMarkdown;
 
   const variants = new Map();
@@ -455,7 +589,7 @@ export async function buildVariants({
   const buildMarkdown = async (p, page) => {
     let built;
     try {
-      built = await toMarkdown(p, page, convert, publicOrigin);
+      built = await toMarkdown(p, page, convert, publicOrigin, declaredByPath.get(p));
     } catch (error) {
       markdownSkipped.push({ path: p, reason: error?.message ?? String(error) });
       await dropMarkdown(p);
@@ -486,7 +620,7 @@ export async function buildVariants({
 
     let page;
     try {
-      page = await toVariant(p, await read(p), { allowUnchanged: markdown === true });
+      page = await toVariant(p, await read(p), { allowUnchanged: markdown === true, declared: declaredByPath.get(p) });
     } catch (error) {
       errors.push({ path: p, reason: error?.message ?? String(error) });
       await drop(p, "failed"); // never leave the previous build's variant behind
@@ -634,15 +768,17 @@ async function pruneEmptyDirs(dir) {
  * index.html, and an index.md.json when its <head> restricts robots or names one
  * canonical URL. A page with nothing to remove gets its Markdown without an
  * index.html. A build without `markdown` removes both kinds of file. `siteOrigin`,
- * `htmlToMarkdown` and `markdownSkipped` are as in buildVariants.
- * @param {{ distDir: string, outDir?: string, paths: string[], markdown?: boolean, siteOrigin?: string | null, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string }) => string | null }} options
+ * `actions`, `htmlToMarkdown` and `markdownSkipped` are as in buildVariants. A bad
+ * `actions` option throws and leaves distDir as it is.
+ * @param {{ distDir: string, outDir?: string, paths: string[], markdown?: boolean, siteOrigin?: string | null, actions?: object[] | object, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null }} options
  */
-export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, paths, markdown = false, siteOrigin = null, htmlToMarkdown }) {
+export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, paths, markdown = false, siteOrigin = null, actions, htmlToMarkdown }) {
   if (typeof distDir !== "string" || distDir === "") throw new TypeError("generateStaticDir: distDir is required");
   if (typeof outDir !== "string" || !/^[A-Za-z0-9._-]+$/.test(outDir) || outDir === "." || outDir === "..") {
     throw new TypeError("generateStaticDir: outDir must be a single folder name inside distDir");
   }
   const publicOrigin = assertSiteOrigin(siteOrigin, "generateStaticDir");
+  const prepared = assertActions(actions, { paths, origin: publicOrigin, outDir, caller: "generateStaticDir" });
   const dist = path.resolve(distDir);
   if (!(await stat(dist).then(s => s.isDirectory(), () => false))) {
     throw new Error(`generateStaticDir: ${dist} is not a directory`);
@@ -680,6 +816,7 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
     paths,
     markdown,
     siteOrigin: publicOrigin,
+    actions: prepared ?? undefined,
     htmlToMarkdown,
     async read(p) {
       const file = await findSource(dist, p);
@@ -819,7 +956,7 @@ function buildRequest(origin, p) {
  * never written into a page.
  *
  * `markdown: true` also serves Markdown to readers whose Accept header prefers it.
- * `siteOrigin` is as in buildVariants.
+ * `siteOrigin` and `actions` are as in buildVariants. `upstream` must answer an action's endpoint itself.
  * `metrics: true` adds the format and Marque's processing time to each analytics
  * event, and does nothing without `analytics`. Both are off by default.
  *
@@ -831,20 +968,22 @@ function buildRequest(origin, p) {
  * `getAgentEvidence(request)` is a synchronous hook for operators whose own edge
  * verifies clients. It returns `{ host: { verified: true, family } }` or other evidence
  * core's classifyAgent() takes, or null when it has nothing to say. Without it every client is only what it claims to be.
- * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string }) => string | null }} options
+ * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, actions?: object[] | object, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null }} options
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
 export async function createHandleRequest({
   paths, upstream, origin, siteOrigin = null, analytics, markdown = false, metrics = false, prefersMarkdown, htmlToMarkdown,
-  markdownByAccept = false, observeAgents = false, getAgentEvidence,
+  markdownByAccept = false, observeAgents = false, getAgentEvidence, actions,
 }) {
   if (typeof upstream !== "function") throw new TypeError("createHandleRequest: upstream is required");
   const publicOrigin = assertSiteOrigin(siteOrigin, "createHandleRequest");
+  const prepared = assertActions(actions, { paths, origin: publicOrigin, caller: "createHandleRequest" });
   const base = withoutTrailingSlashes(origin === undefined ? PROBE_ORIGIN : origin);
   const { variants, markdownVariants, markdownHeaders, errors, markdownSkipped } = await buildVariants({
     paths,
     markdown,
     siteOrigin: publicOrigin, // never `origin` or `base`: a backend or placeholder host must not reach a reader
+    actions: prepared ?? undefined,
     htmlToMarkdown,
     read: p => upstream(buildRequest(base, p)),
   });

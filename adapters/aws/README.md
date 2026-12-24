@@ -43,11 +43,12 @@ cd adapters/aws
 npm run build                                                # writes dist/ (same as npm run package)
 npm run build -- --public-paths '["/pricing","/docs/api"]'   # custom enrolled paths in one command
 npm run build -- --markdown-by-accept --observe-agents        # opt-in agent routing, both off by default
+npm run build -- --public-paths '["/products"]' --actions ./site-actions.json   # opt-in site actions
 npm test                                                     # builds into a temp dir, needs no dist/
 npm run verify                                               # builds dist/, then runs tests
 ```
 
-The build renders `dist/template.yaml` from a single list of public paths covering the `PublicPaths` parameter (`Default` and its single `AllowedValues` entry so mismatched deploys fail), one exact-path `CacheBehaviors` entry per path, and the inlined `FunctionCode`. The two [agent routing options](#opt-in-agent-routing) are pinned the same way. You never hand-edit `template.yaml` to change any of them.
+The build renders `dist/template.yaml` from a single list of public paths covering the `PublicPaths` parameter (`Default` and its single `AllowedValues` entry so mismatched deploys fail), one exact-path `CacheBehaviors` entry per path, and the inlined `FunctionCode`. The two [agent routing options](#opt-in-agent-routing) are pinned the same way, and [`--actions`](#opt-in-site-actions) is what makes `SiteActions=true` a valid value. You never hand-edit `template.yaml` to change any of them.
 
 Before touching `dist/`, the build rejects wildcards (`*`), `\`, `//`, `?`, `#`, `%`, whitespace, control characters, dot segments, duplicates, and paths longer than 255 characters (CloudFront's `PathPattern` limit). `/` and `/docs/api` are valid. CloudFront allows 25 cache behaviors per distribution by default.
 
@@ -56,8 +57,8 @@ Keep `--stack-name` at 42 characters or fewer so `${AWS::StackName}-marque-viewe
 | Artifact in `dist/` | Description |
 | --- | --- |
 | `cloudfront-viewer-request.js` | Generated function code (fails the build above 10,240 bytes or outside `cloudfront-js-2.0`) |
-| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/*` imports map), and the runtime `core/*.mjs` and `analytics/*.mjs` modules |
-| `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of paths and agent routing options |
+| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/*` imports map), and the runtime `core/*.mjs` and `analytics/*.mjs` modules. With [`--actions`](#opt-in-site-actions), also `marque.actions.json` |
+| `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of paths and agent routing options. Of the build options, only `--actions` changes it |
 | `consumer/` | SAM `CodeUri` of the optional analytics consumer: `consumer.mjs`, `LICENSE`, `package.json`, and only the `analytics/*.mjs` and `core/*.mjs` modules it uses. Always built, deployed only with `AnalyticsDurable=true` |
 | `marque-analytics-consumer.zip` | Same files at the zip root (`Handler: consumer.handler`), reproducible in the same way |
 | `template.yaml` | Self-contained, deployable SAM/CloudFormation template |
@@ -94,6 +95,7 @@ Leave `ExistingDistributionId` empty to create a separate `*.cloudfront.net` dis
 cd adapters/aws && npm run verify
 cp parameters.example.json parameters.json   # set SiteOriginDomain to your HTTPS origin
 # parameters.example.json omits PublicPaths, MarkdownByAccept and ObserveAgents so the rendered template's pinned Defaults apply.
+# It omits SiteActions too, which stays off until you add it with PublicSiteOrigin.
 
 # AWS SAM
 sam deploy --template-file dist/template.yaml --stack-name marque-test \
@@ -141,6 +143,92 @@ sam deploy ... --parameter-overrides 'SiteOriginDomain=origin.example.com' 'Mark
 Markdown names its source and resolves links with that origin. It never uses `SiteOriginDomain`, the Function URL, or a `Host` header, so your backend's address does not reach readers. The stack is refused without it. A Lambda configured by hand with `MARQUE_MARKDOWN=true` and a missing or invalid `MARQUE_SITE_ORIGIN` answers `500 config-invalid`.
 
 CloudFront needs no change: enrolled behaviors already forward `Accept` and cache nothing. Generated copies in either format carry `Cache-Control: private, no-store`, with `User-Agent` and `Accept` in `Vary`.
+
+## Opt-in site actions
+
+Some pages offer a lookup that only works through JavaScript, so a reader cannot see how to use it. You can declare it as an **action**: a plain `GET` form that Marque adds to that page's compact HTML, and to its Markdown if you [turned that on](#opt-in-markdown). It is off by default.
+
+An action must be safe for anyone to call, any number of times: public, read-only, and on your own site. **Marque publishes the address. It never calls it, and does not check that it works.** The list is public too, so put nothing secret in it.
+
+1. Write the list to a file, such as `adapters/aws/site-actions.json`. `path` is an enrolled page. `endpoint` is a path on the same site that is **not** enrolled, so calls to it go straight to your site and never reach the Lambda.
+
+   ```json
+   [
+     {
+       "path": "/products",
+       "title": "Check availability",
+       "endpoint": "/api/availability",
+       "fields": [
+         {
+           "name": "sku", "label": "Product", "type": "select", "required": true,
+           "options": [{ "value": "desk", "label": "Desk" }, { "value": "chair", "label": "Chair" }]
+         },
+         {
+           "name": "store", "label": "Store", "type": "select", "required": true,
+           "options": [{ "value": "north", "label": "North" }, { "value": "south", "label": "South" }]
+         }
+       ]
+     }
+   ]
+   ```
+
+   A field is a `select`, a `number`, or a `checkbox`. There is no free text.
+
+2. Build with it. A relative file name starts from `adapters/aws`. The file must be JSON in valid UTF-8. An invalid list or invalid bytes fail the build before `dist/` is touched.
+
+   ```sh
+   npm run build -- --public-paths '["/products"]' --actions ./site-actions.json
+   ```
+
+3. Deploy the template and the Lambda from that one build, with both parameters:
+
+   ```sh
+   sam deploy --template-file dist/template.yaml ... --parameter-overrides 'SiteOriginDomain=origin.example.com' \
+     'SiteActions=true' 'PublicSiteOrigin=https://www.example.com'
+   ```
+
+   `PublicSiteOrigin` is needed even with Markdown off, because it is the only address that actions use. The stack is refused without it. A build without `--actions` refuses `SiteActions=true`.
+
+4. Check what a reader gets, and that the endpoint answers. Compare with the page in a browser, which must be unchanged.
+
+   ```sh
+   curl -s "https://www.example.com/products" -A 'Claude-User/1.0' | grep -c 'action="/api/availability"'   # 1
+   curl -s "https://www.example.com/api/availability?sku=desk&store=north"                                 # your own answer
+   ```
+
+### Why the list is in the zip
+
+Lambda allows 4 KB for all environment variables together, and a list of actions can be larger. The build therefore writes the checked list to `marque.actions.json`, next to `handler.mjs`, and the stack only passes a switch. **No variable or parameter takes the list itself.** To change an action, build and deploy again.
+
+| Where | Setting | Effect |
+| --- | --- | --- |
+| Build | `--actions <file>` | Puts the list in the zip and allows `SiteActions=true` |
+| Stack parameter | `SiteActions` (default `false`) | Sets `MARQUE_ACTIONS_ENABLED` |
+| Lambda variable | `MARQUE_ACTIONS_ENABLED` | Exactly `true` uses the bundled list, if there is one. Unset, empty, `false`, or anything else is off, and the file is not opened |
+| Your own handler | `createHandler({ actions })` | Uses exactly this list. It reads neither the file nor the variable, see the [contract](lambda-url-v2.contract.md#site-actions) |
+
+On a Lambda that you configure by hand, a zip with actions changes nothing by itself. To turn them on, set both `MARQUE_ACTIONS_ENABLED=true` and `MARQUE_SITE_ORIGIN`. With the first alone, every request is a `500 config-invalid`.
+
+### Turn them off
+
+- **Without a build:** deploy with `SiteActions=false`. The Lambda then does not open the file at all.
+- **Fastest:** set `MARQUE_ACTIONS_ENABLED=false` on the function in the Lambda console, and keep its other variables. The next deployment that changes the function's configuration can set it back, so change the parameter too.
+- **For good:** build without `--actions`, and pass `SiteActions=false` in that deployment. A stack remembers its last parameters, and the new template refuses a remembered `true`.
+
+None of these needs a cache invalidation.
+
+### Limits
+
+- **A page can be served without its action.** A rewritten page must be smaller than the original, action included, and must have a safe place for the form. What a reader gets depends on what it asks for:
+  - **A reader that does not ask for Markdown never gets it.** If compact HTML cannot carry the action, the reader gets the ordinary compact HTML without it, or the original page if there is nothing to compact.
+  - **With `Markdown=true`, a reader that prefers Markdown** gets Markdown with the action if that is smaller than the original and compact HTML cannot carry the action, even when the compact HTML without it is smaller still. When compact HTML does carry the action, Markdown without it never replaces that.
+  - **When neither format can carry the action, or both can,** the usual size rules choose between compact HTML and Markdown, as on a page without actions.
+
+  No event or log line says that an action was left out, so repeat step 4 after a deployment and when the page changes.
+- **By default, only the three named readers see it.** People, crawlers, and requests that Marque passes through, such as one with a cookie or a query string, get your page as it is.
+- **With [`--markdown-by-accept`](#opt-in-agent-routing) and `Markdown=true`, other eligible clients that prefer Markdown can see it too.** They get Markdown with the action if that fits, ordinary Markdown without it if only that is smaller than the original, or else your origin's page. They never get compact HTML, with or without the action.
+- **A form that the page already has wins.** An action with the same endpoint as one of the page's own forms is not added again.
+- **Analytics does not change.** Events never name an action, and calls to the endpoint are not counted.
 
 ## Opt-in agent routing
 
@@ -462,6 +550,7 @@ Every step reverses cleanly with no cache invalidation because nothing Marque se
 - For the fastest rollback on option A, detach the `viewer-request` function association from the Marque behaviors so all traffic goes to your site origin.
 - For a full rollback on option A, delete the Marque exact-path behaviors (reverting those paths to `DefaultCacheBehavior`), remove origin `marque-reader-lambda`, and run `sam delete --stack-name marque`.
 - For option B, run `sam delete --stack-name marque-test` or `aws cloudformation delete-stack --stack-name marque-test`.
+- To remove only the [site actions](#turn-them-off), deploy with `SiteActions=false`.
 - For a bad Lambda release, redeploy the previous zip or template because the functions hold no state.
 
 ## Architecture and request rules
@@ -489,7 +578,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 
 ## Unverified live AWS checks
 
-Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, 8 to 12 only with `AnalyticsDurable=true`, and the last with [agent routing](#opt-in-agent-routing).
+Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, 8 to 12 only with `AnalyticsDurable=true`, 13 with [agent routing](#opt-in-agent-routing), and 14 with [site actions](#opt-in-site-actions).
 
 1. Confirm the exact `requestContext.authorizer.iam` fields Lambda populates for OAC-signed calls (the handler requires any one non-empty field among `accountId`, `userArn`, `callerId`, `callerIdentity`, `userId`, or `accessKey`).
 2. Confirm whether Lambda strips `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` alongside `authorization` (the handler never relays them upstream either way).
@@ -504,3 +593,4 @@ Everything above is verified offline against models built from AWS documentation
 11. Stop the collector and confirm that events return to the queue one by one (`ReportBatchItemFailures`), reach `AnalyticsDeadLetterQueue` after the last receive, and arrive once after `start-message-move-task`.
 12. With SNS, confirm that a message in `AnalyticsQueue` is the bare `marque.queue.v1` body, and remove `AnalyticsQueuePolicy` on a test stack to confirm that `AnalyticsSubscriptionDeadLetterQueue` gets the same bare body.
 13. With `--observe-agents` or `--markdown-by-accept`, check the function's `ComputeUtilization` metric in CloudWatch, because it runs more code. Then confirm that a page load in Chrome, Safari, and Firefox does not add a Lambda invocation, and that `GPTBot/1.0` with `--observe-agents` does.
+14. With `--actions`, confirm that `sam deploy` uploads `marque.actions.json` with the function, that a reader's copy of the page has the form while a browser's does not, that the form's endpoint answers without invoking the Lambda, and that `SiteActions=false` removes the form.

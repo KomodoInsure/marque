@@ -34,13 +34,14 @@ import {
 
 const HOST_ASSETS = Object.freeze(HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`));
 
-/** The build-time Vercel overlay and the modules it needs: exact names only, so no other adapter file can slip in. */
+/** The build-time Vercel overlay: its five modules and its PREBUILT-ACTIONS.md guide. Exact names only, so no other adapter file or doc can slip in. */
 export const VERCEL_OVERLAY_PACKAGE_FILES = Object.freeze([
   "adapters/vercel/overlay.mjs",
   "adapters/vercel/prebuilt-bundle.mjs",
   "adapters/vercel/prebuilt-runtime.mjs",
   "adapters/vercel/rewrites.mjs",
   "adapters/vercel/contracts.mjs",
+  "adapters/vercel/PREBUILT-ACTIONS.md",
 ]);
 
 /** Files every npm tarball must contain; any one missing fails the build before anything is written. */

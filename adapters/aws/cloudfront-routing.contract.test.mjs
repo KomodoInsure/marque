@@ -1088,6 +1088,26 @@ describe("no viewer-credential or service-signature relay", () => {
 
 // ---------------------------------------------------------------------------
 
+describe("site-configured actions need no change in this layer", () => {
+  const code = generateCloudFrontViewerRequestCode({ publicPaths: ["/products"] });
+  const router = compileCloudFrontViewerRequest(code);
+  const ENDPOINT = "/api/availability";
+
+  test("only the page itself goes to the Lambda: calling an action, or the page with a query, stays on the site", () => {
+    const userAgent = "Claude-User/1.0";
+    assertReader({ uri: "/products", userAgent }, "the page", { router });
+    for (const uri of [ENDPOINT, `${ENDPOINT}?sku=desk&store=north`, "/products?sku=desk&store=north", "/products/"]) {
+      assertOrigin({ uri, userAgent }, uri, { router });
+    }
+  });
+
+  test("the generator reads no actions, so the code is the same with and without them", () => {
+    const actions = [{ path: "/products", title: "Check availability", endpoint: ENDPOINT, fields: [] }];
+    assert.equal(generateCloudFrontViewerRequestCode({ publicPaths: ["/products"], actions }), code);
+    assert.ok(!code.includes(ENDPOINT));
+  });
+});
+
 describe("loop prevention and fail-safe", () => {
   test("Lambda self-fetch through the distribution returns via the default origin and never recurses", async () => {
     const { simulator, siteHandler, lambdaHandler } = createScenario({ behaviorPolicy: PARTITIONED_CACHE_BEHAVIOR_POLICY, lambdaSelfFetch: true });

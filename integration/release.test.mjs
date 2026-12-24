@@ -95,8 +95,9 @@ const ANALYTICS_FILES = [
 ];
 /** Unexported dashboard blueprint: the source archive carries it, the npm tarball never does. */
 const ANALYTICS_DEV_FILES = ["analytics/posthog-dashboard.mjs"];
-/** The exact contents of three example folders, in the order an archive lists them. */
+/** The exact contents of four example folders, in the order an archive lists them. */
 const AGENT_OBSERVATION_EXAMPLE_FILES = ["README.md", "handler.mjs", "observation.test.mjs", "schema.mjs", "server.mjs"].map((name) => `examples/agent-observation/${name}`);
+const CONFIGURED_ACTIONS_EXAMPLE_FILES = ["examples/configured-actions/actions.json"];
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
 const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
@@ -114,6 +115,7 @@ const SHIPPED = [
   "core/markdown.mjs",
   "core/negotiation.mjs",
   "core/actions.test.mjs",
+  "core/declared-actions.test.mjs",
   "core/markdown.test.mjs",
   "core/negotiation.test.mjs",
   "core/optimize-markdown.test.mjs",
@@ -138,9 +140,14 @@ const SHIPPED = [
   "integration/analytics-demo.mjs",
   "adapters/cloudflare/verify.mjs",
   "adapters/static/access-log.mjs",
+  "adapters/static/actions.test.mjs",
   "adapters/static/nginx-analytics.conf",
   "adapters/static/Caddyfile.analytics",
   "adapters/vercel/CACHE.md",
+  "adapters/vercel/PREBUILT-ACTIONS.md",
+  "adapters/vercel/actions-dynamic.test.mjs",
+  "adapters/vercel/overlay-actions.test.mjs",
+  "adapters/vercel/prebuilt-actions.test.mjs",
   "adapters/vercel/agent-observation.test.mjs",
   "adapters/vercel/cache.mjs",
   "adapters/vercel/cache.test.mjs",
@@ -163,6 +170,8 @@ const SHIPPED = [
   "integration/check-content.test.mjs",
   "integration/check-headers.test.mjs",
   "integration/check-markdown.test.mjs",
+  "integration/check-configured-actions.test.mjs",
+  "integration/configured-actions.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
@@ -178,6 +187,7 @@ const SHIPPED = [
   "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
   ...AGENT_OBSERVATION_EXAMPLE_FILES,
+  ...CONFIGURED_ACTIONS_EXAMPLE_FILES,
   "examples/analytics-collector/collector.mjs",
   "examples/analytics-collector/README.md",
   "examples/analytics-queue/ingress.mjs",
@@ -212,6 +222,8 @@ const CORE_EXPORTS = [
   "optimize",
   "optimizeHtml",
   "prefersMarkdown",
+  "prepareActions",
+  "previewActions",
   "shouldOptimize",
 ];
 const HTTP_EXPORTS = [
@@ -227,6 +239,33 @@ const FIXTURE_HTML = `<!doctype html>
 <html lang="en">
 <head><title>Pricing</title><link rel="stylesheet" href="/assets/site.css"><style>body{font:16px sans-serif}</style><script src="/assets/app.js"></script></head>
 <body><main><h1>Pricing</h1><p>The team plan costs $15 per seat per month, billed annually. Guests sign in with a one-time code.</p><a href="/contact">Contact sales</a></main></body>
+</html>
+`;
+
+/** The neutral action in examples/configured-actions/actions.json, as an --actions file holds it. */
+const DECLARED_ACTIONS = [
+  {
+    path: "/products",
+    title: "Check availability",
+    endpoint: "/api/availability",
+    fields: [
+      { name: "sku", label: "Product", type: "select", required: true, options: [{ value: "desk", label: "Desk" }, { value: "chair", label: "Chair" }] },
+      { name: "store", label: "Store", type: "select", required: true, options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+    ],
+  },
+];
+/** What every rendering of that action names. */
+const DECLARED_ACTION_TEXTS = ["Check availability", "/api/availability"];
+/** A fact on the /products page that both formats must keep. */
+const ACTIONS_PAGE_TEXT = "Every desk and chair ships with a five-year warranty.";
+/**
+ * A synthetic /products page with enough style and script to remove that it is still smaller with the action added, and
+ * enough markup that Markdown drops for the Markdown to be smaller than the compact HTML.
+ */
+const ACTIONS_HTML = `<!doctype html>
+<html lang="en">
+<head><title>Products</title><style>${Array.from({ length: 40 }, (_, i) => `.card-${i}{margin:0 auto;padding:24px}`).join("")}</style><script>window.bloat="${"x".repeat(500)}"</script></head>
+<body><main><h1>Products</h1><p>${ACTIONS_PAGE_TEXT}</p><ul class="product-feature-list">${["Solid oak", "Steel frame", "Adjustable height", "Cable tray", "Flat packed", "Spare parts"].map((text) => `<li class="product-feature-list__item product-feature-list__item--included"><span class="product-feature-list__label">${text}</span></li>`).join("")}</ul></main></body>
 </html>
 `;
 
@@ -400,6 +439,9 @@ function readTar(buf) {
   return entries;
 }
 
+/** Files of adapters/vercel/ that ship in the source archive only. */
+const VERCEL_SOURCE_ONLY = ["README.md", "CACHE.md", "prebuilt.mjs", "handler.mjs"];
+
 /** Check the marque package installed in `consumer`: every entry point on its own, with unrelated modules hidden, and the CLI. */
 async function checkInstalledPackage(t, consumer) {
   const installed = path.join(consumer, "node_modules", "marque");
@@ -448,6 +490,45 @@ async function checkInstalledPackage(t, consumer) {
       { family: "Claude-User", kind: "reader", verification: "claimed", mode: "reader", allowCompactHtml: true, allowMarkdown: true },
       { family: null, kind: "unknown", verification: "unknown", mode: "markdown_only", allowCompactHtml: false, allowMarkdown: true },
     ], "a User-Agent is only a claim, and an unknown client that prefers Markdown never gets compact HTML");
+
+    // An operator's declared action is prepared, previewed and added to both formats by core alone.
+    const actionsScript = `${OFFLINE}
+      const { optimize, prepareActions, previewActions } = await import("marque");
+      const page = ${JSON.stringify(ACTIONS_HTML)}, url = "https://site.example/products";
+      const empty = [undefined, []].map((config) => {
+        const prepared = prepareActions(config);
+        return { version: prepared.version, actions: prepared.actions, paths: prepared.paths, frozen: Object.isFrozen(prepared) };
+      });
+      let refused = null;
+      try { prepareActions(null); } catch (error) { refused = error instanceof TypeError; }
+      const prepared = prepareActions(${JSON.stringify(DECLARED_ACTIONS)}, { paths: ["/products"] });
+      const { ok, reason, html, markdown } = previewActions(prepared, "/products", { url });
+      const served = [];
+      for (const accept of ["text/html", "text/markdown"]) {
+        const request = new Request(url, { headers: { "user-agent": "Claude-User/1.0", accept } });
+        const original = new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+        let decision;
+        const response = await optimize(request, original, ["/products"], { actions: prepared, url, markdown: true, onDecision: (d) => { decision = d; } });
+        served.push({ type: response.headers.get("content-type"), rewritten: response !== original, body: await response.text(), decision });
+      }
+      console.log(JSON.stringify({ empty, refused, paths: prepared.paths, preview: { ok, reason, html, markdown }, served }));`;
+    const { empty, refused, paths, preview, served } = withHidden(["cli", "cache", "analytics", "adapters"], () => evaluate(actionsScript, "consumer declared actions"));
+    const none = { version: 1, actions: [], paths: [], frozen: true };
+    assert.deepEqual(empty, [none, none], "no configuration and an empty one both declare nothing");
+    assert.equal(refused, true, "prepareActions(null) throws a TypeError");
+    assert.deepEqual(paths, ["/products"]);
+    assert.equal(preview.ok, true, `previewActions: ${preview.reason}`);
+    for (const text of DECLARED_ACTION_TEXTS) {
+      assert.ok(preview.html?.includes(text), `the HTML preview has ${text}:\n${preview.html}`);
+      assert.ok(preview.markdown?.includes(text), `the Markdown preview has ${text}:\n${preview.markdown}`);
+    }
+    for (const [i, type] of ["text/html", "text/markdown"].entries()) {
+      const { body, decision, ...response } = served[i];
+      assert.equal(response.rewritten, true, `${type}: ${JSON.stringify(decision)}`);
+      assert.ok(response.type.startsWith(type), `${type} was asked for, ${response.type} was served: ${JSON.stringify(decision)}`);
+      assert.ok(Buffer.byteLength(body) < Buffer.byteLength(ACTIONS_HTML), `${type} with the action is smaller than the original`);
+      for (const text of [ACTIONS_PAGE_TEXT, ...DECLARED_ACTION_TEXTS]) assert.ok(body.includes(text), `${type} has ${text}:\n${body}`);
+    }
   });
 
   await t.test("marque/cache loads without cli/, analytics/, adapters/ or the Redis store and answers a second reader from memory", () => {
@@ -667,12 +748,21 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual([body.properties.$process_person_profile, body.properties.marque_site], [false, "site.example"]);
   });
 
-  await t.test("marque/vercel/overlay loads with only core/, the event schema and its own five files", () => {
+  await t.test("marque/vercel/overlay loads with only core/, the event schema and its own five modules", () => {
     const script = `${OFFLINE}
       const { overlayBuildOutput, buildNativeStaticOutput, findOutputStaticSource } = await import("marque/vercel/overlay");
       console.log(JSON.stringify([typeof overlayBuildOutput, typeof buildNativeStaticOutput, typeof findOutputStaticSource]));`;
     const hidden = ["cli", "cache", ...["index", "sinks", "http", "queue", "redis", "aws", "postgres", "ingress", "posthog"].map((name) => `analytics/${name}.mjs`)];
     assert.deepEqual(withHidden(hidden, () => evaluate(script, "import marque/vercel/overlay")), ["function", "function", "function"]);
+  });
+
+  await t.test("the installed package has the guide to actions that its README and the overlay's --help name", () => {
+    const guide = "adapters/vercel/PREBUILT-ACTIONS.md";
+    assert.ok(readFileSync(path.join(installed, guide)).equals(readFileSync(path.join(ROOT, guide))), `installed ${guide} is byte-identical`);
+    const help = ok(run(process.execPath, ["node_modules/marque/adapters/vercel/overlay.mjs", "--help"], { cwd: consumer }), "overlay.mjs --help");
+    assert.ok(help.stdout.includes("PREBUILT-ACTIONS.md"), help.stdout);
+    assert.ok(readFileSync(path.join(installed, "README.md"), "utf8").includes(`](${guide})`), `installed README.md links to ${guide}`);
+    for (const name of VERCEL_SOURCE_ONLY) assert.ok(!existsSync(path.join(installed, "adapters", "vercel", name)), `installed package must not have adapters/vercel/${name}`);
   });
 
   /** Run an emitted function on its own, from a copy that no node_modules folder is above: compact for a reader, pass-through for a browser. */
@@ -810,6 +900,22 @@ async function checkInstalledPackage(t, consumer) {
     writeFileSync(fixture, FIXTURE_HTML);
     const r = ok(run(bin, ["check", "--file", fixture, "--public", "--expect-text", "$15 per seat per month"], { cwd: consumer }), "marque check --file");
     assert.ok((r.stdout + r.stderr).trim().length > 0, "check prints a report");
+
+    // --actions reads an operator's file and adds its action to the page a reader gets, in either format.
+    const page = path.join(consumer, "actions-fixture.html"), actions = path.join(consumer, "actions.json");
+    writeFileSync(page, ACTIONS_HTML);
+    writeFileSync(actions, JSON.stringify(DECLARED_ACTIONS));
+    for (const format of ["html", "markdown"]) {
+      const preview = path.join(consumer, `actions-preview.${format}`);
+      const args = ["check", "--file", page, "--public", "--url", "https://site.example/products", "--actions", actions, "--expect-text", ACTIONS_PAGE_TEXT, "--json", "--preview-out", preview];
+      if (format === "markdown") args.push("--markdown");
+      const { verdict, decision, markdown } = JSON.parse(ok(run(bin, args, { cwd: consumer }), `marque check --actions (${format})`).stdout);
+      assert.deepEqual([verdict, decision.outcome], ["pass", "optimized"], format);
+      assert.ok(decision.bytesAfter < decision.bytesBefore, `${format}: ${JSON.stringify(decision)}`);
+      if (format === "markdown") assert.equal(markdown.served, true, JSON.stringify(markdown));
+      const body = readFileSync(preview, "utf8");
+      for (const text of DECLARED_ACTION_TEXTS) assert.ok(body.includes(text), `the ${format} page has ${text}:\n${body}`);
+    }
   });
 
   await t.test("marque bin runs report --help", () => {
@@ -911,7 +1017,7 @@ test("package.json and package-lock.json release invariants", () => {
   assert.deepEqual(pkg.files.filter((f) => /^!?assets\b/.test(f)).sort(), [...HOST_ASSETS].sort(), "package.json files lists exactly the host assets");
   // Spelled out, so that widening the allowlist in the release script is noticed here.
   assert.ok(Object.isFrozen(VERCEL_OVERLAY_PACKAGE_FILES));
-  assert.deepEqual(VERCEL_OVERLAY_PACKAGE_FILES, ["overlay", "prebuilt-bundle", "prebuilt-runtime", "rewrites", "contracts"].map((name) => `adapters/vercel/${name}.mjs`));
+  assert.deepEqual(VERCEL_OVERLAY_PACKAGE_FILES, ["overlay.mjs", "prebuilt-bundle.mjs", "prebuilt-runtime.mjs", "rewrites.mjs", "contracts.mjs", "PREBUILT-ACTIONS.md"].map((name) => `adapters/vercel/${name}`));
   assert.deepEqual(pkg.files.filter((f) => /^!?adapters\b/i.test(f)).sort(), [...VERCEL_OVERLAY_PACKAGE_FILES].sort(), "package.json files lists exactly the Vercel overlay from adapters/");
   for (const entry of pkg.files) {
     assert.doesNotMatch(entry, /^!?(assets|adapters)\/.*[*?]/, entry);
@@ -969,8 +1075,17 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
       assert.ok(!files.includes(f), `tarball must not ship ${f}`);
     }
 
+    // Of the Vercel adapter's docs, only the overlay's guide to actions ships.
+    assert.ok(files.includes("adapters/vercel/PREBUILT-ACTIONS.md"), "tarball ships the guide to actions");
+    for (const name of VERCEL_SOURCE_ONLY) {
+      assert.ok(sources.includes(`adapters/vercel/${name}`), `the source archive ships adapters/vercel/${name}`);
+      assert.ok(!files.includes(`adapters/vercel/${name}`), `tarball must not ship adapters/vercel/${name}`);
+    }
+
     // npm keeps the working tree's modes, so the checkout and release:package must agree on what is executable.
-    const executables = readTar(gunzipSync(readFileSync(tgz))).filter((e) => e.type === "0" && (e.mode & 0o111) !== 0);
+    const entries = readTar(gunzipSync(readFileSync(tgz)));
+    assert.equal(entries.find((e) => e.name === "package/adapters/vercel/PREBUILT-ACTIONS.md").mode, 0o644);
+    const executables = entries.filter((e) => e.type === "0" && (e.mode & 0o111) !== 0);
     assert.deepEqual(executables.map((e) => e.name.slice("package/".length)).sort(), [...PACKAGE_EXECUTABLE_FILES].sort(), "npm pack and release:package mark the same files executable");
 
     const extracted = path.join(dir, "extracted");
@@ -981,7 +1096,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
     for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
     ok(run("tar", ["-xzf", tgz, "-C", extracted]), "tar -xzf");
     assert.ok(readFileSync(path.join(extracted, "package", "LICENSE")).equals(ROOT_LICENSE), "LICENSE in tarball is byte-identical");
-    for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) {
+    for (const f of ["CONTRIBUTING.md", "adapters/vercel/PREBUILT-ACTIONS.md", ...HOST_ASSETS]) {
       const parts = f.split("/");
       assert.ok(readFileSync(path.join(extracted, "package", ...parts)).equals(readFileSync(path.join(ROOT, ...parts))), `${f} in tarball is byte-identical`);
     }
@@ -1010,6 +1125,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "assets/hosts/cloudflare.svg",
       "core/actions.mjs",
       "core/actions.test.mjs",
+      "core/declared-actions.test.mjs",
       "core/agents.mjs",
       "core/agents.test.mjs",
       "cli/check.mjs",
@@ -1037,6 +1153,11 @@ test("source release fails closed on any missing shipped file and writes nothing
       "adapters/aws/consumer.mjs",
       "adapters/cloudflare/verify.mjs",
       "adapters/vercel/CACHE.md",
+      "adapters/static/actions.test.mjs",
+      "adapters/vercel/PREBUILT-ACTIONS.md",
+      "adapters/vercel/actions-dynamic.test.mjs",
+      "adapters/vercel/overlay-actions.test.mjs",
+      "adapters/vercel/prebuilt-actions.test.mjs",
       "adapters/vercel/agent-observation.test.mjs",
       "adapters/vercel/cache.mjs",
       "adapters/vercel/cache.test.mjs",
@@ -1049,6 +1170,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "adapters/vercel/rewrites.mjs",
       "adapters/vercel/verify-pilot.mjs",
       ...AGENT_OBSERVATION_EXAMPLE_FILES,
+      ...CONFIGURED_ACTIONS_EXAMPLE_FILES,
       "examples/analytics-collector/collector.mjs",
       "examples/analytics-collector/README.md",
       "examples/analytics-queue/ingress.mjs",
@@ -1059,6 +1181,8 @@ test("source release fails closed on any missing shipped file and writes nothing
       ...POSTHOG_EXAMPLE_FILES,
       "integration/agent-observation.test.mjs",
       "integration/check-agents.test.mjs",
+      "integration/check-configured-actions.test.mjs",
+      "integration/configured-actions.test.mjs",
       "integration/analytics-collector.test.mjs",
       "integration/analytics-queue.test.mjs",
       "integration/analytics-queue-redis.live.mjs",
@@ -1240,9 +1364,16 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       "release/notes.md",
       "examples/agent-discovery/results/2026-12-21/public.json",
       "examples/agent-discovery/results/2026-12-21/summarize.mjs",
+      "examples/agent-discovery/results/2026-12-24/raw.json",
       "examples/agent-discovery/scratch.json",
       "examples/agent-edge/worker.mjs",
       "examples/agent-observation/results/run.json",
+      "examples/configured-actions/results/run.json",
+      "examples/configured-actions/.env",
+      "examples/configured-actions/scratch.mjs",
+      "examples/configured-actions/data/out.json",
+      "examples/configured-actions/trial.log",
+      "examples/unlisted-example/actions.json", // unlisted example directories stay out
       "examples/agent-observation/manifest.json",
       "examples/agent-observation/trials.jsonl",
       "examples/agent-observation/trial.log",
@@ -1340,9 +1471,9 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       ["README.md", "ingress.mjs", "redis-client.mjs", "worker.mjs"].map((name) => `examples/analytics-queue/${name}`),
       "examples/analytics-queue ships exactly four files",
     );
-    for (const [dir, expected, count] of [["examples/agent-observation/", AGENT_OBSERVATION_EXAMPLE_FILES, 5], ["examples/analytics-postgres/", POSTGRES_EXAMPLE_FILES, 7], ["examples/analytics-posthog/", POSTHOG_EXAMPLE_FILES, 4]]) {
+    for (const [dir, expected, count] of [["examples/agent-observation/", AGENT_OBSERVATION_EXAMPLE_FILES, 5], ["examples/configured-actions/", CONFIGURED_ACTIONS_EXAMPLE_FILES, 1], ["examples/analytics-postgres/", POSTGRES_EXAMPLE_FILES, 7], ["examples/analytics-posthog/", POSTHOG_EXAMPLE_FILES, 4]]) {
       assert.equal(expected.length, count);
-      assert.deepEqual(released.filter((p) => p.startsWith(dir)).sort(), expected, `${dir} ships exactly ${count} files`);
+      assert.deepEqual(released.filter((p) => p.startsWith(dir)).sort(), expected, `${dir} ships exactly ${count} file(s)`);
     }
     const tar = gunzipSync(readFileSync(result.archivePath)).toString("latin1");
     assert.ok(!tar.includes(marker), "no decoy bytes anywhere in the archive");
@@ -1588,7 +1719,7 @@ test("release:package fails closed on missing files, bad metadata, stray pattern
     const escape = (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
     for (const rel of PACKAGE_REQUIRED_FILES) {
-      withText(rel, null, () => refuses(new RegExp(`missing: ${escape(rel)}$`, "m"), `without ${rel}`, ["LICENSE", "package.json", "cli/report.mjs", "assets/hosts/aws.svg", "analytics/postgres.mjs", "analytics/POSTHOG.md", "adapters/vercel/overlay.mjs", "adapters/vercel/rewrites.mjs"].includes(rel)));
+      withText(rel, null, () => refuses(new RegExp(`missing: ${escape(rel)}$`, "m"), `without ${rel}`, ["LICENSE", "package.json", "cli/report.mjs", "assets/hosts/aws.svg", "analytics/postgres.mjs", "analytics/POSTHOG.md", "adapters/vercel/overlay.mjs", "adapters/vercel/rewrites.mjs", "adapters/vercel/PREBUILT-ACTIONS.md"].includes(rel)));
     }
     withText("package-lock.json", null, () => refuses(/missing: package-lock\.json$/m, "without package-lock.json"));
 
@@ -1643,7 +1774,7 @@ test("release:package fails closed on missing files, bad metadata, stray pattern
       ["other asset", (f) => f.push("assets/logo.png"), /not an exact host asset/],
       ["unlisted asset", (f) => drop(f, "assets/hosts/aws.svg"), /must list assets\/hosts\/aws\.svg/],
       ...VERCEL_OVERLAY_PACKAGE_FILES.map((rel) => [`unlisted ${rel}`, (f) => drop(f, rel), new RegExp(`must list ${escape(rel)}$`)]),
-      ...["adapters", "adapters/vercel", "adapters/vercel/*.mjs", "adapters/vercel/pre*.mjs", "adapters/vercel/handler.mjs", "adapters/vercel/middleware.mjs", "adapters/vercel/prebuilt.mjs", "adapters/vercel/overlay.test.mjs", "adapters/vercel/vercel.json", "Adapters/vercel/overlay.mjs", "!adapters/vercel/overlay.mjs", "adapters/aws/handler.mjs", "adapters/cloudflare/index.mjs", "adapters/static/index.mjs"].map((entry) => [entry, (f) => f.push(entry), /must not ship/]),
+      ...["adapters", "adapters/vercel", "adapters/vercel/*.mjs", "adapters/vercel/pre*.mjs", "adapters/vercel/handler.mjs", "adapters/vercel/middleware.mjs", "adapters/vercel/prebuilt.mjs", "adapters/vercel/overlay.test.mjs", "adapters/vercel/README.md", "adapters/vercel/CACHE.md", "adapters/vercel/*.md", "adapters/vercel/vercel.json", "Adapters/vercel/overlay.mjs", "!adapters/vercel/overlay.mjs", "adapters/aws/handler.mjs", "adapters/cloudflare/index.mjs", "adapters/static/index.mjs"].map((entry) => [entry, (f) => f.push(entry), /must not ship/]),
       ...["examples", "integration/demo.mjs", "scripts/release-package.mjs", "release/README.md", "core/scripts/run-tests.mjs", "core/scripts"].map((entry) => [entry, (f) => f.push(entry), /must not ship/]),
       ["whole directory", (f) => f.push("core"), /is a directory/],
       ["recursive glob", (f) => f.push("core/**/*.mjs"), /not an exact path/],
@@ -1888,6 +2019,11 @@ test("source archive extracts cleanly and runs offline", async (t) => {
     assert.ok(!existsSync(path.join(tree, "node_modules")));
     assert.ok(!existsSync(path.join(tree, ".github", "pull_request_template.md")), "the PR template stays out of the source release");
     assert.ok(!existsSync(path.join(tree, "examples", "agent-discovery", "results")));
+    assert.deepEqual(
+      readdirSync(path.join(tree, "examples")).sort(),
+      ["agent-discovery", "agent-observation", "analytics-collector", "analytics-postgres", "analytics-posthog", "analytics-queue", "configured-actions"],
+      "only curated example directories ship in the source release",
+    );
     for (const rel of EXECUTABLES) accessSync(path.join(tree, ...rel.split("/")), constants.X_OK);
     for (const rel of SHIPPED) assert.ok(existsSync(path.join(tree, ...rel.split("/"))), `extracted tree has ${rel}`);
 
@@ -1910,6 +2046,22 @@ test("source archive extracts cleanly and runs offline", async (t) => {
     const transform = ok(run(process.execPath, ["examples/agent-discovery/transform-check.mjs"], { cwd: tree }), "transform-check.mjs (extracted)");
     assert.match(transform.stdout, /"ok": true/);
     ok(run(process.execPath, ["--test", "examples/agent-observation/observation.test.mjs"], { cwd: tree }), "observation.test.mjs (extracted)");
+
+    // The shipped actions file works as it is, in both formats, on a local page. Nothing calls its endpoint.
+    assert.deepEqual(readJson(path.join(tree, "examples", "configured-actions", "actions.json")), DECLARED_ACTIONS);
+    const products = path.join(work, "products.html");
+    writeFileSync(products, ACTIONS_HTML);
+    for (const format of ["html", "markdown"]) {
+      const preview = path.join(work, `products-preview.${format}`);
+      const args = ["cli/check.mjs", "check", "--file", products, "--public", "--url", "https://site.example/products", "--actions", "examples/configured-actions/actions.json", "--json", "--preview-out", preview];
+      if (format === "markdown") args.push("--markdown");
+      const { verdict, decision, markdown } = JSON.parse(ok(run(process.execPath, args, { cwd: tree }), `check --actions (extracted, ${format})`).stdout);
+      assert.deepEqual([verdict, decision.outcome], ["pass", "optimized"], format);
+      assert.ok(decision.bytesAfter < decision.bytesBefore, `${format}: ${JSON.stringify(decision)}`);
+      if (format === "markdown") assert.equal(markdown.served, true, JSON.stringify(markdown));
+      const body = readFileSync(preview, "utf8");
+      for (const text of DECLARED_ACTION_TEXTS) assert.ok(body.includes(text), `the ${format} page has ${text}:\n${body}`);
+    }
 
     // The checks below run the extracted modules in child processes. Their files stay in `work`, outside the tree.
     const evaluate = (script, what, extraEnv) =>
@@ -2179,6 +2331,16 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   for (const step of ["npm ci --offline --ignore-scripts --no-audit --no-fund", "npm test", "npm run demo", "npm run demo:analytics", "npm run verify:edge", "node adapters/vercel/verify-pilot.mjs", "node --test examples/agent-observation/observation.test.mjs", "./examples/analytics-queue/ingress.mjs --help", "./examples/analytics-queue/worker.mjs --help", "./examples/analytics-posthog/provision-dashboard.mjs --help", "MARQUE_ANALYTICS_ENV=production node examples/analytics-postgres/maintenance.mjs schema-sql", `grep -qF 'CREATE TABLE IF NOT EXISTS "marque_analytics"."events"' "$RUNNER_TEMP/maintenance.sql"`, 'if grep . "$RUNNER_TEMP/provision.err" "$RUNNER_TEMP/maintenance.err"', 'npm run release:source -- --out "$RUNNER_TEMP/rebuilt"', 'cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name"', 'npm run release:package -- --out "$RUNNER_TEMP/rebuilt-pkg"', 'cmp -s "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/rebuilt-pkg/$pkg"']) {
     assert.ok(extracted.includes(step), `ci.yml must run inside the extracted tree: ${step}`);
   }
+  // The shipped actions file is checked there on a local page, in both formats.
+  const extractedCheck = 'node cli/check.mjs check --file "$RUNNER_TEMP/products-fixture.html" --public --url https://site.example/products --actions examples/configured-actions/actions.json';
+  for (const step of [
+    `${extractedCheck} --preview-out "$RUNNER_TEMP/src-actions.html"`,
+    `${extractedCheck} --markdown --preview-out "$RUNNER_TEMP/src-actions.md"`,
+    'for f in "$RUNNER_TEMP/src-actions.html" "$RUNNER_TEMP/src-actions.md"; do',
+    ...DECLARED_ACTION_TEXTS.map((text) => `grep -qF '${text}' "$f"`),
+  ]) {
+    assert.ok(extracted.includes(step), `ci.yml must check the shipped actions file in the extracted tree: ${step}`);
+  }
   assert.ok(extracted.indexOf("npm ci --offline") < extracted.indexOf("npm test"), "npm ci before npm test in the extracted tree");
   assert.match(extracted, /^\s*MARQUE_RELEASE_EXTRACTED=1 npm test\s*$/m, "extracted tree runs npm test once, without nested re-extraction");
 
@@ -2196,6 +2358,16 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   assert.ok(pack.includes("package/assets/"), "pack smoke test checks package/assets/");
   for (const f of ["core/actions.mjs", "core/agents.mjs", "core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
   assert.ok(pack.includes(`const expected = [${CORE_EXPORTS.map((name) => `"${name}"`).join(", ")}];`), "pack smoke test expects exactly CORE_EXPORTS");
+  for (const call of ["m.prepareActions(null)", 'm.previewActions(prepared, "/products"']) assert.ok(pack.includes(call), `pack smoke test calls ${call}`);
+  const packCheck = "marque check --file actions-fixture.html --public --url https://site.example/products --actions actions.json";
+  for (const step of [
+    `${packCheck} --preview-out actions-preview.html`,
+    `${packCheck} --markdown --preview-out actions-preview.md`,
+    "for f in actions-preview.html actions-preview.md; do",
+    ...DECLARED_ACTION_TEXTS.map((text) => `grep -qF '${text}' "$f"`),
+  ]) {
+    assert.ok(pack.includes(step), `pack smoke test checks configured actions in both formats: ${step}`);
+  }
 
   // The reproducible package is built twice, holds what npm pack holds, and installs from a vendored, pinned copy.
   const vendored = code.slice(code.indexOf("Reproducible npm package release"), code.indexOf("Reproducible source release"));

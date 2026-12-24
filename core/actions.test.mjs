@@ -212,6 +212,33 @@ test("the endpoint resolves against the page and a valid <base href>, without it
   assert.equal(endpoint("/r?x=1", { url: null }), "/r");
 });
 
+test("a <base href> in fallback content is the page's own", () => {
+  const go = form("<input name=q>", 'action="search"');
+  for (const wrap of ["canvas", "object", "audio", "video", "map"]) {
+    const based = href => `<${wrap}><base href="${href}"></${wrap}>`;
+    for (const action of ["/search", "search"]) rejects(based("https://evil.example/") + form("<input name=q>", `action="${action}"`), "cross_origin_action");
+    assert.equal(only(based("/sub/") + go).endpoint, "https://aster.example/sub/search", wrap);
+    // Forms in there are still not read.
+    assert.deepEqual(extract(`<${wrap}>${go}</${wrap}>`).actions, [], wrap);
+  }
+  rejects(`<canvas><base href="/&UnderBar;/"></canvas>${go}`, "ambiguous_character_reference");
+
+  const evil = '<canvas><base href="https://evil.example/"></canvas>';
+  rejects(`<base target="_blank">${evil}${go}`, "cross_origin_action");
+  rejects(`<div hidden>${evil}</div>${go}`, "cross_origin_action");
+  assert.equal(only(`<base href="/safe/">${evil}${go}`).endpoint, "https://aster.example/safe/search");
+});
+
+test("a <base href> in a template, <noscript>, <svg> or <math> is ignored", () => {
+  const evil = '<base href="https://evil.example/">';
+  for (const ignored of [
+    `<template>${evil}</template>`, `<template shadowrootmode="open">${evil}</template>`, `<noscript>${evil}</noscript>`,
+    `<svg>${evil}</svg>`, `<math>${evil}</math>`, `<noscript><canvas>${evil}</canvas></noscript>`,
+  ]) {
+    assert.equal(only(ignored + form("<input name=q>", 'action="search"')).endpoint, "https://aster.example/plans/search", ignored);
+  }
+});
+
 test("unsafe, foreign and unknown endpoints are rejected", () => {
   const cases = [
     ["", "missing_action"], ["  ", "missing_action"], ["#", "inert_action"], ["https://", "invalid_action"], ["/a&#1;b", "invalid_action"], ["/a\nb", "invalid_action"],

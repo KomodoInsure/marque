@@ -47,6 +47,7 @@
     "adapters/vercel/prebuilt-runtime.mjs",
     "adapters/vercel/rewrites.mjs",
     "adapters/vercel/contracts.mjs",
+    "adapters/vercel/PREBUILT-ACTIONS.md",
     "cli/*.mjs",
     "!cli/*.test.mjs",
     "cli/README.md",

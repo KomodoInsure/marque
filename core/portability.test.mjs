@@ -43,7 +43,7 @@ test("public API surface is stable", () => {
     "DEFAULT_MAX_BYTES", "DELIVERY_MODES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS",
     "agentKindForFamily", "classifyAgent", "extractActions", "htmlToMarkdown", "inspectRequestDelivery", "isReader",
     "isValidAgentClassification", "isValidAgentFamily", "isValidAgentKind", "isValidAgentVerification",
-    "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize",
+    "optimize", "optimizeHtml", "prefersMarkdown", "prepareActions", "previewActions", "shouldOptimize",
   ]);
   assert.equal(core.isReader.length, 1);
   assert.equal(core.classifyAgent.length, 1); // (request, options?)
@@ -54,6 +54,8 @@ test("public API surface is stable", () => {
   assert.equal(core.htmlToMarkdown.length, 2); // (compactHtml, options?)
   assert.equal(core.extractActions.length, 2); // (html, options?)
   assert.equal(core.prefersMarkdown.length, 1);
+  assert.equal(core.prepareActions.length, 2); // (config, options?)
+  assert.equal(core.previewActions.length, 3); // (actions, path, options)
   assert.equal(core.optimize.constructor.name, "AsyncFunction");
   assert.equal(core.DEFAULT_MAX_BYTES, 1_048_576);
   assert.deepEqual(core.DELIVERY_MODES, ["none", "reader", "markdown_only"]);

@@ -507,11 +507,16 @@ function emptyStats() {
  * or other raw text); `nonChrome` visible text is outside header/nav/footer.
  * Observer errors are ignored. When it is absent nothing extra is allocated.
  *
+ * `options.onSpan` is internal. When a function, it gets the place of every tag:
+ *   { kind, name, end, selfClosing, attrs, inert, hidden, start, next }
+ * html.slice(start, next) is the tag, or the whole element for the kinds "script"
+ * and "style". `kind` is otherwise "tag" or "link".
+ *
  * Stats are complete for "optimized", "no_change", "html_shell" and
  * "streamed_suspense"; for "malformed_html" the drop counters cover the input
  * read before the error and the character counts are 0.
  * @param {string} html
- * @param {{ maxBytes?: number, minTextLength?: number, onToken?: (token: object) => void }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, onToken?: (token: object) => void, onSpan?: (span: object) => void }} [options]
  */
 export function inspectHtml(html, options = {}) {
   const stats = emptyStats();
@@ -522,9 +527,10 @@ export function inspectHtml(html, options = {}) {
   if (utf8Length(html, maxBytes) > maxBytes) return result(null, "too_large");
   if (html.includes("\u0000")) return result(null, "nul_byte");
   const emit = typeof options?.onToken === "function" ? options.onToken : null;
+  const emitSpan = typeof options?.onSpan === "function" ? options.onSpan : null;
 
   try {
-    const out = tokenize(html, minText, stats, emit);
+    const out = tokenize(html, minText, stats, emit, emitSpan);
     return out === html ? result(html, "no_change") : result(out, "optimized");
   } catch (error) {
     if (error instanceof Fallback) return result(null, error.reason);
@@ -543,7 +549,7 @@ export function transformHtml(html, options = {}) {
   return inspectHtml(html, { maxBytes: options?.maxBytes, minTextLength: options?.minTextLength }).html;
 }
 
-function tokenize(s, minText, stats, emit) {
+function tokenize(s, minText, stats, emit, emitSpan) {
   const out = [];
   let text = ""; // visible character data, for the shell check
   let nonChromeText = ""; // visible text outside <header>/<nav>/<footer>
@@ -587,20 +593,28 @@ function tokenize(s, minText, stats, emit) {
   let otherDrops = false;
   let i = 0;
 
-  const notify = emit
-    ? token => {
-        try {
-          emit(token);
-        } catch {
-          // Observer errors never disturb parsing.
-        }
+  const observer = callback =>
+    callback &&
+    (token => {
+      try {
+        callback(token);
+      } catch {
+        // Observer errors never disturb parsing.
       }
+    });
+  const notify = observer(emit);
+  const notifySpan = observer(emitSpan);
+  // Observer helpers exist only with an observer; call sites check for them.
+  const attrsOf = notify || notifySpan ? tag => Object.fromEntries(tag.attrs) : null;
+  const span = notifySpan
+    ? (kind, tag, isInert, isHidden, start, next) =>
+        notifySpan({ kind, name: tag.name, end: tag.end, selfClosing: tag.selfClosing, attrs: attrsOf(tag), inert: isInert, hidden: isHidden, start, next })
     : null;
-  // Observer helpers exist only with an observer; call sites check `notify`.
-  const attrsOf = notify ? tag => Object.fromEntries(tag.attrs) : null;
-  const tagToken = notify
-    ? (tag, isInert, isHidden) =>
-        notify({ kind: "tag", name: tag.name, end: tag.end, selfClosing: tag.selfClosing, attrs: attrsOf(tag), inert: isInert, hidden: isHidden })
+  const tagToken = attrsOf
+    ? (tag, isInert, isHidden, start) => {
+        if (notify) notify({ kind: "tag", name: tag.name, end: tag.end, selfClosing: tag.selfClosing, attrs: attrsOf(tag), inert: isInert, hidden: isHidden });
+        if (span) span("tag", tag, isInert, isHidden, start, tag.next);
+      }
     : null;
 
   // `excluded`: not page body (<title>, raw text). `isHidden`: the text's own
@@ -788,9 +802,7 @@ function tokenize(s, minText, stats, emit) {
       const wasHidden = hidden > 0;
       if (name === "template" && !foreign && templates.length && templates.pop()) inert--;
       else if (!foreign && !wasInert && frames.length) closeElement(name);
-      if (notify) {
-        tagToken(tag, wasInert, wasHidden);
-      }
+      if (tagToken) tagToken(tag, wasInert, wasHidden, i);
       i = tag.next;
       continue;
     }
@@ -803,9 +815,7 @@ function tokenize(s, minText, stats, emit) {
       if (!inert) addId(tag.attrs.get("id")); // React's <template id="B:0"> is itself inert
       templates.push(isInert);
       if (isInert) inert++;
-      if (notify) {
-        tagToken(tag, isInert, hidden > 0);
-      }
+      if (tagToken) tagToken(tag, isInert, hidden > 0, i);
       i = tag.next;
       continue;
     }
@@ -837,6 +847,7 @@ function tokenize(s, minText, stats, emit) {
       if (notify) {
         notify({ kind: "script", dropped, jsonLd, inert: inert > 0, attrs: attrsOf(tag), content: close === -1 ? "" : s.slice(tag.next, close) });
       }
+      if (span) span("script", tag, inert > 0, hidden > 0, i, next);
       i = next;
       continue;
     }
@@ -852,6 +863,7 @@ function tokenize(s, minText, stats, emit) {
       if (notify) {
         notify({ kind: "style", dropped: !inert, inert: inert > 0, attrs: attrsOf(tag), content: close === -1 ? "" : s.slice(tag.next, close) });
       }
+      if (span) span("style", tag, inert > 0, hidden > 0, i, next);
       drop(i, next);
       i = next;
       continue;
@@ -864,6 +876,7 @@ function tokenize(s, minText, stats, emit) {
         drop(i, tag.next);
       }
       if (notify) notify({ kind: "link", dropped, inert: inert > 0, attrs: attrsOf(tag) });
+      if (span) span("link", tag, inert > 0, hidden > 0, i, tag.next);
       i = tag.next;
       continue;
     }
@@ -884,7 +897,7 @@ function tokenize(s, minText, stats, emit) {
 
     if (name === "plaintext" && !foreign) {
       if (inert) throw new Fallback(); // the template can never close
-      if (notify) tagToken(tag, inert > 0, hidden > 0 || selfHidden);
+      if (tagToken) tagToken(tag, inert > 0, hidden > 0 || selfHidden, i);
       addText(s.slice(tag.next), false, selfHidden);
       i = s.length;
       break;
@@ -893,12 +906,10 @@ function tokenize(s, minText, stats, emit) {
     if (!foreign && (RCDATA.has(name) || RAWTEXT.has(name))) {
       const close = findEndTag(s, tag.next, name);
       const endTag = closeOf(close);
-      if (notify) tagToken(tag, inert > 0, hidden > 0 || selfHidden);
+      if (tagToken) tagToken(tag, inert > 0, hidden > 0 || selfHidden, i);
       // <title> is not page body; <textarea> is visible text.
       if (name === "textarea" || notify) addText(s.slice(tag.next, close), name !== "textarea", selfHidden);
-      if (notify) {
-        tagToken(endTag, inert > 0, hidden > 0 || selfHidden);
-      }
+      if (tagToken) tagToken(endTag, inert > 0, hidden > 0 || selfHidden, close);
       i = endTag.next;
       continue;
     }
@@ -907,7 +918,7 @@ function tokenize(s, minText, stats, emit) {
       if (hasHidden) addId(tag.attrs.get("id")); // React's <div hidden id="S:0">
       if (!VOID.has(name)) openElement(name, tag.attrs, selfHidden);
     }
-    if (notify) tagToken(tag, inert > 0, hidden > 0 || selfHidden);
+    if (tagToken) tagToken(tag, inert > 0, hidden > 0 || selfHidden, i);
     if (name === "noscript") noscript++;
     else if ((name === "svg" || name === "math") && !tag.selfClosing) foreign++;
     i = tag.next;
@@ -963,7 +974,8 @@ function tokenize(s, minText, stats, emit) {
  * Remove page weight from an approved public HTML page: scripts (except
  * JSON-LD), styles, presentation-only inline `style` attributes,
  * stylesheet/preload/modulepreload links and comments.
- * Returns `html` unchanged when it cannot be transformed safely.
+ * Returns `html` unchanged when it cannot be transformed safely. optimize.mjs has
+ * the public version, which can also add declared actions.
  * @param {string} html
  * @param {{ maxBytes?: number, minTextLength?: number }} [options]
  * @returns {string}
@@ -971,6 +983,75 @@ function tokenize(s, minText, stats, emit) {
 export function optimizeHtml(html, options) {
   const result = transformHtml(html, options);
   return result === null ? html : result;
+}
+
+// ---------------------------------------------------------------------------
+// Charset declarations
+
+const UTF8_META = new Set(["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"]);
+const ASCII_META = new Set(["us-ascii", "ascii"]);
+
+function metaLabel(label) {
+  const l = label.trim().toLowerCase();
+  if (!l) return null;
+  if (UTF8_META.has(l)) return "utf-8";
+  if (ASCII_META.has(l)) return "us-ascii";
+  return "other";
+}
+
+/** The charset a <meta> start tag declares: "utf-8", "us-ascii", "other" or null. */
+function metaCharset(attrs) {
+  if (attrs.has("charset")) {
+    const label = metaLabel(attrs.get("charset"));
+    if (label) return label;
+  }
+  if ((attrs.get("http-equiv") ?? "").trim().toLowerCase() !== "content-type") return null;
+  const m = /charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r ;]+))/i.exec(attrs.get("content") ?? "");
+  return m ? metaLabel(m[1] ?? m[2] ?? m[3]) : null;
+}
+
+/**
+ * Charset declarations in <meta> start tags that begin in the first 1024
+ * characters, following the shape of the HTML encoding prescan: comments are
+ * skipped, other tags are skipped attribute-aware, and only a `charset`
+ * attribute or `http-equiv="content-type"` + `content` counts. Returns
+ * "other" if any declares a non-UTF-8 charset, else "us-ascii" if any
+ * declares ASCII, else null. Unparseable markup counts as "other".
+ */
+export function declaredMetaCharset(html) {
+  let ascii = false;
+  let i = 0;
+  while (i < 1024) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1 || lt >= 1024) break;
+    if (html.startsWith("<!--", lt)) {
+      const end = commentEnd(html, lt);
+      if (end === -1) return "other";
+      i = end;
+      continue;
+    }
+    const next = html[lt + 1] ?? "";
+    const alpha = /[a-z]/i.test(next);
+    if (alpha || (next === "/" && /[a-z]/i.test(html[lt + 2] ?? ""))) {
+      const tag = parseTag(html, lt);
+      if (!tag) return "other";
+      if (!tag.end && tag.name === "meta") {
+        const label = metaCharset(tag.attrs);
+        if (label === "other") return "other";
+        if (label === "us-ascii") ascii = true;
+      }
+      i = tag.next;
+      continue;
+    }
+    if (next === "!" || next === "/" || next === "?") {
+      const close = html.indexOf(">", lt + 2);
+      if (close === -1) break;
+      i = close + 1;
+      continue;
+    }
+    i = lt + 1;
+  }
+  return ascii ? "us-ascii" : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,6 +1171,9 @@ export const SKIPPED = words(
   "script style noscript svg math iframe noembed noframes xmp object embed canvas audio video source track map area param " +
     "input textarea select option optgroup datalist button",
 );
+// Elements whose <meta>, <link> and <base> say nothing about the page. Hidden elements are not among them, nor is
+// fallback content: a browser obeys a <base> in <canvas>, <object>, <audio>, <video> or <map>.
+export const NO_METADATA = words("template noscript svg math");
 
 export const BLOCK = words(
   "address article aside blockquote caption center dd details dialog dir div dl dt fieldset figcaption figure footer form " +
@@ -1139,7 +1223,7 @@ const FOREIGN_BREAKOUT = words(
   "b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu nobr ol p " +
     "pre ruby s small span strong strike sub sup table tt u ul var",
 );
-const FOREIGN_HTML = words("foreignobject desc title annotation-xml mi mo mn ms mtext");
+export const FOREIGN_HTML = words("foreignobject desc title annotation-xml mi mo mn ms mtext");
 
 /**
  * The stack of open elements while reading a token stream. This is a small part

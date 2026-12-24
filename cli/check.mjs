@@ -7,15 +7,17 @@ import { realpathSync } from "node:fs";
 import { access, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as core from "../core/index.mjs";
-import { inspectHtml } from "../core/html.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
-import { analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, redactUrlPath } from "./analyze.mjs";
+import {
+  STRUCTURAL_CHECK_ONLY, analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, isPlaceholderHost, readConfiguredActions, redactUrlPath,
+} from "./analyze.mjs";
 import { formatHuman, formatJson, sanitize } from "./format.mjs";
 import { extractSafeHeaders } from "./headers.mjs";
 import {
   DEFAULT_FILE_URL,
   TransportError,
   fetchTarget,
+  loadActionsFile,
   loadFileFixture,
   parseHeaderArg,
   parseTargetUrl,
@@ -64,6 +66,9 @@ Input:
                              prefer Markdown (they never get compact HTML)
   --accept <value>           (file) Local Accept header, e.g. "text/html"
                              (replaces the one --markdown implies)
+  --actions <file>           JSON array of the site's configured actions: adds those
+                             for this path to the page and checks they are kept
+                             (with --file also give the page's real --url)
 
 Assertions (repeatable):
   --expect-text <text>       Visible text that must survive the rewrite
@@ -74,7 +79,8 @@ Assertions (repeatable):
   --expect-tool <name>       Declarative tool that must stay usable
   --expect-action <spec>     GET form a reader can submit without JavaScript, whose
                              endpoint, fields and options must survive, also in
-                             Markdown: GET:/path, /path or a tool name
+                             Markdown: GET:/path, /path or a tool name (the page's
+                             own form or a configured action)
   --verified-equivalent <name>
                              Operator-verified plain HTML equivalent for a tool
 
@@ -101,6 +107,7 @@ const VALUE_OPTIONS = new Set([
   "url",
   "user-agent",
   "accept",
+  "actions",
   "timeout-ms",
   "max-bytes",
   "preview-out",
@@ -217,6 +224,7 @@ export function buildPlan(opts) {
   if (accept !== undefined && (accept.trim() === "" || accept.length > MAX_ACCEPT_LENGTH || /[^\x20-\x7e]/.test(accept))) {
     throw new UsageError(`--accept must be 1 to ${MAX_ACCEPT_LENGTH} printable ASCII characters`);
   }
+  if (opts.actions !== undefined && opts.actions.trim() === "") throw new UsageError("--actions requires a path");
   const timeoutMs =
     opts["timeout-ms"] === undefined
       ? DEFAULT_TIMEOUT_MS
@@ -259,6 +267,7 @@ export function buildPlan(opts) {
   return {
     mode: fileMode ? "file" : "url",
     url,
+    urlGiven: !fileMode || opts.url !== undefined, // otherwise it is only a placeholder
     file: opts.file,
     simulatePublic: opts.public,
     status,
@@ -286,6 +295,7 @@ export function buildPlan(opts) {
     markdown: opts.markdown,
     markdownByAccept: opts["markdown-by-accept"],
     accept,
+    actionsFile: opts.actions,
   };
 }
 
@@ -384,12 +394,17 @@ const REVIEW_GUIDANCE = {
   // No --forbid-text here: forbidding "0K users" would also block "20K users".
   possible_counter_placeholder: "put final counts in the initial HTML or omit counters before hydration",
   markdown_fallback_to_html: "confirm compact HTML is enough where Markdown was expected",
+  js_only_form: "name the script-only form's fields or use --actions",
+  configured_action_html_unavailable: "confirm only Markdown readers need the configured action",
 };
 // Codes that share guidance are mentioned once.
 const REVIEW_GROUP = {
   unparsed_inline_hiding_css: "css_hidden_content_revealed",
   empty_app_mount: "partial_hydration_empty_mount",
 };
+
+/** Whether a configured action reaches a reader in either format. */
+const deliversConfigured = ({ configuredActions: c }) => c?.deliveredHtml > 0 || c?.deliveredMarkdown > 0;
 
 function jsActionGuidance(report) {
   const verified = (report.assertions ?? []).some(
@@ -410,8 +425,13 @@ function reviewNextAction(report) {
   }
   const parts = [];
   let unknown = false;
+  const markdownOnly = codes.includes("configured_action_html_unavailable");
   for (const code of codes) {
     if (code === "js_action_registration_hint") parts.push(jsActionGuidance(report));
+    else if (code === "js_only_form" && deliversConfigured(report)) {
+      // One line for both findings, to stay within the limit.
+      parts.push(`confirm the ${markdownOnly ? "Markdown-only" : "configured"} actions cover the script-only form`);
+    } else if (code === "configured_action_html_unavailable" && codes.includes("js_only_form")) continue;
     else if (REVIEW_GUIDANCE[code]) parts.push(REVIEW_GUIDANCE[code]);
     else unknown = true;
   }
@@ -429,10 +449,10 @@ function nextActionFor(report, plan) {
       const passed = report.simulated
         ? `Fixture passed under a labelled simulation (markup only); confirm the live URL at ${path} with \`marque check <url>\` before enrolling.`
         : `Checks passed for this exact path (${path}). They verify markup only: confirm live cache isolation and staging behavior before enrolling, and re-run whenever the page changes.`;
-      return report.agent?.deliveryMode === "markdown_only" ? `${passed} ${MARKDOWN_ONLY_NOTE}` : passed;
+      return isMarkdownOnly(report) ? `${passed} ${MARKDOWN_ONLY_NOTE}` : passed;
     }
     case "blocked":
-      return "Do not enroll yet: resolve the blocked assertions/findings above, then re-run.";
+      return ["Do not enroll yet: resolve the blocked assertions/findings above, then re-run.", ...actionGuidance(report)].join(" ");
     case "review":
       return reviewNextAction(report);
     case "error":
@@ -442,6 +462,21 @@ function nextActionFor(report, plan) {
     default:
       return "Fix the command line and re-run (see marque check --help).";
   }
+}
+
+const ACTION_GUIDANCE = {
+  over_budget: "With the configured actions added, the page would not stay smaller than the original (or within --max-bytes), so readers get it without them: shorten the actions or remove them",
+  duplicate_native_action: "A form on the page already uses the action's endpoint, so core leaves it to that form: fix the form or remove the action",
+  unsafe_document_base: "The page's <base href> would lead the configured actions elsewhere",
+  no_change: "Core can't make this page's HTML smaller, so it stays as it is, without the configured actions",
+  unsafe_document_structure: "Core found no safe place in the page's markup for the configured actions",
+};
+
+/** What to do about configured actions that core left out of the page. One that the Markdown has blocks nothing. */
+function actionGuidance(report) {
+  const left = (report.configuredActions?.entries ?? []).filter(entry => entry.status !== "markdown_only");
+  const reasons = new Set(left.map(entry => entry.reason));
+  return Object.keys(ACTION_GUIDANCE).filter(code => reasons.has(code)).map(code => `${ACTION_GUIDANCE[code]} [${code}].`);
 }
 
 /** Append core's snake_case reason code, e.g. " [cache_control_forbidden]", unless already shown. */
@@ -459,7 +494,12 @@ function bypassNextAction(report, plan) {
   if (reason === "not_reader" && plan.markdownByAccept && !plan.markdown) {
     return "Skipped by policy: --markdown-by-accept has no effect without --markdown; add --markdown to check Markdown for clients that are not named readers.";
   }
-  if (reason === "no_change" && report.agent?.deliveryMode === "markdown_only") {
+  if (report.configuredActions?.matched > 0 && ["not_smaller", "no_change", "too_large"].includes(reason)) {
+    const limit = reason === "too_large" ? "within --max-bytes" : "smaller than the original response";
+    const only = isMarkdownOnly(report) ? " This client can only get Markdown, never compact HTML." : "";
+    return `Kept original: with the configured actions added, the rewrite would not stay ${limit}, so readers get the original HTML without them.${only} Shorten the actions, or remove them from the --actions file and re-run.`;
+  }
+  if (reason === "no_change" && isMarkdownOnly(report)) {
     return "Kept original: Markdown would not shrink this page, and a client that is not a named reader never gets compact HTML.";
   }
   return NEXT_ACTIONS[reason] ?? `Skipped by core (${reason ?? "unknown"}): verify the page is public, 200 and text/html, or ${LEAVE}`;
@@ -511,6 +551,107 @@ function agentReport(request, paths, plan, headerNames) {
   };
 }
 
+// --- Configured actions (--actions, or plan.actions in-process)
+
+const wantsActions = plan => plan.actions !== undefined || plan.actionsFile !== undefined;
+
+const noConfiguredActions = () => ({ total: null, matched: null, deliveredHtml: null, deliveredMarkdown: null, entries: [] });
+
+/** What core is told about the page itself, wherever it is called: its URL, and the configured actions when it has any. */
+const pageOptions = (plan, { contracts, actions }) => ({
+  url: plan.url.href,
+  maxBytes: plan.maxBytes,
+  ...(contracts.length > 0 && { actions }),
+});
+
+/** The --actions configuration as given: { config }, or { problem } when it is not JSON. Throws TransportError. */
+async function loadActionsConfig(plan) {
+  if (plan.actions !== undefined) return { config: plan.actions };
+  const text = await loadActionsFile(plan.actionsFile);
+  try {
+    return { config: JSON.parse(text) };
+  } catch {
+    return { problem: "it is not valid JSON" };
+  }
+}
+
+/** What report.configuredActions says about a configuration before the page is read. */
+function describeConfiguredActions({ entries, problem }, total) {
+  return {
+    ...noConfiguredActions(),
+    total,
+    matched: problem === null ? entries.filter(x => x.matched).length : null,
+    entries: entries.map(({ index, path, endpoint, toolname, matched, field }) => ({
+      index, path, endpoint, toolname,
+      status: problem !== null ? "refused" : matched ? "not_evaluated" : "not_matched",
+      reason: problem !== null ? "invalid_action" : null,
+      ...(field !== null && { field }),
+    })),
+  };
+}
+
+/**
+ * Read and validate the configured actions into report.configuredActions, before
+ * anything is fetched. Returns { configured: { contracts, actions } }, see
+ * readConfiguredActions(), or, when the check must stop here, { usage: message } or
+ * { error: { code, message } }.
+ */
+async function loadConfiguredActions(plan, report) {
+  if (!wantsActions(plan)) return { configured: { contracts: [], actions: null } };
+  let loaded;
+  try {
+    loaded = await loadActionsConfig(plan);
+  } catch (err) {
+    if (err instanceof TransportError) return { error: { code: err.code, message: err.message } };
+    throw err;
+  }
+  const { config, problem } = loaded;
+  if (plan.mode === "file" && Array.isArray(config) && config.length > 0 && (plan.urlGiven !== true || isPlaceholderHost(plan.url))) {
+    return { usage: "--actions with --file needs --url with the page's real address, which the actions belong to" };
+  }
+  const read = problem === undefined ? readConfiguredActions(config, { url: plan.url }) : { problem, entries: [] };
+  report.configuredActions = describeConfiguredActions(read, Array.isArray(config) ? config.length : null);
+  if (read.problem === null) return { configured: read };
+  const position = read.entries.length > 0 ? " (positions count from 0)" : "";
+  return { error: { code: "invalid_actions_config", message: `the --actions configuration is refused: ${read.problem}${position}` } };
+}
+
+/** An info finding when a configuration has nothing for this path, so that a page without any action is no surprise. */
+function noMatchFindings(report) {
+  const { total, matched } = report.configuredActions ?? {};
+  if (!(total > 0) || matched !== 0) return [];
+  return [{
+    code: "configured_actions_no_match",
+    severity: "info",
+    message: `The --actions file has ${total} action${total === 1 ? "" : "s"}, but none for this exact path (${report.target.path}), so nothing was added to the page.`,
+  }];
+}
+
+const isMarkdownOnly = report => report.agent?.deliveryMode === "markdown_only";
+
+/**
+ * Record what became of the configured actions: `html` and `markdown` have a
+ * reason or null for each one, and `markdown` is undefined when none was served.
+ * `left` is core's own account of the compact HTML, which says why it left some out.
+ * The counts are what each format has. An entry is about the client that was
+ * simulated, so the HTML can't fail one for a client that never gets it.
+ */
+function recordDelivery(report, left, html, markdown) {
+  const summary = report.configuredActions;
+  if (!summary || html === undefined) return;
+  const delivered = problems => problems.filter(problem => problem === null).length;
+  summary.deliveredHtml = delivered(html);
+  summary.deliveredMarkdown = markdown === undefined ? null : delivered(markdown);
+  // Core leaves out some of them only for a form of the page's own.
+  const cause = left === null || left.applied === left.configured ? null : left.applied > 0 ? "duplicate_native_action" : left.reason;
+  summary.entries.filter(x => x.status !== "not_matched").forEach((entry, i) => {
+    const inMarkdown = markdown?.[i] ?? null;
+    const reason = markdown !== undefined && isMarkdownOnly(report) ? inMarkdown : (html[i] && cause) ?? html[i] ?? inMarkdown;
+    const onlyMarkdown = markdown !== undefined && inMarkdown === null;
+    Object.assign(entry, { status: reason === null ? "delivered" : onlyMarkdown ? "markdown_only" : "not_delivered", reason });
+  });
+}
+
 function baseReport(plan) {
   return {
     tool: "marque check",
@@ -546,6 +687,7 @@ function baseReport(plan) {
       },
     }),
     ...(wantsAgent(plan) && { agent: null }), // set by check() before any input is read
+    ...(wantsActions(plan) && { configuredActions: noConfiguredActions() }), // filled in by check()
     assertions: [],
     findings: [],
     actions: null,
@@ -563,31 +705,55 @@ function finish(report, verdict, plan) {
   if (report.markdown && !report.markdown.served) {
     report.markdown.fallbackReason ??= report.error?.code ?? report.decision?.reason ?? null;
   }
+  for (const entry of report.configuredActions?.entries ?? []) {
+    if (entry.status === "not_evaluated") entry.reason ??= report.error?.code ?? report.decision?.reason ?? null;
+  }
   return report;
 }
 
 /**
- * Fill in report.markdown for a real rewrite and return the compact HTML, which
- * is the served page itself unless that is Markdown.
+ * What core gives a reader that does not ask for Markdown, for the same response:
+ * its status and headers matter too, such as a charset that makes added text longer.
+ * Returns { html, bytes, actions }, where `actions` is core's account of the
+ * configured ones. The page is the original when core leaves it as it is.
  */
-function compareMarkdown(report, { served, output, originalBytes, originalHtml, plan }) {
+async function serveHtml(report, { plan, paths, response, originalBytes, originalHtml, page }) {
+  // A client that only gets Markdown has no HTML of its own to compare with.
+  const userAgent = isMarkdownOnly(report) ? DEFAULT_USER_AGENT : plan.userAgent;
+  const request = new Request(plan.url.href, { method: "GET", headers: { "user-agent": userAgent } });
+  const { status, statusText, headers } = response;
+  const original = new Response(originalBytes, { status, statusText, headers });
+  let actions = null;
+  const onActions = snapshot => {
+    actions = snapshot;
+  };
+  const result = await core.optimize(request, original, paths, { ...page, markdown: false, onActions });
+  if (result === original) return { html: originalHtml, bytes: originalBytes.byteLength, actions };
+  const out = new Uint8Array(await result.arrayBuffer()); // with a leading BOM, which decoding drops
+  return { html: new TextDecoder("utf-8").decode(out), bytes: out.byteLength, actions };
+}
+
+/**
+ * Fill in report.markdown for a real rewrite and return { compactHtml, htmlActions }:
+ * the compact HTML, which is the served page itself unless that is Markdown, and
+ * core's account of the configured actions in it.
+ */
+async function compareMarkdown(report, { served, output, htmlActions, ...input }) {
   const { decision } = report;
+  const { originalHtml, page } = input;
   let compactHtml = output;
   let htmlBytesAfter = decision.bytesAfter;
-  if (served) {
-    // Core keeps a leading BOM, so count bytes with it.
-    const html = new TextDecoder("utf-8", { ignoreBOM: true }).decode(originalBytes);
-    compactHtml = inspectHtml(html, { maxBytes: plan.maxBytes }).html ?? html;
-    htmlBytesAfter = Buffer.byteLength(compactHtml, "utf8");
-    compactHtml = compactHtml.replace(/^\ufeff/, "");
-  }
+  if (served) ({ html: compactHtml, bytes: htmlBytesAfter, actions: htmlActions } = await serveHtml(report, input));
   let fallbackReason = null;
   if (!served) {
-    const { markdown, reason } = inspectMarkdown(compactHtml, { url: plan.url.href, maxBytes: plan.maxBytes, originalHtml });
+    const { markdown, reason, declaredActions } = inspectMarkdown(compactHtml, { ...page, originalHtml });
     // Only --accept can turn Markdown down for a reader; then nothing failed.
     if (report.agent?.prefersMarkdown === false) fallbackReason = "markdown_not_preferred";
     else if (markdown === null) fallbackReason = reason;
-    else fallbackReason = Buffer.byteLength(markdown, "utf8") >= htmlBytesAfter ? "not_smaller" : "not_served";
+    else if (Buffer.byteLength(markdown, "utf8") >= htmlBytesAfter) fallbackReason = "not_smaller";
+    // Core never serves Markdown in place of HTML with configured actions that the Markdown lacks.
+    else if (page.actions && declaredActions?.applied === 0) fallbackReason = declaredActions.reason ?? "actions_not_in_markdown";
+    else fallbackReason = "not_served";
   }
   const html = withSavings({ bytesBefore: decision.bytesBefore, bytesAfter: htmlBytesAfter });
   Object.assign(report.markdown, {
@@ -600,7 +766,7 @@ function compareMarkdown(report, { served, output, originalBytes, originalHtml, 
     bytesSaved: served ? decision.bytesSaved : null,
     percentSaved: served ? decision.percentSaved : null,
   });
-  return compactHtml;
+  return { compactHtml, htmlActions };
 }
 
 /**
@@ -616,6 +782,17 @@ export async function check(plan, io = {}) {
   const localHeaders = { "user-agent": plan.userAgent, ...(accept !== null && { accept }) };
   const request = new Request(plan.url.href, { method: "GET", headers: localHeaders });
   if (wantsAgent(plan)) report.agent = agentReport(request, paths, plan, Object.keys(localHeaders));
+
+  // Before any input is read: a configuration that is refused never causes a request.
+  const { configured, usage, error } = await loadConfiguredActions(plan, report);
+  if (usage !== undefined) return { report: usageReport(usage), transformedOutput: null };
+  if (error !== undefined) {
+    report.error = error;
+    report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: input error", plan.url.href);
+    return { report: finish(report, "error"), transformedOutput: null };
+  }
+  const page = pageOptions(plan, configured);
+  report.findings = noMatchFindings(report);
 
   let response;
   let originalBytes = null;
@@ -668,12 +845,17 @@ export async function check(plan, io = {}) {
   const onDecision = snapshot => {
     if (snapshot && typeof snapshot === "object") coreDecision = { ...snapshot }; // last snapshot wins
   };
+  let htmlActions = null; // what core says became of the configured actions in the page it serves, then in the compact HTML
+  const onActions = snapshot => {
+    htmlActions = snapshot;
+  };
   let result;
   try {
     result = await core.optimize(request, response, paths, {
-      maxBytes: plan.maxBytes,
+      ...page,
       ...deliveryOptions(plan),
       onDecision,
+      onActions,
     });
   } catch {
     result = response;
@@ -743,18 +925,22 @@ export async function check(plan, io = {}) {
     let transformedHtml = transformedOutput;
     if (plan.markdown) {
       report.decision.format = markdownServed ? "markdown" : "html";
-      transformedHtml = compareMarkdown(report, { served: markdownServed, output: transformedOutput, originalBytes, originalHtml, plan });
+      ({ compactHtml: transformedHtml, htmlActions } = await compareMarkdown(report, {
+        served: markdownServed, output: transformedOutput, htmlActions, plan, paths, response, originalBytes, originalHtml, page,
+      }));
     }
     const input = { assertions: plan.assertions, baseUrl: plan.url.href };
-    analysis = analyzeHtml({ originalHtml, transformedHtml, ...input });
+    analysis = analyzeHtml({ originalHtml, transformedHtml, ...input, configuredActions: configured.contracts, coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined });
+    recordDelivery(report, htmlActions, analysis.configuredActions);
     if (plan.markdown) analysis = withMarkdown(analysis, report, markdownServed ? transformedOutput : null, input);
+    if (markdownServed) recordDelivery(report, htmlActions, analysis.configuredActions, analysis.configuredInMarkdown);
   } catch {
     report.error = { code: "analysis_error", message: "analysis failed" };
     return { report: finish(report, "error"), transformedOutput };
   }
   report.optimizedHeaders = extractSafeHeaders(result.headers);
   report.assertions = Array.isArray(analysis?.assertions) ? analysis.assertions : [];
-  report.findings = Array.isArray(analysis?.findings) ? analysis.findings : [];
+  report.findings.push(...(Array.isArray(analysis?.findings) ? analysis.findings : []));
   report.actions = analysis?.actions ?? null;
   report.removedAssets = analysis?.removedAssets ?? null;
   report.stats = analysis?.stats ?? null;
@@ -781,24 +967,52 @@ function describeOmissions(omissions) {
 }
 
 /**
+ * `findings` once the Markdown is known to be served. A configured action that only
+ * the HTML lacks blocks nothing then: it is no concern of a client that never gets
+ * HTML, and something to review for a reader, which may not ask for Markdown.
+ */
+function withoutHtmlOnlyMisses(findings, analysis, inMarkdown, report) {
+  const missing = (analysis.configuredActions ?? []).flatMap((problem, i) => (problem === null ? [] : [i])); // one finding for each, in order
+  const entries = (report.configuredActions?.entries ?? []).filter(x => x.status !== "not_matched");
+  return findings.flatMap(f => {
+    if (f.code !== "configured_action_not_delivered") return [f];
+    const i = missing.shift();
+    if (isMarkdownOnly(report)) return [];
+    if (inMarkdown[i] !== null) return [f];
+    const { endpoint, reason } = entries[i];
+    return [{
+      code: "configured_action_html_unavailable",
+      severity: "review",
+      message: `Markdown delivers configured action ${endpoint}, but the HTML a reader gets without Accept: text/markdown does not (${reason}).`,
+    }];
+  });
+}
+
+/**
  * Apply --markdown to an analyzeHtml() result. `markdown` is the served
  * Markdown, or null when the reader gets compact HTML after all.
  */
 function withMarkdown(analysis, report, markdown, input) {
-  const markdownOnly = report.agent?.deliveryMode === "markdown_only";
+  const markdownOnly = isMarkdownOnly(report);
   let findings = [...analysis.findings];
   if (markdown === null) {
+    const { matched, deliveredHtml } = report.configuredActions ?? {};
+    const configured = matched > 0 ? ` The compact HTML has ${deliveredHtml === matched ? "all" : `${deliveredHtml} of ${matched}`} configured actions for this path.` : "";
     findings.push({
       code: "markdown_fallback_to_html",
       severity: "review",
       message:
-        report.markdown.fallbackReason === "markdown_not_preferred"
+        (report.markdown.fallbackReason === "markdown_not_preferred"
           ? "The reader's Accept does not prefer Markdown, so it gets compact HTML."
-          : `Markdown conversion fell back to compact HTML (${report.markdown.fallbackReason}).`,
+          : `Markdown conversion fell back to compact HTML (${report.markdown.fallbackReason}).`) + configured,
     });
     return { ...analysis, findings };
   }
-  const { omittedForms, omissions, assertions: actions } = compareMarkdownActions({ analysis, markdown });
+  const compared = compareMarkdownActions({ analysis, markdown });
+  const { omittedForms, omissions, assertions: actions } = compared;
+  findings = withoutHtmlOnlyMisses(findings, analysis, compared.configuredActions, report);
+  findings.push(...(compared.findings ?? []));
+  if (actions.some(a => a.ok) && !findings.some(f => f.code === STRUCTURAL_CHECK_ONLY.code)) findings.push({ ...STRUCTURAL_CHECK_ONLY });
   const omitted = omittedForms > 0 ? `${omittedForms} visible form${omittedForms === 1 ? "" : "s"} ${describeOmissions(omissions)}` : null;
   if (markdownOnly) {
     // A form listed as an action is still no form for --expect-form, and there is no HTML to fall back on.
@@ -829,7 +1043,13 @@ function withMarkdown(analysis, report, markdown, input) {
     findings = findings.filter(f => f.code !== "missing_required_tool" && f.code !== "declarative_tool_result_unverified");
     findings.push(...checked.findings);
   }
-  return { ...analysis, status: "pass", findings, assertions: [...markdownAssertions, ...structural, ...actions] };
+  return {
+    ...analysis,
+    status: "pass",
+    findings,
+    assertions: [...markdownAssertions, ...structural, ...actions],
+    configuredInMarkdown: compared.configuredActions,
+  };
 }
 
 /**
@@ -886,6 +1106,12 @@ function usageReport(message) {
   };
 }
 
+function writeUsageError(message, asJson, { stdout, stderr }) {
+  if (asJson) stdout.write(formatJson(usageReport(message)));
+  else stderr.write(`marque check: usage error: ${sanitize(message)}\nRun \`marque check --help\` for usage.\n`);
+  return EXIT_CODES.usage;
+}
+
 async function pathExists(path) {
   try {
     await access(path);
@@ -917,9 +1143,7 @@ export async function runCheck(argv, io = {}) {
     plan = buildPlan(opts);
   } catch (err) {
     const message = err instanceof UsageError ? err.message : "invalid arguments";
-    if (wantsJson) stdout.write(formatJson(usageReport(message)));
-    else stderr.write(`marque check: usage error: ${sanitize(message)}\nRun \`marque check --help\` for usage.\n`);
-    return EXIT_CODES.usage;
+    return writeUsageError(message, wantsJson, { stdout, stderr });
   }
 
   // Refuse to clobber before doing any work; the write itself is also atomic (wx).
@@ -942,6 +1166,7 @@ export async function runCheck(argv, io = {}) {
     return EXIT_CODES.error;
   }
   const { report, transformedOutput } = checked;
+  if (report.verdict === "usage") return writeUsageError(report.error.message, wantsJson, { stdout, stderr });
   // Preview bytes only for a real, smaller rewrite that was analyzed. A bypassed,
   // private, ineligible or errored response never prints or writes a page.
   const previewable =

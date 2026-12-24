@@ -11,8 +11,11 @@ import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
 import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
+import {
+  admitDeclaredActions, compareActionContracts, parseMarkdownActions, selectDeclaredActions, toDeclaredActionContracts,
+} from "../../core/actions.mjs";
 import { AGENT_FAMILIES } from "../../core/agents.mjs";
-import { optimize } from "../../core/index.mjs";
+import { extractActions, optimize, prepareActions } from "../../core/index.mjs";
 import { assertObservationOptions, assertSiteOrigin, normalizeAgentIpRanges } from "./contracts.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, compilePage } from "./prebuilt-runtime.mjs";
 import {
@@ -296,6 +299,159 @@ export function summarizeObservation({ signals, ipRanges }, enabled) {
   };
 }
 
+// ---------------------------------------------------------------- declared actions
+
+/** Whether the origin may be named in an action: https:, or http: on this machine. */
+function isActionOrigin(origin) {
+  const { protocol, hostname } = new URL(origin);
+  return protocol === "https:" || hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+/** The public origin an action's page and endpoint are on. It is never guessed. */
+function assertActionOrigin(origin) {
+  if (origin === null) throw new TypeError("marque: actions need siteOrigin (--site-origin), the site's exact public origin, with or without Markdown");
+  if (!isActionOrigin(origin)) throw new TypeError("marque: actions need an https: siteOrigin, or http: on a loopback host");
+}
+
+/** An endpoint's path however it is spelled, for comparing it with this build's own paths. */
+function decodePathname(pathname) {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
+
+/**
+ * The `actions` option of a build, checked before the build reads or writes anything. Core checks the actions
+ * themselves, also when Marque is off, so that a broken file is not found out only when it is turned on again.
+ * @param {unknown} actions undefined or [] for none, a config array, or what core's prepareActions() returned
+ * @param {{ enabled: boolean, paths: string[], siteOrigin: string | null, middlewarePath: string }} build the checked
+ *   enrolled paths and origin
+ * @returns {{ version: 1, actions: readonly object[], paths: readonly string[] }} the actions to build: none with Marque off
+ * @throws {TypeError}
+ */
+export function resolveActions(actions, { enabled, paths, siteOrigin, middlewarePath }) {
+  const prepared = prepareActions(actions);
+  if (!enabled || prepared.actions.length === 0) return prepareActions([]);
+  const checked = prepareActions(prepared, { paths });
+  assertActionOrigin(siteOrigin);
+  const internal = new RegExp(createInternal404Route(middlewarePath).src, "i");
+  for (const { path: enrolledPath, endpoint } of checked.actions) {
+    if (internal.test(decodePathname(new URL(endpoint, siteOrigin).pathname))) {
+      throw new TypeError(`marque: the action for ${enrolledPath} has an endpoint under /${middlewarePath}, which is reserved for the middleware function`);
+    }
+  }
+  return checked;
+}
+
+/**
+ * Where a build's routes redirect every GET request for a path, as a path on this site, or null. Only a certain
+ * answer counts: a route with conditions, a rewrite, middleware or a route this build cannot read gives null.
+ */
+function redirectedPath(routes, pathname, origin, compileRoute) {
+  for (const route of routes) {
+    if (route.handle !== undefined) return null;
+    const { methods, has = [], missing = [], headers = {} } = route;
+    if (has?.length !== 0 || missing?.length !== 0) continue;
+    if (Array.isArray(methods) && !methods.some((method) => String(method).toUpperCase() === "GET")) continue;
+    let match;
+    try {
+      match = compileRoute(route).exec(pathname);
+    } catch {
+      return null;
+    }
+    if (!match) continue;
+    if (route.dest !== undefined || route.middlewarePath !== undefined) return null;
+    const location = Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === "location")?.[1];
+    if (route.status >= 300 && route.status < 400 && typeof location === "string") {
+      const expanded = location.replace(/\$(?:(\d)|([A-Za-z_]\w*))/g, (_, index, name) => match[index] ?? match.groups?.[name] ?? "");
+      const target = URL.canParse(expanded, origin) ? new URL(expanded, origin) : null;
+      return target?.origin === origin ? target.pathname : null;
+    }
+    if (!route.continue) return null;
+  }
+  return null;
+}
+
+/**
+ * Throws when an action's endpoint is certain to be answered with an enrolled page: one that is that page but for
+ * its final slash, or that the build's own redirects send there. Whether anything answers an endpoint is not
+ * checked, because a function may be added to the deployment later.
+ * @param {ReturnType<typeof resolveActions>} prepared
+ * @param {{ paths: string[], siteOrigin: string, routes: object[], compileRoute: (route: object) => RegExp }} build `routes`
+ *   are those that run before the filesystem
+ */
+export function assertActionEndpoints(prepared, { paths, siteOrigin, routes, compileRoute }) {
+  const withoutSlash = (pathname) => decodePathname(pathname).replace(/\/$/, "");
+  const pages = new Map(paths.map((p) => [withoutSlash(p), p]));
+  for (const { path: enrolledPath, endpoint } of prepared.actions) {
+    const seen = new Set();
+    let at = new URL(endpoint, siteOrigin).pathname;
+    while (at !== null && !seen.has(at)) {
+      const page = pages.get(withoutSlash(at));
+      if (page !== undefined) {
+        throw new TypeError(`marque: the action for ${enrolledPath} has an endpoint that ${seen.size > 0 ? "redirects to" : "is"} the enrolled page ${page}. Give the URL that answers the lookup`);
+      }
+      seen.add(at);
+      at = redirectedPath(routes, at, siteOrigin, compileRoute);
+    }
+  }
+}
+
+/** Why a Content-Security-Policy value stops every form on the page, or null. Only a certain answer counts. */
+function formBlockOf(policies) {
+  for (const policy of policies.split(",")) { // several policies all apply
+    const directives = new Map();
+    for (const directive of policy.split(";")) {
+      const [name, ...values] = directive.split(/[\t\n\f\r ]+/).filter(Boolean).map((token) => token.toLowerCase());
+      if (name !== undefined && !directives.has(name)) directives.set(name, values); // the first one of a name counts
+    }
+    const formAction = directives.get("form-action");
+    // Beside another source 'none' means nothing, and an empty list allows nothing.
+    if (formAction && (formAction.length === 0 || (formAction.length === 1 && formAction[0] === "'none'"))) return "form-action 'none'";
+    if (directives.has("sandbox") && !directives.get("sandbox").includes("allow-forms")) return "sandbox without allow-forms";
+  }
+  return null;
+}
+
+/**
+ * Throws when the site's own policy forbids the form that a page's action is.
+ * @param {ReturnType<typeof resolveActions>} prepared
+ * @param {string} enrolledPath
+ * @param {Record<string, string>} responseHeaders the headers the site sets on the page, by lowercase name
+ */
+export function assertActionAllowedByCsp(prepared, enrolledPath, responseHeaders) {
+  if (!prepared.paths.includes(enrolledPath)) return;
+  const block = formBlockOf(responseHeaders["content-security-policy"] ?? "");
+  if (block !== null) {
+    throw new Error(`marque: ${enrolledPath} cannot carry its action: the site's Content-Security-Policy there has ${block}, which forbids every form. Allow the form there, or remove the action`);
+  }
+}
+
+/**
+ * The actions in a build's summary. Nothing is there without any, so that such a summary is as it always was.
+ * @param {ReturnType<typeof resolveActions>} prepared
+ * @param {(endpoint: string) => object} [describe] more to say about an endpoint
+ * @returns {{ actions?: { path: string, endpoint: string }[] }}
+ */
+export const summarizeActions = (prepared, describe = () => ({})) => (prepared.actions.length === 0 ? {} : {
+  actions: prepared.actions.map(({ path: enrolledPath, endpoint }) => ({ path: enrolledPath, endpoint, ...describe(endpoint) })),
+});
+
+/** Read the file of --actions. What it says is checked by the build. */
+export function readActionsFile(file) {
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(file)));
+  } catch {
+    throw new Error("marque: --actions is not a readable JSON file");
+  }
+}
+
+export const ACTIONS_USAGE = `  --actions <file>         JSON array of read-only GET lookups to add to enrolled pages, as a form in the compact HTML
+                           and in the Markdown (off by default). Needs --site-origin. See
+                           adapters/vercel/PREBUILT-ACTIONS.md`;
+
 // ---------------------------------------------------------------- pages
 
 /** A prebuilt page as the public response core expects. Only core sees this cache-control. */
@@ -335,10 +491,59 @@ async function convertToMarkdown(compactHtml, htmlToMarkdown, { url, maxBytes, o
   } catch {
     return null;
   }
-  if (typeof text !== "string" || text.trim() === "" || text.includes("\0") || !text.isWellFormed()) return null;
+  if (!isServableText(text)) return null;
   const bytes = Buffer.from(text, "utf8");
   return bytes.length < maxBytes ? { text, bytes } : null;
 }
+
+const isServableText = (text) => typeof text === "string" && text.trim() !== "" && !text.includes("\0") && text.isWellFormed();
+
+/** The first way `found` differs from `expected`, whose every action must be there unchanged, or null. */
+function findActionProblem(expected, found) {
+  for (const action of expected) {
+    const problems = found.map((candidate) => compareActionContracts(action, candidate));
+    if (problems.includes(null)) continue;
+    return problems[found.findIndex(({ endpoint }) => endpoint === action.endpoint)] ?? "action_missing";
+  }
+  return null;
+}
+
+/**
+ * convertToMarkdown() for a page with actions, whose Markdown must have every one of them unchanged. When it
+ * cannot, the page keeps its compact HTML and `skippedReason` says why it has no Markdown.
+ */
+async function convertActionPage(compactHtml, htmlToMarkdown, { maxBytes, checkActions, ...options }) {
+  const skip = (skippedReason) => ({ converted: null, skippedReason });
+  let text;
+  let undelivered = null;
+  let failure = null;
+  try {
+    if (htmlToMarkdown) {
+      text = await htmlToMarkdown(compactHtml, options);
+    } else {
+      const { inspectMarkdown } = await import("../../core/markdown.mjs");
+      // Without maxBytes: core would hold the original page to it too, and lose the forms the page itself has.
+      const { markdown, reason, declaredActions } = inspectMarkdown(compactHtml, options);
+      text = markdown;
+      failure = reason;
+      if (!isDelivered(declaredActions)) undelivered = declaredActions?.reason ?? "action_missing";
+    }
+  } catch {
+    return skip("conversion_error");
+  }
+  if (!isServableText(text)) return skip(typeof failure === "string" && failure !== "ok" ? failure : "conversion_error");
+  const problem = undelivered ?? checkActions(text);
+  if (problem !== null) return skip(problem);
+  const bytes = Buffer.from(text, "utf8");
+  return bytes.length < maxBytes ? { converted: { text, bytes }, skippedReason: null } : skip("not_smaller");
+}
+
+/**
+ * Whether core says that a page has an entry for each of its actions: one it added, or a form of the page's own with the
+ * same endpoint. Core does not compare such a form with the action, so what the page says is always checked as well.
+ */
+const isDelivered = (snapshot) =>
+  ["applied", "applied_partial"].includes(snapshot?.status) || (snapshot?.status === "skipped" && snapshot.reason === "duplicate_native_action");
 
 /**
  * Whether a build has metrics. Only analytics events carry them, so with every kind of analytics off there
@@ -348,6 +553,46 @@ async function convertToMarkdown(compactHtml, htmlToMarkdown, { url, maxBytes, o
  */
 export const hasActiveMetrics = ({ metrics, analytics, analyticsHttp, analyticsPostHog }) =>
   metrics === true && (analytics === true || analyticsHttp === true || Boolean(analyticsPostHog));
+
+/**
+ * Why an action that core left to a form of the page's own is not usable there, or null. Compact HTML has none of the
+ * page's <style> elements, so only the original says whether such a form is shown. The actions core did add are left
+ * out: the page's old styles say nothing about those.
+ */
+function findNativeProblem(expected, selection, originalHtml) {
+  const native = extractActions(originalHtml, { url: selection.url });
+  const added = new Set(admitDeclaredActions(selection, native).contracts.map(({ endpoint }) => endpoint));
+  for (const action of expected.filter(({ endpoint }) => !added.has(endpoint))) {
+    const problem = findActionProblem([action], native.actions);
+    if (problem === null) continue;
+    const isHere = ({ endpoint }) => endpoint === action.endpoint;
+    const refused = native.actions.some(isHere) ? undefined : native.rejected.find((form) => form.visible && isHere(form));
+    return refused?.reason ?? problem;
+  }
+  return null;
+}
+
+/**
+ * What optimizeEnrolledHtml() needs for a page's actions, or null for a page without any, which is then built
+ * exactly as if the option did not exist. The page's URL is always the public one, never the probe's.
+ */
+function declareActions(actions, enrolledPath, origin) {
+  const prepared = prepareActions(actions);
+  if (!prepared.paths.includes(enrolledPath)) return null;
+  assertActionOrigin(origin);
+  const { href: url } = new URL(enrolledPath, origin);
+  const expected = toDeclaredActionContracts(prepared, enrolledPath, url);
+  return {
+    actions: prepared,
+    url,
+    checkHtml(html, originalHtml, { applied, skippedDuplicate }) {
+      const problem = findActionProblem(expected, extractActions(html, { url }).actions);
+      if (problem !== null || (skippedDuplicate === 0 && applied === expected.length)) return problem;
+      return findNativeProblem(expected, selectDeclaredActions({ actions: prepared, path: enrolledPath, url }), originalHtml);
+    },
+    checkMarkdown: (text) => findActionProblem(expected, parseMarkdownActions(text)),
+  };
+}
 
 /**
  * Optimize one enrolled page. The function serves these exact bytes for the life of the build, so
@@ -361,14 +606,19 @@ export const hasActiveMetrics = ({ metrics, analytics, analyticsHttp, analyticsP
  * @param {boolean} [options.metrics] estimate each version's compressed size. The builders ask for it only
  *   when hasActiveMetrics() says that something will report it
  * @param {string | null} [options.siteOrigin] the site's public origin, for the page's absolute URL
- * @param {(html: string, options: { url?: string, originalHtml?: string }) => string | null} [options.htmlToMarkdown] instead of core's converter, for tests
+ * @param {(html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null} [options.htmlToMarkdown]
+ *   instead of core's converter, for tests. Only a page with an action gets `path` and `actions`
+ * @param {unknown} [options.actions] as resolveActions() takes or returns them. A page that has one is refused unless its
+ *   compact HTML carries it and is still smaller than the original. Its Markdown is left out unless it carries it too,
+ *   and then the summary's `markdownSkippedReason` says why
  * @returns {Promise<{ page: object, summary: object, markdownMetadata: object | null }>} the entry for
  *   pages.js, its line of the build summary, and with `markdown` what extractHtmlMarkdownMetadata() found
  */
 export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
-  markdown = false, metrics = false, siteOrigin = null, htmlToMarkdown,
+  markdown = false, metrics = false, siteOrigin = null, htmlToMarkdown, actions,
 } = {}) {
   const origin = assertSiteOrigin(siteOrigin);
+  const declared = declareActions(actions, enrolledPath, origin);
   let html;
   try {
     html = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -376,17 +626,33 @@ export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
     throw new Error(`marque: ${sourceLabel} is not valid UTF-8`);
   }
   let decision;
+  let delivery;
   const page = staticPageResponse(html);
   const result = await optimize(new Request(PROBE.origin + enrolledPath, { headers: PROBE.headers }), page, [enrolledPath], {
     onDecision: (snapshot) => { decision = snapshot; },
+    ...(declared && { actions: declared.actions, url: declared.url, onActions: (snapshot) => { delivery = snapshot; } }),
   });
+  if (declared && (result === page || decision?.outcome !== "optimized" || !isDelivered(delivery))) {
+    const reasons = [delivery?.reason, decision?.reason].filter((reason) => reason && reason !== "optimized");
+    throw new Error(`marque: ${enrolledPath} cannot be optimized with its action (${[...new Set(reasons)].join(", ") || "unknown"}). Remove the action, or leave the page out of the enrolled paths`);
+  }
   if (result === page || decision?.outcome !== "optimized") {
     throw new Error(`marque: ${enrolledPath} cannot be optimized (${decision?.reason ?? "unknown"}). Leave it out of the enrolled paths`);
   }
   const { bytesBefore, bytesAfter } = decision;
   const compactBytes = new Uint8Array(await result.arrayBuffer());
   const compiled = { html: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(compactBytes), bytesBefore, bytesAfter };
-  const converted = markdown
+  if (declared) {
+    const problem = declared.checkHtml(compiled.html, html, delivery) ?? (bytesAfter < bytesBefore ? null : "over_budget");
+    if (problem !== null) throw new Error(`marque: the compact page for ${enrolledPath} does not carry its action as configured (${problem})`);
+  }
+  const forAction = markdown && declared
+    ? await convertActionPage(compiled.html, htmlToMarkdown, {
+      url: declared.url, path: enrolledPath, maxBytes: Math.min(bytesBefore, bytesAfter), originalHtml: html, actions: declared.actions,
+      checkActions: declared.checkMarkdown,
+    })
+    : null;
+  const converted = forAction ? forAction.converted : markdown
     ? await convertToMarkdown(compiled.html, htmlToMarkdown, {
       url: origin === null ? undefined : new URL(enrolledPath, origin).href, maxBytes: Math.min(bytesBefore, bytesAfter),
       originalHtml: html,
@@ -410,6 +676,7 @@ export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
     summary: {
       path: enrolledPath, source: sourceLabel, rawBytes: bytesBefore, compactBytes: bytesAfter,
       ...(markdown && { markdownBytes: converted?.bytes.length ?? null }),
+      ...(forAction?.skippedReason && { markdownSkippedReason: forAction.skippedReason }),
       ...(metrics && { compressed: compiled.compressed }),
     },
     markdownMetadata: markdown ? extractHtmlMarkdownMetadata(html, { enrolledPath, siteOrigin: origin }) : null,
@@ -422,11 +689,12 @@ export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
  * @returns {string[]}
  */
 export function describePages(enrolledSummary) {
-  return enrolledSummary.flatMap(({ path: enrolledPath, rawBytes, compactBytes, markdownBytes, compressed }) => {
+  return enrolledSummary.flatMap(({ path: enrolledPath, rawBytes, compactBytes, markdownBytes, markdownSkippedReason, compressed }) => {
     const { raw, ...versions } = compressed ?? {};
     const inMarkdown = markdownBytes === undefined ? "" : markdownBytes === null ? ", no Markdown for this page" : `, ${markdownBytes} as Markdown`;
     return [
       `  enrolled      ${enrolledPath}  ${rawBytes} -> ${compactBytes} bytes of HTML for readers${inMarkdown}`,
+      ...(markdownSkippedReason ? [`  no Markdown   ${enrolledPath}  its Markdown cannot carry the action (${markdownSkippedReason}). Readers get the compact HTML, which does`] : []),
       ...Object.entries(versions).map(([version, { br, gzip }]) =>
         `  compressed    ${enrolledPath}  ${version === "html" ? "HTML" : "Markdown"}: br ${raw.br} -> ${br}, gzip ${raw.gzip} -> ${gzip} bytes, estimated by this build`),
     ];
@@ -434,20 +702,23 @@ export function describePages(enrolledSummary) {
 }
 
 /**
- * The lines about Markdown, metrics and agents in a build's report.
+ * The lines about actions, Markdown, metrics and agents in a build's report.
  * @param {{ enabled: boolean, markdown: boolean, metrics: boolean, siteOrigin: string | null, observeAgents: boolean, markdownByAccept: boolean,
- *   trustVercelVerifiedBot: boolean, agentIpRanges: { expiresAt: string, familyCount: number, prefixCount: number } | false }} summary
- *   `metrics` as hasActiveMetrics() gives it, and the last four as summarizeObservation() does
+ *   trustVercelVerifiedBot: boolean, agentIpRanges: { expiresAt: string, familyCount: number, prefixCount: number } | false,
+ *   actions?: { path: string, endpoint: string, endpointStatus?: string }[] }} summary `metrics` as hasActiveMetrics() gives it, the
+ *   next four as summarizeObservation() does, and `actions` as summarizeActions() does
  * @param {{ metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, agentIpRanges?: unknown }} [requested]
  *   what was asked for, to say when that did nothing
  * @returns {string[]}
  */
 export function describeExtras(summary, requested = {}) {
-  const { enabled, markdown, metrics, siteOrigin, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges } = summary;
+  const { enabled, markdown, metrics, siteOrigin, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actions = [] } = summary;
   const isIgnored = enabled && requested.metrics && !metrics;
   const hadNoEffect = (name) => enabled && Boolean(requested[name]) && !summary[name];
   const whyNotObserved = requested.observeAgents ? "analytics is off" : "agents are not observed";
   return [
+    ...actions.map(({ path: enrolledPath, endpoint, endpointStatus }) =>
+      `  action        ${enrolledPath}  GET ${siteOrigin}${endpoint}${endpointStatus === "function" ? ", a function in this output" : ", not checked by this build"}`),
     ...(markdown ? [`  markdown      on, for readers whose Accept header prefers it. Site origin ${siteOrigin ?? "not given"}`] : []),
     ...(metrics ? ["  metrics       on, in analytics events only"] : []),
     ...(isIgnored ? ["  metrics       no effect: analytics is off, and only its events carry them"] : []),

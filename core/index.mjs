@@ -8,8 +8,7 @@ export {
 export {
   shouldOptimize, inspectRequestDelivery, DELIVERY_MODES, DEFAULT_MAX_BYTES, UNSAFE_REQUEST_HEADERS,
 } from "./policy.mjs";
-export { optimize } from "./optimize.mjs";
-export { optimizeHtml } from "./html.mjs";
+export { optimize, optimizeHtml } from "./optimize.mjs";
 export { htmlToMarkdown } from "./markdown.mjs";
-export { extractActions } from "./actions.mjs";
+export { extractActions, prepareActions, previewActions } from "./actions.mjs";
 export { prefersMarkdown } from "./negotiation.mjs";

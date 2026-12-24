@@ -19,9 +19,9 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 ## Runtime and packaging
 
 - `export async function handler(event, context)` is an async ESM entrypoint with no callback and no npm or native dependencies. `context` is optional and is read only by [durable analytics](#durable-analytics), for `getRemainingTimeInMillis()`. It runs on `nodejs22.x` and `nodejs24.x`. Configuration loads lazily from `process.env` on the first call and reloads only when those environment variables change, so importing the module never throws.
-- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, siteOrigin?, markdown?, markdownByAccept?, metrics?, region?, observeAgents?, getAgentEvidence?, core?, fetch?, analytics?, writeLine?, durableAnalytics? }`, defaulting `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
-- Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, and `analytics/*.mjs` at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown. `#marque/analytics/queue` and `#marque/analytics/aws` resolve the same way, but load only when durable analytics has its first event.
-- Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, and `UNSAFE_REQUEST_HEADERS` from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, `inspectResponseEligibility`, and `responseEligibility` (the fallback when a core has no `inspectResponseEligibility`) from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
+- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, siteOrigin?, markdown?, markdownByAccept?, actions?, metrics?, region?, observeAgents?, getAgentEvidence?, core?, fetch?, analytics?, writeLine?, durableAnalytics? }`, defaulting `actions` to none (see [Site actions](#site-actions)), `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
+- Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, `analytics/*.mjs`, and `marque.actions.json` if built with `--actions`, at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown. `#marque/analytics/queue` and `#marque/analytics/aws` resolve the same way, but load only when durable analytics has its first event.
+- Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, `UNSAFE_REQUEST_HEADERS`, and `prepareActions` (needed only for [actions](#site-actions)) from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, `inspectResponseEligibility`, and `responseEligibility` (the fallback when a core has no `inspectResponseEligibility`) from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
 
 ### Environment variables
 
@@ -35,8 +35,9 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_FUNCTION_URL_DOMAIN` | Optional extra self-loop guard |
 | `MARQUE_MARKDOWN` | Exactly `true` passes `markdown: true` to core (default off). Needs `MARQUE_SITE_ORIGIN` |
 | `MARQUE_MARKDOWN_BY_ACCEPT` | Exactly `true` also lets clients other than the named readers get Markdown (default off). Does nothing without `MARQUE_MARKDOWN`, and is then not an error. See [Agent routing](#agent-routing) |
+| `MARQUE_ACTIONS_ENABLED` | Exactly `true` uses the bundled [`marque.actions.json`](#site-actions), if it exists (default off). Needs `MARQUE_SITE_ORIGIN` when that file has actions. With any other value the file is not opened |
 | `MARQUE_OBSERVE_AGENTS` | Exactly `true` also counts other agents in analytics (default off). Does nothing without analytics. See [Agent routing](#agent-routing) |
-| `MARQUE_SITE_ORIGIN` | The site's public origin, such as `https://www.example.com`, for the source line and links in Markdown. Unset or empty means none. Any other invalid value is a configuration error, even with Markdown off |
+| `MARQUE_SITE_ORIGIN` | The site's public origin, such as `https://www.example.com`, for the source line and links in Markdown, and for the endpoints of [actions](#site-actions). Unset or empty means none. Any other invalid value is a configuration error, even with Markdown off |
 | `MARQUE_METRICS` | Exactly `true` adds [serving metrics](#serving-metrics) to analytics events (default off) |
 | `AWS_REGION` | Set by the Lambda runtime. The `region` in those metrics, or `null` when it is not a valid region code (`analytics/schema.mjs` `isValidRegion`: 2 to 32 lowercase letters, digits, or single inner hyphens, letter first) |
 | `MARQUE_ANALYTICS_JSON` | Exactly `true` writes one JSON line per analytics event to stdout (default off) |
@@ -99,8 +100,9 @@ With `requireServiceAuth: false` (local development only), each `viewer-credenti
 
 - `originBaseUrl` must use `https://` (`http://` is rejected as mixed content), with no userinfo, query, or fragment. An optional path prefix is permitted.
 - The origin host cannot be `localhost`, an IP literal, `*.lambda-url.<region>.on.aws`, or `functionUrlDomain`.
-- `siteOrigin` is `null` or an exact public `https://host[:port]` origin, with an optional final slash and no userinfo, path, query, fragment, or surrounding space. Its host cannot be any host refused above or an `.invalid` name. It is required when `markdown` is `true`, with no fallback to `originBaseUrl`, `Host`, `X-Forwarded-Host`, or `requestContext.domainName`. It may equal the origin of `originBaseUrl` when you set it so.
+- `siteOrigin` is `null` or an exact public `https://host[:port]` origin, with an optional final slash and no userinfo, path, query, fragment, or surrounding space. Its host cannot be any host refused above or an `.invalid` name. It is required when `markdown` is `true` and when there are `actions`, with no fallback to `originBaseUrl`, `Host`, `X-Forwarded-Host`, or `requestContext.domainName`. It may equal the origin of `originBaseUrl` when you set it so.
 - Each path in `paths` must begin with `/`, stay within `MAX_PUBLIC_PATH_LENGTH = 255` characters (CloudFront's `PathPattern` limit), and contain no `//`, `.` or `..` segments, `*`, `?`, `#`, `%`, `\`, whitespace, or control characters. `/` and `/docs/api` are valid.
+- `actions` is what core's `prepareActions(actions, { paths })` accepts, see [Site actions](#site-actions).
 
 Per-request checks run in this order, with zero upstream fetches on the first five.
 
@@ -146,8 +148,29 @@ A request is optimized only when every condition below holds, otherwise the orig
 - **Origin response checks.** `isOptimizableOriginResponse(response, optimizeMaxBytes)` checks core's `inspectResponseEligibility` plus strict malformed-directive rejection across `Cache-Control` and all `CDN_CACHE_HEADERS`, refusing `private`, `no-store`, `no-transform`, `Set-Cookie`, `Signature`, and `Signature-Input`.
 - **Byte cap and clone safety.** `optimizeMaxBytes = min(core.DEFAULT_MAX_BYTES, maxResponseBytes)`. The handler retains a clone of the original response while invoking `core.optimize(coreRequest, response, paths, { maxBytes: optimizeMaxBytes })`, returning the original clone on decline, exception, or timeout.
 - **Markdown.** With `markdown: true`, that options object also gets `markdown: true`. Core alone reads `Accept` and picks `text/markdown; charset=utf-8` or compact HTML. Markdown is returned as UTF-8 text, never base64, under the same rules as any other rewrite. The options are unchanged while it is off.
+- **Actions.** With `actions`, that options object also gets `actions` and `url`, see [Site actions](#site-actions). Without any, neither key is present.
 - **Timing.** With `metrics: true` and a counted request, the options also get `onProcessingStart`, see [Serving metrics](#serving-metrics).
 - **Rewrite detection.** `isRewrittenResponse(result)` requires status `200`, `cache-control` containing `private` and `no-store` without `public`, and `vary` containing `User-Agent` or `*`. On a rewrite, the handler keeps core's `cache-control` and `vary` and deletes `CDN_CACHE_HEADERS`, `expires`, `age`, `pragma`, and `set-cookie` as defense in depth. Outside the private partition, unrewritten responses keep their original `cache-control`.
+
+### Site actions
+
+`actions` lists the read-only `GET` actions that the site's operator declares for enrolled pages. The [README](README.md#opt-in-site-actions) shows the format and the setup.
+
+- **Validated once.** `validateLambdaUrlConfig` calls `core.prepareActions(actions, { paths })` and keeps the frozen result. `undefined`, `[]`, and a prepared list without entries become `null`, which is off. `null` and anything else invalid throw a `TypeError`, and so does an action whose `path` is not in `paths` or whose `endpoint` is. A list that is already prepared is accepted.
+- **`siteOrigin` is required** with any action, also when `markdown` is `false`. A custom `core` without `prepareActions` is refused with one, and works as before without.
+- **Per request.** `core.optimize()` gets `actions`, the prepared list, and `url`, which is `siteOrigin + rawPath`. The URL never comes from `originBaseUrl`, `Host`, `X-Forwarded-Host`, or `requestContext.domainName`. Core picks the actions of that path.
+- **Core decides whether an action fits.** The page must stay smaller than the original with it. If it does not, the response is the one that the reader would get without `actions`. Markdown without the action never replaces compact HTML that has it.
+- **Nothing else changes.** Eligibility, the [private partition](#private-partition-invariant), the size limits, the fetch to the origin, and the analytics events are the same. The handler never calls an endpoint. The viewer-request function does not know about actions, and an endpoint is not enrolled, so a call to it goes to the site.
+
+Where the list comes from:
+
+| Entry point | Source |
+| --- | --- |
+| `handler` | `configFromEnv()`: the file `marque.actions.json` next to `handler.mjs`, only when `MARQUE_ACTIONS_ENABLED` is exactly `true`. Otherwise none |
+| `createHandler({ actions })` | That option alone. Neither the file nor the variable is read |
+| `createHandler({ ...configFromEnv(), actions })` | That option, which replaces the file's list. With `MARQUE_ACTIONS_ENABLED=true`, `configFromEnv()` still reads the file and throws if it is damaged. The variable does not turn off a list passed like this |
+
+No environment variable holds the list: Lambda allows 4 KB for all of them together. `npm run build -- --actions <file>` refuses a file that is not valid UTF-8, validates the list with the same core, and writes it as canonical JSON to `lambda/` and `marque-lambda.zip`. Without that option there is no file, which means no actions, also with `MARQUE_ACTIONS_ENABLED=true`. With the variable on, a bundled file that cannot be read, is not valid UTF-8 or JSON, or is invalid is a `500 config-invalid`, and so is one with actions but no `MARQUE_SITE_ORIGIN`. The log line for it never quotes the file.
 
 ### Agent routing
 
@@ -327,6 +350,7 @@ These constraints are enforced by [`template.yaml`](template.yaml) and [`scripts
 - Configure CloudFront OAC with origin type `lambda` and signing behavior `always`.
 - Pin `LoggingConfig: LogFormat: Text` so analytics lines reach CloudWatch Logs unwrapped.
 - Run arm64 Lambda on `nodejs22.x` or `nodejs24.x`, handler `handler.handler`, zero provisioned concurrency, and a Lambda timeout greater than `MARQUE_ORIGIN_TIMEOUT_MS`, plus the enqueue timeout and `minRemainingMs` with durable analytics (the template uses 15 s instead of 10 s).
+- Allow `SiteActions=true` only in a template built with `--actions`, and refuse it without `PublicSiteOrigin` (`Rules`). It sets `MARQUE_ACTIONS_ENABLED`, whose template default is `false`. Deploy the template and the Lambda from the same build.
 - Verify extracted zip bundles by running the contract suite with `MARQUE_LAMBDA_URL_V2_SUBJECT` set to the extracted `handler.mjs`.
 
 ## Operational notes

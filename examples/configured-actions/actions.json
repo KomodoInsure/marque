@@ -1,0 +1,29 @@
+[
+  {
+    "path": "/products",
+    "title": "Check availability",
+    "endpoint": "/api/availability",
+    "fields": [
+      {
+        "name": "sku",
+        "label": "Product",
+        "type": "select",
+        "required": true,
+        "options": [
+          { "value": "desk", "label": "Desk" },
+          { "value": "chair", "label": "Chair" }
+        ]
+      },
+      {
+        "name": "store",
+        "label": "Store",
+        "type": "select",
+        "required": true,
+        "options": [
+          { "value": "north", "label": "North" },
+          { "value": "south", "label": "South" }
+        ]
+      }
+    ]
+  }
+]

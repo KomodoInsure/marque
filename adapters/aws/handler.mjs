@@ -4,6 +4,8 @@
 //
 // Lambda handler string: handler.handler (zip root) — see "Packaging" in the contract.
 
+import { readFileSync } from "node:fs";
+
 // ---------------------------------------------------------------------------
 // Module resolution: "#marque/core" and "#marque/analytics" (package.json "imports" -> ./core/
 // and ./analytics/, present in the packaged zip) or, in the repository checkout, ../../core/
@@ -60,6 +62,7 @@ const inspectResponseEligibility = coreModule.inspectResponseEligibility ?? poli
 export const defaultCore = Object.freeze({
   isReader, shouldOptimize, optimize, optimizeHtml: coreModule.optimizeHtml,
   inspectRequestDelivery: coreModule.inspectRequestDelivery, // undefined in an older core
+  prepareActions: coreModule.prepareActions, // likewise
 });
 
 // ---------------------------------------------------------------------------
@@ -196,6 +199,17 @@ function normalizeSiteOrigin(value, functionUrlDomain) {
   return url.origin;
 }
 
+/**
+ * The site's actions as prepared by the core that will serve them, or null for none. A core that
+ * cannot prepare them is refused, so that configured actions are never silently dropped.
+ */
+function prepareSiteActions(actions, paths, core) {
+  if (actions === undefined || (Array.isArray(actions) && actions.length === 0)) return null;
+  if (typeof core.prepareActions !== "function") throw new TypeError("actions need a core that exports prepareActions");
+  const prepared = core.prepareActions(actions, { paths });
+  return prepared.actions.length > 0 ? prepared : null;
+}
+
 /** The Lambda runtime's own region, or null. Never a header: those say where a viewer or an edge is. */
 const runtimeRegion = (env) => (analyticsModule.isValidRegion(env.AWS_REGION) ? env.AWS_REGION : null);
 
@@ -213,6 +227,8 @@ export function validateLambdaUrlConfig({
   region = null,
   observeAgents = false,
   markdownByAccept = false,
+  actions,
+  core,
 } = {}) {
   if (typeof originBaseUrl !== "string" || originBaseUrl === "") throw new TypeError("originBaseUrl is required");
   let base;
@@ -239,6 +255,8 @@ export function validateLambdaUrlConfig({
   }
   const publicOrigin = normalizeSiteOrigin(siteOrigin, functionUrlDomain);
   if (markdown && publicOrigin === null) throw new TypeError("siteOrigin is required when markdown is true");
+  const preparedActions = prepareSiteActions(actions, paths, core ?? defaultCore);
+  if (preparedActions !== null && publicOrigin === null) throw new TypeError("siteOrigin is required when actions are configured");
   // The schema's own rule: an event would silently drop any other region.
   if (region !== null && !analyticsModule.isValidRegion(region)) {
     throw new TypeError('region must be a lowercase region code such as "us-east-1", or null');
@@ -258,7 +276,29 @@ export function validateLambdaUrlConfig({
     region,
     observeAgents,
     markdownByAccept: markdown && markdownByAccept, // does nothing without markdown
+    actions: preparedActions,
   });
+}
+
+/** Written into the zip by `npm run build -- --actions <file>`, and absent from any other build. */
+const BUNDLED_ACTIONS_FILE = "marque.actions.json";
+
+/**
+ * The actions bundled with this handler, or [] without any. Off unless the variable is exactly "true",
+ * and then the file is not even opened, so a damaged one never matters. Errors never quote its contents.
+ */
+function actionsFromEnv(env) {
+  if (env.MARQUE_ACTIONS_ENABLED !== "true") return [];
+  let bytes;
+  try {
+    bytes = readFileSync(new URL(`./${BUNDLED_ACTIONS_FILE}`, import.meta.url));
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw new TypeError(`${BUNDLED_ACTIONS_FILE} could not be read`);
+  }
+  let json;
+  try { json = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new TypeError(`${BUNDLED_ACTIONS_FILE} is not valid UTF-8`); }
+  try { return JSON.parse(json); } catch { throw new TypeError(`${BUNDLED_ACTIONS_FILE} is not valid JSON`); }
 }
 
 function parseIntegerEnv(name, value) {
@@ -282,6 +322,8 @@ function parseIntegerEnv(name, value) {
  *                                Markdown. Unset or empty is null; any other invalid value is refused
  *   MARQUE_MARKDOWN_BY_ACCEPT    exactly "true" also answers other clients whose Accept prefers Markdown.
  *                                Does nothing without MARQUE_MARKDOWN
+ *   MARQUE_ACTIONS_ENABLED       exactly "true" uses the actions bundled as marque.actions.json, if this
+ *                                build has any. They need MARQUE_SITE_ORIGIN. Otherwise the file is not opened
  *   MARQUE_OBSERVE_AGENTS        exactly "true" also counts agents other than the named readers in
  *                                analytics. It does nothing without analytics. Behind CloudFront, both of
  *                                these need a viewer-request function built with the same options
@@ -327,6 +369,7 @@ export function configFromEnv(env = process.env) {
     region: runtimeRegion(env),
     observeAgents: env.MARQUE_OBSERVE_AGENTS === "true",
     markdownByAccept: env.MARQUE_MARKDOWN_BY_ACCEPT === "true",
+    actions: actionsFromEnv(env),
   };
   const timeoutMs = parseIntegerEnv("MARQUE_ORIGIN_TIMEOUT_MS", env.MARQUE_ORIGIN_TIMEOUT_MS);
   if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
@@ -861,7 +904,8 @@ function buildCoreRequest(event, headers, cfg, auth, method) {
     try { h.set("cookie", [h.get("cookie"), ...event.cookies].filter(Boolean).join("; ")); } catch { isComplete = false; }
   }
   // Viewer-facing path (no origin prefix) so core's exact-path match sees rawPath. Core writes this
-  // URL into Markdown, which is why Markdown requires siteOrigin. The outbound fetch never uses it.
+  // URL into Markdown, which is why Markdown requires siteOrigin. Actions never use it: they get
+  // options.url in serveFromOrigin(). The outbound fetch never uses it either.
   const request = new Request((cfg.siteOrigin ?? cfg.origin) + event.rawPath + querySuffix(event.rawQueryString), { method, headers: h });
   return { request, isComplete };
 }
@@ -1034,7 +1078,7 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
   // and never core's onDecision, is where the request's one analytics event is recorded.
   const tracker = collector ? collector.startRequest(coreRequest, { path: event.rawPath }) : null;
   const { envelope, outcome } = await serveFromOrigin({
-    originUrl, originHeaders: buildOriginHeaders(headers, { passThrough: !eligible }), method, coreRequest, eligible, delivery, privatePartition, tracker,
+    originUrl, originHeaders: buildOriginHeaders(headers, { passThrough: !eligible }), method, rawPath: event.rawPath, coreRequest, eligible, delivery, privatePartition, tracker,
   }, cfg, core, fetchImpl);
   const recorded = tracker ? recordOutcome(tracker, outcome, coreRequest, cfg, core, evidenceFor) : null;
   // Lambda freezes once the response is returned, so a durable event is queued first. This is the
@@ -1050,7 +1094,7 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
  * x-marque-fail-safe, so the envelope itself cannot.
  */
 async function serveFromOrigin(
-  { originUrl, originHeaders, method, coreRequest, eligible, delivery, privatePartition, tracker }, cfg, core, fetchImpl,
+  { originUrl, originHeaders, method, rawPath, coreRequest, eligible, delivery, privatePartition, tracker }, cfg, core, fetchImpl,
 ) {
   // The ref'd timer bounds fetch, core and body reads.
   const controller = new AbortController();
@@ -1092,6 +1136,11 @@ async function serveFromOrigin(
       const original = origin.clone();
       const options = { maxBytes: optimizeMaxBytes };
       if (cfg.markdown) options.markdown = true;
+      if (cfg.actions !== null) {
+        options.actions = cfg.actions;
+        // The operator's own public origin: never the backend, a request header or domainName.
+        options.url = cfg.siteOrigin + rawPath;
+      }
       Object.assign(options, delivery);
       let decidedFormat = null;
       // Only remembered: core can still decide after a timeout has already answered 504.
@@ -1134,8 +1183,10 @@ async function serveFromOrigin(
 /**
  * Production factory. Validates configuration once.
  * deps: { originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?,
- *         functionUrlDomain?, siteOrigin? (public https origin; required with markdown),
+ *         functionUrlDomain?, siteOrigin? (public https origin; required with markdown and with actions),
  *         markdown? (default false), markdownByAccept? (default false; nothing without markdown),
+ *         actions? (default: none; the site's read-only GET actions, as core's prepareActions() takes them.
+ *         Only configFromEnv() reads the bundled file, so this option replaces it),
  *         metrics? (default false), observeAgents? (default false; nothing without analytics),
  *         getAgentEvidence? (synchronous (request) => evidence for core's classifyAgent(), such as
  *         { host: { verified: true, family } }. Never take a family from a request header. It applies
@@ -1181,7 +1232,7 @@ const ENV_KEYS = [
   "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_ANALYTICS_SQS_QUEUE_URL", "MARQUE_ANALYTICS_SNS_TOPIC_ARN",
   "MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS", "MARQUE_ANALYTICS_AWS_REGION", "MARQUE_ANALYTICS_AWS_ENDPOINT",
   "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
-  "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT",
+  "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT", "MARQUE_ACTIONS_ENABLED",
 ];
 let cached = { key: null, handler: null, error: null };
 

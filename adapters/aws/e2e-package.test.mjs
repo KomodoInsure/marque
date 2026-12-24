@@ -25,6 +25,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  ACTIONS_FILE_NAME,
   BEHAVIOR_BEGIN_MARKER,
   CONSUMER_CHECKOUT_FALLBACKS,
   CONSUMER_PACKAGE_JSON,
@@ -37,6 +38,7 @@ import {
   PUBLIC_PATHS_PLACEHOLDER,
   PUBLIC_PATH_PLACEHOLDER,
   READER_RUNTIME_PACKAGES,
+  SITE_ACTIONS_PLACEHOLDER,
   analyticsRuntimeClosure,
   buildAwsPackage,
   coreRuntimeClosure,
@@ -79,6 +81,7 @@ import {
 } from "./lambda-url-v2.fixtures.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
 import * as repoCore from "../../core/index.mjs";
+import { extractActions, parseMarkdownActions } from "../../core/actions.mjs";
 import { parseEventLine } from "../../analytics/index.mjs";
 
 const ADAPTER_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -137,6 +140,15 @@ function removeTempDirs() {
   }
 }
 
+/** Unzip into a fresh temp dir outside the checkout. */
+function extractZip(zipPath) {
+  const dir = realpathSync(mkdtempSync(path.join(TMP, "marque-aws-extract-")));
+  tempDirs.push(dir);
+  const unzip = spawnSync("/usr/bin/unzip", ["-q", zipPath, "-d", dir], { encoding: "utf8" });
+  assert.equal(unzip.status, 0, `unzip failed: ${unzip.stderr}`);
+  return dir;
+}
+
 async function setUp() {
   REPO_LICENSE_BYTES = readFileSync(path.join(REPO_ROOT, "LICENSE"));
   buildRoot = mkdtempSync(path.join(TMP, "marque-aws-e2e-build-"));
@@ -144,15 +156,8 @@ async function setUp() {
   OUT = path.join(buildRoot, "dist");
   build = await buildAwsPackage({ quiet: true, outDir: OUT });
   templateText = readFileSync(p("template.yaml"), "utf8");
-  const extract = (zip) => {
-    const dir = realpathSync(mkdtempSync(path.join(TMP, "marque-aws-extract-")));
-    tempDirs.push(dir);
-    const unzip = spawnSync("/usr/bin/unzip", ["-q", p(zip), "-d", dir], { encoding: "utf8" });
-    assert.equal(unzip.status, 0, `unzip failed: ${unzip.stderr}`);
-    return dir;
-  };
-  extractDir = extract("marque-lambda.zip");
-  consumerExtractDir = extract(CONSUMER_ZIP_NAME);
+  extractDir = extractZip(p("marque-lambda.zip"));
+  consumerExtractDir = extractZip(p(CONSUMER_ZIP_NAME));
   extracted = await import(pathToFileURL(path.join(extractDir, "handler.mjs")).href);
 }
 
@@ -502,7 +507,7 @@ describe("2. CloudFront Function code: byte limit and template parity", () => {
   test("the source template keeps clean placeholders; the rendered one has none", () => {
     const source = readFileSync(path.join(ADAPTER_DIR, "template.yaml"), "utf8");
     for (const ph of [FUNCTION_CODE_PLACEHOLDER, PUBLIC_PATHS_PLACEHOLDER, PUBLIC_PATH_PLACEHOLDER, BEHAVIOR_BEGIN_MARKER,
-      MARKDOWN_BY_ACCEPT_PLACEHOLDER, OBSERVE_AGENTS_PLACEHOLDER]) {
+      MARKDOWN_BY_ACCEPT_PLACEHOLDER, OBSERVE_AGENTS_PLACEHOLDER, SITE_ACTIONS_PLACEHOLDER]) {
       assert.ok(source.includes(ph), `source keeps ${ph}`);
       assert.ok(!templateText.includes(ph), `rendered has no ${ph}`);
     }
@@ -613,6 +618,154 @@ describe("2b. opt-in builds", () => {
       const r = run(bad);
       assert.equal(r.status, 1, bad);
       assert.match(r.stderr, /unknown argument/);
+    }
+  }));
+});
+
+// ---------------------------------------------------------------------------
+// 2c. Builds with the site's own actions: --actions <file>
+// ---------------------------------------------------------------------------
+
+const ACTIONS_PAGE = "/products";
+const ACTION_ENDPOINT = "/api/availability";
+const siteAction = (over = {}) => ({
+  path: ACTIONS_PAGE,
+  title: "Check availability",
+  endpoint: ACTION_ENDPOINT,
+  fields: [
+    { name: "sku", label: "Product", type: "select", required: true, options: [{ value: "desk", label: "Desk" }, { value: "chair", label: "Chair" }] },
+    { name: "store", label: "Store", type: "select", required: true, options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+  ],
+  ...over,
+});
+const SITE_ACTIONS = [siteAction()];
+
+/** The package for one page with an action, and the same without. Built once, when a test first needs them. */
+let actionsBuilds = null;
+function buildsWithActions() {
+  actionsBuilds ??= (async () => {
+    const dir = mkdtempSync(path.join(TMP, "marque-aws-e2e-build-"));
+    tempDirs.push(dir);
+    const make = (name, actions) => buildAwsPackage({ quiet: true, outDir: path.join(dir, name, "dist"), publicPaths: [ACTIONS_PAGE], actions });
+    const [plain, bundled] = [await make("plain"), await make("bundled", SITE_ACTIONS)];
+    return { plain, bundled, extractDir: extractZip(bundled.zip.path) };
+  })();
+  return actionsBuilds;
+}
+
+describe("2c. builds with site actions", () => {
+  const textOf = (r) => readFileSync(r.template.path, "utf8");
+
+  test("the default build has no actions, and its SiteActions cannot be turned on", () => {
+    assert.equal(build.actions, null);
+    assert.ok(!EXPECTED_BUNDLE.includes(ACTIONS_FILE_NAME));
+    assert.deepEqual(templatePinnedParameter(templateText, "SiteActions"), { default: "false", allowedValues: ["false"] });
+    assert.equal(parameterProblem(templateText, "SiteActions", "false"), null);
+    assert.notEqual(parameterProblem(templateText, "SiteActions", "true"), null);
+    assert.doesNotMatch(readFileSync(path.join(ADAPTER_DIR, "parameters.example.json"), "utf8"), /SiteActions/);
+    assert.match(readFileSync(path.join(ADAPTER_DIR, ".gitignore"), "utf8"), /^marque\.actions\.json$/m);
+  });
+
+  test("SiteActions: wired to the handler's variable, and refused without PublicSiteOrigin", () => {
+    assert.match(resource("ReaderFunction"), /^          MARQUE_ACTIONS_ENABLED: !Ref SiteActions$/m);
+    assert.equal(templateText.split("MARQUE_ACTIONS_ENABLED").length - 1, 1, "the reader only");
+    const rule = block(block(templateText, /^Rules:\s*$/), /^  SiteActionsNeedPublicSiteOrigin:\s*$/);
+    assert.equal(scalar(rule, "RuleCondition"), "!Equals [!Ref SiteActions, 'true']");
+    assert.deepEqual([...rule.matchAll(/^      - Assert: (.+)$/gm)].map((m) => m[1]), ["!Not [!Equals [!Ref PublicSiteOrigin, '']]"]);
+    assert.match(parameter("PublicSiteOrigin"), /Required when Markdown=true or SiteActions=true/);
+  });
+
+  test("renderTemplate: siteActions is a boolean, and needs its placeholder", () => {
+    const source = readFileSync(path.join(ADAPTER_DIR, "template.yaml"), "utf8");
+    const code = extractFunctionCode(templateText);
+    const render = (options, text = source) => renderTemplate(text, { publicPaths: ENROLLED_PATHS, code, ...options });
+    assert.equal(render({ siteActions: false }), templateText);
+    const on = render({ siteActions: true });
+    assert.deepEqual(templatePinnedParameter(on, "SiteActions"), { default: "false", allowedValues: ["false", "true"] });
+    assert.equal(on.replace("      - 'false'\n      - 'true'\n    Description: >-\n      true = add the read-only GET actions", "      - 'false'\n    Description: >-\n      true = add the read-only GET actions"), templateText, "nothing else changes");
+    assertYamlStructure(on, [...ENROLLED_PATHS], code);
+    for (const bad of ["true", 1, null]) assert.throws(() => render({ siteActions: bad }), TypeError);
+    assert.throws(() => render({}, source.replace(`      - '${SITE_ACTIONS_PLACEHOLDER}'\n`, "")), /exactly once \(SiteActions/);
+  });
+
+  test("--actions adds one file to the reader bundle, and changes nothing else that is built", async () => {
+    const { plain, bundled, extractDir: dir } = await buildsWithActions();
+    const files = [...EXPECTED_BUNDLE, ACTIONS_FILE_NAME].sort();
+    assert.deepEqual(plain.stagedFiles, EXPECTED_BUNDLE);
+    assert.deepEqual([...bundled.stagedFiles].sort(), files);
+    assert.deepEqual(listFilesRecursive(dir), files);
+    for (const file of EXPECTED_BUNDLE) assert.deepEqual(readFileSync(path.join(dir, file)), readFileSync(path.join(extractDir, file)), file);
+    assert.equal(plain.zip.sha256, build.zip.sha256);
+    assert.notEqual(bundled.zip.sha256, build.zip.sha256);
+
+    const json = readFileSync(path.join(dir, ACTIONS_FILE_NAME), "utf8");
+    assert.equal(json, `${JSON.stringify(repoCore.prepareActions(SITE_ACTIONS, { paths: [ACTIONS_PAGE] }).actions, null, 2)}\n`);
+    assert.deepEqual([bundled.actions.count, bundled.actions.bytes], [1, Buffer.byteLength(json)]);
+
+    assert.equal(bundled.cloudFrontFunction.sha256, plain.cloudFrontFunction.sha256);
+    assert.equal(bundled.consumer.zip.sha256, build.consumer.zip.sha256);
+    assert.deepEqual(bundled.consumer.stagedFiles, EXPECTED_CONSUMER_BUNDLE);
+    assert.deepEqual(templatePinnedParameter(textOf(bundled), "SiteActions"), { default: "false", allowedValues: ["false", "true"] });
+    const withoutActions = textOf(bundled).split("\n");
+    const at = textOf(plain).split("\n").findIndex((line, i) => line !== withoutActions[i]);
+    assert.deepEqual(withoutActions.splice(at, 1), ["      - 'true'"]);
+    assert.equal(withoutActions.join("\n"), textOf(plain), "one more allowed value is the template's only difference");
+  });
+
+  test("the zip depends on the actions alone, and [] is the default build", () => inTempDir(async (dir) => {
+    const { bundled } = await buildsWithActions();
+    const make = (actions) => buildAwsPackage({ quiet: true, outDir: path.join(dir, "dist"), publicPaths: [ACTIONS_PAGE], actions });
+    assert.equal((await make(JSON.parse(JSON.stringify(SITE_ACTIONS, null, 7)))).zip.sha256, bundled.zip.sha256);
+    assert.notEqual((await make([siteAction({ title: "Compare stock" })])).zip.sha256, bundled.zip.sha256);
+    const none = await make([]);
+    assert.deepEqual([none.actions, none.zip.sha256, none.stagedFiles], [null, build.zip.sha256, EXPECTED_BUNDLE]);
+    assert.deepEqual(templatePinnedParameter(textOf(none), "SiteActions").allowedValues, ["false"]);
+  }));
+
+  test("invalid actions are refused before the output dir is touched, from code and from the command line", () => inTempDir(async (dir) => {
+    const outDir = path.join(dir, "dist");
+    mkdirSync(outDir);
+    writeFileSync(path.join(outDir, "sentinel"), "keep");
+    const file = path.join(dir, "actions.json");
+    const run = (...args) => spawnSync(process.execPath, [path.join(ADAPTER_DIR, "scripts", "build.mjs"), "--out", outDir, "--public-paths", JSON.stringify([ACTIONS_PAGE, "/pricing"]), ...args], { encoding: "utf8" });
+    const assertRefused = (r, label) => {
+      assert.equal(r.status, 1, label);
+      assert.match(r.stderr, /^marque build failed: .*action/i, label);
+      assert.doesNotMatch(r.stderr, /CANARY/, label);
+      assert.deepEqual(readdirSync(outDir), ["sentinel"], label);
+    };
+    for (const [label, actions] of Object.entries({
+      null: null, "an object": { actions: SITE_ACTIONS }, "a string": "CANARY", "a null entry": [null],
+      "a page that is not enrolled": [siteAction({ path: "/CANARY" })],
+      "its own page as endpoint": [siteAction({ endpoint: ACTIONS_PAGE })],
+      "another enrolled page as endpoint": [siteAction({ endpoint: "/pricing" })],
+      "another site": [siteAction({ endpoint: "https://CANARY.example/find" })],
+    })) {
+      await assert.rejects(buildAwsPackage({ quiet: true, outDir, publicPaths: [ACTIONS_PAGE, "/pricing"], actions }), TypeError, label);
+      writeFileSync(file, JSON.stringify(actions));
+      assertRefused(run("--actions", file), label);
+    }
+    writeFileSync(file, '[{"CANARY": ');
+    assertRefused(run(`--actions=${file}`), "not JSON");
+    // Decoded leniently, this would be a valid list with a replacement character in its title.
+    writeFileSync(file, Buffer.from(JSON.stringify([siteAction({ title: "CANARY \u00ff" })]), "latin1"));
+    const notUtf8 = run("--actions", file);
+    assertRefused(notUtf8, "not UTF-8");
+    assert.match(notUtf8.stderr, /is not valid UTF-8/);
+    assertRefused(run("--actions", path.join(dir, "missing.json")), "no such file");
+    assertRefused(run("--actions="), "no file");
+    assertRefused(run("--actions"), "no value");
+  }));
+
+  test("the command line: --actions <file> or --actions=<file>, relative to the working directory", () => inTempDir(async (dir) => {
+    const { bundled } = await buildsWithActions();
+    writeFileSync(path.join(dir, "site-actions.json"), JSON.stringify(SITE_ACTIONS));
+    const out = path.join(dir, "dist");
+    for (const args of [["--actions", "./site-actions.json"], ["--actions=site-actions.json"]]) {
+      const r = spawnSync(process.execPath, [path.join(ADAPTER_DIR, "scripts", "build.mjs"), "--out", out, "--public-paths", JSON.stringify([ACTIONS_PAGE]), ...args], { cwd: dir, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /site actions +1 in marque\.actions\.json, off until you deploy with SiteActions=true and PublicSiteOrigin/);
+      assert.deepEqual(readFileSync(path.join(out, "marque-lambda.zip")), readFileSync(bundled.zip.path));
     }
   }));
 });
@@ -1835,6 +1988,170 @@ describe("5b. opt-in functions with the extracted Lambda", () => {
     const person = await dist.request({ uri: "/pricing", userAgent: BROWSER_UA, headers: { accept: "text/html,application/xhtml+xml,*/*;q=0.8" } });
     assertBrowserResponse(person, direct, "browser");
     assert.equal(dist.lambdaEvents.length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5c. Site actions with the extracted Lambda
+// ---------------------------------------------------------------------------
+
+describe("5c. site actions from the extracted zip", () => {
+  const PUBLIC = "https://www.example.com";
+  const BACKEND = "https://origin.internal.example";
+  const PRODUCTS = ["Standing desk", "Task chair", "Monitor arm", "Desk lamp", "Cable tray", "Bookcase"];
+  const PAGE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Products</title><style>${".card{margin:0 auto;padding:24px}".repeat(80)}</style></head>` +
+    `<body><main><h1>Products</h1><p>We make office furniture and stock it in several stores.</p><ul class="product-list product-list--grid">${
+      PRODUCTS.map((product) => `<li class="product-list__item product-list__item--card"><span class="product-list__label">${product}</span></li>`).join("")
+    }</ul></main><script src="/app.js"></script></body></html>`;
+  /** What the stack sets on the function for these parameters. */
+  const stackEnv = (parameters) => ({
+    MARQUE_ORIGIN_BASE_URL: BACKEND, MARQUE_PUBLIC_PATHS: JSON.stringify([ACTIONS_PAGE]), MARQUE_REQUIRE_SERVICE_AUTH: "true",
+    MARQUE_MARKDOWN: "false", MARQUE_SITE_ORIGIN: PUBLIC, MARQUE_ACTIONS_ENABLED: "false", ...parameters,
+  });
+
+  /**
+   * Answer one reader request for each `accept` in a fresh process, from the handler in `dir` alone.
+   * An entry can also be an object with `accept` and the `env` to set before that request.
+   */
+  function serveFrom(dir, env, accepts = ["text/html"]) {
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { readFileSync } from "node:fs";
+      const { events, page } = JSON.parse(readFileSync(0, "utf8"));
+      const fetched = [];
+      const logs = [];
+      console.error = (...a) => { logs.push(a.join(" ")); };
+      globalThis.fetch = async (url) => {
+        fetched.push(String(url));
+        return new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+      };
+      const { handler } = await import(${JSON.stringify(pathToFileURL(path.join(dir, "handler.mjs")).href)});
+      const responses = [];
+      for (const { event, env } of events) { Object.assign(process.env, env); responses.push(await handler(event)); }
+      process.stdout.write(JSON.stringify({ responses, fetched, logs }));`], {
+      cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, ...env },
+      input: JSON.stringify({ page: PAGE_HTML, events: accepts.map((entry) => {
+        const { accept = "text/html", env = {} } = typeof entry === "string" ? { accept: entry } : entry;
+        return { env, event: createOacSignedEvent({ rawPath: ACTIONS_PAGE, userAgent: READER_UA, headers: { accept } }) };
+      }) }),
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(!run.stdout.includes(REPO_ROOT), "no reference back into the checkout");
+    return JSON.parse(run.stdout);
+  }
+
+  /** `actions` is exactly the configured one, on the public origin. */
+  function assertSiteAction(actions, label) {
+    assert.deepEqual(actions.map(({ title, method, endpoint, fields }) => ({ title, method, endpoint, fields: fields.map((f) => [f.name, f.label, f.required, f.options.map((o) => o.value)]) })), [{
+      title: "Check availability", method: "GET", endpoint: PUBLIC + ACTION_ENDPOINT,
+      fields: [["sku", "Product", true, ["desk", "chair"]], ["store", "Store", true, ["north", "south"]]],
+    }], label);
+  }
+
+  test("SiteActions=true: the action is in compact HTML with Markdown off, and in both formats with it on", async () => {
+    const { extractDir: dir } = await buildsWithActions();
+    for (const markdown of ["false", "true"]) {
+      const { responses, fetched, logs } = serveFrom(dir, stackEnv({ MARQUE_ACTIONS_ENABLED: "true", MARQUE_MARKDOWN: markdown }), ["text/html", "text/markdown"]);
+      responses.forEach((res, i) => {
+        assertValidLambdaUrlV2Response(res);
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.headers["cache-control"], "private, no-store");
+        assert.ok(res.body.length < PAGE_HTML.length);
+        const isMarkdown = markdown === "true" && i === 1;
+        assert.equal(res.headers["content-type"], `text/${isMarkdown ? "markdown" : "html"}; charset=utf-8`);
+        assertSiteAction(isMarkdown ? parseMarkdownActions(res.body) : extractActions(res.body, { url: PUBLIC + ACTIONS_PAGE }).actions, `Markdown=${markdown}, response ${i}`);
+      });
+      assert.doesNotMatch(JSON.stringify(responses), /origin\.internal|lambda-url/);
+      assert.deepEqual([fetched, logs], [[BACKEND + ACTIONS_PAGE, BACKEND + ACTIONS_PAGE], []]);
+    }
+  });
+
+  /** The zip with actions, extracted, with `content` as its actions file. null makes that a directory: it exists, but cannot be read. */
+  async function withActionsFile(content) {
+    const changed = extractZip((await buildsWithActions()).bundled.zip.path);
+    const file = path.join(changed, ACTIONS_FILE_NAME);
+    rmSync(file);
+    if (content === null) mkdirSync(file);
+    else writeFileSync(file, content);
+    return changed;
+  }
+  /** Read leniently, this would be a valid list with a replacement character in its title. */
+  const NOT_UTF8 = Buffer.from(JSON.stringify([siteAction({ title: "CANARY \u00ff" })]), "latin1");
+
+  test("off unless MARQUE_ACTIONS_ENABLED is exactly true: the page of a build without actions, no public origin needed, and the file is never opened", async () => {
+    const { extractDir: dir } = await buildsWithActions();
+    const [plain] = serveFrom(extractDir, stackEnv()).responses;
+    assert.equal(plain.statusCode, 200);
+    assert.doesNotMatch(plain.body, /<form|\/api\/availability/);
+    const { MARQUE_ACTIONS_ENABLED: _, MARQUE_SITE_ORIGIN: __, ...byHand } = stackEnv(); // a function set up without the template
+    const expected = { responses: [plain], fetched: [BACKEND + ACTIONS_PAGE], logs: [] };
+    // Opening any of the last three would be an error, as the next test shows.
+    for (const from of [dir, await withActionsFile('[{"CANARY": '), await withActionsFile(NOT_UTF8), await withActionsFile(null)]) {
+      assert.deepEqual(serveFrom(from, byHand), expected, "unset");
+      assert.deepEqual(serveFrom(from, stackEnv()), expected, "the template's default");
+    }
+    for (const value of ["", "false", "TRUE", "1", "yes", " true", "CANARY"]) {
+      assert.deepEqual(serveFrom(dir, { ...byHand, MARQUE_ACTIONS_ENABLED: value }), expected, JSON.stringify(value));
+    }
+    // On, with nothing bundled: there is nothing to add.
+    assert.deepEqual(serveFrom(extractDir, stackEnv({ MARQUE_ACTIONS_ENABLED: "true" })).responses, [plain]);
+  });
+
+  test("a warm function follows MARQUE_ACTIONS_ENABLED when it changes", async () => {
+    const { extractDir: dir } = await buildsWithActions();
+    const { responses, logs } = serveFrom(dir, stackEnv(), ["false", "true", "false"].map((value) => ({ env: { MARQUE_ACTIONS_ENABLED: value } })));
+    assert.deepEqual(responses.map((res) => extractActions(res.body, { url: PUBLIC + ACTIONS_PAGE }).actions.length), [0, 1, 0]);
+    assert.deepEqual(logs, []);
+  });
+
+  test("on, a configuration that cannot work is a generic 500, with one log line that quotes nothing", async () => {
+    const { extractDir: dir } = await buildsWithActions();
+    for (const [label, from, env, log] of [
+      ["not JSON", await withActionsFile('[{"CANARY": '), {}, /marque\.actions\.json is not valid JSON$/],
+      ["not UTF-8", await withActionsFile(NOT_UTF8), {}, /marque\.actions\.json is not valid UTF-8$/],
+      ["unreadable", await withActionsFile(null), {}, /marque\.actions\.json could not be read$/],
+      ["null", await withActionsFile("null"), {}, /action/i],
+      ["not a list", await withActionsFile('{"CANARY": 1}'), {}, /action/i],
+      ["a page that is not enrolled", dir, { MARQUE_PUBLIC_PATHS: '["/pricing","/CANARY"]' }, /action/i],
+      ["an enrolled endpoint", dir, { MARQUE_PUBLIC_PATHS: JSON.stringify([ACTIONS_PAGE, ACTION_ENDPOINT]) }, /action/i],
+      ["no public origin", dir, { MARQUE_SITE_ORIGIN: "" }, /siteOrigin is required when actions are configured$/],
+    ]) {
+      const { responses: [res], fetched, logs } = serveFrom(from, stackEnv({ MARQUE_ACTIONS_ENABLED: "true", ...env }));
+      assert.deepEqual([res.statusCode, res.body, res.headers["cache-control"], res.headers["x-marque-fail-safe"]], [500, "Internal Server Error", "private, no-store", "config-invalid"], label);
+      assert.deepEqual([fetched, logs.length], [[], 1], label);
+      assert.match(logs[0], log, label);
+      assert.doesNotMatch(logs[0], /CANARY/, label);
+    }
+  });
+
+  test("viewer to Lambda: readers get the action, people the site's own bytes, and the endpoint is the site's alone", async () => {
+    // Kestrel's page has little to remove, so only a small action fits.
+    const actions = [siteAction({ path: "/pricing", fields: [{ name: "in_stock", label: "In stock", type: "checkbox" }] })];
+    for (const enrolledPolicy of [undefined, PARTITIONED_CACHE_BEHAVIOR_POLICY]) {
+      const dist = createDistribution({ enrolledPolicy, lambdaOptions: { actions, siteOrigin: ORIGIN_URL } });
+      const direct = await kestrelDirect("/pricing");
+      for (const userAgent of [BROWSER_UA, READER_UA, BROWSER_UA, READER_UA]) {
+        const entry = await dist.request({ uri: "/pricing", userAgent });
+        if (userAgent === READER_UA) {
+          assert.equal(entry.servedBy, DEFAULT_LAMBDA_ORIGIN_ID);
+          assert.equal(entry.stored, false);
+          assert.equal(entry.response.headers["cache-control"], "private, no-store");
+          const found = extractActions(entry.response.body, { url: `${ORIGIN_URL}/pricing` }).actions;
+          assert.deepEqual(found.map(({ title, method, endpoint, fields }) => [title, method, endpoint, fields.map((f) => f.name)]), [["Check availability", "GET", ORIGIN_URL + ACTION_ENDPOINT, ["in_stock"]]]);
+        } else {
+          assert.equal(entry.response.body, direct.body);
+          assert.equal(entry.response.headers["cache-control"], direct.headers["cache-control"]);
+        }
+      }
+      // A page without an action is what it is without the option.
+      const other = await dist.request({ uri: "/guides/migration", userAgent: READER_UA });
+      assertReaderResponse(other, await coreOptimized("/guides/migration"), "another page");
+      const seen = dist.lambdaEvents.length;
+      const called = await dist.request({ uri: `${ACTION_ENDPOINT}?store=north&sku=desk`, userAgent: READER_UA });
+      assert.deepEqual([called.behavior, called.servedBy, dist.lambdaEvents.length], ["default", DEFAULT_SITE_ORIGIN_ID, seen]);
+      const { uri, query } = dist.siteCalls.at(-1);
+      assert.deepEqual([uri, query], [ACTION_ENDPOINT, "sku=desk&store=north"]);
+      assertCleanLambdaFetches(dist);
+    }
   });
 });
 

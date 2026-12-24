@@ -28,6 +28,15 @@ routes = [
 # Optional, default off: also answer other clients whose Accept header prefers
 # Markdown. Does nothing without MARKDOWN and a valid SITE_ORIGIN above.
 # MARQUE_MARKDOWN_BY_ACCEPT = "true"
+# Optional, default off: describe your site's own public, read-only GET endpoints on
+# the pages readers get. One JSON array in single quotes, at most 5 KB. Write an
+# apostrophe inside it as \u0027. Each path must be enrolled, and no endpoint may be.
+# Needs SITE_ORIGIN above, as https. An invalid list means no actions, without an
+# error. "[]" turns off a list set in code too. Never put a secret here: it is public.
+# MARQUE_ACTIONS = '[{"path":"/pricing","title":"Check availability","endpoint":"/api/availability","fields":[{"name":"sku","label":"Product","type":"select","required":true,"options":[{"value":"desk","label":"Desk"},{"value":"chair","label":"Chair"}]},{"name":"store","label":"Store","type":"select","required":true,"options":[{"value":"north","label":"North"},{"value":"south","label":"South"}]}]}]'
+# Optional, default off: for origins such as Framer that answer readers with Markdown
+# of their own. Pages with an action are then fetched with "Accept: text/html".
+# MARQUE_FETCH_HTML_FOR_ACTIONS = "true"
 # Optional, default off: count agents beyond the three named readers. Never changes
 # a response. Also give them somewhere to go: ANALYTICS_JSON below is the simplest,
 # or use the MARQUE_AGENT_ANALYTICS binding. MARQUE_ANALYTICS never stores them.

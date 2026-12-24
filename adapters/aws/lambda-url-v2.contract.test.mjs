@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { EVENT_EXTENDED_KEYS, EVENT_KEYS, isValidRegion, parseAnalyticsEventLine, parseEventLine, validateAgentObservationEvent, validateEvent } from "../../analytics/index.mjs";
 import { parseQueueEnvelope } from "../../analytics/queue.mjs";
+import { extractActions, parseMarkdownActions } from "../../core/actions.mjs";
 import { createConsumerHandler } from "./consumer.mjs";
 import * as layer1 from "./cloudfront-viewer-request.mjs";
 import * as repoHandler from "./handler.mjs";
@@ -774,7 +775,7 @@ describe("env-backed handler(event) entrypoint", () => {
     "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
     "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
     "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
-    "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT"];
+    "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT", "MARQUE_ACTIONS_ENABLED"];
 
   async function withEnv(env, fn) {
     const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
@@ -845,6 +846,17 @@ describe("env-backed handler(event) entrypoint", () => {
         assert.equal(logs.length, 1);
       });
     }
+  });
+
+  test("no value of MARQUE_ACTIONS_ENABLED is an error without bundled actions, or needs MARQUE_SITE_ORIGIN", async () => {
+    await withEnv({ MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing" }, async (logs) => {
+      globalThis.fetch = createRecordingFetch("public-html");
+      for (const value of ["true", "false", "", "yes"]) {
+        process.env.MARQUE_ACTIONS_ENABLED = value;
+        assertOptimized(await envHandler(createOacSignedEvent()));
+      }
+      assert.deepEqual(logs, []);
+    });
   });
 });
 
@@ -2502,6 +2514,269 @@ describe("opt-in markdown and metrics", () => {
       globalThis.fetch = savedFetch;
       set(saved);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in: the site's own read-only GET actions
+// ---------------------------------------------------------------------------
+
+describe("site-configured actions", () => {
+  const PAGE = "/products";
+  const PLAIN_PAGE = "/pricing";
+  const ENDPOINT = "/api/availability";
+  const PUBLIC = "https://www.example.com";
+  const BACKEND = "https://backend.internal.example/tenant-7";
+  const ACTION = {
+    path: PAGE,
+    title: "Check availability",
+    endpoint: ENDPOINT,
+    fields: [
+      { name: "sku", label: "Product", type: "select", required: true, options: [{ value: "desk", label: "Desk" }, { value: "chair", label: "Chair" }] },
+      { name: "store", label: "Store", type: "select", required: true, options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+    ],
+  };
+  const ACTIONS = [ACTION];
+  const MENTIONS_ACTION = /Check availability|\/api\/availability/;
+
+  const PRODUCTS = ["Standing desk", "Task chair", "Monitor arm", "Desk lamp", "Cable tray", "Bookcase"];
+  /** A site-builder page: enough to remove for an action to fit, and markup that Markdown drops. */
+  const PAGE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Products</title><style>${".card{margin:0 auto;padding:24px}".repeat(80)}</style></head>` +
+    `<body><main><h1>Products</h1><p>We make office furniture and stock it in several stores.</p><ul class="product-list product-list--grid">${
+      PRODUCTS.map((product) => `<li class="product-list__item product-list__item--card"><span class="product-list__label">${product}</span></li>`).join("")
+    }</ul></main><script src="/app.js"></script></body></html>`;
+  /** Compacted without an action, but with too little to remove for one to fit. */
+  const SMALL_HTML = '<!doctype html><html lang="en"><head><title>Products</title><!-- build 41 --></head><body><main><h1>Products</h1><p>We make office furniture.</p></main></body></html>';
+  const serves = (body) => () => createOriginResponse({ body });
+
+  const CONFIG = { originBaseUrl: BACKEND, siteOrigin: PUBLIC, paths: [PAGE, PLAIN_PAGE], origin: serves(PAGE_HTML) };
+  const ask = (accept, { headers, ...options } = {}) => createOacSignedEvent({ rawPath: PAGE, ...options, headers: { accept, ...headers } });
+
+  /** spyCore() with a stand-in for prepareActions(), to see exactly what the handler does with its result. */
+  function preparingCore() {
+    const core = spyCore({
+      optimize: (request, response, paths, { actions, url, ...options }) => defaultCore.optimize(request, response, paths, options),
+    });
+    const prepareCalls = [];
+    return Object.assign(core, {
+      prepareCalls,
+      prepareActions(actions, options) {
+        const prepared = Object.freeze({ version: 1, actions: Object.freeze([...actions]), paths: Object.freeze(actions.map((action) => action.path)) });
+        prepareCalls.push({ actions, options, prepared });
+        return prepared;
+      },
+    });
+  }
+
+  function assertAction(actions, label) {
+    assert.equal(actions.length, 1, `${label}: exactly the configured action`);
+    const [{ title, method, endpoint, fields }] = actions;
+    assert.deepEqual({ title, method, endpoint }, { title: ACTION.title, method: "GET", endpoint: PUBLIC + ENDPOINT }, label);
+    assert.deepEqual(fields.map((field) => [field.name, field.label, field.required, field.options.map((option) => option.value)]),
+      ACTION.fields.map((field) => [field.name, field.label, field.required, field.options.map((option) => option.value)]), label);
+  }
+  function assertHtmlAction(html, label = "HTML") {
+    const { actions, rejected } = extractActions(html, { url: PUBLIC + PAGE });
+    assert.deepEqual(rejected, [], label);
+    assertAction(actions, label);
+  }
+
+  test("off by default: undefined and [] leave core's arguments as they were, also for a core without prepareActions", async () => {
+    for (const options of [{}, { actions: undefined }, { actions: [] }, configFromEnv({})]) {
+      const { actions } = options;
+      assert.equal(validateLambdaUrlConfig({ originBaseUrl: BACKEND, paths: [PAGE], actions }).actions, null);
+      for (const extra of [{}, { siteOrigin: PUBLIC }, { siteOrigin: PUBLIC, markdown: true }]) {
+        const core = spyCore();
+        assert.equal(core.prepareActions, undefined);
+        const { res } = await run(createOacSignedEvent(), { actions, ...extra, core });
+        assertOptimized(res);
+        assert.deepEqual(core.calls.optimize[0].options, { maxBytes: DEFAULT_MAX_BYTES, ...(extra.markdown ? { markdown: true } : {}) });
+      }
+    }
+  });
+
+  test("actions are never silently dropped: a core that cannot prepare them is refused", () => {
+    for (const actions of [ACTIONS, null, {}]) {
+      assert.throws(() => setup({ ...CONFIG, actions, core: spyCore() }), { name: "TypeError", message: "actions need a core that exports prepareActions" });
+    }
+  });
+
+  test("siteOrigin is required with actions, whatever markdown is, and is still an exact public https origin", () => {
+    for (const markdown of [false, true]) {
+      const make = (options) => createHandler({ ...CONFIG, actions: ACTIONS, markdown, core: preparingCore(), ...options });
+      assert.doesNotThrow(() => make());
+      for (const siteOrigin of [undefined, null]) {
+        assert.throws(() => make({ siteOrigin }), { name: "TypeError", message: /^siteOrigin is required when (?:markdown is true|actions are configured)$/ });
+      }
+      for (const siteOrigin of ["", "http://www.example.com", "http://localhost", "https://localhost", "https://127.0.0.1", `https://${LAMBDA_URL_DOMAIN}`, "https://www.example.invalid", `${PUBLIC}/path`]) {
+        assert.throws(() => make({ siteOrigin }), { name: "TypeError", message: /^siteOrigin / }, siteOrigin);
+      }
+    }
+    assert.throws(() => createHandler({ ...CONFIG, siteOrigin: null, actions: ACTIONS, core: preparingCore() }), { message: "siteOrigin is required when actions are configured" });
+  });
+
+  test("core gets the prepared object itself and the public URL, never the backend, a header or the Function URL", async () => {
+    const spoofed = { host: "evil.example", "x-forwarded-host": "evil.example", forwarded: "host=evil.example", referer: "https://evil.example/" };
+    for (const markdown of [false, true]) {
+      for (const [rawPath, domainName] of [[PAGE, LAMBDA_URL_DOMAIN], [PLAIN_PAGE, "evil.example"]]) {
+        const core = preparingCore();
+        const { res, fetch } = await run(ask("text/html", { rawPath, domainName, headers: spoofed }), { ...CONFIG, actions: ACTIONS, markdown, core });
+        assert.equal(res.statusCode, 200);
+        assert.equal(core.prepareCalls.length, 1, "prepared once, with the configuration");
+        const [{ actions, options, prepared }] = core.prepareCalls;
+        assert.equal(actions, ACTIONS);
+        assert.deepEqual(options, { paths: CONFIG.paths });
+        const seen = core.calls.optimize[0].options;
+        assert.equal(seen.actions, prepared);
+        assert.deepEqual(seen, { maxBytes: DEFAULT_MAX_BYTES, ...(markdown ? { markdown: true } : {}), actions: prepared, url: PUBLIC + rawPath });
+        for (const { rest } of core.calls.shouldOptimize) assert.doesNotMatch(JSON.stringify(rest), MENTIONS_ACTION);
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: BACKEND + rawPath });
+      }
+    }
+  });
+
+  test("whether a page with an action is small enough is core's decision alone", async () => {
+    const compact = await run(ask("text/html"), { ...CONFIG, core: defaultCore });
+    for (const size of [Buffer.byteLength(compact.res.body) + 1, Buffer.byteLength(PAGE_HTML) + 1]) {
+      const markdown = "x".repeat(size);
+      const optimize = async () => new Response(markdown, { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept" } });
+      const { res } = await run(ask("text/markdown"), { ...CONFIG, actions: ACTIONS, markdown: true, core: Object.assign(preparingCore(), { optimize }) });
+      assert.deepEqual([res.statusCode, res.body, res.headers["content-type"]], [200, markdown, "text/markdown; charset=utf-8"]);
+    }
+  });
+
+  // From here on, everything runs the real core.
+
+  test("an invalid configuration is refused, without quoting it", () => {
+    for (const [label, actions] of Object.entries({
+      null: null, "an object": { actions: ACTIONS }, "a string": JSON.stringify(ACTIONS), "an entry that is null": [null],
+      "no endpoint": [{ ...ACTION, endpoint: undefined }],
+      "a page that is not enrolled": [{ ...ACTION, path: "/CANARY" }],
+      "an endpoint that is its own page": [{ ...ACTION, endpoint: PAGE }],
+      "an endpoint that is another enrolled page": [{ ...ACTION, endpoint: PLAIN_PAGE }],
+      "another site": [{ ...ACTION, endpoint: "https://user:CANARY@other.example/find" }],
+      "a scheme-relative endpoint": [{ ...ACTION, endpoint: "//CANARY.example/find" }],
+    })) {
+      for (const markdown of [false, true]) {
+        assert.throws(() => createHandler({ ...CONFIG, actions, markdown }), (error) => error instanceof TypeError && /action/i.test(error.message) && !error.message.includes("CANARY"), label);
+      }
+    }
+  });
+
+  test("actions that are already prepared are accepted, and empty ones are off", () => {
+    const { paths } = CONFIG;
+    const { actions } = subject.validateLambdaUrlConfig({ ...CONFIG, actions: defaultCore.prepareActions(ACTIONS, { paths }) });
+    assert.deepEqual(actions.paths, [PAGE]);
+    assert.ok(Object.isFrozen(actions));
+    assert.equal(subject.validateLambdaUrlConfig({ originBaseUrl: BACKEND, paths, actions: defaultCore.prepareActions([]) }).actions, null);
+  });
+
+  test("real core: compact HTML with markdown off, and both formats with it on, on the public origin only", async () => {
+    const spoofed = { host: "evil.example", "x-forwarded-host": "evil.example", "x-forwarded-proto": "http" };
+    for (const [accept, markdown] of [["text/html", false], ["text/markdown", false], ["text/html", true], ["text/markdown", true]]) {
+      const label = `${accept}, markdown: ${markdown}`;
+      const { res, fetch } = await run(ask(accept, { headers: spoofed }), { ...CONFIG, actions: ACTIONS, markdown, core: defaultCore });
+      assert.equal(res.statusCode, 200, label);
+      const isMarkdown = markdown && accept === "text/markdown";
+      assert.equal(res.headers["content-type"], `${isMarkdown ? "text/markdown" : "text/html"}; charset=utf-8`, label);
+      if (isMarkdown) assertAction(parseMarkdownActions(res.body), label);
+      else assertHtmlAction(res.body, label);
+      assertPrivateFallback(res, label);
+      for (const h of EXPECTED_STRIPPED_ON_REWRITE) assert.ok(!(h in res.headers), `${label}: ${h}`);
+      assert.ok(Buffer.byteLength(res.body) < Buffer.byteLength(PAGE_HTML), label);
+      assert.doesNotMatch(JSON.stringify(res), /backend\.internal|tenant-7|lambda-url|evil\.example/, label);
+      assert.equal(fetch.calls.length, 1, "the endpoint itself is never requested");
+      assertCleanOriginFetch(fetch.calls[0], { expectedUrl: BACKEND + PAGE });
+    }
+  });
+
+  test("real core: everyone else, and every other page, gets exactly what it got without actions", async () => {
+    const options = { ...CONFIG, markdown: true, core: defaultCore };
+    for (const [label, event, change] of [
+      ["browser", ask("text/html", { userAgent: NON_READER_USER_AGENTS[0] })],
+      ["HEAD", ask("text/html", { method: "HEAD" })],
+      ["query string", ask("text/html", { rawQueryString: "sku=desk" })],
+      ["cookie", ask("text/html", { headers: { cookie: "session=1" } })],
+      ["conditional", ask("text/html", { headers: { "if-none-match": '"x"' } })],
+      ["observe", ask("text/html", { variant: OBSERVE_VARIANT })],
+      ["no variant", ask("text/html", { variant: null })],
+      ["private origin page", ask("text/html"), { origin: () => createOriginResponse({ body: PAGE_HTML, headers: { "cache-control": "private" } }) }],
+      ["origin error", ask("text/html"), { origin: "server-error" }],
+      ["another enrolled page as HTML", ask("text/html", { rawPath: PLAIN_PAGE })],
+      ["another enrolled page as Markdown", ask("text/markdown", { rawPath: PLAIN_PAGE })],
+    ]) {
+      const { res } = await run(event, { ...options, ...change, actions: ACTIONS });
+      assert.deepEqual(res, (await run(event, { ...options, ...change })).res, label);
+      assertPrivateFallback(res, label);
+      assert.doesNotMatch(res.body, MENTIONS_ACTION, label);
+    }
+  });
+
+  test("real core: a page without room for its action is served exactly as it is without actions", async () => {
+    for (const markdown of [false, true]) {
+      for (const accept of ["text/html", "text/markdown"]) {
+        const options = { ...CONFIG, origin: serves(SMALL_HTML), markdown, core: defaultCore };
+        const { res: expected } = await run(ask(accept), options);
+        assert.notEqual(expected.body, SMALL_HTML, "fixture sanity: rewritten");
+        const { res } = await run(ask(accept), { ...options, actions: ACTIONS });
+        assert.deepEqual(res, expected);
+        assert.doesNotMatch(res.body, MENTIONS_ACTION);
+      }
+    }
+  });
+
+  test("real core: a client served by Accept gets Markdown with the action, and without it when there is no room", async () => {
+    const options = { ...CONFIG, actions: ACTIONS, markdown: true, markdownByAccept: true, core: defaultCore };
+    const event = ask("text/markdown", { userAgent: "some-client/1.0" });
+    assertAction(parseMarkdownActions((await run(event, options)).res.body), "Markdown");
+    const { res } = await run(event, { ...options, origin: serves(SMALL_HTML) });
+    assert.match(res.headers["content-type"], /^text\/markdown/);
+    assert.doesNotMatch(res.body, MENTIONS_ACTION);
+  });
+
+  test("a core that throws, or that declines, leaves the original page", async () => {
+    for (const optimize of [async () => { throw new Error("core failed"); }, async (request, response) => response]) {
+      const { res } = await run(ask("text/html"), { ...CONFIG, actions: ACTIONS, core: Object.assign(preparingCore(), { optimize }) });
+      assertUnoptimized(res, PAGE_HTML);
+      assertPrivateFallback(res);
+    }
+  });
+
+  test("real core: an action never pushes a page that fit over a size limit", async () => {
+    for (const body of [PAGE_HTML, SMALL_HTML]) {
+      const { res } = await run(ask("text/html"), { ...CONFIG, origin: serves(body), actions: ACTIONS, maxResponseBytes: Buffer.byteLength(body), core: defaultCore });
+      assert.equal(res.statusCode, 200);
+    }
+    const [head, tail] = [`<!doctype html><title>q</title><script src="/a.js"></script><main><h1>Products</h1><p>${"word ".repeat(100)}`, "</p></main>"];
+    const body = head + '"'.repeat(DEFAULT_MAX_BYTES - head.length - tail.length) + tail;
+    const { res } = await run(ask("text/html"), { ...CONFIG, origin: serves(body), actions: ACTIONS, core: defaultCore });
+    assert.equal(res.statusCode, 200);
+    assert.ok(Buffer.byteLength(JSON.stringify(res)) < LAMBDA_URL_MAX_ENVELOPE_BYTES / 2);
+  });
+
+  test("real core: events, log lines and queue messages have the same fields and never describe an action", async () => {
+    const observe = async (extra) => {
+      const events = [];
+      const lines = [];
+      const sent = [];
+      for (const event of [ask("text/html"), ask("text/markdown"), ask("text/html", { rawQueryString: "sku=desk" })]) {
+        await run(event, {
+          ...CONFIG, markdown: true, metrics: true, region: "us-east-1", core: defaultCore, ...extra,
+          analytics: { onEvent: (e) => { events.push(e); }, jsonLog: true }, writeLine: (line) => { lines.push(line); },
+          durableAnalytics: { queueUrl: "https://sqs.us-east-1.amazonaws.com/123456789012/marque", sendMessage: async (params) => { sent.push(params); return { MessageId: "1" }; } },
+        });
+      }
+      return { events, lines, sent };
+    };
+    const [baseline, actual] = [await observe({}), await observe({ actions: ACTIONS })];
+    assert.deepEqual([actual.events.length, actual.lines.length, actual.sent.length], [3, 3, 3]);
+    const facts = ({ ts, htmlBytesAfter, metrics: { processingUs, ...metrics }, ...event }) => ({ ...event, metrics });
+    actual.events.forEach((event, i) => {
+      assert.deepEqual(validateEvent(event), { ok: true });
+      assert.deepEqual([Object.keys(event), Object.keys(event.metrics)], [Object.keys(baseline.events[i]), Object.keys(baseline.events[i].metrics)]);
+      assert.deepEqual(facts(event), facts(baseline.events[i]));
+    });
+    assert.doesNotMatch(JSON.stringify([actual.events, actual.lines, actual.sent]), /Check availability|\/api\/|sku|store|Chair/);
   });
 });
 

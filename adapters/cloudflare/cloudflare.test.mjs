@@ -16,9 +16,11 @@ import {
 } from "../../integration/acceptance/harness.mjs";
 import { USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { ENROLLED_PATHS, fetchOrigin } from "../../integration/site/origin.mjs";
+import { createSharedCache } from "../../integration/test-helpers/shared-cache.mjs";
 import worker, {
-  DEFAULT_PATHS, assertSiteOrigin, createHandleRequest, createWorker, normalizePaths, parseSiteOrigin,
+  DEFAULT_PATHS, assertSiteOrigin, createHandleRequest, createWorker, isTrustedActionOrigin, normalizePaths, parseSiteOrigin,
 } from "./index.mjs";
+import { inspectWranglerConfig, main as verifyMain, runOfflineVerify, runStagingVerify } from "./verify.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -782,12 +784,22 @@ describe("cloudflare: optional onDecision hook", () => {
     assert.equal(withOptions.length, 1, "exactly one optimize call passes a 4th argument");
     assert.equal(withoutOptions.length, 1, "a plain 3-argument optimize call remains");
     assert.equal(withOptions[0][3], "options");
-    assert.match(code, /observer\s*\|\|\s*markdown\s*\|\|\s*hasPolicyOptions\s*\?\s*optimize\(request,\s*originResponse,\s*enrolled,\s*options\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
+    assert.match(code, /observer\s*\|\|\s*markdown\s*\|\|\s*hasPolicyOptions\s*\|\|\s*activeActions\s*!==\s*null\s*\?\s*optimize\(request,\s*originResponse,\s*enrolled,\s*options\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
     // Core always gets the request that came in, and the public URL only as an option.
-    assert.doesNotMatch(code, /new Request\(|publicRequest|coreRequest/);
-    assert.equal(code.split("pathname").length - 1, 1, "the path is read once, to build that URL");
-    // Those options are only ever the isolated observer, the policy below, the public URL for Markdown and, when timed, a hook that reads the clock.
-    assert.match(code, /const\s+options\s*=\s*\{\s*\.\.\.\(observer\s*\?\s*\{\s*onDecision:\s*observer\s*\}\s*:\s*\{\}\),\s*\.\.\.policy,\s*\.\.\.\(markdown\s*\?\s*\{\s*url:\s*siteOrigin\s*\+\s*new URL\(request\.url\)\.pathname\s*\}\s*:\s*\{\}\),\s*\.\.\.\(isTimed\s*\?\s*\{\s*onProcessingStart:\s*\(\)\s*=>\s*\{\s*startedAt\s*=\s*monotonicNow\(\);\s*\}\s*\}\s*:\s*\{\}\),?\s*\};/);
+    assert.doesNotMatch(code, /publicRequest|coreRequest/);
+    // The one copy of a request goes to the origin, never to core, and only for an eligible request with the option on.
+    const forHtml = code.match(/function\s+requestForHtml\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/);
+    assert.ok(forHtml, "requestForHtml helper present");
+    assert.equal(code.split("new Request(").length - 1, 1);
+    assert.ok(forHtml[1].includes('return new Request(request, { headers, redirect: request.redirect ?? "manual" });'));
+    assert.ok(code.includes("await upstream(eligible && fetchHtmlForActions && activeActions !== null ? requestForHtml(request, activeActions) : request);"));
+    assert.equal(code.split("requestForHtml(").length - 1, 2, "defined once and called once");
+    assert.ok(code.includes("const pathnameOf = (request) => new URL(request.url).pathname;"), "only the path is read from the request's URL");
+    assert.equal(code.split("request.url").length - 1, 1);
+    // Those options are only ever the isolated observer, the policy below, the public URL for Markdown and actions, the prepared actions and, when timed, a hook that reads the clock.
+    assert.match(code, /const\s+options\s*=\s*\{\s*\.\.\.\(observer\s*\?\s*\{\s*onDecision:\s*observer\s*\}\s*:\s*\{\}\),\s*\.\.\.policy,\s*\.\.\.\(markdown\s*\|\|\s*activeActions\s*!==\s*null\s*\?\s*\{\s*url:\s*siteOrigin\s*\+\s*pathnameOf\(request\)\s*\}\s*:\s*\{\}\),\s*\.\.\.\(activeActions\s*!==\s*null\s*\?\s*\{\s*actions:\s*activeActions\s*\}\s*:\s*\{\}\),\s*\.\.\.\(isTimed\s*\?\s*\{\s*onProcessingStart:\s*\(\)\s*=>\s*\{\s*startedAt\s*=\s*monotonicNow\(\);\s*\}\s*\}\s*:\s*\{\}\),?\s*\};/);
+    // Actions need a trusted site origin, and never reach the policy.
+    assert.ok(code.includes("const activeActions = actions !== null && actions.actions.length > 0 && isTrustedActionOrigin(siteOrigin) ? actions : null;"));
     // markdownByAccept needs Markdown, which needs a site origin, and its evidence comes from the original request.
     assert.match(code, /const\s+markdown\s*=\s*isMarkdownOn\s*&&\s*siteOrigin\s*!==\s*null;/);
     assert.ok(code.includes("const evidence = enrolled.length > 0 ? servingEvidence(request) : null;"));
@@ -815,14 +827,16 @@ describe("cloudflare: optional onDecision hook", () => {
     assert.deepEqual([...source.matchAll(IMPORT_RE)].map((m) => m[1]), ["../../core/index.mjs", "../../analytics/index.mjs"]);
     assert.match(code, /if\s*\(\s*!eligible\s*&&\s*!tracker\s*\)\s*return\s+upstream\(request\);/);
 
-    // No Node built-ins, diagnostic routes or headers.
+    // No Node built-ins, diagnostic routes or headers. The copied origin request, checked above, sets only Accept.
     assert.doesNotMatch(source, /["']node:/);
+    assert.deepEqual(forHtml[1].match(/headers\.\w+\([^)]*\)/g).filter((call) => !/^headers\.(?:get|has)\(/.test(call)), ['headers.set("accept", "text/html")']);
+    const serving = code.replace(forHtml[0], "");
     for (const marker of ["headers.append", "new Response", "new Headers", "x-marque", "/__marque", ".well-known", "console."]) {
-      assert.ok(!code.includes(marker), `index.mjs must not contain ${marker}`);
+      assert.ok(!serving.includes(marker), `index.mjs must not contain ${marker}`);
     }
 
     // The single header write is the opt-in, gated Cache-Control on generated reader output.
-    assert.equal(code.split("headers.set").length - 1, 1, "headers.set appears exactly once");
+    assert.equal(serving.split("headers.set").length - 1, 1, "headers.set appears exactly once");
     assert.match(code,
       /if\s*\(\s*readerNoTransform\s*&&\s*result\s*!==\s*originResponse\s*\)\s*\{\s*try\s*\{\s*result\.headers\.set\(\s*"cache-control"\s*,\s*"private, no-store, no-transform"\s*\)\s*;\s*\}/,
       "headers.set is only the gated reader Cache-Control assignment");
@@ -845,8 +859,11 @@ describe("cloudflare: optional onDecision hook", () => {
     }
     assert.ok(code.includes("envFlag(env?.MARQUE_MARKDOWN_BY_ACCEPT, markdownByAccept === true)"));
     assert.ok(code.includes("envFlag(env?.MARQUE_OBSERVE_AGENTS, codeObserveAgents)"));
-    assert.doesNotMatch(code, /signature-agent|verified-?bot|signedAgent|botManagement/i, "no platform flag or header is taken as evidence");
-    assert.doesNotMatch(code, /cf-ray|cf-ipcountry|request\.cf|colo|forwarded|\baccept\b/i);
+    // The list of headers that keep a request as it came is the one place that names a signature.
+    const withoutKeepList = code.replace(/const KEEP_ACCEPT_HEADERS = \[[^\]]*\];/, "");
+    assert.notEqual(withoutKeepList, code);
+    assert.doesNotMatch(withoutKeepList, /signature-agent|verified-?bot|signedAgent|botManagement/i, "no platform flag or header is taken as evidence");
+    assert.doesNotMatch(serving, /cf-ray|cf-ipcountry|request\.cf|colo|forwarded|\baccept\b/i);
   });
 });
 
@@ -3748,5 +3765,628 @@ describe("cloudflare: opt-in agent observation and Markdown by Accept", () => {
       assert.ok(readme.includes(name));
     }
     for (const name of ["observeAgents", "markdownByAccept", "getAgentEvidence"]) assert.ok(readme.includes(name));
+  });
+});
+
+// Site-configured read-only actions. Core validates and describes them; these tests cover
+// what the Worker decides: when they are on, for which paths, with which public URL, and
+// what the origin is asked for.
+describe("cloudflare: site-configured actions", () => {
+  const SITE = "https://shop.example";
+  const PAGE = "/products";
+  const OTHER = "/pricing";
+  const PATHS = [PAGE, OTHER];
+  const ENDPOINT = "/api/availability";
+  const ACTIONS = Object.freeze([{
+    path: PAGE,
+    title: "Check availability",
+    endpoint: ENDPOINT,
+    fields: [
+      { name: "sku", label: "Product", type: "select", required: true, options: [{ value: "desk", label: "Desk" }, { value: "chair", label: "Chair" }] },
+      { name: "store", label: "Store", type: "select", required: true, options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+    ],
+  }]);
+  const JSON_ACTIONS = JSON.stringify(ACTIONS);
+  const OTHER_ACTIONS = [{ ...ACTIONS[0], title: "Check pricing", endpoint: "/api/pricing" }];
+  const FACT = "Standing desks start at $399 with pickup at either store.";
+  const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Products</title><style>.a{color:red}</style><script>${"window.state = 1;".repeat(300)}</script></head><body><h1>Products</h1><p>${FACT}</p></body></html>`;
+  const OWN_MARKDOWN = `# Products\n\n${FACT}\n`;
+  const MARKDOWN = "text/markdown";
+  const PREFERS_MARKDOWN = "text/markdown, text/html;q=0.9";
+  const PUBLIC = { "cache-control": "public, max-age=300", vary: "Accept" };
+
+  const htmlOrigin = async () => new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8", ...PUBLIC } });
+  /** Like a site builder that answers an Accept naming Markdown with its own, which has no action. */
+  const varyingOrigin = async (request) => (/text\/markdown/.test(request.headers.get("accept") ?? "")
+    ? new Response(OWN_MARKDOWN, { headers: { "content-type": "text/markdown; charset=utf-8", ...PUBLIC } })
+    : htmlOrigin());
+  const from = (accept, { ua = READER_UA, path = PAGE, host = SITE, method = "GET", headers = {} } = {}) =>
+    new Request(host + path, { method, headers: { "user-agent": ua, ...(accept ? { accept } : {}), ...headers } });
+  const snapshot = async (response) => ({ status: response.status, headers: [...response.headers], body: await response.text() });
+  const isMarkdown = (response) => /^text\/markdown\b/.test(response.headers.get("content-type") ?? "");
+  const endpointsIn = (html, site) => core.extractActions(html, { url: site + PAGE }).actions.map((action) => action.endpoint);
+  /** Whether a rewritten response, in either format, describes the endpoint on the site's own origin. */
+  async function hasAction(response, { site = SITE, endpoint = ENDPOINT } = {}) {
+    const text = await response.text();
+    return isMarkdown(response) ? text.includes(`GET ${site}${endpoint}`) : endpointsIn(text, site).includes(site + endpoint);
+  }
+  const ask = (w, env = {}, request = from("text/html")) => w.fetch(request, env, {});
+  const plain = async (request = from("text/html")) => snapshot(await createWorker({ paths: PATHS, upstream: htmlOrigin }).fetch(request, {}, {}));
+
+  const CORE = `
+    import * as real from "./real-index.mjs";
+    export * from "./real-index.mjs";
+    export const calls = { optimize: [], shouldOptimize: [], prepareActions: [] };
+    const recorded = (name) => (...args) => { calls[name].push(args); return real[name](...args); };
+    export const optimize = recorded("optimize");
+    export const shouldOptimize = recorded("shouldOptimize");
+    export const prepareActions = recorded("prepareActions");`;
+  /** The adapter next to a core that records its calls and is otherwise the real one. */
+  async function loadRecorded(t) {
+    const dir = mkdtempSync(join(tmpdir(), "marque-cloudflare-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const name of ["core", "analytics", "adapters/cloudflare"]) {
+      mkdirSync(join(dir, name), { recursive: true });
+      const source = join(here, "..", "..", name);
+      for (const file of readdirSync(source)) if (/^[\w-]+\.mjs$/.test(file)) copyFileSync(join(source, file), join(dir, name, file));
+    }
+    renameSync(join(dir, "core/index.mjs"), join(dir, "core/real-index.mjs"));
+    writeFileSync(join(dir, "core/index.mjs"), CORE);
+    const load = (file) => import(pathToFileURL(join(dir, file)).href);
+    const { calls } = await load("core/index.mjs");
+    return { ...await load("adapters/cloudflare/index.mjs"), calls };
+  }
+
+  test("off by default: undefined, [] and an unset, empty or \"[]\" variable leave core's arguments and the output as they were", async (t) => {
+    const { createWorker: create, createHandleRequest: createHandler, calls } = await loadRecorded(t);
+    const want = await plain();
+    for (const siteOrigin of [undefined, SITE]) {
+      for (const actions of [undefined, []]) {
+        const options = { paths: PATHS, upstream: htmlOrigin, actions, siteOrigin };
+        const w = create(options);
+        const sends = [createHandler(options), ...[undefined, "", "[]"].map((MARQUE_ACTIONS) => (request) => ask(w, { MARQUE_ACTIONS }, request))];
+        for (const send of sends) {
+          calls.optimize.length = 0;
+          assert.deepEqual(await snapshot(await send(from("text/html"))), want);
+          assert.equal(calls.optimize[0].length, 3);
+        }
+        calls.optimize.length = 0;
+        await ask(create({ ...options, onDecision() {} }));
+        assert.deepEqual(Object.keys(calls.optimize[0][3]), ["onDecision"]);
+      }
+    }
+  });
+
+  test("on: core gets the prepared object itself and the page's public URL, with Markdown off too, and eligibility does not change", async (t) => {
+    const { createWorker: create, createHandleRequest: createHandler, calls } = await loadRecorded(t);
+    const options = { paths: PATHS, upstream: htmlOrigin, siteOrigin: SITE };
+    const w = create(options);
+    const inCode = create({ ...options, actions: ACTIONS });
+    for (const send of [createHandler({ ...options, actions: ACTIONS }), (request) => ask(inCode, {}, request), (request) => ask(w, { MARQUE_ACTIONS: JSON_ACTIONS }, request)]) {
+      calls.optimize.length = calls.shouldOptimize.length = 0;
+      const requests = [from("text/html"), from("text/html", { host: "https://marque.someone.workers.dev" })];
+      for (const request of requests) assert.ok(await hasAction(await send(request)));
+      assert.deepEqual(calls.optimize.map(([request]) => request), requests, "the request that came in");
+      const given = calls.optimize.map((args) => args[3]);
+      assert.deepEqual(given.map((o) => Object.keys(o)), [["url", "actions"], ["url", "actions"]]);
+      assert.deepEqual(given.map((o) => o.url), [SITE + PAGE, SITE + PAGE]);
+      assert.equal(given[0].actions, given[1].actions, "one prepared object, not one per request");
+      assert.ok(!Array.isArray(given[0].actions) && Object.isFrozen(given[0].actions));
+      assert.equal(given[0].actions.actions.length, 1);
+      assert.ok(calls.shouldOptimize.every((args) => args.length === 2));
+    }
+  });
+
+  test("a malformed list in code throws from both factories, without repeating any of it", () => {
+    const SECRET = "sentinel-7f3a";
+    const [action] = ACTIONS;
+    const bad = [
+      null, SECRET, 1, true, {}, { actions: ACTIONS }, [null], [SECRET], [ACTIONS[0], { path: `/${SECRET}` }],
+      [{ ...action, endpoint: `https://${SECRET}.example/x` }], [{ ...action, endpoint: `//${SECRET}.example/x` }],
+      [{ ...action, endpoint: PAGE }], [{ ...action, [SECRET]: 1 }], [{ ...action, fields: [{ name: "q", label: SECRET, type: "text" }] }],
+    ];
+    for (const actions of bad) {
+      for (const create of [createHandleRequest, createWorker]) {
+        assert.throws(() => create({ paths: PATHS, siteOrigin: SITE, actions }), (error) => error instanceof TypeError && !error.message.includes(SECRET), JSON.stringify(actions));
+      }
+    }
+  });
+
+  test("an entry that does not fit the enrolled paths throws from createHandleRequest, and turns every action off in createWorker", async () => {
+    const want = await plain();
+    for (const actions of [[...ACTIONS, { ...ACTIONS[0], path: "/not-enrolled" }], [{ ...ACTIONS[0], endpoint: OTHER }]]) {
+      const options = { paths: PATHS, upstream: htmlOrigin, siteOrigin: SITE };
+      assert.throws(() => createHandleRequest({ ...options, actions }), TypeError);
+      assert.deepEqual(await snapshot(await ask(createWorker({ ...options, actions }))), want);
+      assert.deepEqual(await snapshot(await ask(createWorker({ ...options, actions: ACTIONS }), { MARQUE_ACTIONS: JSON.stringify(actions) })), want);
+    }
+  });
+
+  test("a site origin that is https, or http on this machine, is required, with Markdown on or off", async () => {
+    const trusted = ["https://shop.example", "https://shop.example/", "http://localhost:3000", "http://127.0.0.1:8787", "http://[::1]:8787", "http://app.localhost"];
+    const untrusted = [
+      undefined, null, "", "http://shop.example", "http://127.0.0.2", "http://localhost.example", "http://notlocalhost", "https://marque.invalid", "http://x.localhost.invalid",
+      "https://user:pw@shop.example", "https://shop.example/x", "https://shop.example?x", "https://shop.example#x", "shop.example", 1, {},
+    ];
+    for (const value of trusted) assert.equal(isTrustedActionOrigin(value), true, value);
+    for (const value of untrusted) assert.equal(isTrustedActionOrigin(value), false, String(value));
+
+    const want = await plain();
+    for (const markdown of [false, true]) {
+      const options = { paths: PATHS, upstream: htmlOrigin, actions: ACTIONS, markdown };
+      for (const siteOrigin of trusted) {
+        const site = parseSiteOrigin(siteOrigin);
+        const requests = [from("text/html"), ...(markdown ? [from(MARKDOWN)] : [])];
+        for (const request of requests) {
+          assert.ok(await hasAction(await createHandleRequest({ ...options, siteOrigin })(request), { site }), siteOrigin);
+          assert.ok(await hasAction(await ask(createWorker(options), { MARQUE_SITE_ORIGIN: siteOrigin }, request), { site }), siteOrigin);
+        }
+      }
+      for (const siteOrigin of untrusted) {
+        assert.throws(() => createHandleRequest({ ...options, siteOrigin }), (error) => error instanceof TypeError && !/pw|127\.0\.0\.2|shop/.test(error.message), String(siteOrigin));
+        if (siteOrigin === undefined || siteOrigin === null || siteOrigin === "") continue;
+        const response = await ask(createWorker({ ...options, siteOrigin: SITE }), { MARQUE_SITE_ORIGIN: siteOrigin });
+        assert.equal(await hasAction(response.clone()), false, "a bad variable never falls back to the option");
+        assert.equal(await response.text(), want.body);
+      }
+      const unset = await ask(createWorker(options));
+      assert.equal(await unset.text(), want.body, "a Worker without one keeps serving, without actions");
+    }
+    assert.equal(typeof createHandleRequest({ actions: [], siteOrigin: null }), "function", "nothing is required without actions");
+    const http = createHandleRequest({ paths: PATHS, upstream: htmlOrigin, markdown: true, siteOrigin: "http://shop.example" });
+    assert.ok(isMarkdown(await http(from(MARKDOWN))), "Markdown alone still takes any http origin");
+  });
+
+  test("env.MARQUE_ACTIONS: unset or empty keeps the code, a valid list or \"[]\" replaces it, and an invalid one means none", async () => {
+    const w = createWorker({ paths: PATHS, upstream: htmlOrigin, siteOrigin: SITE, actions: ACTIONS });
+    const want = await plain();
+    for (const value of [undefined, ""]) assert.ok(await hasAction(await ask(w, { MARQUE_ACTIONS: value })));
+    const replaced = await ask(w, { MARQUE_ACTIONS: JSON.stringify(OTHER_ACTIONS) });
+    assert.ok(await hasAction(replaced.clone(), { endpoint: "/api/pricing" }));
+    assert.equal(await hasAction(replaced), false);
+    const off = ["[]", " ", "off", "[", "null", "{}", "1", "true", '"x"', JSON.stringify([...ACTIONS, {}]), JSON.stringify({ version: 1, actions: ACTIONS, paths: [PAGE] }), null, 1, true, ACTIONS, {}];
+    for (const value of off) assert.deepEqual(await snapshot(await ask(w, { MARQUE_ACTIONS: value })), want, JSON.stringify(value));
+    assert.ok(await hasAction(await ask(w)), "nothing sticks");
+  });
+
+  test("actions are checked against the paths this env enrolls", async () => {
+    const base = { upstream: htmlOrigin, siteOrigin: SITE };
+    const want = await plain();
+    for (const inCode of [true, false]) {
+      const w = createWorker({ ...base, paths: PATHS, ...(inCode ? { actions: ACTIONS } : {}) });
+      const env = (MARQUE_PATHS) => ({ MARQUE_PATHS, ...(inCode ? {} : { MARQUE_ACTIONS: JSON_ACTIONS }) });
+      const visit = (paths, path = PAGE) => ask(w, env(paths), from("text/html", { path }));
+      // One Worker, twice, so no list's answer is kept for another.
+      for (let round = 0; round < 2; round++) {
+        for (const paths of [undefined, "", PAGE, `${OTHER},${PAGE}`]) assert.ok(await hasAction(await visit(paths)), String(paths));
+        assert.deepEqual(await snapshot(await visit(`${PAGE},${ENDPOINT}`)), want, "the endpoint is enrolled");
+        assert.equal((await snapshot(await visit(OTHER, OTHER))).body, want.body, "the action's page is not enrolled");
+        assert.equal(await (await visit("off")).text(), HTML);
+      }
+      const late = createWorker({ ...base, paths: [], ...(inCode ? { actions: ACTIONS } : {}) });
+      assert.ok(await hasAction(await ask(late, env(PAGE))), "a page that only the variable enrolls");
+    }
+  });
+
+  test("a list is prepared once for each value, valid or not, and requests with different env never mix", async (t) => {
+    const { createWorker: create, calls } = await loadRecorded(t);
+    const mutable = structuredClone(ACTIONS);
+    const w = create({ paths: PATHS, upstream: htmlOrigin, siteOrigin: SITE, actions: mutable });
+    mutable[0].endpoint = "/changed";
+    mutable.length = 0;
+    assert.ok(await hasAction(await ask(w)), "changing the array later has no effect");
+    for (const value of [JSON_ACTIONS, "[{"]) {
+      calls.prepareActions.length = 0;
+      for (let i = 0; i < 3; i++) await ask(w, { MARQUE_ACTIONS: value });
+      assert.equal(calls.prepareActions.length, 1, value);
+    }
+    const endpoints = [ENDPOINT, "/api/pricing"];
+    const lists = [JSON_ACTIONS, JSON.stringify(OTHER_ACTIONS)];
+    const responses = await Promise.all(Array.from({ length: 12 }, (_, i) => ask(w, { MARQUE_ACTIONS: lists[i % 2] })));
+    for (const [i, response] of responses.entries()) assert.ok(await hasAction(response, { endpoint: endpoints[i % 2] }), String(i));
+  });
+
+  test("no host but the site's own appears, whatever was asked for or forwarded", async () => {
+    const handle = createHandleRequest({ paths: PATHS, upstream: htmlOrigin, siteOrigin: SITE, actions: ACTIONS, markdown: true });
+    const headers = { "x-forwarded-host": "evil.example", forwarded: "host=evil.example" };
+    for (const host of ["https://evil.example", "http://127.0.0.1:8787", "https://marque.someone.workers.dev"]) {
+      for (const accept of ["text/html", MARKDOWN]) {
+        const response = await handle(from(accept, { host, headers }));
+        assert.ok(await hasAction(response.clone()), `${host} ${accept}`);
+        assert.doesNotMatch(JSON.stringify(await snapshot(response)), /evil\.example|127\.0\.0\.1|workers\.dev/);
+      }
+    }
+  });
+
+  test("both formats have the action, stay private and smaller than the original, and equal core's own output", async () => {
+    const prepared = core.prepareActions(ACTIONS, { paths: PATHS });
+    for (const markdown of [false, true]) {
+      const handle = createHandleRequest({ paths: PATHS, upstream: htmlOrigin, siteOrigin: SITE, actions: ACTIONS, markdown });
+      for (const accept of ["text/html", MARKDOWN]) {
+        const response = await handle(from(accept));
+        assert.equal(isMarkdown(response), markdown && accept === MARKDOWN);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.match(response.headers.get("vary"), /User-Agent/);
+        assert.ok(await hasAction(response.clone()));
+        const got = await snapshot(response);
+        assert.ok(got.body.includes("$399 with pickup") && Buffer.byteLength(got.body) < Buffer.byteLength(HTML));
+        const options = { url: SITE + PAGE, actions: prepared, ...(markdown ? { markdown } : {}) };
+        assert.deepEqual(got, await snapshot(await core.optimize(from(accept), await htmlOrigin(), PATHS, options)));
+      }
+    }
+  });
+
+  test("an enrolled page without an action is as it was, and a page is never sent larger than the original", async () => {
+    const options = { paths: PATHS, siteOrigin: SITE, markdown: true };
+    const lean = "<!doctype html><html><head><title>Products</title><!-- 1 --></head><body><h1>Products</h1><p>Every desk ships with a two-year warranty.</p></body></html>";
+    const leanOrigin = async () => new Response(lean, { headers: { "content-type": "text/html; charset=utf-8", ...PUBLIC } });
+    for (const accept of ["text/html", MARKDOWN]) {
+      const other = from(accept, { path: OTHER });
+      const without = await snapshot(await createHandleRequest({ ...options, upstream: htmlOrigin })(other));
+      assert.deepEqual(await snapshot(await createHandleRequest({ ...options, upstream: htmlOrigin, actions: ACTIONS })(other)), without);
+      const small = await createHandleRequest({ ...options, upstream: leanOrigin, actions: ACTIONS })(from(accept));
+      assert.ok(Buffer.byteLength(await small.text()) <= Buffer.byteLength(lean));
+    }
+  });
+
+  test("everyone else gets the exact origin Response, unread, and the exact Request reaches the origin", async () => {
+    const { upstream, calls, returned } = recordingUpstream(htmlOrigin);
+    const handle = createHandleRequest({ paths: PATHS, upstream, siteOrigin: SITE, actions: ACTIONS, markdown: true, markdownByAccept: true, fetchHtmlForActions: true });
+    const requests = [
+      from("text/html", { ua: BROWSER_UA }), from(MARKDOWN, { ua: USER_AGENTS.searchCrawlers.Googlebot }), from(MARKDOWN, { headers: { cookie: "a=b" } }),
+      from(MARKDOWN, { headers: { rsc: "1" } }), from(MARKDOWN, { path: `${PAGE}?x=1` }), from(MARKDOWN, { path: "/app" }), from(MARKDOWN, { method: "HEAD" }),
+      from("text/html", { ua: "some-fetcher/1.0" }),
+    ];
+    for (const request of requests) {
+      const response = await handle(request);
+      assert.equal(calls.at(-1), request);
+      assert.equal(response, returned.at(-1));
+      assert.equal(response.bodyUsed, false);
+    }
+  });
+
+  test("markdownByAccept: an unnamed client gets Markdown with the action, or the original", async () => {
+    const client = (upstream) => createHandleRequest({ paths: PATHS, upstream, siteOrigin: SITE, actions: ACTIONS, markdown: true, markdownByAccept: true })(from(MARKDOWN, { ua: "some-fetcher/1.0" }));
+    const response = await client(htmlOrigin);
+    assert.ok(isMarkdown(response) && await hasAction(response));
+    const shell = '<!doctype html><html><head><title>App</title><style>.a{}</style></head><body><div id="root"></div><script src="/app.js"></script></body></html>';
+    const original = await client(async () => new Response(shell, { headers: { "content-type": "text/html", ...PUBLIC } }));
+    assert.equal(await original.text(), shell);
+  });
+
+  describe("an origin that answers with Markdown of its own", () => {
+    const OPTIONS = { paths: PATHS, siteOrigin: SITE, actions: ACTIONS, markdown: true };
+    /** Every way to turn the option on, as (upstream, more options) => send. */
+    const WAYS = {
+      createHandleRequest: (options) => createHandleRequest({ ...options, fetchHtmlForActions: true }),
+      "createWorker, code": (options) => { const w = createWorker({ ...options, fetchHtmlForActions: true }); return (request) => ask(w, {}, request); },
+      "createWorker, env": (options) => { const w = createWorker(options); return (request) => ask(w, { MARQUE_FETCH_HTML_FOR_ACTIONS: "true" }, request); },
+    };
+
+    test("by default the original request goes out, and the origin's own Markdown comes back as it is", async () => {
+      const { upstream, calls, returned } = recordingUpstream(varyingOrigin);
+      const w = createWorker({ ...OPTIONS, upstream });
+      const sends = [createHandleRequest({ ...OPTIONS, upstream }), ...[{}, ...["false", "TRUE", "1", true].map((MARQUE_FETCH_HTML_FOR_ACTIONS) => ({ MARQUE_FETCH_HTML_FOR_ACTIONS }))].map((env) => (request) => ask(w, env, request))];
+      for (const send of sends) {
+        const request = from(PREFERS_MARKDOWN);
+        const response = await send(request);
+        assert.equal(calls.at(-1), request);
+        assert.equal(response, returned.at(-1));
+        assert.equal(await response.text(), OWN_MARKDOWN);
+      }
+      const on = createWorker({ ...OPTIONS, upstream, fetchHtmlForActions: true });
+      const request = from(PREFERS_MARKDOWN);
+      await ask(on, { MARQUE_FETCH_HTML_FOR_ACTIONS: "false" }, request);
+      assert.equal(calls.at(-1), request, "exactly \"false\" wins over the code");
+    });
+
+    for (const [name, way] of Object.entries(WAYS)) {
+      test(`${name}: readers get the action in both formats, chosen by the Accept they sent`, async () => {
+        const { upstream, calls } = recordingUpstream(varyingOrigin);
+        for (const [accept, markdown, expected] of [[PREFERS_MARKDOWN, true, true], ["TEXT/MARKDOWN", true, true], ["text/html, text/markdown;q=0.5", true, false], [PREFERS_MARKDOWN, false, false]]) {
+          const request = from(accept, { headers: { "x-trace": "abc", "accept-language": "de" } });
+          const response = await way({ ...OPTIONS, upstream, markdown })(request);
+          const sent = calls.at(-1);
+          assert.notEqual(sent, request);
+          assert.deepEqual([sent.url, sent.method, sent.redirect], [request.url, "GET", request.redirect]);
+          assert.deepEqual(Object.fromEntries(sent.headers), { ...Object.fromEntries(request.headers), accept: "text/html" });
+          assert.equal(request.headers.get("accept"), accept, "the request that came in is not changed");
+          assert.equal(isMarkdown(response), expected, accept);
+          assert.ok(await hasAction(response), accept);
+        }
+        const html = from("text/html");
+        assert.ok(await hasAction(await way({ ...OPTIONS, upstream })(html)));
+        assert.equal(calls.at(-1), html, "a request that does not name Markdown goes out as it is");
+      });
+
+      test(`${name}: every other request goes out as it came in`, async () => {
+        const { upstream, calls, returned } = recordingUpstream(varyingOrigin);
+        const accept = PREFERS_MARKDOWN;
+        const signed = ["signature", "signature-input", "signature-agent"].map((header) => from(accept, { headers: { [header]: "sig1" } }));
+        const conditional = ["if-match", "if-none-match"].map((header) => from(accept, { headers: { [header]: '"v1"' } }))
+          .concat(["if-modified-since", "if-unmodified-since"].map((header) => from(accept, { headers: { [header]: "Tue, 01 Dec 2026 09:00:00 GMT" } })));
+        const send = way({ ...OPTIONS, upstream });
+        for (const request of [...signed, ...conditional, from(accept, { ua: BROWSER_UA }), from(accept, { path: OTHER }), from(accept, { path: "/app" }), from(accept, { path: `${PAGE}?x=1` }), from(accept, { headers: { cookie: "a=b" } }), from(accept, { method: "HEAD" })]) {
+          const response = await send(request);
+          assert.equal(calls.at(-1), request, JSON.stringify([...request.headers]));
+          assert.equal(response, returned.at(-1));
+        }
+      });
+    }
+
+    test("it does nothing without an active action", async () => {
+      const { upstream, calls } = recordingUpstream(varyingOrigin);
+      const on = { paths: PATHS, upstream, markdown: true, fetchHtmlForActions: true };
+      for (const [options, env] of [[{ siteOrigin: SITE }, {}], [{ actions: ACTIONS }, {}], [{ siteOrigin: "http://shop.example", actions: ACTIONS }, {}], [{ siteOrigin: SITE, actions: ACTIONS }, { MARQUE_ACTIONS: "[]" }], [{ siteOrigin: SITE, actions: ACTIONS }, { MARQUE_ACTIONS: "[" }]]) {
+        const request = from(PREFERS_MARKDOWN);
+        await ask(createWorker({ ...on, ...options }), env, request);
+        assert.equal(calls.at(-1), request);
+      }
+    });
+
+    test("core gets the original request, whose Accept decides the format", async (t) => {
+      const { createHandleRequest: createHandler, calls } = await loadRecorded(t);
+      const request = from(PREFERS_MARKDOWN);
+      await createHandler({ ...OPTIONS, upstream: varyingOrigin, fetchHtmlForActions: true })(request);
+      assert.equal(calls.optimize[0][0], request);
+    });
+
+    test("the README's custom upstream does the same", async () => {
+      const readme = readFileSync(join(here, "README.md"), "utf8");
+      const example = readme.match(/```js\n(import \{ shouldOptimize \}[\s\S]*?)```/)?.[1];
+      assert.ok(example, "the README has the example");
+      const body = example.replace(/^import .*$/gm, "").replace(/^const paths = .*$/m, "").replace(/^export default [\s\S]*$/m, "return fetchPage;");
+      const { upstream, calls } = recordingUpstream(varyingOrigin);
+      const fetchPage = new Function("shouldOptimize", "paths", "fetch", body)(core.shouldOptimize, [PAGE], upstream);
+      const handle = createHandleRequest({ ...OPTIONS, upstream: fetchPage });
+      assert.ok(await hasAction(await handle(from(PREFERS_MARKDOWN))));
+      for (const request of [from(PREFERS_MARKDOWN, { ua: BROWSER_UA }), from(PREFERS_MARKDOWN, { path: OTHER }), from(PREFERS_MARKDOWN, { headers: { "if-none-match": '"v1"' } })]) {
+        await handle(request);
+        assert.equal(calls.at(-1), request);
+      }
+    });
+  });
+
+  test("on one shared cache, turning actions off leaves nothing behind", async () => {
+    for (const order of [["browser", "reader"], ["reader", "browser"]]) {
+      const cache = createSharedCache(async () => {
+        const response = await htmlOrigin();
+        response.headers.delete("vary");
+        return response;
+      });
+      const w = createWorker({ paths: PATHS, upstream: cache.fetch, siteOrigin: SITE, actions: ACTIONS, markdown: true });
+      const visitors = { browser: () => from("text/html", { ua: BROWSER_UA }), reader: () => from("text/html") };
+      for (const visitor of order) {
+        const response = await ask(w, {}, visitors[visitor]());
+        if (visitor === "reader") assert.ok(await hasAction(response));
+        else assert.equal(await response.text(), HTML);
+      }
+      const never = createWorker({ paths: PATHS, upstream: cache.fetch, siteOrigin: SITE, markdown: true });
+      for (const accept of ["text/html", MARKDOWN]) {
+        assert.deepEqual(await snapshot(await ask(w, { MARQUE_ACTIONS: "[]" }, from(accept))), await snapshot(await ask(never, {}, from(accept))));
+      }
+      assert.equal(await (await ask(w, { MARQUE_PATHS: "off" })).text(), HTML);
+      assert.deepEqual(cache.stored(SITE + PAGE).map((entry) => entry.text), [HTML]);
+    }
+  });
+
+  test("analytics: the same fields as ever, and nothing from the list in any event, line or data point", async (t) => {
+    const lines = [];
+    t.mock.method(console, "log", (line) => { lines.push(line); });
+    const WORD = "sentinel";
+    const actions = [{ path: PAGE, title: `${WORD} title`, endpoint: `/${WORD}-endpoint`, fields: [{ name: `${WORD}_name`, label: `${WORD} label`, type: "select", required: true, options: [{ value: `${WORD}-value`, label: `${WORD} option` }] }] }];
+    const run = async (env) => {
+      const events = [];
+      const points = [];
+      const decisions = [];
+      const w = createWorker({ paths: PATHS, upstream: varyingOrigin, siteOrigin: SITE, fetchHtmlForActions: true, analytics: (event) => { events.push(event); }, onDecision: (decision) => { decisions.push(decision); } });
+      const bodies = [];
+      for (const accept of ["text/html", PREFERS_MARKDOWN]) {
+        for (const MARQUE_MARKDOWN of ["false", "true"]) {
+          bodies.push(await (await ask(w, { MARQUE_ANALYTICS: { writeDataPoint: (point) => { points.push(point); } }, MARQUE_ANALYTICS_JSON: "true", MARQUE_MARKDOWN, ...env }, from(accept))).text());
+        }
+      }
+      return { events, points, decisions, bodies };
+    };
+    const { events, points, decisions, bodies } = await run({ MARQUE_ACTIONS: JSON.stringify(actions) });
+    assert.ok(bodies.every((body) => body.includes(WORD)), "every page has the action");
+    assert.doesNotMatch(JSON.stringify([events, points, decisions, lines]), new RegExp(WORD));
+    assert.equal(lines.length, events.length);
+    for (const event of events) assert.deepEqual(analytics.validateEvent(event), { ok: true });
+    const base = ["schema", "ts", "environment", "adapter", "page", "reader", "result", "reason", "htmlBytesBefore", "htmlBytesAfter"];
+    assert.deepEqual(events.map((event) => Object.keys(event)), [base, [...base, "metrics"], base, [...base, "metrics"]]);
+    assert.deepEqual(decisions.map((decision) => Object.keys(decision).length), [4, 5, 4, 5]);
+    assert.deepEqual(events.map((event) => event.htmlBytesAfter), bodies.map((body) => Buffer.byteLength(body)));
+  });
+
+  const bun = spawnSync("bun", ["--version"], { encoding: "utf8" });
+  test("actions work under Bun, with an Accept-varying origin", { skip: bun.status !== 0 && "bun not installed" }, () => {
+    const script = `
+      import { createWorker } from ${JSON.stringify(join(here, "index.mjs"))};
+      const sent = [];
+      const upstream = async (request) => {
+        sent.push(request.headers.get("accept"));
+        return new Response(${JSON.stringify(HTML)}, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" } });
+      };
+      const env = { MARQUE_ACTIONS: ${JSON.stringify(JSON_ACTIONS)}, MARQUE_SITE_ORIGIN: ${JSON.stringify(SITE)}, MARQUE_MARKDOWN: "true", MARQUE_FETCH_HTML_FOR_ACTIONS: "true" };
+      const request = new Request(${JSON.stringify(SITE + PAGE)}, { headers: { "user-agent": ${JSON.stringify(READER_UA)}, accept: ${JSON.stringify(PREFERS_MARKDOWN)} } });
+      const r = await createWorker({ paths: ${JSON.stringify(PATHS)}, upstream }).fetch(request, env, {});
+      console.log(JSON.stringify({ sent, type: r.headers.get("content-type"), found: (await r.text()).includes(${JSON.stringify(`GET ${SITE}${ENDPOINT}`)}) }));
+    `;
+    const run = spawnSync("bun", ["-e", script], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout.trim().split("\n").pop()), { sent: ["text/html"], type: "text/markdown; charset=utf-8", found: true });
+  });
+
+  describe("verify.mjs --actions <file> --site-origin <origin> --markdown", () => {
+    const PRICING_ACTIONS = [{ ...ACTIONS[0], path: "/pricing" }];
+    const SECRET = "sentinel-7f3a";
+    const REMOTE = ["--base-url", "https://staging.example", "--phase", "on", "--path", PAGE];
+
+    function writeActions(t, text) {
+      const dir = mkdtempSync(join(tmpdir(), "marque-verify-"));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const file = join(dir, `${SECRET}.json`);
+      writeFileSync(file, text);
+      return file;
+    }
+    /** A deployed Worker with this env, as verify.mjs sees it. */
+    async function run(args, env = {}, respond = htmlOrigin) {
+      const w = createWorker({
+        paths: PATHS,
+        async upstream(request) {
+          const response = await respond(request);
+          return request.method === "HEAD" ? new Response(null, { headers: response.headers }) : response;
+        },
+      });
+      let fetched = 0;
+      const out = { stdout: "", stderr: "" };
+      const stream = (name) => ({ write: (text) => { out[name] += text; } });
+      const fetchImpl = async (url, { signal, ...init }) => {
+        fetched += 1;
+        return w.fetch(new Request(url, init), env, {});
+      };
+      const code = await verifyMain(args, { stdout: stream("stdout"), stderr: stream("stderr"), fetchImpl });
+      return { code, fetched, ...out };
+    }
+
+    test("a deployment with actions passes with the flags and fails without them, and the other way round", async (t) => {
+      const file = writeActions(t, JSON.stringify([...ACTIONS, ...PRICING_ACTIONS]));
+      const flags = ["--actions", file, "--site-origin", SITE];
+      const env = { MARQUE_ACTIONS: readFileSync(file, "utf8"), MARQUE_SITE_ORIGIN: SITE };
+      const passed = await run([...REMOTE, ...flags, "--json"], env);
+      assert.equal(passed.code, 0, passed.stdout);
+      assert.deepEqual(JSON.parse(passed.stdout).actions, { forPath: 1, changeReaderHtml: true });
+      assert.doesNotMatch(passed.stdout, new RegExp(`${SECRET}|staging\\.example|shop\\.example|/products|availability`));
+      const text = await run([...REMOTE, `--actions=${file}`, `--site-origin=${SITE}`], env);
+      assert.match(text.stdout, /\nactions: 1 for this path, present in the expected reader HTML\n/);
+      assert.equal((await run(REMOTE, env)).code, 1, "the page has an action nobody told the verifier about");
+      assert.equal((await run([...REMOTE, ...flags])).code, 1, "the action is missing");
+      assert.equal("actions" in JSON.parse((await run([...REMOTE, "--json"])).stdout), false);
+    });
+
+    const MARKDOWN_CHECK = "readerMarkdown: private and equal to core.optimize(browser HTML) for a reader that prefers Markdown (--markdown)";
+    const failedIn = ({ stdout }) => JSON.parse(stdout).checks.filter((c) => !c.ok).map((c) => c.id);
+
+    test("--markdown: both formats of a deployment with actions are exactly core's", async (t) => {
+      const flags = ["--actions", writeActions(t, JSON_ACTIONS), "--site-origin", SITE, "--markdown"];
+      const env = { MARQUE_ACTIONS: JSON_ACTIONS, MARQUE_SITE_ORIGIN: SITE, MARQUE_MARKDOWN: "true" };
+      const passed = await run([...REMOTE, ...flags, "--json"], env);
+      assert.equal(passed.code, 0, passed.stdout);
+      const report = JSON.parse(passed.stdout);
+      assert.deepEqual(report.actions, { forPath: 1, changeReaderHtml: true, markdownContentType: "text/markdown", changeReaderMarkdown: true });
+      assert.equal(report.checks.filter((c) => c.id.startsWith("readerMarkdown: ")).length, 2);
+      assert.equal(report.observations.at(-1).label, "readerMarkdown");
+      assert.equal(report.observations.at(-1).contentType, "text/markdown");
+      assert.doesNotMatch(passed.stdout, new RegExp(`${SECRET}|staging\\.example|shop\\.example|/products|availability`));
+      assert.match((await run([...REMOTE, ...flags], env)).stdout, /\nactions: present in the expected answer to a reader that prefers Markdown \(text\/markdown\)\n/);
+
+      assert.deepEqual(failedIn(await run([...REMOTE, ...flags, "--json"], { ...env, MARQUE_SITE_ORIGIN: "https://other.example" })), [MARKDOWN_CHECK], "the Markdown names another site");
+      const off = failedIn(await run([...REMOTE, ...flags, "--json"], { ...env, MARQUE_MARKDOWN: "false" }, async () => new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": PUBLIC["cache-control"] } })));
+      assert.equal(off.length, 3, "no Markdown, and neither reader page varies on Accept");
+      assert.ok(off.includes(MARKDOWN_CHECK));
+      const plainEnv = { MARQUE_SITE_ORIGIN: SITE, MARQUE_MARKDOWN: "true" };
+      const withoutActions = await run([...REMOTE, "--site-origin", SITE, "--markdown", "--json"], plainEnv);
+      assert.equal(withoutActions.code, 0, withoutActions.stdout);
+      assert.equal("actions" in JSON.parse(withoutActions.stdout), false);
+      assert.equal((await run([...REMOTE, ...flags], plainEnv)).code, 1, "the action is missing");
+    });
+
+    test("--markdown: an origin with Markdown of its own fails until fetchHtmlForActions is on", async (t) => {
+      const args = [...REMOTE, "--actions", writeActions(t, JSON_ACTIONS), "--site-origin", SITE, "--markdown", "--json"];
+      const env = { MARQUE_ACTIONS: JSON_ACTIONS, MARQUE_SITE_ORIGIN: SITE, MARQUE_MARKDOWN: "true" };
+      const off = await run(args, env, varyingOrigin);
+      assert.equal(off.code, 1);
+      assert.deepEqual(failedIn(off), [MARKDOWN_CHECK]);
+      const on = await run(args, { ...env, MARQUE_FETCH_HTML_FOR_ACTIONS: "true" }, varyingOrigin);
+      assert.equal(on.code, 0, on.stdout);
+    });
+
+    test("--markdown: a page that core cannot convert is expected as compact HTML with the action", async (t) => {
+      // Cents or a footnote? Core does not guess, so there is no Markdown.
+      const page = HTML.replace(FACT, "Standing desks start at $399<sup>99</sup> with pickup at either store.");
+      const args = [...REMOTE, "--actions", writeActions(t, JSON_ACTIONS), "--site-origin", SITE, "--markdown", "--json"];
+      const env = { MARQUE_ACTIONS: JSON_ACTIONS, MARQUE_SITE_ORIGIN: SITE, MARQUE_MARKDOWN: "true" };
+      const { code, stdout } = await run(args, env, async () => new Response(page, { headers: { "content-type": "text/html; charset=utf-8", ...PUBLIC } }));
+      assert.equal(code, 0, stdout);
+      const { actions, observations } = JSON.parse(stdout);
+      assert.deepEqual(actions, { forPath: 1, changeReaderHtml: true, markdownContentType: "text/html", changeReaderMarkdown: true });
+      assert.equal(observations.at(-1).contentType, "text/html");
+    });
+
+    test("invalid arguments exit 2 before any request, without echoing a value", async (t) => {
+      const good = writeActions(t, JSON.stringify(PRICING_ACTIONS));
+      const site = ["--site-origin", SITE];
+      const withFile = (value) => ["--actions", writeActions(t, typeof value === "string" ? value : JSON.stringify(value)), ...site];
+      const cases = {
+        "offline": ["--actions", good, ...site],
+        "offline, --site-origin alone": site,
+        "--phase before": ["--base-url", "https://staging.example", "--phase", "before", "--actions", good, ...site],
+        "--phase rollback": ["--base-url", "https://staging.example", "--phase", "rollback", "--actions", good, ...site],
+        "no --site-origin": [...REMOTE, "--actions", good],
+        "neither --actions nor --markdown": [...REMOTE, ...site],
+        "--markdown offline": ["--markdown"],
+        "--markdown offline, with a site origin": ["--markdown", ...site],
+        "--markdown without --site-origin": [...REMOTE, "--markdown"],
+        "--markdown and --actions without --site-origin": [...REMOTE, "--markdown", "--actions", good],
+        "--markdown with --phase before": ["--base-url", "https://staging.example", "--phase", "before", "--markdown", ...site],
+        "--markdown with --phase rollback": ["--base-url", "https://staging.example", "--phase", "rollback", "--markdown", ...site],
+        "--markdown with a value": [...REMOTE, ...site, `--markdown=${SECRET}`],
+        "--markdown with an untrusted site origin": [...REMOTE, "--markdown", "--site-origin", `http://${SECRET}.example`],
+        "no value": [...REMOTE, ...site, "--actions"],
+        "--actions-file is not a flag": [...REMOTE, "--actions-file", good, ...site],
+        "http site origin": [...REMOTE, "--actions", good, "--site-origin", `http://${SECRET}.example`],
+        "reserved site origin": [...REMOTE, "--actions", good, "--site-origin", `https://${SECRET}.invalid`],
+        "credentials in the site origin": [...REMOTE, "--actions", good, "--site-origin", `https://user:${SECRET}@kestrel.example`],
+        "missing file": [...REMOTE, "--actions", join(tmpdir(), SECRET, "none.json"), ...site],
+        "not JSON": [...REMOTE, ...withFile(`[{ "${SECRET}"`)],
+        "not UTF-8": [...REMOTE, "--actions", writeActions(t, Buffer.from(JSON.stringify([{ ...ACTIONS[0], title: `${SECRET} caf\u00e9` }]), "latin1")), ...site],
+        "null": [...REMOTE, ...withFile(null)],
+        "an object": [...REMOTE, ...withFile({ actions: PRICING_ACTIONS })],
+        "an external endpoint": [...REMOTE, ...withFile([{ ...PRICING_ACTIONS[0], endpoint: `https://${SECRET}.example/` }])],
+        "--path is an endpoint": [...REMOTE, ...withFile([{ ...ACTIONS[0], path: "/guides", endpoint: PAGE }])],
+        "a page is an endpoint": [...REMOTE, ...withFile([...PRICING_ACTIONS, { ...ACTIONS[0], path: ENDPOINT, endpoint: "/api/other" }])],
+      };
+      for (const [name, args] of Object.entries(cases)) {
+        const { code, fetched, stdout, stderr } = await run(args);
+        assert.deepEqual([code, fetched, stdout], [2, 0, ""], name);
+        assert.match(stderr, /^verify: .+\nusage: verify\.mjs/, name);
+        if (name === "not UTF-8") assert.match(stderr, /^verify: --actions file is not valid UTF-8\n/);
+        assert.ok(!stderr.includes(SECRET) && !stderr.includes(SITE) && !stderr.includes(tmpdir()), name);
+      }
+      for (const input of [{ actions: null, siteOrigin: SITE }, { actions: PRICING_ACTIONS }, { siteOrigin: SITE }, { markdown: true }, { markdown: "true", siteOrigin: SITE }]) {
+        let fetched = 0;
+        await assert.rejects(runStagingVerify({ baseUrl: "https://staging.example", phase: "on", fetchImpl: async () => { fetched += 1; }, ...input }), /^Error: --/);
+        assert.equal(fetched, 0);
+      }
+    });
+
+    test("the offline run has an actions group, apart from evidence.transitions", async () => {
+      const report = await runOfflineVerify();
+      assert.equal(report.ok, true, JSON.stringify(report.checks.filter((c) => !c.ok)));
+      assert.equal(report.checks.filter((c) => c.group === "actions").length, 6);
+      assert.doesNotMatch(JSON.stringify(report.evidence.transitions), /ACTIONS/);
+      const { active, disabled, originBytes } = report.evidence.actions;
+      assert.ok(active.htmlBytes > disabled.htmlBytes && active.markdownBytes > disabled.markdownBytes && active.htmlBytes < originBytes);
+    });
+  });
+
+  test("wrangler.toml lists both settings only as commented options, its example works, and the README documents them", async () => {
+    const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+    const readme = readFileSync(join(here, "README.md"), "utf8");
+    assert.ok(inspectWranglerConfig(toml).ok);
+    assert.match(toml, /^# MARQUE_FETCH_HTML_FOR_ACTIONS = "true"$/m);
+    for (const name of ["MARQUE_ACTIONS", "MARQUE_FETCH_HTML_FOR_ACTIONS"]) assert.ok(!toml.replace(/#.*$/gm, "").includes(name));
+    for (const name of ["MARQUE_ACTIONS", "MARQUE_FETCH_HTML_FOR_ACTIONS", "fetchHtmlForActions", "--actions", "--site-origin", "--markdown"]) assert.ok(readme.includes(name), name);
+
+    const examples = [toml, readme].map((text) => text.match(/^(?:# | +)MARQUE_ACTIONS = '(\[\{.*\}\])'$/m)?.[1]);
+    for (const example of examples) {
+      const [{ path, endpoint }] = JSON.parse(example);
+      const w = createWorker({ paths: [path], upstream: htmlOrigin });
+      const response = await ask(w, { MARQUE_ACTIONS: example, MARQUE_SITE_ORIGIN: SITE }, from("text/html", { path }));
+      assert.ok(await hasAction(response, { endpoint }));
+      // Uncommented, it is still a config the offline check accepts.
+      assert.ok(inspectWranglerConfig(`${toml}\n[vars]\nMARQUE_ACTIONS = '${example}'\n`).ok);
+    }
   });
 });

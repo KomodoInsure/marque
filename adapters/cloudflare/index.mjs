@@ -2,7 +2,7 @@
 // on Workers (and under Node 22+ / Bun for tests). All optimisation and policy
 // decisions come from core, and optional response analytics from analytics/; this
 // file only wires them to a Worker.
-import { inspectRequestDelivery, optimize, shouldOptimize } from "../../core/index.mjs";
+import { inspectRequestDelivery, optimize, prepareActions, shouldOptimize } from "../../core/index.mjs";
 import {
   createAgentObservationAnalyticsEngineSink,
   createAnalyticsCollector,
@@ -88,6 +88,91 @@ export function assertSiteOrigin(value) {
 function resolveSiteOrigin(envValue, codeSiteOrigin) {
   if (envValue === undefined || envValue === null || envValue === "") return codeSiteOrigin;
   return parseSiteOrigin(envValue);
+}
+
+/**
+ * Whether `value` can name the site in an action's URL: an exact origin, as for
+ * parseSiteOrigin(), that is https, or http on this machine for local testing.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isTrustedActionOrigin(value) {
+  const origin = parseSiteOrigin(value);
+  if (origin === null) return false;
+  const { protocol, hostname } = new URL(origin);
+  return protocol === "https:" || hostname === "127.0.0.1" || hostname === "[::1]" || /(?:^|\.)localhost$/.test(hostname);
+}
+
+/** Core's prepared actions for these enrolled paths, or null when there are none or any of them is invalid. */
+function actionsForPaths(actions, enrolled) {
+  try {
+    const prepared = prepareActions(actions, { paths: enrolled });
+    return prepared.actions.length > 0 ? prepared : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The actions for one enrolled path list, by env.MARQUE_ACTIONS. Unset or empty keeps
+ * the option set in code. Anything else replaces it, so an invalid value means no
+ * actions, never the option. Only the last value is remembered, valid or not: a
+ * deployment has one.
+ * @param {object} codeActions from prepareActions()
+ * @param {string[]} enrolled
+ * @returns {(envValue: unknown) => object | null}
+ */
+function createActionsResolver(codeActions, enrolled) {
+  const fromCode = actionsForPaths(codeActions, enrolled);
+  let lastValue;
+  let lastActions = null;
+  return function actionsFor(envValue) {
+    if (envValue === undefined || envValue === "") return fromCode;
+    if (typeof envValue !== "string") return null;
+    if (envValue !== lastValue) {
+      let parsed = null; // which prepareActions() refuses
+      try {
+        parsed = JSON.parse(envValue);
+      } catch {
+        // Not JSON, so no actions.
+      }
+      lastActions = actionsForPaths(parsed, enrolled);
+      lastValue = envValue;
+    }
+    return lastActions;
+  };
+}
+
+// A copy with another Accept could get the wrong answer to a conditional request, and
+// would no longer match a signature.
+const KEEP_ACCEPT_HEADERS = [
+  "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
+  "signature", "signature-input", "signature-agent",
+];
+
+const pathnameOf = (request) => new URL(request.url).pathname;
+
+/**
+ * The request for the origin with fetchHtmlForActions on. Some origins answer an Accept
+ * that names Markdown with their own Markdown, which core cannot add an action to. An
+ * eligible request for a page that has one asks for HTML instead. Every other request
+ * is returned as it is. The caller still gives core the request that came in.
+ * @param {Request} request an eligible request
+ * @param {{ actions: { path: string }[] }} actions
+ * @returns {Request}
+ */
+function requestForHtml(request, actions) {
+  try {
+    if (!/text\/markdown/i.test(request.headers.get("accept") || "")) return request;
+    if (KEEP_ACCEPT_HEADERS.some((name) => request.headers.has(name))) return request;
+    const pathname = pathnameOf(request);
+    if (!actions.actions.some(({ path }) => path === pathname)) return request;
+    const headers = new Headers(request.headers);
+    headers.set("accept", "text/html");
+    return new Request(request, { headers, redirect: request.redirect ?? "manual" });
+  } catch {
+    return request;
+  }
 }
 
 // The trusted evidence core takes while serving. It can only turn a request down.
@@ -427,19 +512,22 @@ function servingMeta({ markdown, metrics }, format = null, processingUs = null) 
  * Build the request handler for one enrolled path list. Everything in its second
  * argument is passed per request, so one handler serves requests with different
  * env flags and analytics destinations. Without a siteOrigin, Markdown stays off,
- * and without Markdown so does markdownByAccept.
+ * and without Markdown so does markdownByAccept. Without one that
+ * isTrustedActionOrigin() accepts, so do actions.
  * @param {string[]} enrolled
  * @param {(request: Request) => Promise<Response>} upstream
  * @param {((snapshot: unknown) => void) | undefined} safeOnDecision
  * @param {(request: Request) => object | null} servingEvidence
- * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, markdownByAccept?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, tracker?: object | null }) => Promise<Response>}
+ * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, markdownByAccept?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, tracker?: object | null, actions?: object | null, fetchHtmlForActions?: boolean }) => Promise<Response>}
  */
 function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
   return async function handleRequest(request, {
     readerNoTransform = false, markdown: isMarkdownOn = false, markdownByAccept = false, siteOrigin = null, metrics = false,
-    observeAgents = false, tracker = null,
+    observeAgents = false, tracker = null, actions = null, fetchHtmlForActions = false,
   } = {}) {
     const markdown = isMarkdownOn && siteOrigin !== null;
+    // Actions change what a rewritten page says, never who gets one, so they stay out of `policy`.
+    const activeActions = actions !== null && actions.actions.length > 0 && isTrustedActionOrigin(siteOrigin) ? actions : null;
     // What the Worker's own source knows about the sender always reaches core, where it can
     // only turn a request down. When the source fails nobody knows who is asking, so only
     // named readers are served.
@@ -461,7 +549,7 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
 
     let originResponse;
     try {
-      originResponse = await upstream(request);
+      originResponse = await upstream(eligible && fetchHtmlForActions && activeActions !== null ? requestForHtml(request, activeActions) : request);
     } catch (error) {
       tracker?.recordError(error, metrics ? servingMeta({ markdown, metrics }) : undefined);
       throw error;
@@ -496,16 +584,18 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
     const processingTime = () => (Number.isFinite(startedAt) ? elapsedMicroseconds(startedAt) : null);
     let result;
     try {
-      // Markdown names the page and resolves its links with `url`. The incoming host can be a
-      // workers.dev name, a loopback address or whatever a client sent, so only siteOrigin is
-      // used. Core still gets the request as it came in, which is what a signature covers.
+      // Markdown names the page and resolves its links with `url`, and core adds no action
+      // without it, in either format. The incoming host can be a workers.dev name, a
+      // loopback address or whatever a client sent, so only siteOrigin is used. Core still
+      // gets the request as it came in, which is what a signature covers.
       const options = {
         ...(observer ? { onDecision: observer } : {}),
         ...policy,
-        ...(markdown ? { url: siteOrigin + new URL(request.url).pathname } : {}),
+        ...(markdown || activeActions !== null ? { url: siteOrigin + pathnameOf(request) } : {}),
+        ...(activeActions !== null ? { actions: activeActions } : {}),
         ...(isTimed ? { onProcessingStart: () => { startedAt = monotonicNow(); } } : {}),
       };
-      result = await (observer || markdown || hasPolicyOptions
+      result = await (observer || markdown || hasPolicyOptions || activeActions !== null
         ? optimize(request, originResponse, enrolled, options)
         : optimize(request, originResponse, enrolled));
     } catch {
@@ -541,17 +631,23 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
  * pass a function to receive each event, or createAnalyticsCollector() options.
  * `markdown`, `siteOrigin` and `metrics` are as for createWorker(), except that
  * there is no env here, so `markdown: true` without a `siteOrigin` throws.
- * `observeAgents`, `markdownByAccept` and `getAgentEvidence` are the same too.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined }} options
+ * `observeAgents`, `markdownByAccept`, `getAgentEvidence` and `fetchHtmlForActions`
+ * are the same too. So is `actions`, except that the list is checked in full here: an
+ * entry that does not fit `paths`, or a list without a usable `siteOrigin`, throws.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createHandleRequest({
   paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
-  observeAgents = false, markdownByAccept = false, getAgentEvidence,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false,
 } = {}) {
   const publicOrigin = assertSiteOrigin(siteOrigin);
   if (markdown === true && publicOrigin === null) throw new TypeError("siteOrigin is required when markdown is true");
   const enrolled = normalizePaths(paths);
+  const prepared = prepareActions(actions, { paths: enrolled });
+  if (prepared.actions.length > 0 && !isTrustedActionOrigin(publicOrigin)) {
+    throw new TypeError("siteOrigin is required when actions are set, and must be an https origin, or http on localhost, 127.0.0.1 or [::1]");
+  }
   const options = analyticsOptions(analytics);
   const { servingEvidence, analyticsEvidence } = evidenceSources(getAgentEvidence, options?.getAgentEvidence);
   // Only core's own decision snapshot reaches the observer; this adapter adds nothing.
@@ -564,6 +660,7 @@ export function createHandleRequest({
     return handler(request, {
       markdown: markdown === true, markdownByAccept: markdownByAccept === true, siteOrigin: publicOrigin, metrics: metrics === true,
       observeAgents: isObserving, tracker: collector ? track(request) : null,
+      actions: prepared, fetchHtmlForActions: fetchHtmlForActions === true,
     });
   };
 }
@@ -602,13 +699,29 @@ export function createHandleRequest({
  * gets the original request with its `cf`, and must never take a family from a header.
  * Even with both off, what it proves can turn down a named reader, never let one in.
  * `analytics.getAgentEvidence` is used without it, for events alone.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined }} options
+ *
+ * `actions` lists the site's own read-only GET endpoints by page, as core's
+ * prepareActions() takes them. Core adds them to the pages it rewrites, as HTML or
+ * Markdown, and never calls them. `MARQUE_ACTIONS`, the same list as JSON, replaces
+ * the option per env, and "[]" turns it off. Actions need a `siteOrigin` that is
+ * https, or http on this machine, even without Markdown. A malformed option throws
+ * here. An invalid variable, an entry that does not fit the enrolled paths or a
+ * missing site origin turns every action off without an error, because the paths and
+ * the origin can come from env.
+ *
+ * `fetchHtmlForActions` is for origins that answer readers with Markdown of their own.
+ * An eligible request for a page with an action that names Markdown in Accept is then
+ * sent to the origin with `Accept: text/html`, unless it is conditional or signed. Off
+ * by default, and `MARQUE_FETCH_HTML_FOR_ACTIONS` overrides it like `MARQUE_MARKDOWN`.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean }} options
  */
 export function createWorker({
   paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
-  observeAgents = false, markdownByAccept = false, getAgentEvidence,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false,
 } = {}) {
   const codeSiteOrigin = assertSiteOrigin(siteOrigin);
+  // The shape only. Whether the entries fit the enrolled paths depends on env too.
+  const codeActions = prepareActions(actions);
   const safeOnDecision = wrapOnDecision(onDecision);
   const baseAnalytics = analyticsOptions(analytics);
   const { servingEvidence, analyticsEvidence } = evidenceSources(getAgentEvidence, baseAnalytics?.getAgentEvidence);
@@ -616,7 +729,11 @@ export function createWorker({
   const collectorFor = createCollectorCache(baseAnalytics, analyticsEvidence);
   const enroll = (list) => {
     const enrolled = normalizePaths(list);
-    return { enrolled, handler: makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) };
+    return {
+      enrolled,
+      handler: makeHandler(enrolled, upstream, safeOnDecision, servingEvidence),
+      actionsFor: createActionsResolver(codeActions, enrolled),
+    };
   };
   const fallback = enroll(paths);
   const byEnv = new Map();
@@ -651,6 +768,8 @@ export function createWorker({
         metrics: envFlag(env?.MARQUE_METRICS, metrics === true),
         observeAgents: isObserving,
         tracker: startTracker(request, route, override, baseAnalytics, collectorFor, env, ctx, isObserving, analyticsEvidence),
+        actions: route.actionsFor(env?.MARQUE_ACTIONS),
+        fetchHtmlForActions: envFlag(env?.MARQUE_FETCH_HTML_FOR_ACTIONS, fetchHtmlForActions === true),
       });
     },
   };

@@ -1,8 +1,9 @@
 import {
   CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, defensiveAgentOptions, inspectRequestDelivery, inspectResponseEligibility,
 } from "./policy.mjs";
-import { commentEnd, inspectHtml, parseTag } from "./html.mjs";
-import { inspectMarkdown } from "./markdown.mjs";
+import { declaredStatus, extractActions, projectHtmlActions, selectDeclaredActions } from "./actions.mjs";
+import { declaredMetaCharset, inspectHtml, optimizeHtml as compactHtml } from "./html.mjs";
+import { convertPage } from "./markdown.mjs";
 import { prefersMarkdown } from "./negotiation.mjs";
 
 // Validators, digests, encodings, shared-cache lifetimes and cache-status
@@ -25,9 +26,6 @@ const STALE_HEADERS = Object.freeze([
   "cf-cache-status",
   "pragma",
 ]);
-
-const UTF8_META = new Set(["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"]);
-const ASCII_META = new Set(["us-ascii", "ascii"]);
 
 /**
  * A byte that cannot start or appear in a decoded UTF-8 HTML page: a C0
@@ -104,69 +102,6 @@ async function readCapped(response, maxBytes) {
     offset += chunk.byteLength;
   }
   return { ok: true, bytes };
-}
-
-function metaLabel(label) {
-  const l = label.trim().toLowerCase();
-  if (!l) return null;
-  if (UTF8_META.has(l)) return "utf-8";
-  if (ASCII_META.has(l)) return "us-ascii";
-  return "other";
-}
-
-/** The charset a <meta> start tag declares: "utf-8", "us-ascii", "other" or null. */
-function metaCharset(attrs) {
-  if (attrs.has("charset")) {
-    const label = metaLabel(attrs.get("charset"));
-    if (label) return label;
-  }
-  if ((attrs.get("http-equiv") ?? "").trim().toLowerCase() !== "content-type") return null;
-  const m = /charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r ;]+))/i.exec(attrs.get("content") ?? "");
-  return m ? metaLabel(m[1] ?? m[2] ?? m[3]) : null;
-}
-
-/**
- * Charset declarations in <meta> start tags that begin in the first 1024
- * characters, following the shape of the HTML encoding prescan: comments are
- * skipped, other tags are skipped attribute-aware, and only a `charset`
- * attribute or `http-equiv="content-type"` + `content` counts. Returns
- * "other" if any declares a non-UTF-8 charset, else "us-ascii" if any
- * declares ASCII, else null. Unparseable markup counts as "other".
- */
-function declaredMetaCharset(html) {
-  let ascii = false;
-  let i = 0;
-  while (i < 1024) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1 || lt >= 1024) break;
-    if (html.startsWith("<!--", lt)) {
-      const end = commentEnd(html, lt);
-      if (end === -1) return "other";
-      i = end;
-      continue;
-    }
-    const next = html[lt + 1] ?? "";
-    const alpha = /[a-z]/i.test(next);
-    if (alpha || (next === "/" && /[a-z]/i.test(html[lt + 2] ?? ""))) {
-      const tag = parseTag(html, lt);
-      if (!tag) return "other";
-      if (!tag.end && tag.name === "meta") {
-        const label = metaCharset(tag.attrs);
-        if (label === "other") return "other";
-        if (label === "us-ascii") ascii = true;
-      }
-      i = tag.next;
-      continue;
-    }
-    if (next === "!" || next === "/" || next === "?") {
-      const close = html.indexOf(">", lt + 2);
-      if (close === -1) break;
-      i = close + 1;
-      continue;
-    }
-    i = lt + 1;
-  }
-  return ascii ? "us-ascii" : null;
 }
 
 /** Vary with User-Agent added, and Accept too when the body also depends on it. */
@@ -280,6 +215,58 @@ function setHeadHeaders(headers, md) {
   if (link !== null) headers.set("link", existingLink ? `${existingLink}, ${link}` : link);
 }
 
+/** Call an observer. Its errors and rejected promises never affect serving. */
+function notify(callback, ...args) {
+  if (typeof callback !== "function") return;
+  try {
+    const ret = callback(...args);
+    if (ret != null && typeof ret.then === "function") ret.then(undefined, () => {});
+  } catch {
+    // Ignored, see above.
+  }
+}
+const isConfigured = actions => actions !== undefined && actions !== null;
+const NOT_CONFIGURED = Object.freeze({ ...declaredStatus("not_configured"), format: null });
+/** What became of declared actions that are not in the page after all. */
+const without = (diagnostic, reason) => ({
+  ...declaredStatus(reason, { configured: diagnostic.configured, skippedDuplicate: diagnostic.skippedDuplicate }), format: null,
+});
+const utf8 = s => new TextEncoder().encode(s);
+
+/**
+ * Remove page weight from an approved public HTML page, as html.mjs describes, and
+ * with `options.actions` add the actions declared for the page: a list, or
+ * prepareActions()'s result. They need `options.url`, the page's public URL, and
+ * are left out when the page would not be smaller than `html` or they cannot be
+ * added safely. `options.path` defaults to the URL's path. `options.onActions` is
+ * called once with what became of them, see optimize().
+ * @param {string} html
+ * @param {{ maxBytes?: number, minTextLength?: number, actions?: object[] | object | null, url?: string | URL, path?: string, onActions?: (result: object) => void }} [options]
+ * @returns {string}
+ */
+export function optimizeHtml(html, options) {
+  const actions = options?.actions;
+  if (!isConfigured(actions)) {
+    const result = compactHtml(html, options);
+    if (options?.onActions) notify(options.onActions, { ...NOT_CONFIGURED });
+    return result;
+  }
+  const { maxBytes, minTextLength, url, path, onActions } = options;
+  const inspected = inspectHtml(html, { maxBytes, minTextLength });
+  let result = inspected.html ?? html;
+  let diagnostic;
+  if (inspected.html === null) diagnostic = without(NOT_CONFIGURED, "page_fallback");
+  else {
+    const projected = projectHtmlActions(result, { originalHtml: html, actions, url, path, maxBytes });
+    diagnostic = projected.diagnostic;
+    if (projected.changed && !inspected.changed) diagnostic = without(diagnostic, "no_change");
+    else if (projected.changed && utf8(projected.html).byteLength >= utf8(html).byteLength) diagnostic = without(diagnostic, "over_budget");
+    else result = projected.html;
+  }
+  notify(onActions, diagnostic);
+  return result;
+}
+
 /**
  * Rewrite an approved public HTML response for a user-initiated AI reader, or
  * for any client that asks for Markdown when `options.markdownByAccept` is on.
@@ -294,7 +281,8 @@ function setHeadHeaders(headers, md) {
  * throwing callback, or a rejected promise it returns, never affects serving.
  *
  * `options.markdown === true` serves Markdown instead of compact HTML when the
- * request's Accept header prefers it and the Markdown is smaller. Eligibility
+ * request's Accept header prefers it and the Markdown is smaller, or is the only
+ * one of the two with declared actions (see `options.actions`). Eligibility
  * is unchanged. Every rewrite then varies on Accept as well, and the snapshot
  * gains `format`: "markdown", "html" or, when nothing was rewritten, null.
  *
@@ -318,31 +306,54 @@ function setHeadHeaders(headers, md) {
  * decoded text at most once, just before a compact HTML result is returned. An
  * adapter that converts that result to Markdown itself passes the text on to
  * htmlToMarkdown() as `originalHtml`. Its errors never affect serving.
+ *
+ * `options.actions`, when not undefined or null, are actions the site's operator
+ * declares: a list, or better prepareActions()'s result, which is checked once.
+ * Those for the requested path are added to whatever rewrite is served. They need
+ * `options.url`, never derived from the request. When they cannot be added, or the
+ * page would then not be smaller than the original, the page is served as it is
+ * without them. Markdown without them never replaces compact HTML that has them.
+ * Markdown that has them, when compact HTML cannot, only has to be smaller than
+ * the original.
+ *
+ * `options.onActions`, when a function, is called exactly once, synchronously
+ * before the result is returned, with a plain snapshot of codes and counts:
+ * `{ status, reason, format, configured, applied, skippedDuplicate, bytesAdded }`.
+ * status is "applied", "skipped" or "none", and format is that of the rewrite that
+ * has the actions. When the page's own forms already covered some of them, the
+ * reason for "applied" is "applied_partial". Its errors never affect serving.
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
   let onDecision = null;
+  let onActions = null;
   let reported = false;
   let markdownEnabled = false;
+  let actions = null; // the declared actions, or null
+  let stage = "request_bypass"; // why declared actions are skipped when nothing is served from here on
+  let declared = null; // what became of them, once the page is read
   const report = (outcome, reason, bytesBefore = null, bytesAfter = null, format = null) => {
-    if (reported || !onDecision) return;
+    if (reported) return;
     reported = true;
-    try {
+    if (onDecision) {
       const decision = { outcome, reason, bytesBefore, bytesAfter };
       if (markdownEnabled) decision.format = format;
-      const ret = onDecision(decision);
-      if (ret != null && typeof ret.then === "function") ret.then(undefined, () => {});
-    } catch {
-      // Callback errors and rejected promises never affect serving.
+      notify(onDecision, decision);
     }
+    if (!onActions) return;
+    if (actions === null) declared = { ...NOT_CONFIGURED };
+    else if (declared === null || (outcome !== "optimized" && declared.applied > 0)) declared = without(declared ?? NOT_CONFIGURED, stage);
+    notify(onActions, declared);
   };
 
   try {
     onDecision = typeof options?.onDecision === "function" ? options.onDecision : null;
+    onActions = typeof options?.onActions === "function" ? options.onActions : null;
+    actions = options?.actions ?? null;
     const onProcessingStart = typeof options?.onProcessingStart === "function" ? options.onProcessingStart : null;
     markdownEnabled = options?.markdown === true;
     const markdownByAccept = markdownEnabled && options?.markdownByAccept === true;
@@ -356,12 +367,14 @@ export async function optimize(request, response, paths, options = {}) {
       report("bypass", delivery.reason);
       return response;
     }
+    stage = "response_bypass";
     const type = inspectResponseEligibility(response, maxBytes);
     if (!type.ok) {
       report("bypass", type.reason);
       return response;
     }
 
+    stage = "page_fallback";
     const read = await readCapped(response, maxBytes);
     if (!read.ok) {
       report("fallback", read.reason, read.bytesRead > 0 ? read.bytesRead : null, null);
@@ -373,14 +386,7 @@ export async function optimize(request, response, paths, options = {}) {
       report("fallback", "empty_body", 0, 0);
       return response;
     }
-    if (onProcessingStart) {
-      try {
-        const ret = onProcessingStart();
-        if (ret != null && typeof ret.then === "function") ret.then(undefined, () => {});
-      } catch {
-        // Callback errors and rejected promises never affect serving.
-      }
-    }
+    notify(onProcessingStart);
     const fallback = reason => {
       report("fallback", reason, size, size);
       return response;
@@ -394,8 +400,10 @@ export async function optimize(request, response, paths, options = {}) {
     } catch {
       return fallback("invalid_utf8");
     }
-    if (type.charset === null) {
+    let { charset } = type;
+    if (charset === null) {
       const meta = declaredMetaCharset(html);
+      charset = meta;
       if (meta === "other" || (meta === "us-ascii" && nonAscii())) return fallback("unsupported_charset");
     }
 
@@ -404,8 +412,33 @@ export async function optimize(request, response, paths, options = {}) {
     const inspected = inspectHtml(html, { maxBytes, minTextLength: options?.minTextLength });
     if (inspected.html === null) return fallback(inspected.reason);
     // null when there is nothing to remove, or when this client may not have it.
-    const compactBytes = delivery.allowCompactHtml && inspected.changed && inspected.html !== html
-      ? new TextEncoder().encode(inspected.html) : null;
+    let compactBytes = delivery.allowCompactHtml && inspected.changed && inspected.html !== html ? utf8(inspected.html) : null;
+
+    // Declared actions go into the compact HTML when it stays smaller than the original.
+    let selected = null; // set while they may still be added
+    let readNative; // the page's own forms, read at most once for both formats
+    if (actions !== null) {
+      const path = new URL(request.url).pathname;
+      selected = selectDeclaredActions({ actions, path, url: options.url });
+      // A page that is itself rewritten is no place to send a form, whichever way the list was checked.
+      if (selected.declared.some(({ endpoint }) => paths.includes(endpoint))) selected.reason = "invalid_actions";
+      const { reason } = selected;
+      declared = { ...declaredStatus(reason ?? "no_change", { configured: selected.declared.length }), format: null };
+      if (reason !== null) selected = null;
+      else {
+        let native = null;
+        readNative = () => (native ??= extractActions(html, { url: selected.url.href, maxBytes }));
+      }
+      if (selected !== null && compactBytes !== null) {
+        const projected = projectHtmlActions(inspected.html, {
+          originalHtml: html, actions: selected.actions, url: selected.url, path, maxBytes, charset: charset ?? "utf-8",
+        }, readNative);
+        const projectedBytes = projected.changed ? utf8(projected.html) : null;
+        const isTooLarge = projectedBytes !== null && projectedBytes.byteLength >= size;
+        declared = isTooLarge ? without(projected.diagnostic, "over_budget") : projected.diagnostic;
+        if (declared.applied > 0) compactBytes = projectedBytes;
+      }
+    }
 
     // Build the rewrite first, so that anything that throws leaves the original
     // unread, then release the original's buffered tee branch.
@@ -429,15 +462,31 @@ export async function optimize(request, response, paths, options = {}) {
     if (markdownEnabled && delivery.allowMarkdown && prefersMarkdown(request.headers.get("accept"))) {
       const pageUrl = options?.url;
       const url = pageUrl === undefined ? request.url : (pageUrl ?? undefined);
-      const md = inspectMarkdown(inspected.html, { url, maxBytes, minTextLength: options?.minTextLength, originalHtml: html });
-      if (md.markdown !== null) {
-        const mdBytes = new TextEncoder().encode(md.markdown);
-        // Markdown is served only when it is the smallest version that this
-        // client may have.
-        const limit = compactBytes !== null ? Math.min(size, compactBytes.byteLength) : size;
-        if (mdBytes.byteLength < limit) return rewrite(mdBytes, "markdown", md);
-      } else if (!delivery.allowCompactHtml) {
-        return fallback("markdown_unavailable");
+      const mdOptions = { url, maxBytes, minTextLength: options?.minTextLength, originalHtml: html };
+      const htmlHasActions = declared !== null && declared.applied > 0;
+      // Markdown is served only when it is the smallest version that this
+      // client may have, and never in place of HTML with actions it lacks.
+      // When only the Markdown has them, it need not be smaller than that HTML.
+      const serve = (md, result) => {
+        const mdHasActions = result?.applied > 0;
+        if (md.markdown === null || (htmlHasActions && !mdHasActions)) return null;
+        const onlyMdHasActions = mdHasActions && !htmlHasActions;
+        const limit = compactBytes !== null && !onlyMdHasActions ? Math.min(size, compactBytes.byteLength) : size;
+        const mdBytes = utf8(md.markdown);
+        if (mdBytes.byteLength >= limit) return null;
+        if (result) declared = { ...result, format: mdHasActions ? "markdown" : null };
+        return rewrite(mdBytes, "markdown", md);
+      };
+      const md = convertPage(inspected.html, selected ? { ...mdOptions, actions: selected.actions, path: selected.path } : mdOptions, readNative);
+      const result = md.declaredActions ?? null;
+      const served = serve(md, result);
+      if (served) return served;
+      // Without compact HTML, what kept them out of the Markdown is the reason.
+      if (result?.applied === 0 && declared.reason === "no_change") declared = { ...result, format: null };
+      if (md.markdown === null && !delivery.allowCompactHtml) return fallback("markdown_unavailable");
+      if (md.markdown !== null && result?.applied > 0 && !htmlHasActions) {
+        const plain = serve(convertPage(inspected.html, mdOptions, readNative), without(result, "over_budget"));
+        if (plain) return plain;
       }
     }
 
@@ -445,15 +494,7 @@ export async function optimize(request, response, paths, options = {}) {
       report("unchanged", "no_change", size, size);
       return response;
     }
-    const onOriginalHtml = options?.onOriginalHtml;
-    if (typeof onOriginalHtml === "function") {
-      try {
-        const ret = onOriginalHtml(html);
-        if (ret != null && typeof ret.then === "function") ret.then(undefined, () => {});
-      } catch {
-        // Callback errors and rejected promises never affect serving.
-      }
-    }
+    notify(options?.onOriginalHtml, html);
     return rewrite(compactBytes, "html");
   } catch {
     report("fallback", "runtime_error");

@@ -139,6 +139,7 @@ Only requests that Marque may optimize: a plain `GET` from a known AI reader, fo
 - **Headers that may change the page's host, scheme, URL or method bypass the cache**, whatever their value: any `X-Forwarded-*` other than `For`, `Host`, `Proto` and `Port` (such as `X-Forwarded-Prefix`), and `X-Host`, `X-Original-Host`, `X-Original-URL`, `X-Original-URI`, `X-Rewrite-URL`, `Front-End-Https`, `X-Url-Scheme`, `X-HTTP-Method-Override`, `X-Method-Override` and `X-HTTP-Method`. `X-Forwarded-For` does not affect caching.
 - **The origin sees the same request as with the cache off, with two exceptions.** The cache adds `If-None-Match` when it revalidates a page, and it asks for an uncompressed page ([below](#uncompressed-fetches)).
 - **`loadPage` comes first.** A page it returns is never stored, and a stored page never replaces it. When it returns `null` or `undefined`, the handler fetches the page and the cache works as usual.
+- **A page with a [configured action](./README.md#opt-in-site-actions-dynamic-routes) never uses the cache.** For the exact paths in `actions`, each request loads the page again, and nothing is read, stored, renewed, dropped or shared between waiting requests. An entry stored before you configured the action stays as it is until it expires, so removing the action needs no purge. Other enrolled paths are cached as before.
 
 ### Uncompressed fetches
 
@@ -276,7 +277,7 @@ Remove `cache`, or set it to `false` or `null`, and redeploy. Readers still get 
 | `invalidated` | Entries removed by a purge or because the origin withdrew them, as far as the store reports them |
 | `storeErrors` | Store operations that failed, timed out or returned something unusable while a request was served. A purge you call reports its failure by rejecting instead |
 
-The counters start at zero with the instance and survive `clear()`. Requests the handler passes straight through, such as those with credentials, and pages from `loadPage` never reach the cache and are not counted here.
+The counters start at zero with the instance and survive `clear()`. Requests the handler passes straight through, such as those with credentials, pages from `loadPage`, and pages with a configured action never reach the cache and are not counted here, not even as `bypassed`.
 
 For numbers across instances, use [response analytics](../../analytics/README.md). With `analytics` on, every reader request emits its own `marque.response.v1` event, including hits, `304` revalidations and coalesced requests. Each has that request's reader and time, `result: "compact"`, `reason: "optimized"`, and the sizes of the original page (`htmlBytesBefore`) and the compact one (`htmlBytesAfter`). Events do not say whether the page came from the cache. The `502` above is recorded as `upstream_5xx`.
 

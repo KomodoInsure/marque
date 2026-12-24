@@ -47,13 +47,13 @@ Off by default on every adapter. When it is on, a request that already qualifies
 | `static`, Node | Build with `--markdown`, plus `--site-origin` for absolute links, then `markdown: true` on `createDirHandler`. `createHandleRequest` takes `markdown: true` and `siteOrigin` | The build writes `index.md` beside a compact `index.html` only where the Markdown is smaller, plus `index.md.json` when the page's robots rules or canonical URL need [headers](#markdown-markdown-true) |
 | `static`, nginx and Caddy | Not available | `nginx.conf` and `Caddyfile` always serve compact HTML. Their maps and matchers cannot parse `Accept` correctly, so do not add a rule for it |
 | `vercel`, static site | `--markdown` on `prebuilt.mjs` or `overlay.mjs`, plus `--site-origin` for absolute links | Converted at build time, and kept only where it is smaller than the compact HTML |
-| `vercel`, Route Handler or custom middleware | `markdown: true` on `createHandler` or `createMiddleware`, plus `siteOrigin` for absolute links | Converted per request, and served only when it is smaller than both the original and the compact HTML. `createHandler` never caches Markdown, so each Markdown answer loads the page again |
+| `vercel`, Route Handler or custom middleware | `markdown: true` on `createHandler` or `createMiddleware`, plus `siteOrigin` for absolute links | Converted per request, and served only when it is smaller than both the original and the compact HTML, with [one exception for configured actions](#size-and-fallback). `createHandler` never caches Markdown, so each Markdown answer loads the page again |
 
 The same rules hold wherever it is on.
 
 - **Site origin.** Links and the `Source:` line use only the public origin you configure (`https://example.com`, with no path or query). They never use a private backend origin, such as `SiteOriginDomain` on `aws`, or the request's `Host` header. `cloudflare` and `aws` require it, and `aws` accepts only `https`. On `static` and `vercel` it is optional: without it, relative links stay relative and there is no `Source:` line. In a custom handler, `core.optimize` uses the URL of the `Request` you pass, so build that from your public origin.
 - **Headers.** Markdown is sent as `Content-Type: text/markdown; charset=utf-8` with `Cache-Control: private, no-store`. `Vary` includes both `User-Agent` and `Accept` on every rewritten response, HTML as well as Markdown.
-- **Fallback.** A page that cannot be converted safely, or whose Markdown is not smaller than both the original and the compact HTML, is served as compact HTML. If that is not possible either, the reader gets the original.
+- **Fallback.** A page that cannot be converted safely, or whose Markdown is not smaller than both the original and the compact HTML, is served as compact HTML. If that is not possible either, the reader gets the original. The one exception is a page whose compact HTML cannot carry a [configured action](#size-and-fallback).
 - **Indexing.** Turning Markdown on does not change what search engines may index, and crawlers still get the original. Markdown has no `<head>`, so its response headers say what the page's `<head>` did. `core.optimize` (for `cloudflare`, `aws`, and custom handlers), `vercel`, and `static` on Node all do this. Restrictive `<meta name="robots">` directives, such as `noindex`, `noai`, `noimageai`, `max-snippet:*`, and `unavailable_after:*`, go in `X-Robots-Tag`. The page's canonical URL goes in `Link: <...>; rel="canonical"`, unless the page names several different ones. `core.optimize` and `vercel` add these to any `X-Robots-Tag` and `Link` your site already sends. `static` always sends `X-Robots-Tag: noindex` on both formats and adds the page's directives to it on Markdown.
 - **Compact-page cache.** `marque/cache` holds HTML only. Created with `markdown: true`, it is bypassed by requests that prefer Markdown, and the pages it replays have `Accept` in `Vary`, including pages stored before you turned the option on. See [the cache guide](../cache/README.md#with-markdown).
 
@@ -100,6 +100,68 @@ The response is `text/markdown; charset=utf-8` with `Cache-Control: private, no-
 | `static`, Node | `markdownByAccept: true` on `createDirHandler` or `createHandleRequest`, or in the options of `selectVariant` | A build with `--markdown`, and `markdown: true`. Without `markdown: true` it does nothing |
 | `static`, nginx and Caddy | Not available | |
 | `vercel` | `--markdown-by-accept` on `prebuilt.mjs` or `overlay.mjs`, or `markdownByAccept: true` on the Route Handler or custom middleware. With `marqueRewrites` and `marqueHeaders`, pass it there too, or these requests never reach the handler | `markdown: true`. Without it the option is off, with no error. A value that is not a boolean throws a `TypeError` |
+
+## Configured actions (`actions`)
+
+Off by default on every adapter. You list read-only `GET` endpoints on your own site, and Marque describes them on the enrolled pages you name, in compact HTML and in Markdown. Marque never calls an endpoint, so keeping it read-only is up to you. Requests that are not eligible still get the original page byte for byte.
+
+`undefined` and `[]` change nothing. `null` and any other invalid configuration throw a `TypeError`.
+
+### The actions file
+
+The configuration is a JSON array of plain objects, and an unknown key is an error. The `actions` option takes the same array.
+
+| Key | Rule |
+| --- | --- |
+| `path` | One exact enrolled path |
+| `title`, `description` | Text for the reader. `description` is optional |
+| `endpoint` | A path on the same site, such as `/api/availability`. It cannot be an enrolled path or one Marque reserves, such as `/_marque/` on `static` or `/api/marque/` on `vercel` |
+| `fields` | 1 to 20 fields of type `select`, `number`, or `checkbox`. Free-text, hidden, password, and file fields are rejected, and so are sensitive field names |
+| `submit` | Optional button label, `Submit` by default |
+
+A configuration holds at most 64 actions, and a path at most 8. A `select` has 1 to 50 options, and an action at most 100 in total.
+
+Every adapter validates with core's `prepareActions(config, { paths })`. `previewActions(actions, path, { url })` returns the rendered HTML and Markdown and does not throw. To see the result on a real page, run [`marque check`](../cli/README.md) with `--actions actions.json`, and add `--markdown` or `--expect-action` as needed.
+
+### Turning it on, by host
+
+**A public origin is required, even with Markdown off.** Set `siteOrigin`, or `url` in `core.optimize()`. Marque never takes it from a private backend origin, the request's `Host` header, or an `.invalid` placeholder. It must be `https`, except that a loopback `http://` origin is allowed for local testing.
+
+| Adapter | How to turn it on | Limits | Rollback |
+| --- | --- | --- | --- |
+| `cloudflare` | `MARQUE_ACTIONS` (JSON) and `MARQUE_SITE_ORIGIN`, or `actions` and `siteOrigin` in code | Rendered per request | Set `MARQUE_ACTIONS = "[]"` and deploy. See [Cloudflare settings](#cloudflare-settings) |
+| `vercel`, Route Handler or custom middleware | `actions` and `siteOrigin` in code | Rendered per request. Paths with an action skip the compact-page cache | Remove `actions` and redeploy |
+| `vercel`, static site | `--actions <file>` and `--site-origin` on `prebuilt.mjs` or `overlay.mjs`, or `actions` and `siteOrigin` in code. See [the guide](../adapters/vercel/PREBUILT-ACTIONS.md) | Rendered at build time | Rebuild without `--actions` and redeploy. `overlay.mjs --off` also works, but removes Marque from the build entirely |
+| `static`, Node | `--actions <file>` and `--site-origin` on `build.mjs`, or `actions` and `siteOrigin` on `generateStaticDir` or `createHandleRequest` | Rendered at build time | Rebuild without `--actions`, which prunes stale variants |
+| `static`, nginx and Caddy | The same build | Compact HTML only, as with [Markdown](#markdown-markdown-true) | The same rebuild |
+| `aws` | Build with `--actions <file>`, then deploy with `SiteActions=true` and `PublicSiteOrigin=https://example.com`. In code, `actions` and `siteOrigin` on `createHandler` | Rendered per request | Deploy with `SiteActions=false`, with no rebuild, or rebuild without `--actions` |
+| Custom handler | `optimize(request, response, paths, { actions, url })` | Rendered per request | Remove `actions` |
+
+### Cloudflare settings
+
+- **Size.** Cloudflare allows 5 KB per variable. Put a longer list in code, as [the guide](../adapters/cloudflare/README.md#large-lists) shows.
+- **Rollback.** Set `MARQUE_ACTIONS = "[]"` and deploy. If your code sets `actions`, deleting the variable, or leaving it empty, brings that list back.
+- **Origins that serve their own Markdown.** Some origins, such as Framer, answer `Accept: text/markdown` with their own Markdown. Marque only rewrites HTML, so that Markdown passes through without the action. Set `MARQUE_FETCH_HTML_FOR_ACTIONS = "true"`, or `fetchHtmlForActions: true` in code, and the Worker asks the origin for `Accept: text/html` instead. This is off by default. It applies only to an eligible request that names `text/markdown`, for a page with an action, and never to a conditional or signed request. Turn on `MARQUE_MARKDOWN` too, so that these readers get Marque's Markdown with the action, not compact HTML. [Read the tradeoffs](../adapters/cloudflare/README.md#origins-that-serve-their-own-markdown) first.
+
+### Size and fallback
+
+A rewritten page must be strictly smaller than the original, action included. What happens when the action does not fit depends on when the page is rendered.
+
+| Case | Rendered per request: `cloudflare`, `aws`, `vercel` Route Handler and custom middleware, custom `optimize()` | Rendered at build time: `static`, `vercel` static sites |
+| --- | --- | --- |
+| Compact HTML cannot carry the action, for example `over_budget` or `unsafe_document_structure` | An HTML reader gets the ordinary compact HTML without it, or the original if that is not smaller either. A reader that prefers Markdown gets Markdown **with** the action if that is strictly smaller than the original, even when it is larger than that compact HTML | The build fails and leaves no compact page without the action. `static` reports the page and deletes its variants. The Vercel builds write nothing, so the previous output stays |
+| Only the Markdown cannot carry it, or is not smaller than the compact HTML that has the action | A named reader gets the compact HTML with the action, never Markdown without it | The same. The page gets no Markdown, and the build says why. `static` also deletes an earlier `index.md` |
+| The same, for a client that qualifies only through [`markdownByAccept`](#markdown-by-accept-markdownbyaccept-true) | Markdown with the action if that is smaller than the original, else Markdown without it if that is, else the original. Never compact HTML | Always the original |
+
+**Markdown may be larger than compact HTML only in the first case, on a per-request host.** A named reader then gets the same Markdown as a `markdownByAccept` client. On a page with no configured action, or where both formats carry it or neither does, a reader's Markdown must still be smaller than the compact HTML.
+
+**Per-request hosts leave an action out silently.** Events and logs do not mention it, so request the page in both formats after you deploy and look for the endpoint. In a custom handler, `optimize()` also reports it to `onActions`, for example with `status: "skipped"` and `reason: "over_budget"`.
+
+### Converters, cache, and analytics
+
+- **Custom converters.** A converter of your own must not drop or change a configured action. On these paths the `vercel` Route Handler and custom middleware ignore `htmlToMarkdown` and use core's converter. `static` keeps a custom converter's Markdown only if every action is in it unchanged. In a custom handler, use core's converter or check the output your site actually serves.
+- **Compact-page cache.** Paths with a configured action bypass `marque/cache` on `vercel`, so a page cached without the action is never served in its place. Other paths are cached as usual.
+- **Analytics.** The event schemas do not change, and events never describe an action. Marque does not see calls to your endpoint, so count those in your own logs.
 
 ## Test harnesses
 

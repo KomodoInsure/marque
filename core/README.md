@@ -5,7 +5,7 @@ Marque core is a portable optimizer for approved public HTML pages. When a user-
 The runtime is plain ESM JavaScript with zero dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`), so it runs unchanged on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun, and AWS Lambda. It makes no network calls, no AI calls, and no telemetry. The same input always produces the same output.
 
 ```js
-import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, extractActions, prefersMarkdown } from "marque";
+import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, extractActions, prepareActions, prefersMarkdown } from "marque";
 // Equivalent subpath export: "marque/core", or "./core/index.mjs" in a source checkout.
 
 const paths = ["/pricing", "/guides/migration"];
@@ -41,7 +41,7 @@ The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README
 
 Tests, store conformance suites and live-service test harnesses stay out. Except for the five Vercel overlay files behind `"marque/vercel/overlay"`, hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
 
-`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same 24 portable Web-API exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
+`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same 26 portable Web-API exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
 
 | Import | File | Provides |
 | --- | --- | --- |
@@ -199,7 +199,7 @@ Avoid `curl -s https://example.com/pricing | grep '$49'`. It gives false positiv
 
 ## API
 
-These 24 exports are stable for adapters.
+These 26 exports are stable for adapters.
 
 | Export | Signature | Notes |
 | --- | --- | --- |
@@ -211,6 +211,8 @@ These 24 exports are stable for adapters.
 | `optimizeHtml` | `(html: string, options?) => string` | Synchronous string transform for static builds. Returns `html` unchanged when it does not transform. |
 | `htmlToMarkdown` | `(html: string, options?) => string \| null` | Synchronous. Converts a page, compact or original, to Markdown. Returns `null` when it cannot convert without losing content, and never throws. |
 | `extractActions` | `(html: string, options?) => { actions, rejected, reason }` | Synchronous. Lists the forms a reader can submit without JavaScript, and why the others were rejected. Never throws. See [Actions](#actions-extractactions). |
+| `prepareActions` | `(config?: object[], options?) => { version, actions, paths }` | Synchronous. Checks and freezes a list of [declared actions](#declared-actions-actions). Throws a `TypeError` that never repeats a configured value. |
+| `previewActions` | `(actions, path: string, options) => { ok, reason, path, url, actions, html, markdown, htmlBytes, markdownBytes }` | Synchronous. Shows what a page's declared actions add in each format. Never throws. |
 | `prefersMarkdown` | `(acceptHeader: unknown) => boolean` | Synchronous. Returns `true` only when an `Accept` value prefers `text/markdown` to HTML. Never throws. |
 | `DEFAULT_MAX_BYTES` | `1048576` | Default 1 MiB input size cap. |
 | `READER_PATTERN_SOURCE` | `string` | Exact RegExp source `(?:^\|[\s(;])(?:ChatGPT-User\|Claude-User\|Perplexity-User)(?=\/\|[\s;)]\|$)`. |
@@ -230,7 +232,7 @@ These 24 exports are stable for adapters.
 
 `isReader` builds its RegExp directly from `READER_PATTERN_SOURCE` and `READER_PATTERN_FLAGS`. `AGENT_PATTERN_SOURCE` is generated from the same registry `classifyAgent` uses. Both patterns use ES5 syntax only (a lookahead with no lookbehind, named groups, `\p{...}`, or `u`/`s` flags), so runtimes such as CloudFront Functions (`cloudfront-js-2.0`) can inline them verbatim at build time.
 
-`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `markdownByAccept?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void`, `onProcessingStart?: () => void` and `onOriginalHtml?: (html) => void`. `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source, and `originalHtml` and `allowedOrigins`, which decide the [actions](#actions-extractactions) it lists. `extractActions` accepts `url`, `allowedOrigins` and `maxBytes`. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` observer) are ignored.
+`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `markdownByAccept?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void`, `onProcessingStart?: () => void` and `onOriginalHtml?: (html) => void`. All three accept `actions`, the [declared actions](#declared-actions-actions), with `url`. `optimize` and `optimizeHtml` report on them through `onActions`, and `optimizeHtml` and `htmlToMarkdown` accept the page's `path`. `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source, and `originalHtml` and `allowedOrigins`, which decide the [actions](#actions-extractactions) it lists. `extractActions` accepts `url`, `allowedOrigins` and `maxBytes`. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` and `onSpan` observers) are ignored.
 
 `shouldOptimize`, `inspectRequestDelivery` and `optimize` share the request options `markdown`, `markdownByAccept`, `host`, `verifiedSignature` and `verifySignature`. The last three are [defensive only](#evidence-while-serving). `classifyAgent` accepts `host`, `clientIp`, `ipRanges`, `verifiedSignature` and `verifySignature`.
 
@@ -246,7 +248,7 @@ Every request, response, and HTML check still runs first, so this option alone n
 
 - `prefersMarkdown(request.headers.get("accept"))` is `true`. `text/markdown` must be named with `q` above 0. It must beat an explicit `text/html`, and it wins a tie with `text/*` or `*/*`. A missing or malformed `Accept`, or one with only wildcards, gets HTML.
 - The page converts without losing content.
-- The Markdown is smaller in bytes than both the original page and the compact HTML.
+- The Markdown is smaller in bytes than both the original page and the compact HTML. If only the Markdown can carry [declared actions](#declared-actions-actions), it just has to be smaller than the original.
 
 Otherwise the reader gets the compact HTML, or the original response if there was nothing to remove. A page with nothing to remove can still be served as smaller Markdown.
 
@@ -262,12 +264,99 @@ A form is an action only when all of these hold. Any doubt puts it in `rejected`
 
 - It is visible, has an explicit `action`, uses `GET`, and has a visible, enabled native submit control. `type="button"` does not count.
 - No CSS in the page hides it, inline or in a `<style>` element. A rule that only might hide it, such as one in a media query or with a descendant selector, rejects it as `form_visibility_unclear`. External stylesheets are not read.
-- The endpoint is `https:` on the page's own origin, or on one listed in `allowedOrigins`. `http:` works only on the origin of a page on `localhost`, `127.0.0.1` or `[::1]`. Without `url`, only root-relative actions are accepted.
+- The endpoint is `https:` on the page's own origin, or on one listed in `allowedOrigins`. `http:` works only on the origin of a page on `localhost`, `127.0.0.1` or `[::1]`. Without `url`, only root-relative actions are accepted. A relative `action` resolves against the page's first `<base href>`, as in a browser. That includes one in a hidden element or in the fallback content of `<canvas>`, `<object>`, `<audio>`, `<video>` or `<map>`, but not one in `<template>`, `<noscript>`, `<svg>` or `<math>`.
 - No field is a password or file, or has a name that suggests a token, session or other credential.
 - No submit control overrides the form (`formaction`, `formmethod`, `formenctype`, `formtarget`), and every control's owner and meaning is clear. An `id` that any other element shares, or a character reference core does not know, makes them unclear.
 - Every required control can be filled in, and one table can say what is required. A required checkbox that shares its name with others, for example, rejects the form as `ambiguous_required`.
 
 As in a browser, submitting a `GET` form replaces any query in its `action`, so `endpoint` never has one. In `uriTemplate`, hidden fields appear with their fixed values, each as often as the form has them, and a repeated field is an RFC 6570 expression such as `{&tags*}`. A text field that several controls share says how many there are, as `count` and as `text, repeated 3 times`. A hidden control with no value, often a trap for bots, is left out.
+
+### Declared actions (`actions`)
+
+Some pages offer an action only through script, such as an availability check whose `<form>` has no `action`. If the server answers a plain `GET` request with the same result, you can declare that action. Marque then adds it to the rewritten page, as an ordinary form in compact HTML and as an entry of `## Actions` in Markdown. Both have the same endpoint, fields and allowed values. Nobody who gets the original page sees it. Without `actions`, or with `null`, nothing changes.
+
+```js
+import { optimize, prepareActions } from "marque";
+
+const paths = ["/products"];
+const actions = prepareActions([{
+  path: "/products",
+  title: "Check availability",
+  endpoint: "/api/availability",
+  fields: [
+    { name: "sku", label: "Product", type: "select", required: true, options: [{ value: "desk", label: "Desk" }, { value: "chair", label: "Chair" }] },
+    { name: "store", label: "Store", type: "select", required: true, options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+  ],
+}], { paths });
+
+optimize(request, await fetch(request), paths, { actions, url: "https://example.com/products" });
+```
+
+Declare only read-only `GET` endpoints that are public. Marque checks how an action is described, not what its endpoint does, and never calls it.
+
+#### Configuration
+
+The list is plain JSON. Unknown keys, getters, class instances and values of another type are errors.
+
+| Key of an action | Value |
+| --- | --- |
+| `path` | Required. The exact path of the page, without a query, percent-encoding or dot segments |
+| `title` | Required. 1 to 120 characters |
+| `description` | 1 to 300 characters |
+| `endpoint` | Required. A path on the same site, of letters, digits, `.`, `_`, `~`, `-` and `/`. No host, query, percent-encoding or dot segments |
+| `fields` | Required. 1 to 20 fields with different names |
+| `submit` | The button's text, 1 to 80 characters. `"Submit"` by default |
+
+Every field has a `name` (a letter, then up to 63 letters, digits, `_` or `-`), a `label` (1 to 120 characters), a `type` and optionally `required`. A name that suggests a credential or token is an error, by the same rule as for [the page's own forms](#actions-extractactions). For declared actions, `prepareActions` also refuses names that plainly ask for contact details, such as `email`, `ownerEmail`, `phone` or `mobile`. Names such as `emailSeats` are allowed, and so is `"email"` as the value of an option.
+
+**Never collect personal data through a declared action.** The query string of a `GET` request is public: servers, CDNs, proxies, browsers and agents log it. Do not ask for personal identifiers or contact details in any form, including `number` fields, `select` choices and defaults. The check of names catches only obvious mistakes, so this remains your responsibility.
+
+| `type` | Other keys |
+| --- | --- |
+| `"select"` | `options`, 1 to 50 of `{ value, label }` with different values, and `default`, one of those values |
+| `"number"` | `min`, `max`, `step` and `default`, all numbers. With `min`, the default must be a whole number of steps above it, as browsers require. Without `step` the steps are 1 |
+| `"checkbox"` | `value`, `"true"` by default, and `checked`, `false` by default |
+
+There is no other type, so free text, hidden values, passwords and files cannot be declared. A list may have 64 actions, 8 for one path, 100 options in one action, and 64 KiB in all as JSON. Paths and endpoints have up to 255 characters. No text may have control or bidirectional characters.
+
+An endpoint may not be the path of a page with actions. Pass `{ paths }`, your enrolled paths, to also refuse actions for pages that are not enrolled and endpoints that are. `prepareActions` accepts its own result, and with `paths` checks it again. Its `actions` are always written in the same way by `JSON.stringify`, so they can be embedded in a build or be part of a cache key.
+
+`prepareActions(undefined)` and `prepareActions([])` return an empty configuration, and `prepareActions(null)` throws. The serving functions also accept a plain list, but then check it on every call, and an invalid one is only reported as `invalid_actions`. Prepare the list at startup or build time, so that a mistake stops the deployment.
+
+`previewActions(actions, path, { url })` returns what would be added to a page, with its size in bytes.
+
+#### When they are added
+
+- `url` is the page's public address, and you must state it: Marque never takes it from the request. It must be `https:`, or `http:` on `localhost`, `127.0.0.1` or `[::1]`, without credentials, and its path must be the page's.
+- An action whose endpoint is already used by a visible form on the page is left out, even if that form is not one a reader can submit. A form without an `action`, driven by script, does not count. The page's own forms are never changed, and [all their checks](#actions-extractactions) still apply.
+- The form goes at the end of `<main>`, or else of the page. If that place is hidden, inside an open form, table, link or list, or otherwise unclear, compact HTML goes without the actions.
+- If the page's `<base href>` would move an endpoint, or cannot be read exactly, neither format gets the actions. It is found by [the same rule](#actions-extractactions) as for the page's own forms.
+- The same goes, with `unsafe_document_base`, if the first `<base href>` is in a `<select>`, or in HTML content inside `<svg>` or `<math>` such as `<foreignObject>`, even if it is harmless: parsers disagree on whether it counts. This affects declared actions only, not the page's own forms or pages without `actions`.
+- The finished page is read back, and is served only if each added form is exactly the declared action.
+- On a page declared as `us-ascii`, other characters are written as character references.
+- The page must still be smaller than the original. If it is not, a reader gets the usual compact HTML without the actions. A page with nothing to remove is not changed.
+- When both formats can carry the actions, or neither can, a reader's Markdown must be smaller than the compact HTML, as always. When only the Markdown can, a reader that prefers Markdown gets it as long as it is smaller than the original, even if the compact HTML without the actions is smaller still. A reader never gets Markdown without the actions when the compact HTML has them. Other clients get the Markdown without them when there is no room.
+
+When you convert compact HTML yourself, pass the same `actions` and `url`: `htmlToMarkdown(compactHtml, { url, originalHtml, actions })`. If `compactHtml` already has the added forms, they are recognized and not repeated as text. The `data-marque-actions` attribute alone proves nothing. Only markup that is byte for byte what Marque writes for this configuration is recognized, and never what the original page already had.
+
+#### Reporting (`onActions`)
+
+When `options.onActions` is a function, `optimize` and `optimizeHtml` call it exactly once per call, synchronously, before returning. `onDecision` is unchanged, and its byte counts are those of the page served. The snapshot has only codes and counts. Errors in the callback never affect serving.
+
+```js
+{ status: "applied" | "skipped" | "none", reason: string, format: "html" | "markdown" | null,
+  configured: number, applied: number, skippedDuplicate: number, bytesAdded: number | null }
+```
+
+`configured` counts the actions declared for the page. It is 0 when Marque stopped before looking at them.
+
+| `status` | `reason` |
+| --- | --- |
+| `applied` | `applied` when all were added, `applied_partial` when the page's own forms already covered some |
+| `none` | `not_configured`, `no_actions_for_path` |
+| `skipped` (nothing rewritten) | `request_bypass`, `response_bypass`, `page_fallback`, `no_change` |
+| `skipped` (configuration) | `invalid_actions`, `invalid_path`, `missing_public_url`, `invalid_public_url`, `url_path_mismatch` |
+| `skipped` (page) | `duplicate_native_action`, `action_limit_exceeded` (more than 32 with the page's own), `unsafe_document_base`, `unsafe_document_structure`, `over_budget` |
 
 ### Markdown for other clients (`markdownByAccept`)
 
@@ -365,13 +454,15 @@ When `options.onOriginalHtml` is a function, `optimize` calls it with the origin
 
 ### Internal module exports
 
-`core/index.mjs` keeps exactly the 24 exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
+`core/index.mjs` keeps exactly the 26 exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
 
 - `core/agents.mjs`: `inspectAgent(request, options?)` returns the `classification` together with the facts behind it, all booleans or closed values: `ambiguous`, `matchedKinds`, `hasSignatureHeaders`, `hasSignedBrowserHint`, `hasKnownFetcherSignature`, `malformedUserAgent`, `malformedSignatureAgent`, `conflictingSignals`, `hasInteractiveConflict`, `hasCrawlerConflict`, and `verificationFailed`. `parseSignatureAgent(headerValue)` strictly parses the RFC 8941 string and dictionary forms and returns `{ valid, authorities }`. The authorities are sender-controlled text, so do not log them. `matchIpCidr(ip, cidr)` and `matchIpRanges(ip, ranges)` return booleans. None of them throws.
 - `core/policy.mjs`: `requestEligibility(request, paths, options?)` returns `{ ok: true }` or `{ ok: false, reason }`, and `inspectResponseEligibility(response, maxBytes)` returns `{ ok: true, charset }` or `{ ok: false, reason }`. Neither throws, and both use the `bypass` reason codes listed above. `requestEligibility` is `inspectRequestDelivery` without the mode, and `shouldOptimize` and `responseEligibility` are thin wrappers over the two. `isNavigationRequest(request)` is the navigation check above, and returns `true` for unknown or malformed values. `defensiveAgentOptions(options)` copies only `host`, `verifiedSignature` and `verifySignature`, and returns `undefined` when none is present. A missing or invalid `maxBytes` means `DEFAULT_MAX_BYTES`. `parseDirectives`, `directives`, `parseHtmlContentType`, and `CDN_CACHE_HEADERS` are exported here too.
 - `core/optimize.mjs`: the header rules used for Markdown responses. `mergeRobotsTag(existingHeader, metaDirectives)` returns the merged `X-Robots-Tag` or `null`, `hasCanonicalLinkHeader(linkValue)` tells whether a `Link` value already names a canonical URL, and `formatCanonicalLink(canonicalUrl)` returns a `Link` entry, or `null` for an unusable URL.
 - `core/actions.mjs`: `extractActionsFromTokens(tokens, options?)` works on buffered `inspectHtml` tokens, `cssHiding(tokens)` returns a function of an element's name and raw attributes that says whether the page's `<style>` elements hide it (`true`, `false` or `"unclear"`), `renderActions(actions)` writes the Markdown section and `parseMarkdownActions(markdown)` reads it back. `compareActionContracts(expected, actual)` returns `null`, or a reason code for the first difference in tool name, method, endpoint, fields, required or repeated flags, allowed or fixed values, or query template.
-- `core/html.mjs`: `inspectHtml(html, options?)` runs the transform in one tokenizer pass and returns `{ html, changed, reason, stats }`, where `reason` is `optimized`, `no_change`, or a fallback code with `html: null`. Its `options.onToken` observer receives one plain object per token, with `kind` of `script`, `style`, `link`, `comment`, `tag`, or `text`. Tokens carry `inert` (inside an inert `<template>`), and `tag` and `text` tokens also carry `hidden` (inside a hidden element or closed `<dialog>`). Observer errors are ignored. `optimize` never passes `onToken` through.
+  For [declared actions](#declared-actions-actions), `isPreparedActions(value)` recognizes only what this module's `prepareActions` returned, `toDeclaredActionContracts(prepared, path, url)` returns a page's actions in the shape of `extractActions`, `renderDeclaredActionsHtml(actions, { asciiOnly })` writes the `<section>` of forms, and `projectHtmlActions(compactHtml, { originalHtml, actions, url, path, maxBytes, charset })` adds it to a page and returns `{ html, changed, appliedActions, skippedDuplicates, diagnostic }`. `selectDeclaredActions`, `admitDeclaredActions`, `declaredStatus` and `withoutProjectedActions` are shared with `markdown.mjs` and `optimize.mjs`.
+- `core/markdown.mjs`: `inspectMarkdown(compactHtml, options?)` is `htmlToMarkdown` with a report: `{ markdown, reason, robots, robotsDirectives, canonical, ambiguousCanonical, stats }`, plus `actions` and `rejectedActions` when there are any. With the `actions` option it also has `declaredActions`, the `onActions` snapshot without `format`.
+- `core/html.mjs`: `inspectHtml(html, options?)` runs the transform in one tokenizer pass and returns `{ html, changed, reason, stats }`, where `reason` is `optimized`, `no_change`, or a fallback code with `html: null`. Its `options.onToken` observer receives one plain object per token, with `kind` of `script`, `style`, `link`, `comment`, `tag`, or `text`. Tokens carry `inert` (inside an inert `<template>`), and `tag` and `text` tokens also carry `hidden` (inside a hidden element or closed `<dialog>`). Observer errors are ignored. `options.onSpan` receives the position of every tag, as `start` and `next`. `optimize` never passes either through. `declaredMetaCharset(html)` is the `<meta>` prescan. `optimizeHtml` here is the transform alone, and the public one in `core/optimize.mjs` adds declared actions.
 
 Core modules import only these siblings.
 
@@ -383,7 +474,7 @@ Core modules import only these siblings.
 | `html.mjs` | `policy.mjs` |
 | `actions.mjs` | `html.mjs`, `policy.mjs` |
 | `markdown.mjs` | `actions.mjs`, `html.mjs`, `policy.mjs` |
-| `optimize.mjs` | `policy.mjs`, `html.mjs`, `markdown.mjs`, `negotiation.mjs` |
+| `optimize.mjs` | `policy.mjs`, `html.mjs`, `actions.mjs`, `markdown.mjs`, `negotiation.mjs` |
 
 `policy.mjs` stays free of `html.mjs`, `actions.mjs`, `markdown.mjs` and `optimize.mjs`, so request checks load no HTML or Markdown code.
 
@@ -498,7 +589,7 @@ Text inside a `hidden` element (any value except `until-found`) or a `<dialog>` 
 
 - `optimizeHtml` has no HTTP request or response context. It assumes the caller approved the route at build time, skipping user-agent, method, path, query, unsafe header, status, `Content-Type`, charset, and `Cache-Control` checks. Callers serving its output must configure headers themselves so the reader variant stays `private, no-store` and separate from browser pages.
 - Because `optimizeHtml` takes a decoded string, byte-level checks (gzip/zstd signatures, UTF-16 BOM, C0 control bytes, invalid UTF-8, `us-ascii` high bytes, `<meta charset>`) do not apply. The NUL check still runs.
-- Both entry points share the same tokenizer, UTF-8 byte cap, malformed-input fallback, and shell detection, producing identical HTML bodies for the same input.
+- Both entry points share the same tokenizer, UTF-8 byte cap, malformed-input fallback, and shell detection, producing identical HTML bodies for the same input, also with the same `actions` and `url`.
 - When nothing changes, `optimize` returns the original `Response` object and `optimizeHtml` returns the original string.
 
 ## Develop and test

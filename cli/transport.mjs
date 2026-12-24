@@ -13,6 +13,7 @@ import { extractSafeHeaders } from "./headers.mjs";
 
 export const DEFAULT_FILE_URL = "https://example.invalid/check";
 export const SIMULATED_PUBLIC_CACHE_CONTROL = "public, max-age=300";
+export const MAX_ACTIONS_FILE_BYTES = 1024 * 1024;
 export const SIMULATED_CONTENT_TYPE = "text/html; charset=utf-8";
 
 /**
@@ -204,6 +205,60 @@ function syntheticResponse(status, headers) {
 }
 
 /**
+ * Read a regular file of at most `maxBytes`. Errors are TransportErrors built from
+ * `prefix` (of the code), `label` and `tooLarge` ({ code, message }); they never
+ * carry the path, the contents or the system's own message.
+ */
+async function readBoundedFile(path, maxBytes, { prefix, label, tooLarge }) {
+  const fail = (code, message) => new TransportError(`${prefix}_${code}`, `${label} ${message}`);
+  const oversized = () => new TransportError(tooLarge.code, tooLarge.message);
+  let handle;
+  try {
+    handle = await open(path, "r");
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw fail("not_regular", "path is not a regular file");
+    if (stat.size > maxBytes) throw oversized();
+    const buffer = new Uint8Array(maxBytes + 1);
+    let total = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw oversized();
+    }
+    return buffer.slice(0, total);
+  } catch (err) {
+    if (err instanceof TransportError) throw err;
+    if (err?.code === "ENOENT") throw fail("not_found", "file not found");
+    if (err?.code === "EACCES" || err?.code === "EPERM") throw fail("access_denied", "file is not readable");
+    if (err?.code === "EISDIR") throw fail("not_regular", "path is not a regular file");
+    throw new TransportError(`${prefix}_read_error`, `could not read the ${label} file`);
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+/**
+ * Read the --actions file's text, at most `maxBytes` (1 MiB). It is only decoded
+ * here: check() parses and validates it.
+ * @param {string} path
+ * @param {{ maxBytes?: number }} [options]
+ * @returns {Promise<string>}
+ */
+export async function loadActionsFile(path, { maxBytes = MAX_ACTIONS_FILE_BYTES } = {}) {
+  const bytes = await readBoundedFile(path, maxBytes, {
+    prefix: "actions_file",
+    label: "--actions",
+    tooLarge: { code: "actions_file_too_large", message: `--actions file is larger than ${maxBytes} bytes` },
+  });
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new TransportError("actions_file_read_error", "--actions file is not UTF-8 text");
+  }
+}
+
+/**
  * Read a local HTML fixture, capped at maxBytes, and wrap it in a Response.
  *
  * Without --public and without an explicit Cache-Control header the response
@@ -216,31 +271,11 @@ function syntheticResponse(status, headers) {
  * @returns {Promise<{ response: object, bytes: Uint8Array, simulatedHeaders: string[], responseHeaders: Record<string, string> | null }>}
  */
 export async function loadFileFixture(path, { maxBytes, public: simulatePublic = false, status = 200, headers = [] }) {
-  let handle;
-  let bytes;
-  try {
-    handle = await open(path, "r");
-    const stat = await handle.stat();
-    if (!stat.isFile()) throw new TransportError("file_not_regular", "input path is not a regular file");
-    if (stat.size > maxBytes) throw new TransportError("body_too_large", `file exceeds --max-bytes (${maxBytes})`);
-    const buffer = new Uint8Array(maxBytes + 1);
-    let total = 0;
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > maxBytes) throw new TransportError("body_too_large", `file exceeds --max-bytes (${maxBytes})`);
-    }
-    bytes = buffer.slice(0, total);
-  } catch (err) {
-    if (err instanceof TransportError) throw err;
-    if (err?.code === "ENOENT") throw new TransportError("file_not_found", "input file not found");
-    if (err?.code === "EACCES" || err?.code === "EPERM") throw new TransportError("file_access_denied", "input file is not readable");
-    if (err?.code === "EISDIR") throw new TransportError("file_not_regular", "input path is not a regular file");
-    throw new TransportError("file_read_error", "could not read the input file");
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+  const bytes = await readBoundedFile(path, maxBytes, {
+    prefix: "file",
+    label: "input",
+    tooLarge: { code: "body_too_large", message: `file exceeds --max-bytes (${maxBytes})` },
+  });
 
   // Repeated headers combine with HTTP semantics (Headers.append joins them with
   // ", "), so `--public --header "Cache-Control: no-store"` yields

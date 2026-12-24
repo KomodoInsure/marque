@@ -49,6 +49,48 @@ Replace `https://example.com` with your site's public origin. Marque uses it for
 
 nginx and Caddy serve compact HTML only. [Routing by host](integration/ADAPTER_ROUTES.md#markdown-markdown-true) has the exact headers and fallbacks.
 
+## Optional configured actions
+
+If your site already has a public, same-origin, read-only `GET` endpoint, such as a stock lookup, you can show assistants how to use it. Describe it once in a JSON file, and Marque adds a form to the compact HTML and a query template to the Markdown on the pages you choose. Your site provides and runs the endpoint. Marque never creates or calls it. This is off by default, and browsers and crawlers still get your normal pages unchanged.
+
+Save this as `actions.json`, or copy [`examples/configured-actions/actions.json`](examples/configured-actions/actions.json) from the source tree, and change it to match your endpoint:
+
+```json
+[
+  {
+    "path": "/products",
+    "title": "Check availability",
+    "endpoint": "/api/availability",
+    "fields": [
+      { "name": "sku", "label": "Product", "type": "select", "required": true,
+        "options": [{ "value": "desk", "label": "Desk" }, { "value": "chair", "label": "Chair" }] },
+      { "name": "store", "label": "Store", "type": "select", "required": true,
+        "options": [{ "value": "north", "label": "North" }, { "value": "south", "label": "South" }] }
+    ]
+  }
+]
+```
+
+Then check a saved copy of the page. This never calls the endpoint:
+
+```sh
+# Compact HTML
+node cli/check.mjs check --file products.html --public --url https://example.com/products --actions actions.json --expect-action GET:/api/availability --preview
+# Markdown
+node cli/check.mjs check --file products.html --public --url https://example.com/products --actions actions.json --markdown --expect-action GET:/api/availability --preview
+```
+
+| Host | How to turn it on |
+| --- | --- |
+| [Cloudflare Workers](adapters/cloudflare/README.md) | The JSON in `MARQUE_ACTIONS`, plus `MARQUE_SITE_ORIGIN` |
+| [Vercel Route Handler or custom middleware](adapters/vercel/README.md) | `actions` and `siteOrigin` on `createHandler` or `createMiddleware` |
+| [Vercel static sites](adapters/vercel/PREBUILT-ACTIONS.md) | `--actions actions.json` and `--site-origin` on `prebuilt.mjs` or `overlay.mjs` |
+| [Node.js, nginx, and Caddy](adapters/static/README.md) | `--actions actions.json` and `--site-origin` on `build.mjs`. nginx and Caddy serve the HTML only |
+| [AWS](adapters/aws/README.md) | Build with `--actions actions.json`, then deploy with `SiteActions=true` and `PublicSiteOrigin` |
+| [Custom Web handler](core/README.md) | `actions` and `url` in the `optimize()` options |
+
+Every host needs your site's public origin for this, even with Markdown off. To roll back, remove the setting and redeploy, rebuilding if your pages are built ahead of time. On Cloudflare, set `MARQUE_ACTIONS = "[]"` if your code also sets `actions`. On AWS, `SiteActions=false` is enough. [Routing by host](integration/ADAPTER_ROUTES.md#configured-actions-actions) has the field rules, limits, and fallbacks.
+
 ## Optional support for other agents
 
 By default Marque optimizes only for three reader names: `ChatGPT-User`, `Claude-User`, and `Perplexity-User`. When [reporting](#optional-reporting) is enabled, only those three are counted. Two more options cover other agents. Both are off by default, and neither turns on the other.

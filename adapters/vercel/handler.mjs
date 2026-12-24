@@ -8,7 +8,7 @@
 //
 // Standard Request/Response only. The HTML and Markdown work is core's: nothing here parses HTML.
 import * as core from "../../core/index.mjs";
-import { inspectRequestDelivery, optimize, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
+import { inspectRequestDelivery, optimize, prepareActions, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
 import { CDN_CACHE_HEADERS, parseHtmlContentType } from "../../core/policy.mjs";
 import { READER_FAMILIES } from "../../core/reader.mjs";
@@ -187,22 +187,55 @@ const STALE_HEADERS = Object.freeze([
 /** Drop a body nobody will read. Not awaited: a branch of a tee settles only with the other one. */
 const release = (response) => { response.body?.cancel?.()?.catch?.(() => {}); };
 
+const isLoopbackHost = (hostname) =>
+  hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "127.0.0.1" || hostname === "[::1]";
+
+/**
+ * The `actions` option, checked. Core checks the actions themselves; what it cannot know is where they are published
+ * and which path is Marque's own. No message repeats a configured value.
+ * @param {unknown} actions as for createHandler()
+ * @param {{ paths?: string[], origin: string | null, reservedPath?: string }} site the enrolled paths, the checked
+ *   `siteOrigin`, and the path below which this adapter answers itself
+ * @returns {object} core's prepared actions, to be handed to core as they are
+ * @throws {TypeError}
+ */
+function prepareSiteActions(actions, { paths, origin, reservedPath }) {
+  const prepared = prepareActions(actions, { paths });
+  if (prepared.actions.length === 0) return prepared;
+  if (origin === null) throw new TypeError("marque: siteOrigin is required when actions are configured");
+  const { protocol, hostname } = new URL(origin);
+  if (protocol !== "https:" && !isLoopbackHost(hostname)) {
+    throw new TypeError("marque: siteOrigin must use https when actions are configured, except on a loopback host");
+  }
+  for (const { endpoint } of prepared.actions) {
+    const encoded = new URL(endpoint, origin).pathname;
+    const pathname = attempt(() => decodeURIComponent(encoded)) ?? encoded; // however it is spelled
+    if (reservedPath !== undefined && (pathname === reservedPath || pathname.startsWith(`${reservedPath}/`))) {
+      throw new TypeError("marque: an action's endpoint must not be under the path reserved for Marque itself");
+    }
+  }
+  return prepared;
+}
+
 /** With `markdown` on, every version of a page says that the reader and its Accept header chose it. */
 const varyOnAccept = (headers) => headers.set("vary", mergeVaryHeader(headers.get("vary"), ["User-Agent", "Accept"]));
 
 /**
- * What the opt-in `markdown`, `metrics` and `observeAgents` options do, for createHandler() and for
+ * What the opt-in `markdown`, `metrics`, `observeAgents` and `actions` options do, for createHandler() and for
  * createMiddleware(). With all of them off, every response and event is exactly what it is without them.
- * @param {object} options as for createHandler()
+ * @param {object} options as for createHandler(). With `actions`, `reservedPath` is the path the adapter keeps for itself
  * @throws {TypeError} on invalid options
  */
 export function createServingExtras({
   markdown = false, metrics = false, observeAgents = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  actions, paths, reservedPath,
 } = {}) {
   for (const [name, value] of Object.entries({ markdown, metrics, observeAgents })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
   const origin = assertSiteOrigin(siteOrigin);
+  const preparedActions = prepareSiteActions(actions, { paths, origin, reservedPath });
+  const configuredActionPaths = new Set(preparedActions.actions.map((action) => action.path));
   const convert = htmlToMarkdown ?? core.htmlToMarkdown;
   const prefers = prefersMarkdown ?? corePrefersMarkdown;
 
@@ -294,20 +327,24 @@ export function createServingExtras({
     }
   }
 
-  /** representMarkdownOnly() with core's own converter: core does it all, but for the headers only Vercel needs. */
-  async function markdownByCore(request, page, paths, stopwatch, { path, evidence, finishHeaders }) {
+  /**
+   * The whole answer from core, but for the headers only Vercel needs. `coreOptions` says which formats core may
+   * choose from: with `markdown` it can be either, and without it compact HTML.
+   */
+  async function versionByCore(request, page, paths, stopwatch, { path, evidence, finishHeaders }, coreOptions) {
     // Core names only a canonical URL that the page declares. A reader's Markdown also gets the page's own URL
     // when there is none, and so must this. Only the original HTML tells the two cases apart.
-    const copy = origin === null ? null : attempt(() => page.clone());
+    const copy = origin === null || !coreOptions.markdown ? null : attempt(() => page.clone());
     const { response, rewritten, decision } = await optimizePage(request, page, paths, stopwatch, {
-      ...evidence, markdown: true, markdownByAccept: true, url: origin === null ? null : new URL(path, origin).href,
+      ...evidence, ...coreOptions, url: origin === null ? null : new URL(path, origin).href,
     });
     if (!rewritten) {
       if (copy) release(copy);
       return { served: null, decision };
     }
     finishHeaders(response.headers);
-    if (copy && !hasCanonicalLinkHeader(response.headers.get("link"))) {
+    const format = decision.format ?? "html"; // core names it only when it was given a choice
+    if (copy && format === "markdown" && !hasCanonicalLinkHeader(response.headers.get("link"))) {
       try {
         const { canonicalUrl, ambiguousCanonical } = extractHtmlMarkdownMetadata(await copy.text(), { enrolledPath: path, siteOrigin: origin });
         const { link } = buildMarkdownResponseHeaders({ link: response.headers.get("link") ?? undefined }, { canonicalUrl, ambiguousCanonical });
@@ -317,9 +354,21 @@ export function createServingExtras({
       }
     } else if (copy) release(copy);
     return {
-      served: { response, format: "markdown", facts: { reason: "optimized", htmlBytesBefore: decision.bytesBefore, htmlBytesAfter: decision.bytesAfter } },
+      served: { response, format, facts: { reason: "optimized", htmlBytesBefore: decision.bytesBefore, htmlBytesAfter: decision.bytesAfter } },
       decision,
     };
+  }
+
+  /** representMarkdownOnly() with core's own converter. */
+  const markdownByCore = (request, page, paths, stopwatch, about) =>
+    versionByCore(request, page, paths, stopwatch, about, { markdown: true, markdownByAccept: true });
+
+  /** The request for core, which knows only its own prefersMarkdown(), when the site's says yes and core's would not. */
+  function askingForMarkdown(request) {
+    if (corePrefersMarkdown(request.headers.get("accept"))) return request;
+    const headers = new Headers(request.headers);
+    headers.set("accept", "text/markdown");
+    return new Request(request.url, { method: request.method, headers });
   }
 
   /**
@@ -413,6 +462,31 @@ export function createServingExtras({
      * @returns {Promise<{ served: { response: Response, format: "markdown", facts: object } | null, decision: object | null }>}
      */
     representMarkdownOnly: (...args) => (convert === core.htmlToMarkdown ? markdownByCore : markdownByConverter)(...args),
+
+    /** Whether the site configured an action for exactly this enrolled path. */
+    hasActions: (path) => configuredActionPaths.has(path),
+
+    /**
+     * The version of a page with a configured action, for any client core accepts, or null when the original
+     * answers. Core puts the action in and chooses the format in one step, because only core knows whether a version
+     * still has the action: nothing here may convert a page again, also not the site's own `htmlToMarkdown`. It
+     * leaves the stopwatch running, as optimizePage() does.
+     * @param {Request} request
+     * @param {Response} page still readable when `served` is null
+     * @param {string[]} paths
+     * @param {object} stopwatch
+     * @param {{ path: string, evidence?: object, isReader: boolean, wantsMarkdown: boolean, finishHeaders: (headers: Headers) => void }} options
+     *   as for representMarkdownOnly(). A client that is not a reader never gets compact HTML
+     * @returns {Promise<{ served: { response: Response, format: "html" | "markdown", facts: object } | null, decision: object | null }>}
+     */
+    async representWithActions(request, page, paths, stopwatch, { isReader, wantsMarkdown, ...about }) {
+      const coreRequest = wantsMarkdown ? askingForMarkdown(request) : request;
+      const version = await versionByCore(coreRequest, page, paths, stopwatch, about, {
+        actions: preparedActions, ...(wantsMarkdown ? { markdown: true } : {}), ...(isReader ? {} : { markdownByAccept: true }),
+      });
+      if (markdown && version.served) varyOnAccept(version.served.response.headers);
+      return version;
+    },
 
     /**
      * The event fields the options add, none without them. Stops the clock, so call it last: what the
@@ -520,11 +594,15 @@ export function resolveTarget(requestUrl, prefix, paths) {
  * @param {() => string | undefined} [options.readRegion] for `metrics`; defaults to the VERCEL_REGION variable
  * @param {(html: string, options: { url?: string, originalHtml?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
  * @param {(accept: string | null) => boolean} [options.prefersMarkdown] defaults to core's
+ * @param {object[]} [options.actions] none by default: read-only GET actions of the site's own that its pages do not
+ *   show as a form, each for one enrolled path, as core's prepareActions() takes them. They are added to that page's
+ *   compact HTML and Markdown when the result is still smaller than the original. Needs `siteOrigin`, also without
+ *   `markdown`. Marque never calls an endpoint. A page with an action never uses the cache or `htmlToMarkdown`
  */
 export function createHandler({
   paths, prefix = "/api/marque", upstream, loadPage, decodedUpstream, analytics, waitUntil, cache,
   markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
-  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p.startsWith("/"))) {
     throw new TypeError("marque: createHandler needs a non-empty array of exact paths");
@@ -534,7 +612,9 @@ export function createHandler({
     throw new TypeError(`marque: bad prefix ${JSON.stringify(prefix)}`);
   }
   const active = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
-  const extras = createServingExtras({ markdown, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown });
+  const extras = createServingExtras({
+    markdown, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, paths, reservedPath: prefix,
+  });
   const readEvidence = createServingEvidenceReader({ getAgentEvidence, trustVercelVerifiedBot: active.trustVercelVerifiedBot });
   const enrolled = Object.freeze([...paths]);
   const fetchUpstream = upstream ?? ((request) => globalThis.fetch(request));
@@ -641,9 +721,12 @@ export function createHandler({
     return served.response;
   }
 
-  /** The answer to a client that is not a reader but asks for Markdown: that, or the page as it is. */
-  async function serveMarkdownOnly({ orig, target, evidence, tracker, stopwatch }, page) {
-    const { served, decision } = await extras.representMarkdownOnly(orig, page, enrolled, stopwatch, { path: target, evidence, finishHeaders });
+  /**
+   * The answer that `represent` makes in one step, or the page as it is: representMarkdownOnly() for a client that is
+   * not a reader but asks for Markdown, and representWithActions() for every client of a page with an action.
+   */
+  async function serveVersion({ orig, target, evidence, tracker, stopwatch }, page, represent, client) {
+    const { served, decision } = await represent(orig, page, enrolled, stopwatch, { path: target, evidence, finishHeaders, ...client });
     if (decision) tracker?.observeDecision(decision);
     if (served === null) {
       const response = clean(page);
@@ -737,14 +820,18 @@ export function createHandler({
     if (!isReader && !wantsMarkdown) return serveOriginal(visit, "markdown_not_preferred");
     stopwatch.pause();
 
-    const serveLoaded = (page) =>
-      (isReader ? serve(visit, page, wantsMarkdown) : serveMarkdownOnly(visit, page));
+    const hasActions = extras.hasActions(target);
+    const serveLoaded = (page) => {
+      if (hasActions) return serveVersion(visit, page, extras.representWithActions, { isReader, wantsMarkdown });
+      return isReader ? serve(visit, page, wantsMarkdown) : serveVersion(visit, page, extras.representMarkdownOnly);
+    };
     // A page from loadPage is not compared with the client's validators, so a conditional request skips it:
     // the app gets the condition, and its 304 or 412 comes back as it is. A 200 is optimized as always.
     // The request is its own copy: the caller may change it, and `orig` still decides eligibility.
     const page = loadPage && !hasConditionalHeader(orig) && await loadPage(target, originalRequest(request, target));
     if (page) return serveLoaded(page);
-    if (pageCache && isReader && !wantsMarkdown) return serveCached(visit);
+    // The cache's key does not say which actions a page was made with, so a page with one never gets there.
+    if (pageCache && isReader && !wantsMarkdown && !hasActions) return serveCached(visit);
     return serveLoaded(await selfFetch(visit));
   }
 

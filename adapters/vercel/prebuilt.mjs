@@ -25,10 +25,12 @@ import { parseArgs } from "node:util";
 import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
 import { assertMarkdownHeadersKept, assertObservationOptions, assertSiteOrigin } from "./contracts.mjs";
 import {
-  EDGE_BUNDLE_LIMIT_BYTES, PACKAGE_ROOT, STATIC_ADAPTER_DIR, VERCEL_MAX_ROUTES, assertMiddlewarePath, assertPlainDirectory, checkPaths,
+  ACTIONS_USAGE, EDGE_BUNDLE_LIMIT_BYTES, PACKAGE_ROOT, STATIC_ADAPTER_DIR, VERCEL_MAX_ROUTES, assertActionAllowedByCsp, assertActionEndpoints,
+  assertMiddlewarePath, assertPlainDirectory, checkPaths,
   POSTHOG_FLAGS, POSTHOG_USAGE, createFunctionBundle, createInternal404Route, createMiddlewareRoutesForPaths, describeAnalytics,
   describeArgumentError, describeExtras, describePages, hasActiveMetrics, hasExactNames, listPublicFiles, lstatOrNull,
-  optimizeEnrolledHtml, postHogOptionsFromFlags, realTarget, resolveObservation, resolvePostHog, summarizeObservation, within,
+  optimizeEnrolledHtml, postHogOptionsFromFlags, readActionsFile, realTarget, resolveActions, resolveObservation, resolvePostHog, summarizeActions,
+  summarizeObservation, within,
 } from "./prebuilt-bundle.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, checkResponseHeaders } from "./prebuilt-runtime.mjs";
 import { assertExactPath, buildMarkdownResponseHeaders, conditionsMatch } from "./rewrites.mjs";
@@ -348,6 +350,10 @@ function swapIntoPlace(vercelDir, stage) {
  *   which bot it verified. Only for a deployment that Vercel itself serves
  * @param {object | null} [options.agentIpRanges] with `observeAgents`, the IP ranges that agents' operators publish, as
  *   `{ expiresAt, families }`. See normalizeAgentIpRanges(). Always checked, even where it does nothing
+ * @param {object[] | object} [options.actions] read-only GET lookups to add to enrolled pages, as core's prepareActions()
+ *   takes or returns them. A reader gets each as a form in the page's compact HTML and in its Markdown. Nobody else
+ *   does. They need `siteOrigin`, https: or on a loopback host. Undefined or [] changes nothing, and anything
+ *   invalid is refused, also when `enabled` is false. See PREBUILT-ACTIONS.md
  * @param {string} [options.middlewarePath]
  * @param {boolean} [options.trailingSlash]
  * @param {boolean} [options.cleanUrls]
@@ -358,7 +364,7 @@ export async function buildStaticOutput({
   staticDir, outDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
   profile = false, markdown = false, metrics = false, siteOrigin = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH,
   trailingSlash = false, cleanUrls = false, headerRules = [], observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
-  agentIpRanges = null, quiet = false,
+  agentIpRanges = null, actions, quiet = false,
 } = {}) {
   for (const [name, value] of Object.entries({ markdown, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
@@ -376,6 +382,10 @@ export async function buildStaticOutput({
   const config = createConfig({
     paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules, isAllMarkdown: false, signalOptions: observation.signals,
   });
+  const prepared = resolveActions(actions, { enabled, paths, siteOrigin: origin, middlewarePath });
+  const rules = config.routes.filter((route) => route.headers && route.continue);
+  assertActionEndpoints(prepared, { paths, siteOrigin: origin, routes: config.routes, compileRoute: compileSrc });
+  for (const enrolledPath of prepared.paths) assertActionAllowedByCsp(prepared, enrolledPath, headersForPath(rules, enrolledPath));
 
   const { source, vercelDir } = resolveOutput(staticDir, outDir);
   const files = listPublicFiles(source, { reserved: [middlewarePath, STATIC_ADAPTER_DIR] });
@@ -394,12 +404,13 @@ export async function buildStaticOutput({
   const enrolledSummary = [];
   let bundle = null;
   if (enabled) {
-    const rules = config.routes.filter((route) => route.headers && route.continue);
     const pages = {};
     const responseHeaders = {};
     const markdownHeaders = {};
     for (const enrolledPath of paths) {
-      const { page, summary, markdownMetadata } = await readEnrolledPage(source, files, enrolledPath, { cleanUrls, markdown, metrics: isMeasured, siteOrigin: origin });
+      const { page, summary, markdownMetadata } = await readEnrolledPage(source, files, enrolledPath, {
+        cleanUrls, markdown, metrics: isMeasured, siteOrigin: origin, actions: prepared,
+      });
       pages[enrolledPath] = page;
       responseHeaders[enrolledPath] = headersForPath(rules, enrolledPath);
       if (page.markdown !== undefined) { // a page without one is only ever HTML, whatever the reader prefers
@@ -443,6 +454,7 @@ export async function buildStaticOutput({
     metrics: bundle !== null && isMeasured,
     siteOrigin: origin,
     ...summarizeObservation(observation, bundle !== null),
+    ...summarizeActions(prepared),
     staticFilesCount: files.length,
     funcBytes: bundle?.bytes ?? 0,
     funcGzipBytes: bundle?.gzipBytes ?? 0,
@@ -609,7 +621,8 @@ ${POSTHOG_USAGE}
                            effect: no event would carry them, so no sizes are worked out. --analytics-posthog
                            counts as analytics here too
   --site-origin <origin>   the site's public origin, such as https://example.com, for --markdown: absolute links,
-                           and the canonical URL of a page that names none
+                           and the canonical URL of a page that names none. Required with --actions
+${ACTIONS_USAGE}
   --observe-agents         let analytics events say which known agent made a request (off by default). Routes those
                            agents to the function. No response changes. Without analytics this has no effect
   --markdown-by-accept     with --markdown, also route requests whose Accept header names text/markdown (off by default)
@@ -626,7 +639,7 @@ ${POSTHOG_USAGE}
 const FLAGS = {
   "static-dir": { type: "string" }, "out-dir": { type: "string" }, paths: { type: "string" }, off: { type: "boolean" },
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
-  profile: { type: "boolean" }, markdown: { type: "boolean" }, metrics: { type: "boolean" }, "site-origin": { type: "string" },
+  profile: { type: "boolean" }, markdown: { type: "boolean" }, metrics: { type: "boolean" }, "site-origin": { type: "string" }, actions: { type: "string" },
   "observe-agents": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
   "trailing-slash": { type: "boolean" },
   "clean-urls": { type: "boolean" }, "headers-json": { type: "string" }, "middleware-path": { type: "string" },
@@ -642,6 +655,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
     if (!flags.help) {
       for (const name of ["static-dir", "out-dir"]) if (!flags[name]) throw new Error(`--${name} is required`);
       if (!flags.off && !flags.paths) throw new Error("--paths is required unless --off is given");
+      if (flags.actions === "") throw new Error("--actions needs a file");
       analyticsPostHog = postHogOptionsFromFlags(flags);
     }
   } catch (error) {
@@ -661,6 +675,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
         throw new Error("marque: --headers-json is not a readable JSON file");
       }
     }
+    const actions = flags.actions === undefined ? undefined : readActionsFile(flags.actions);
     await buildStaticOutput({
       staticDir: flags["static-dir"],
       outDir: flags["out-dir"],
@@ -674,6 +689,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       markdown: flags.markdown,
       metrics: flags.metrics,
       siteOrigin: flags["site-origin"],
+      actions,
       observeAgents: flags["observe-agents"],
       markdownByAccept: flags["markdown-by-accept"],
       trustVercelVerifiedBot: flags["trust-vercel-verified-bot"],

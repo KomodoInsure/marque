@@ -9,10 +9,15 @@
 //   node adapters/cloudflare/verify.mjs --base-url <http(s)://origin> --phase <before|on|rollback>
 //                                       [--path /pricing] [--excluded-path /app] [--baseline-sha256 <hex>]
 //                                       [--reader-first] [--require-cache-hit] [--json]
+//                                       [--site-origin <origin> [--actions <file>] [--markdown]]
 //     Explicit staging check over real HTTP. Only runs when --base-url is given.
 //     --reader-first and --require-cache-hit are opt-in and valid only with --phase on:
 //     --reader-first probes reader1 -> browser1 -> browser2 -> reader2 (default browser1 first);
 //     --require-cache-hit additionally fails unless browser2 is a 200 HTML cf-cache-status: HIT.
+//     --site-origin <origin> is the deployed MARQUE_SITE_ORIGIN, and needs one or both of these, also
+//     only with --phase on: --actions <file> is the deployed MARQUE_ACTIONS as a JSON file, so that the
+//     expected reader pages have them; --markdown is for a Worker with MARQUE_MARKDOWN on, and adds a
+//     reader that prefers Markdown, whose answer must also be exactly core's.
 //     Synthetic GET/HEAD requests only; never logs URLs, raw headers or credentials.
 //
 // Exit codes: 0 all required checks pass, 1 a check failed, 2 bad arguments.
@@ -22,14 +27,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-import { optimize } from "../../core/index.mjs";
+import { extractActions, optimize, prepareActions } from "../../core/index.mjs";
 import { parseDirectives } from "../../core/policy.mjs";
-import { createWorker, DEFAULT_PATHS } from "./index.mjs";
+import { createWorker, DEFAULT_PATHS, isTrustedActionOrigin, parseSiteOrigin } from "./index.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
 import { ENROLLED_PAGES, INELIGIBLE_RESPONSES, STALE_HEADERS, USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { createSharedCache } from "../../integration/test-helpers/shared-cache.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const PREFERS_MARKDOWN = "text/markdown, text/html;q=0.9"; // what assistants really send
 const BROWSER_UA = USER_AGENTS.browsers.Chrome;
 const READER_UA = USER_AGENTS.readers["ChatGPT-User"];
 const PHASES = ["before", "on", "rollback"];
@@ -407,6 +413,82 @@ async function rollback(check) {
   return { transitions, emptyMarquePathsIsRollback: !hasForbiddenCacheDirective(new Headers(s.headers).get("cache-control")) };
 }
 
+// One site-configured action on a synthetic page. Marque describes it and never calls it. The
+// page carries script weight, as real ones do, because an action has to fit in what is saved.
+const ACTIONS_SITE = "https://harrier.example";
+const ACTIONS_PATH = "/products";
+const ACTIONS_ENDPOINT = "/api/availability";
+const ACTIONS = [{
+  path: ACTIONS_PATH,
+  title: "Check availability",
+  endpoint: ACTIONS_ENDPOINT,
+  fields: [
+    { name: "sku", label: "Product", type: "select", required: true, options: [{ value: "desk", label: "Desk" }, { value: "chair", label: "Chair" }] },
+    { name: "store", label: "Store", type: "select", required: true, options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+  ],
+}];
+
+const ACTIONS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Products</title>
+  <script>${"window.state = 1;".repeat(200)}</script>
+</head>
+<body>
+  <h1>Products</h1>
+  <p>Standing desks start at $399 with pickup at either store.</p>
+</body>
+</html>
+`;
+
+// Configured actions, then env.MARQUE_ACTIONS="[]", on ONE Worker and ONE shared cache.
+async function configuredActions(check) {
+  const G = "actions";
+  const upstream = async () => publicHtml(ACTIONS_HTML);
+  const cache = createSharedCache(upstream);
+  const worker = createWorker({ paths: [ACTIONS_PATH], upstream: cache.fetch });
+  const plainWorker = createWorker({ paths: [ACTIONS_PATH], upstream });
+  const on = { MARQUE_ACTIONS: JSON.stringify(ACTIONS), MARQUE_SITE_ORIGIN: ACTIONS_SITE, MARQUE_MARKDOWN: "true" };
+  const off = { ...on, MARQUE_ACTIONS: "[]" };
+  const { MARQUE_ACTIONS: _, ...never } = on;
+  const visit = async (w, env, ua, accept) => {
+    const s = await snap(await w.fetch(makeRequest(ACTIONS_PATH, { ua, headers: { accept }, base: ACTIONS_SITE }), env, makeCtx()));
+    return { ...s, h: new Headers(s.headers), text: new TextDecoder().decode(s.bytes) };
+  };
+  const HTML = "text/html";
+  const MARKDOWN = "text/markdown";
+  const origin = await snap(await upstream());
+  const endpoints = (html) => extractActions(html, { url: ACTIONS_SITE + ACTIONS_PATH }).actions.map((action) => action.endpoint);
+  const isPrivate = (s) => hasPrivateNoStore(s.h.get("cache-control")) && s.bytes.length < origin.bytes.length;
+
+  const browser = await visit(worker, on, BROWSER_UA, HTML);
+  const html = await visit(worker, on, READER_UA, HTML);
+  const markdown = await visit(worker, on, READER_UA, MARKDOWN);
+  check(G, "active: browser gets byte-identical origin HTML", identical(browser, origin), { bytes: browser.bytes.length });
+  check(G, "active: compact reader HTML has the configured action, private and smaller than the original",
+    isPrivate(html) && endpoints(html.text).includes(ACTIONS_SITE + ACTIONS_ENDPOINT), { bytes: html.bytes.length, originBytes: origin.bytes.length });
+  check(G, "active: reader Markdown has the configured action, private and smaller than the original",
+    isPrivate(markdown) && /^text\/markdown\b/.test(markdown.h.get("content-type") || "") && markdown.text.includes(`GET ${ACTIONS_SITE}${ACTIONS_ENDPOINT}`),
+    { bytes: markdown.bytes.length, originBytes: origin.bytes.length });
+
+  const offHtml = await visit(worker, off, READER_UA, HTML);
+  const offMarkdown = await visit(worker, off, READER_UA, MARKDOWN);
+  const offBrowser = await visit(worker, off, BROWSER_UA, HTML);
+  check(G, 'MARQUE_ACTIONS="[]": reader HTML and Markdown equal a Worker that never had actions',
+    identical(offHtml, await visit(plainWorker, never, READER_UA, HTML)) && identical(offMarkdown, await visit(plainWorker, never, READER_UA, MARKDOWN)),
+    { htmlBytes: offHtml.bytes.length, markdownBytes: offMarkdown.bytes.length });
+  check(G, 'MARQUE_ACTIONS="[]": browser gets byte-identical origin HTML', identical(offBrowser, origin), { bytes: offBrowser.bytes.length });
+  const stored = cache.stored(ACTIONS_SITE + ACTIONS_PATH);
+  check(G, "active -> [] on the same shared cache: it holds only the single origin entry",
+    stored.length === 1 && stored[0].text === new TextDecoder().decode(origin.bytes), { entries: stored.length, stats: { ...cache.stats } });
+  return {
+    path: ACTIONS_PATH, originBytes: origin.bytes.length,
+    active: { htmlBytes: html.bytes.length, markdownBytes: markdown.bytes.length },
+    disabled: { htmlBytes: offHtml.bytes.length, markdownBytes: offMarkdown.bytes.length },
+  };
+}
+
 /**
  * Lean wrangler.toml guard (not a TOML parser): strips `#` comments outside double-
  * or single-quoted strings, then rejects any `*`, any singular `route =`, and any bare string inside
@@ -464,6 +546,7 @@ export async function runOfflineVerify() {
   const content = await contentPreservation(check);
   const bypass = await bypasses(check);
   const roll = await rollback(check);
+  const actions = await configuredActions(check);
   config(check);
   const failed = checks.filter((c) => !c.ok).length;
   return {
@@ -471,7 +554,7 @@ export async function runOfflineVerify() {
     note: "Local simulation: real Worker module, offline Kestrel origin, in-memory shared cache. Not live Cloudflare CDN evidence.",
     ok: failed === 0,
     summary: { passed: checks.length - failed, failed, total: checks.length },
-    evidence: { cache, content, ...bypass, ...roll },
+    evidence: { cache, content, ...bypass, ...roll, actions },
     checks,
   };
 }
@@ -482,10 +565,31 @@ function validPath(p) {
   return typeof p === "string" && p.startsWith("/") && !p.startsWith("//") && !/[*?#\s\\]/.test(p);
 }
 
+/** The JSON in the --actions file. Neither the path nor the content is ever repeated in a message. */
+function readActionsFile(file) {
+  let bytes;
+  try {
+    bytes = readFileSync(file);
+  } catch {
+    throw new CliError("--actions file cannot be read");
+  }
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new CliError("--actions file is not valid UTF-8");
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new CliError("--actions file is not valid JSON");
+  }
+}
+
 export function parseArgs(argv) {
-  const opts = { json: false, help: false, readerFirst: false, requireCacheHit: false, baseUrl: undefined, phase: undefined, path: "/pricing", excludedPath: "/app", baselineSha256: undefined };
-  const flags = { "--json": "json", "--help": "help", "-h": "help", "--reader-first": "readerFirst", "--require-cache-hit": "requireCacheHit" };
-  const valued = { "--base-url": "baseUrl", "--phase": "phase", "--path": "path", "--excluded-path": "excludedPath", "--baseline-sha256": "baselineSha256" };
+  const opts = { json: false, help: false, readerFirst: false, requireCacheHit: false, markdown: false, baseUrl: undefined, phase: undefined, path: "/pricing", excludedPath: "/app", baselineSha256: undefined, actions: undefined, siteOrigin: undefined };
+  const flags = { "--json": "json", "--help": "help", "-h": "help", "--reader-first": "readerFirst", "--require-cache-hit": "requireCacheHit", "--markdown": "markdown" };
+  const valued = { "--base-url": "baseUrl", "--phase": "phase", "--path": "path", "--excluded-path": "excludedPath", "--baseline-sha256": "baselineSha256", "--actions": "actions", "--site-origin": "siteOrigin" };
   for (let i = 0; i < argv.length; i++) {
     let arg = argv[i];
     let value;
@@ -511,8 +615,11 @@ export function parseArgs(argv) {
       throw new CliError("--phase, --path, --excluded-path and --baseline-sha256 need --base-url");
     if (opts.readerFirst || opts.requireCacheHit)
       throw new CliError("--reader-first and --require-cache-hit need --base-url and --phase on");
+    if (opts.actions !== undefined || opts.siteOrigin !== undefined || opts.markdown)
+      throw new CliError("--actions, --site-origin and --markdown need --base-url and --phase on");
     return { ...opts, mode: "offline" };
   }
+  if (opts.actions !== undefined) opts.actions = readActionsFile(opts.actions);
   return { ...opts, ...validateStagingInput(opts), mode: "remote" };
 }
 
@@ -520,7 +627,7 @@ export function parseArgs(argv) {
  * Shared by parseArgs and runStagingVerify, so direct callers get the same guard.
  * Throws a CliError (never echoing the value) or returns the normalised input.
  */
-function validateStagingInput({ baseUrl, phase, path = "/pricing", excludedPath = "/app", baselineSha256, readerFirst = false, requireCacheHit = false }) {
+function validateStagingInput({ baseUrl, phase, path = "/pricing", excludedPath = "/app", baselineSha256, readerFirst = false, requireCacheHit = false, markdown = false, actions, siteOrigin }) {
   let url;
   try {
     url = new URL(baseUrl);
@@ -539,8 +646,40 @@ function validateStagingInput({ baseUrl, phase, path = "/pricing", excludedPath 
   if (typeof requireCacheHit !== "boolean") throw new CliError("--require-cache-hit must be a boolean flag");
   if ((readerFirst || requireCacheHit) && phase !== "on")
     throw new CliError("--reader-first and --require-cache-hit are only valid with --phase on");
-  return { baseUrl: url.origin, phase, path, excludedPath, baselineSha256: baselineSha256?.toLowerCase(), readerFirst, requireCacheHit };
+  if (typeof markdown !== "boolean") throw new CliError("--markdown must be a boolean flag");
+  if ((actions !== undefined || siteOrigin !== undefined || markdown) && phase !== "on")
+    throw new CliError("--actions, --site-origin and --markdown are only valid with --phase on");
+  return {
+    baseUrl: url.origin, phase, path, excludedPath, baselineSha256: baselineSha256?.toLowerCase(), readerFirst, requireCacheHit, markdown,
+    ...validateSiteInput(actions, siteOrigin, markdown, path),
+  };
 }
+
+/** The --actions list as core prepares it, and the --site-origin that it and --markdown need. Undefined when not given. */
+function validateSiteInput(actions, siteOrigin, markdown, path) {
+  if (actions === undefined && siteOrigin === undefined && !markdown) return { actions, siteOrigin };
+  if (siteOrigin === undefined) throw new CliError("--actions and --markdown need --site-origin");
+  if (actions === undefined && !markdown) throw new CliError("--site-origin needs --actions or --markdown");
+  if (!isTrustedActionOrigin(siteOrigin))
+    throw new CliError("--site-origin must be an exact https origin, or http on localhost, 127.0.0.1 or [::1]");
+  if (actions === undefined) return { actions, siteOrigin: parseSiteOrigin(siteOrigin) };
+  let prepared;
+  try {
+    prepared = prepareActions(actions);
+  } catch {
+    throw new CliError("--actions is not a valid list of actions");
+  }
+  try {
+    // The file may cover pages other than --path, and all of them are enrolled where it is deployed.
+    prepared = prepareActions(prepared, { paths: [...new Set([path, ...prepared.actions.map((action) => action.path)])] });
+  } catch {
+    throw new CliError("--actions has an endpoint that is --path");
+  }
+  return { actions: prepared, siteOrigin: parseSiteOrigin(siteOrigin) };
+}
+
+const essenceOf = (headers) => (headers.get("content-type") || "").split(";")[0].trim().toLowerCase() || null;
+const variesOn = (vary, name) => (vary || "").toLowerCase().split(",").some((token) => token.trim() === name);
 
 async function probe(fetchImpl, origin, label, path, { ua, method = "GET", headers = {}, search = "" }, timeoutMs) {
   const target = new URL(path, origin);
@@ -557,7 +696,7 @@ async function probe(fetchImpl, origin, label, path, { ua, method = "GET", heade
     const h = response.headers;
     return {
       label, method, status: response.status,
-      contentType: (h.get("content-type") || "").split(";")[0].trim().toLowerCase() || null,
+      contentType: essenceOf(h),
       cacheControl: h.get("cache-control"), vary: h.get("vary"),
       cfCacheStatus: h.get("cf-cache-status"), age: h.get("age"),
       staleHeadersPresent: REMOTE_STALE.filter((n) => h.has(n)),
@@ -580,19 +719,25 @@ const isReaderCached = (r) => READER_CACHED_STATUSES.has((r.cfCacheStatus || "")
  * on the browser response (fetch() already decoded the body, so transport framing
  * headers are dropped). A stripped/poisoned copy, a stub with nothing to remove,
  * non-HTML or non-public input comes back unchanged, i.e. not optimizable.
+ * With a `siteOrigin`, core gets `actions`, `markdown` and the page's real public URL,
+ * as in the Worker. `accept` is what the reader sent, which decides the format.
  */
-async function deriveExpectedOptimization(browserProbe, path) {
-  if (browserProbe.error || !browserProbe._headers) return { optimizable: false, bytes: null };
+async function deriveExpectedOptimization(browserProbe, path, { actions, siteOrigin, markdown = false } = {}, accept = "text/html") {
+  const none = { optimizable: false, bytes: null, contentType: null };
+  if (browserProbe.error || !browserProbe._headers) return none;
   try {
     const headers = new Headers(browserProbe._headers);
     headers.delete("content-encoding");
     headers.delete("content-length");
     const originRes = new Response(browserProbe._body, { status: browserProbe.status, headers });
-    const request = new Request("https://verify.invalid" + path, { headers: { "user-agent": READER_UA } });
-    const result = await optimize(request, originRes, [path]);
-    return result !== originRes ? { optimizable: true, bytes: new Uint8Array(await result.arrayBuffer()) } : { optimizable: false, bytes: null };
+    const url = (siteOrigin ?? "https://verify.invalid") + path;
+    const request = new Request(url, { headers: { "user-agent": READER_UA, accept } });
+    const options = siteOrigin ? { url, ...(actions ? { actions } : {}), ...(markdown ? { markdown } : {}) } : {};
+    const result = await optimize(request, originRes, [path], options);
+    if (result === originRes) return none;
+    return { optimizable: true, bytes: new Uint8Array(await result.arrayBuffer()), contentType: essenceOf(result.headers) };
   } catch {
-    return { optimizable: false, bytes: null };
+    return none;
   }
 }
 
@@ -600,7 +745,7 @@ const shrinks = (expected, browser) => expected.optimizable && expected.bytes.le
 const baselineOf = (browser) => (!browser.error ? { bytes: browser.bytes, sha256: sha256Hex(browser._body) } : null);
 
 export async function runStagingVerify({ fetchImpl = globalThis.fetch, timeoutMs = 10_000, ...input }) {
-  const { baseUrl, phase, path, excludedPath, baselineSha256, readerFirst, requireCacheHit } = validateStagingInput(input);
+  const { baseUrl, phase, path, excludedPath, baselineSha256, readerFirst, requireCacheHit, markdown, actions, siteOrigin } = validateStagingInput(input);
   const { checks, check } = recorder();
   const G = `remote-${phase}`;
   const get = (label, p, o) => probe(fetchImpl, baseUrl, label, p, o, timeoutMs);
@@ -609,6 +754,7 @@ export async function runStagingVerify({ fetchImpl = globalThis.fetch, timeoutMs
   const observations = [];
   let cdnCacheProof;
   let baseline;
+  let actionsReport;
   const checkBaseline = (browser) => {
     if (baselineSha256 !== undefined)
       check(G, `${browser.label}: body matches --baseline-sha256`, !browser.error && baseline?.sha256 === baselineSha256, { sha256: baseline?.sha256 ?? null });
@@ -652,25 +798,54 @@ export async function runStagingVerify({ fetchImpl = globalThis.fetch, timeoutMs
     const cookieBrowser = await get("cookieBrowser", path, { ...B, headers: { cookie: "marque_probe=1" } });
     const rsc = await get("rsc", path, { ...R, headers: { rsc: "1" } });
     const rscBrowser = await get("rscBrowser", path, { ...B, headers: { rsc: "1" } });
+    const readerMarkdown = markdown ? await get("readerMarkdown", path, { ...R, headers: { accept: PREFERS_MARKDOWN } }) : null;
     // observations keep the actual network order.
-    observations.push(...(readerFirst ? [r1, b1] : [b1, r1]), b2, r2, head, headBrowser, query, queryBrowser, excluded, excludedBrowser, cookie, cookieBrowser, rsc, rscBrowser);
+    observations.push(...(readerFirst ? [r1, b1] : [b1, r1]), b2, r2, head, headBrowser, query, queryBrowser, excluded, excludedBrowser, cookie, cookieBrowser, rsc, rscBrowser, ...(readerMarkdown ? [readerMarkdown] : []));
 
     for (const b of [b1, b2])
       check(G, `${b.label}: 200 HTML, public optimizable cache-control`, html200(b) && isPublicOptimizableCacheControl(b.cacheControl), { cacheControl: b.cacheControl });
     check(G, "browser1 and browser2 byte-identical (no poisoning)", !b1.error && !b2.error && sameBytes(b1._body, b2._body), { b1: b1.bytes, b2: b2.bytes });
-    const expected = await deriveExpectedOptimization(b1, path);
+    const expected = await deriveExpectedOptimization(b1, path, { actions, siteOrigin, markdown });
+    const expectedMarkdown = markdown ? await deriveExpectedOptimization(b1, path, { actions, siteOrigin, markdown }, PREFERS_MARKDOWN) : null;
+    if (actions) {
+      // Core leaves an action out when the page has no room for it. That is a correct answer,
+      // so it is reported and not failed, but the operator has to see it.
+      const changes = async (withActions, accept) => {
+        const plain = await deriveExpectedOptimization(b1, path, { siteOrigin, markdown }, accept);
+        return withActions.optimizable && !(plain.optimizable && sameBytes(plain.bytes, withActions.bytes));
+      };
+      actionsReport = {
+        forPath: actions.actions.filter((action) => action.path === path).length,
+        changeReaderHtml: await changes(expected),
+        ...(markdown ? { markdownContentType: expectedMarkdown.contentType, changeReaderMarkdown: await changes(expectedMarkdown, PREFERS_MARKDOWN) } : {}),
+      };
+    }
     check(G, "browser origin page is optimizable and shrinks under core.optimize()", shrinks(expected, b1),
       { optimizable: expected.optimizable, browserBytes: b1.bytes ?? null, expectedReaderBytes: expected.bytes?.length ?? null });
     check(G, "reader1 and reader2 byte-identical", !r1.error && !r2.error && sameBytes(r1._body, r2._body), { r1: r1.bytes, r2: r2.bytes });
     for (const r of [r1, r2]) {
       check(G, `${r.label}: not a visible edge cache hit (HIT/REVALIDATED/STALE)`, !r.error && !isReaderCached(r), { cfCacheStatus: r.cfCacheStatus ?? null });
       check(G, `${r.label}: compact private reader HTML equal to core.optimize(browser HTML)`,
-        html200(r) && hasPrivateNoStore(r.cacheControl) && /\buser-agent\b/i.test(r.vary || "") &&
+        html200(r) && hasPrivateNoStore(r.cacheControl) && /\buser-agent\b/i.test(r.vary || "") && (!markdown || variesOn(r.vary, "accept")) &&
           r.staleHeadersPresent?.length === 0 && !isReaderCached(r) && expected.optimizable && sameBytes(r._body, expected.bytes),
         {
           status: r.status, cacheControl: r.cacheControl, vary: r.vary, staleHeadersPresent: r.staleHeadersPresent, cfCacheStatus: r.cfCacheStatus ?? null,
           bytes: r.bytes, expectedBytes: expected.bytes?.length ?? null, browserBytes: b1.bytes,
           savedBytes: (b1.bytes ?? 0) - (r.bytes ?? 0), savedPercent: pct(b1.bytes ?? 0, r.bytes ?? 0),
+        });
+    }
+
+    if (readerMarkdown) {
+      const r = readerMarkdown;
+      const nosniff = !r.error && new Headers(r._headers).get("x-content-type-options")?.trim().toLowerCase() === "nosniff";
+      check(G, "readerMarkdown: not a visible edge cache hit (HIT/REVALIDATED/STALE)", !r.error && !isReaderCached(r), { cfCacheStatus: r.cfCacheStatus ?? null });
+      check(G, "readerMarkdown: private and equal to core.optimize(browser HTML) for a reader that prefers Markdown (--markdown)",
+        !r.error && r.status === 200 && hasPrivateNoStore(r.cacheControl) && variesOn(r.vary, "user-agent") && variesOn(r.vary, "accept") &&
+          r.staleHeadersPresent.length === 0 && !isReaderCached(r) && expectedMarkdown.optimizable && r.contentType === expectedMarkdown.contentType &&
+          (r.contentType !== "text/markdown" || nosniff) && sameBytes(r._body, expectedMarkdown.bytes),
+        {
+          status: r.status, contentType: r.contentType, expectedContentType: expectedMarkdown.contentType, nosniff, cacheControl: r.cacheControl, vary: r.vary,
+          staleHeadersPresent: r.staleHeadersPresent, cfCacheStatus: r.cfCacheStatus ?? null, bytes: r.bytes, expectedBytes: expectedMarkdown.bytes?.length ?? null,
         });
     }
 
@@ -726,6 +901,7 @@ export async function runStagingVerify({ fetchImpl = globalThis.fetch, timeoutMs
     summary: { passed: checks.length - failed, failed, total: checks.length },
     ...(cdnCacheProof ? { cdnCacheProof } : {}),
     ...(baseline !== undefined ? { baseline } : {}),
+    ...(actionsReport ? { actions: actionsReport } : {}),
     observations: observations.map((o) => Object.fromEntries(Object.entries(o).filter(([k]) => !k.startsWith("_")))),
     checks,
   };
@@ -734,7 +910,7 @@ export async function runStagingVerify({ fetchImpl = globalThis.fetch, timeoutMs
 // ---------------------------------------------------------------- CLI
 
 const USAGE = `usage: verify.mjs [--json]
-       verify.mjs --base-url <http(s)://origin> --phase <before|on|rollback> [--path /pricing] [--excluded-path /app] [--baseline-sha256 <64-hex>] [--reader-first] [--require-cache-hit] [--json]`;
+       verify.mjs --base-url <http(s)://origin> --phase <before|on|rollback> [--path /pricing] [--excluded-path /app] [--baseline-sha256 <64-hex>] [--reader-first] [--require-cache-hit] [--site-origin <origin> [--actions <file>] [--markdown]] [--json]`;
 
 function render(report) {
   const lines = [`mode: ${report.mode}${report.phase ? ` (phase: ${report.phase}, origin redacted)` : ""}`];
@@ -751,6 +927,8 @@ function render(report) {
       lines.push(`  ${c.path} ${c.order}: ${c.steps.map((s) => `${s.visitor}:${s.cache}:${s.bytes}B`).join(" -> ")} | stats hits=${c.stats.hits} misses=${c.stats.misses} stores=${c.stats.stores} | ${c.bytesBefore}B -> ${c.bytesAfter}B (-${c.savedBytes}B, ${c.savedPercent}%)`);
     for (const c of ev.content) lines.push(`  ${c.path}: ${c.bytesBefore}B -> ${c.bytesAfter}B (${c.savedPercent}% saved)`);
     for (const t of ev.transitions) lines.push(`  ${t.page} active -> ${t.disable}: ${t.steps.join(" -> ")}`);
+    const { actions: a } = ev;
+    lines.push(`  synthetic ${a.path} with an action: HTML ${a.active.htmlBytes}B, Markdown ${a.active.markdownBytes}B -> MARQUE_ACTIONS="[]": HTML ${a.disabled.htmlBytes}B, Markdown ${a.disabled.markdownBytes}B (original ${a.originBytes}B)`);
     lines.push(`  core invoked onDecision: ${ev.onDecisionInvokedByCore}`);
     lines.push(`  empty MARQUE_PATHS acts as rollback: ${ev.emptyMarquePathsIsRollback} (use a non-path value such as "off", or paths: [], to disable)`);
   }
@@ -760,6 +938,12 @@ function render(report) {
       lines.push(`  ${o.label} ${o.method}: ${o.error ? `error=${o.error}` : `${o.status} ${o.contentType} cc=${JSON.stringify(o.cacheControl)} cf-cache-status=${o.cfCacheStatus ?? "-"} ${o.bytes}B`}`);
   }
   if (report.cdnCacheProof) lines.push(`\ncdnCacheProof: ${report.cdnCacheProof}`);
+  if (report.actions) {
+    const { forPath, changeReaderHtml, changeReaderMarkdown, markdownContentType } = report.actions;
+    lines.push(`\nactions: ${forPath} for this path, ${changeReaderHtml ? "present in" : "NOT in"} the expected reader HTML`);
+    if (changeReaderMarkdown !== undefined)
+      lines.push(`actions: ${changeReaderMarkdown ? "present in" : "NOT in"} the expected answer to a reader that prefers Markdown (${markdownContentType ?? "the original"})`);
+  }
   if (report.baseline !== undefined)
     lines.push(`\nbaseline: ${report.baseline ? `${report.baseline.bytes}B sha256=${report.baseline.sha256} (pin with --baseline-sha256)` : "unavailable"}`);
   lines.push(`\n${report.ok ? "OK" : "FAILED"}: ${report.summary.passed}/${report.summary.total} checks passed`);

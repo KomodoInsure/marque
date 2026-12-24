@@ -15,6 +15,8 @@ Description: >-
 # per path with an exact PathPattern), and FunctionCode (the generated cloudfront-js-2.0).
 # MarkdownByAccept and ObserveAgents are pinned the same way, because they change FunctionCode
 # too: `npm run build -- --markdown-by-accept --observe-agents`.
+# SiteActions gets its 'true' only from `npm run build -- --actions ./site-actions.json`, which
+# also puts the actions into the Lambda zip.
 # Deploy dist/template.yaml (CodeUri ./lambda = dist/lambda/, ./consumer = dist/consumer/).
 #
 # Enrolled behaviors use Managed-CachingDisabled + Managed-AllViewerExceptHostHeader + all
@@ -125,8 +127,19 @@ Parameters:
       empty, or an exact lowercase https origin such as https://www.example.com, with no path, query,
       fragment, credentials, trailing slash or default port
     Description: >-
-      Required when Markdown=true. The site's public origin, for example https://www.example.com.
-      Markdown names its source and resolves links with it. SiteOriginDomain is never sent to readers.
+      Required when Markdown=true or SiteActions=true. The site's public origin, for example
+      https://www.example.com. Markdown names its source and resolves links with it, and actions
+      resolve their endpoints with it. SiteOriginDomain is never sent to readers.
+  SiteActions:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'false'
+      - '__MARQUE_SITE_ACTIONS__'
+    Description: >-
+      true = add the read-only GET actions bundled by the build (--actions) to the pages readers get.
+      Only a build with actions allows it. Needs PublicSiteOrigin. Off by default, and false turns
+      them off again without a rebuild.
   Metrics:
     Type: String
     Default: 'false'
@@ -253,6 +266,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref PublicSiteOrigin, '']]
         AssertDescription: Markdown=true needs PublicSiteOrigin
+  SiteActionsNeedPublicSiteOrigin:
+    RuleCondition: !Equals [!Ref SiteActions, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref PublicSiteOrigin, '']]
+        AssertDescription: SiteActions=true needs PublicSiteOrigin
   MarkdownByAcceptNeedsMarkdown:
     RuleCondition: !Equals [!Ref MarkdownByAccept, 'true']
     Assertions:
@@ -321,6 +339,7 @@ Resources:
           MARQUE_MARKDOWN: !Ref Markdown
           MARQUE_MARKDOWN_BY_ACCEPT: !Ref MarkdownByAccept
           MARQUE_SITE_ORIGIN: !Ref PublicSiteOrigin
+          MARQUE_ACTIONS_ENABLED: !Ref SiteActions
           MARQUE_METRICS: !Ref Metrics
           MARQUE_OBSERVE_AGENTS: !Ref ObserveAgents
           MARQUE_ANALYTICS_JSON: !Ref AnalyticsJson

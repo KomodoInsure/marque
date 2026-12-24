@@ -90,6 +90,76 @@ It is off by default and does nothing without `markdown: true`.
 
 An unnamed client asked for Markdown and nothing else, so a page whose `index.md` is missing or unreadable, or whose `index.md.json` is invalid, falls straight back to the original. `core/` decides who counts as which client. Every other rule, such as exact paths and bypass headers, still applies.
 
+## Opt-in actions
+
+An action is a read-only `GET` form you declare for one exact page, such as a stock check. Marque adds it to the compact HTML and the Markdown that readers get. Browsers keep getting your page as it is, without the form. This is off by default.
+
+1. List the actions in a JSON file. The top level is an array.
+
+   ```json
+   [
+     {
+       "path": "/products",
+       "title": "Check availability",
+       "endpoint": "/api/availability",
+       "fields": [
+         {
+           "name": "sku",
+           "label": "Product",
+           "type": "select",
+           "required": true,
+           "options": [
+             { "value": "desk", "label": "Desk" },
+             { "value": "chair", "label": "Chair" }
+           ]
+         },
+         {
+           "name": "store",
+           "label": "Store",
+           "type": "select",
+           "required": true,
+           "options": [
+             { "value": "north", "label": "North" },
+             { "value": "south", "label": "South" }
+           ]
+         }
+       ]
+     }
+   ]
+   ```
+
+   You own the endpoint, so you choose the fields it takes. `core/` supports the types `select`, `number` and `checkbox`.
+
+   - `path` must be one of `--paths`, spelled the same way.
+   - `endpoint` is a path on the same site. It cannot be an enrolled page or in the `_marque` (or `--out`) folder.
+
+2. Build with `--actions` and your site's public origin. Actions need `--site-origin` even without `--markdown`. It must be `https:`, or `http:` on `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`.
+
+   ```sh
+   node adapters/static/build.mjs --dist dist --paths /products,/pricing --site-origin https://example.com --actions actions.json
+   ```
+
+   In JavaScript, pass the same array as `actions` to `generateStaticDir`, `buildVariants` or `createHandleRequest`. `createDirHandler` and `selectVariant` have no such option, because they serve what the build wrote.
+
+3. Serve the endpoint yourself. A submitted form is a request such as `/api/availability?sku=desk&store=north`, which is not an enrolled page, so Marque never handles it. `createDirHandler` answers `404` for a path that is not in `dist`, so route the endpoint before it. The build does not check that the endpoint works.
+
+**If a page cannot have its action:**
+
+| What happened | Result |
+| --- | --- |
+| Compact HTML cannot have it, or would not be smaller than the original with it. A page with little to remove often fails this way, and so does one whose own form for the same endpoint has other fields or might be hidden by the page's CSS, such as in a media query. | The page is an error and the script exits `1`. Both of its variants are deleted, so readers get the original. They never get a compact page without the action. |
+| Only the Markdown cannot have it, or is not smaller than the compact HTML with it | The compact HTML with the action stays, any earlier `index.md` is deleted, and the script names the page on stderr (`marque: no markdown ...`). The exit code does not change. A client that is served through `markdownByAccept` gets the original. |
+| The JSON file cannot be read or is not valid, or `--site-origin` is missing or not allowed | The script exits `1` before it changes anything in `dist`, so the last build stays. |
+| `--actions` has no value, or an empty one | The script exits `2`, like any wrong command line, and changes nothing. |
+
+**To remove actions, build again** without `--actions`, or with `[]` in the file. Until then, the files from the last build keep the form. When you remove a page from `--paths`, also remove its actions from the file, or the build is refused.
+
+`--site-origin` also changes the Markdown of your other pages, which then names its source and has absolute links. Nothing else about pages without an action changes.
+
+**Your own `htmlToMarkdown`** also gets `path` and `actions` for a page with actions. Pass its options on to core's `htmlToMarkdown`, or write the `## Actions` section the same way. The build reads the result back, and skips the Markdown if an action is missing or its endpoint, fields or values changed.
+
+**nginx and Caddy serve actions in compact HTML only.** They ignore `Accept`, as [above](#opt-in-markdown), and need no change for this. Send the endpoint to your backend with a `location` or `handle` of its own, as for any other route.
+
 ## Verify
 
 ```sh
@@ -232,15 +302,15 @@ Remove the server snippet and reload nginx or Caddy, then delete `dist/_marque` 
 
 | Export | Purpose |
 | --- | --- |
-| `buildVariants({ read, write, remove, listExisting, paths })` | Storage-agnostic build that generates, validates, and prunes variants. For Markdown, add `markdown`, `siteOrigin`, `htmlToMarkdown`, `writeMarkdown`, `removeMarkdown`, and `listExistingMarkdown`, plus `writeMarkdownHeaders`, `removeMarkdownHeaders`, and `listExistingMarkdownHeaders` for the headers in the returned `markdownHeaders` map |
-| `generateStaticDir({ distDir, outDir = "_marque", paths, markdown, siteOrigin })` | Filesystem build used by `build.mjs` |
+| `buildVariants({ read, write, remove, listExisting, paths })` | Storage-agnostic build that generates, validates, and prunes variants. For Markdown, add `markdown`, `siteOrigin`, `htmlToMarkdown`, `writeMarkdown`, `removeMarkdown`, and `listExistingMarkdown`, plus `writeMarkdownHeaders`, `removeMarkdownHeaders`, and `listExistingMarkdownHeaders` for the headers in the returned `markdownHeaders` map. `actions` adds [actions](#opt-in-actions) |
+| `generateStaticDir({ distDir, outDir = "_marque", paths, markdown, siteOrigin, actions })` | Filesystem build used by `build.mjs` |
 | `selectVariant(request, paths, { markdown, markdownByAccept, getAgentEvidence })` | Returns `"/_marque/<path>/index.html"` (or `"/_marque/index.html"` for `"/"`) or `null`. With `markdown: true` it returns the `index.md` path when the request prefers Markdown, whether or not that file exists. If it does not, serve the compact HTML to a named reader (`isReader`) and the original to anyone else |
 | `variantPath(path)`, `markdownVariantPath(path)` | The two file paths for an enrolled path |
 | `variantResponse(body, method, { format, markdown, headers })` | The response for a variant. For Markdown, pass the page's entry from `markdownHeaders` as `headers` |
-| `createHandleRequest({ paths, upstream, origin, siteOrigin, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them. `origin` is only where pages are fetched from, and it never appears in Markdown |
+| `createHandleRequest({ paths, upstream, origin, siteOrigin, actions, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them. `origin` is only where pages are fetched from, and it never appears in Markdown or an action |
 | `isSiteOrigin(value)` | Whether `value` is an exact public origin that `siteOrigin` accepts |
 | `createDirHandler({ distDir, paths, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets, plus opt-in Markdown |
 
-`markdown`, `markdownByAccept`, `metrics` and `observeAgents` default to `false`, and only `true` turns them on. `siteOrigin` is the public origin used in Markdown, as for `--site-origin`, and an invalid one throws a `TypeError`. The handlers and builders use core's `prefersMarkdown` and `htmlToMarkdown` unless you pass your own under the same names.
+`markdown`, `markdownByAccept`, `metrics` and `observeAgents` default to `false`, and only `true` turns them on. `actions` is off when it is `undefined` or `[]`, and any other value that is not a valid list throws a `TypeError` before anything is read or written. `siteOrigin` is the public origin used in Markdown, as for `--site-origin`, and an invalid one throws a `TypeError`. The handlers and builders use core's `prefersMarkdown` and `htmlToMarkdown` unless you pass your own under the same names.
 
 Run adapter tests with `node --test adapters/static/*.test.mjs`.

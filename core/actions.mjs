@@ -1,6 +1,6 @@
 import {
-  BLOCK, HEADINGS, OpenElements, SKIPPED, VOID_ELEMENTS, decodeAttribute, decodeEntities, decodeText, hasUnknownReference, inspectHtml,
-  stripUnsafe,
+  BLOCK, FOREIGN_HTML, HEADINGS, NO_METADATA, OpenElements, SKIPPED, VOID_ELEMENTS, declaredMetaCharset, decodeAttribute, decodeEntities,
+  decodeText, hasUnknownReference, inspectHtml, stripUnsafe,
 } from "./html.mjs";
 import { DEFAULT_MAX_BYTES } from "./policy.mjs";
 
@@ -12,6 +12,9 @@ import { DEFAULT_MAX_BYTES } from "./policy.mjs";
 //
 // The second half writes actions as the "## Actions" section of a Markdown page,
 // reads that section back, and compares the contract of two actions.
+//
+// The last part is about actions a site's operator declares: it checks the
+// configuration, and adds those actions to a page in the same two forms.
 
 const MAX_TOKENS = 200_000;
 const MAX_DEPTH = 128;
@@ -532,7 +535,7 @@ const hasUnknownAttribute = (attrs, names) => names.some(name => Object.hasOwn(a
 function readForms(tokens, isHidden) {
   const root = {
     name: "#root", foreign: false, skip: false, hidden: false, unclear: false, disabled: false, shadow: false, datalist: false, sinks: [],
-    label: null, select: null, group: null, fieldset: null,
+    label: null, select: null, group: null, fieldset: null, metadata: true,
   };
   const open = new OpenElements(root);
   const page = { forms: [], controls: [], ids: new Map(), hasUnknownId: false, hasUnknownOwner: false, labels: [], baseHref: undefined, hasUnknownBase: false };
@@ -573,6 +576,15 @@ function readForms(tokens, isHidden) {
     if (name === "svg" || name === "math") frame.foreign = true;
     if (frame.foreign || (SKIPPED.has(name) && !WIDGETS.has(name))) frame.skip = true;
     if (name === "template") frame.shadow = true; // Declarative Shadow DOM: inert templates never get here
+    if (NO_METADATA.has(name)) frame.metadata = false;
+    if (name === "base") {
+      // The first one with an address counts, also in content that is not shown.
+      if (frame.metadata && page.baseHref === undefined && Object.hasOwn(t.attrs, "href")) {
+        page.baseHref = get("href");
+        page.hasUnknownBase = hasUnknownReference(t.attrs.href);
+      }
+      return;
+    }
     if (!frame.skip) {
       applyHiding(frame, parent);
       onElement(name, get, parent, frame, t.attrs);
@@ -595,12 +607,6 @@ function readForms(tokens, isHidden) {
       return;
     }
     switch (name) {
-      case "base":
-        if (!frame.shadow && page.baseHref === undefined && Object.hasOwn(attrs, "href")) {
-          page.baseHref = get("href");
-          page.hasUnknownBase = hasUnknownReference(attrs.href);
-        }
-        return;
       case "form": {
         if (page.forms.length === MAX_FORMS) throw new Limit("too_many_forms");
         const form = {
@@ -781,14 +787,17 @@ const SENSITIVE_PART =
 const SENSITIVE_WORD = /(?:^|_)(?:auth|oauth\d?|authorization|session|sess|sid|ssn|cvv\d?|cvc\d?|otp|pin|pass)(?:_|$)/;
 const SENSITIVE_AUTOCOMPLETE = /(?:^|\s)(?:cc-[a-z-]+|(?:current|new)-password|one-time-code)(?:\s|$)/i;
 
-function isSensitive(control) {
-  if (control.type === "password" || SENSITIVE_AUTOCOMPLETE.test(control.get("autocomplete") ?? "")) return true;
-  const name = control.name
-    .slice(0, MAX_VALUE)
+/** A field name in snake_case, so that ownerEmail, owner-email and owner_email are one. */
+const toSnakeCase = name =>
+  name
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/([A-Z])([A-Z][a-z])/g, "$1_$2")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_");
+
+function isSensitive(control) {
+  if (control.type === "password" || SENSITIVE_AUTOCOMPLETE.test(control.get("autocomplete") ?? "")) return true;
+  const name = toSnakeCase(control.name.slice(0, MAX_VALUE));
   return SENSITIVE_PART.test(name) || SENSITIVE_PART.test(name.replaceAll("_", "")) || SENSITIVE_WORD.test(name);
 }
 
@@ -893,6 +902,7 @@ function selectedValues(select) {
 }
 
 const VALID_NUMBER = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const NUMBER_LIMIT = /^[\w.:+-]{1,32}$/; // min, max and step
 const VALID_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?$/;
 const VALID_EMAIL = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 
@@ -1059,7 +1069,7 @@ function describeField(name, controls, requiredRadioGroups) {
   const values = controls.map(ownValue).filter(value => value !== ""); // no value and an empty one are the same state
   for (const key of ["min", "max", "step"]) {
     const limit = first.get(key)?.trim();
-    if (first.role === "field" && limit && /^[\w.:+-]{1,32}$/.test(limit)) field[key] = limit;
+    if (first.role === "field" && limit && NUMBER_LIMIT.test(limit)) field[key] = limit;
   }
   return withDefaults(field, values);
 }
@@ -1227,6 +1237,22 @@ export function extractActionsFromTokens(tokens, options) {
   }
 }
 
+/** A page's tokens but its comments, inspectHtml()'s reason, and whether there were too many tokens to keep. */
+function readTokens(html, maxBytes) {
+  const tokens = [];
+  let overflow = false;
+  const { reason } = inspectHtml(html, {
+    maxBytes: maxBytes ?? DEFAULT_MAX_BYTES,
+    minTextLength: 1,
+    onToken(t) {
+      if (t.kind === "comment") return;
+      if (tokens.length < MAX_TOKENS) tokens.push(t);
+      else overflow = true;
+    },
+  });
+  return { tokens, reason, overflow };
+}
+
 /**
  * The forms on a page a reader can submit without JavaScript, and why the others
  * cannot be. Never throws.
@@ -1261,17 +1287,7 @@ export function extractActionsFromTokens(tokens, options) {
 export function extractActions(html, options) {
   const fail = reason => ({ actions: [], rejected: [], reason });
   try {
-    const tokens = [];
-    let overflow = false;
-    const { reason } = inspectHtml(html, {
-      maxBytes: options?.maxBytes ?? DEFAULT_MAX_BYTES,
-      minTextLength: 1,
-      onToken(t) {
-        if (t.kind === "comment") return;
-        if (tokens.length < MAX_TOKENS) tokens.push(t);
-        else overflow = true;
-      },
-    });
+    const { tokens, reason, overflow } = readTokens(html, options?.maxBytes);
     if (UNREADABLE.has(reason)) return fail(reason);
     return overflow ? fail("too_many_tokens") : extractActionsFromTokens(tokens, options);
   } catch {
@@ -1471,4 +1487,562 @@ export function compareActionContracts(expected, actual) {
   }
   if (a.toolname !== b.toolname) return "toolname_changed";
   return a.template === null || JSON.stringify(a.template) !== JSON.stringify(b.template) ? "template_changed" : null;
+}
+
+// ---------------------------------------------------------------------------
+// Declared actions: configuration
+//
+// A site's operator may list actions that its pages offer only through script.
+// They are written into compact HTML as plain GET forms and into Markdown as
+// entries of the "## Actions" section, always with the same contract. Whatever
+// cannot be done safely leaves the page as it is without them, with a reason.
+
+const MAX_DECLARED_ACTIONS = 64;
+const MAX_DECLARED_ACTIONS_PER_PATH = 8;
+const MAX_DECLARED_FIELDS = 20;
+const MAX_DECLARED_OPTIONS = 50; // per field
+const MAX_DECLARED_OPTIONS_PER_ACTION = 100;
+const MAX_DECLARED_BYTES = 65_536; // all normalized actions, as JSON
+
+const ACTION_KEYS = new Set(["path", "title", "description", "endpoint", "fields", "submit"]);
+const OPTION_KEYS = new Set(["value", "label"]);
+const FIELD_KEYS = new Map(
+  Object.entries({ select: ["options", "default"], number: ["min", "max", "step", "default"], checkbox: ["value", "checked"] }).map(
+    ([type, keys]) => [type, new Set(["name", "label", "type", "required", ...keys])],
+  ),
+);
+const ANY_FIELD_KEY = new Set([...FIELD_KEYS.values()].flatMap(keys => [...keys]));
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f]|\p{Bidi_Control}|\p{Surrogate}/u;
+const DOT_SEGMENT = /\/\.\.?(?:\/|$)/;
+const DECLARED_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+/** Names, in snake_case, that ask for an email address or a phone number. Not emailSeats or phoneLines. The page's own forms may have them. */
+const DECLARED_CONTACT_NAME =
+  /(?:^|_)(?:e_?mail(?:_address)?|(?:tele|cell_?|mobile_?)?phone(?:_num(?:ber)?)?|mobile(?:_num(?:ber)?)?|tel(?:_num(?:ber)?)?)$/;
+const DECLARED_ENDPOINT = /^\/(?:[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*\/?)?$/;
+
+/** What prepareActions() returned, with its actions by path. Private, so that no other object can pass for one. */
+const PREPARED = new WeakMap();
+
+/** A configuration error. Its message has positions and field names, never a configured value. */
+class Invalid extends Error {}
+const refuse = (where, problem) => {
+  throw new Invalid(`${where} ${problem}`);
+};
+
+/** The own values of a plain data object without other keys than `allowed`. Never runs a getter. */
+function readRecord(value, where, allowed) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) refuse(where, "must be an object");
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) refuse(where, "must be a plain object");
+  const record = Object.create(null);
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string" || !allowed.has(key)) refuse(where, "has an unknown key");
+    record[key] = readOwn(value, key, where);
+  }
+  return record;
+}
+function readOwn(value, key, where) {
+  const property = Object.getOwnPropertyDescriptor(value, key);
+  if (!property?.enumerable || !Object.hasOwn(property, "value")) refuse(where, "must hold plain data only");
+  return property.value;
+}
+function readList(value, where, min, max) {
+  if (!Array.isArray(value)) refuse(where, "must be an array");
+  const { length } = value;
+  if (length < min || length > max) refuse(where, `must have ${min} to ${max} entries`);
+  if (Reflect.ownKeys(value).length !== length + 1) refuse(where, "must hold plain data only");
+  return Array.from({ length }, (_, i) => readOwn(value, String(i), where));
+}
+function readString(value, where, max, normalize = s => s) {
+  if (typeof value !== "string") refuse(where, "must be a string");
+  if (UNSAFE_TEXT.test(value)) refuse(where, "must not have control, bidirectional or malformed characters");
+  const text = normalize(value);
+  if (text.length === 0 || text.length > max) refuse(where, `must have 1 to ${max} characters`);
+  return text;
+}
+/** Text for display, without extra spaces. */
+const readLine = (value, where, max) => readString(value, where, max, squash);
+function readFlag(value, where) {
+  if (value !== undefined && typeof value !== "boolean") refuse(where, "must be true or false");
+  return value ?? false;
+}
+function readNumber(value, where) {
+  if (typeof value !== "number" || !Number.isFinite(value)) refuse(where, "must be a finite number");
+  const number = value === 0 ? 0 : value; // no -0
+  if (!VALID_NUMBER.test(String(number)) || !NUMBER_LIMIT.test(String(number))) refuse(where, "is not a number a form can hold");
+  return number;
+}
+
+/** Whether a browser accepts `value` as a whole number of steps above `min`, in exact decimal arithmetic. */
+function isOnStep(value, min, step) {
+  const parts = [value, min, step].map(number => {
+    const [, sign, whole, fraction = "", exponent = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(String(number));
+    return { digits: BigInt(sign + whole + fraction), exponent: Number(exponent) - fraction.length };
+  });
+  const scale = Math.min(...parts.map(part => part.exponent));
+  const [v, m, s] = parts.map(part => part.digits * 10n ** BigInt(part.exponent - scale));
+  return (v - m) % s === 0n;
+}
+
+function readField(raw, where) {
+  const field = readRecord(raw, where, ANY_FIELD_KEY);
+  const { type } = field;
+  if (typeof type !== "string" || !FIELD_KEYS.has(type)) refuse(`${where}.type`, 'must be "select", "number" or "checkbox"');
+  if (Object.keys(field).some(key => !FIELD_KEYS.get(type).has(key))) refuse(where, "has a key that its type does not allow");
+  const { name } = field;
+  if (typeof name !== "string" || !DECLARED_NAME.test(name)) refuse(`${where}.name`, "must be a letter and up to 63 letters, digits, _ or -");
+  if (isSensitive({ type: "text", name, get: () => undefined })) refuse(`${where}.name`, "suggests a credential or token");
+  if (DECLARED_CONTACT_NAME.test(toSnakeCase(name))) refuse(`${where}.name`, "suggests personal contact details");
+  const common = { name, label: readLine(field.label, `${where}.label`, 120), type, required: readFlag(field.required, `${where}.required`) };
+
+  if (type === "select") {
+    const seen = new Set();
+    const options = readList(field.options, `${where}.options`, 1, MAX_DECLARED_OPTIONS).map((entry, i) => {
+      const at = `${where}.options[${i}]`;
+      const option = readRecord(entry, at, OPTION_KEYS);
+      const value = readString(option.value, `${at}.value`, 120);
+      if (seen.has(value)) refuse(`${at}.value`, "is a duplicate");
+      seen.add(value);
+      return { value, label: readLine(option.label, `${at}.label`, 120) };
+    });
+    if (field.default === undefined) return { ...common, options };
+    if (typeof field.default !== "string" || !seen.has(field.default)) refuse(`${where}.default`, "must be the value of one of the options");
+    return { ...common, options, default: field.default };
+  }
+  if (type === "checkbox") {
+    const value = field.value === undefined ? "true" : readString(field.value, `${where}.value`, 64);
+    return { ...common, value, checked: readFlag(field.checked, `${where}.checked`) };
+  }
+  for (const key of ["min", "max", "step", "default"]) if (field[key] !== undefined) common[key] = readNumber(field[key], `${where}.${key}`);
+  const { min = -Infinity, max = Infinity, step, default: value } = common;
+  if (min > max) refuse(`${where}.min`, "must not be above max");
+  if (step !== undefined && step <= 0) refuse(`${where}.step`, "must be above 0");
+  if (value !== undefined && (value < min || value > max)) refuse(`${where}.default`, "must be between min and max");
+  // As in HTML: steps are 1 by default and count from min. Without min they count from the default itself.
+  if (value !== undefined && common.min !== undefined && !isOnStep(value, min, step ?? 1)) refuse(`${where}.default`, "must align with min and step");
+  return common;
+}
+
+/** An exact path as requests have it: they are compared as a URL writes them, so any other spelling could never match. */
+const isExactPath = path =>
+  typeof path === "string" && path.length <= 255 && /^\/[^?#\\%\s]*$/.test(path) && !path.includes("//") && !DOT_SEGMENT.test(path) &&
+  !UNSAFE_TEXT.test(path) && parseUrl(path, UNKNOWN)?.pathname === path;
+
+function readAction(raw, where) {
+  const action = readRecord(raw, where, ACTION_KEYS);
+  const path = readString(action.path, `${where}.path`, 255);
+  if (!isExactPath(path)) refuse(`${where}.path`, "must be an exact path that starts with /");
+  const endpoint = readString(action.endpoint, `${where}.endpoint`, 255);
+  if (!DECLARED_ENDPOINT.test(endpoint) || DOT_SEGMENT.test(endpoint)) refuse(`${where}.endpoint`, "must be a plain path on the same site, without a query");
+  const title = readLine(action.title, `${where}.title`, 120);
+  const description = action.description === undefined ? {} : { description: readLine(action.description, `${where}.description`, 300) };
+  const names = new Set();
+  let options = 0;
+  const fields = readList(action.fields, `${where}.fields`, 1, MAX_DECLARED_FIELDS).map((entry, i) => {
+    const field = readField(entry, `${where}.fields[${i}]`);
+    if (names.has(field.name)) refuse(`${where}.fields[${i}].name`, "is a duplicate");
+    names.add(field.name);
+    options += field.options?.length ?? 0;
+    if (options > MAX_DECLARED_OPTIONS_PER_ACTION) refuse(where, `must not have more than ${MAX_DECLARED_OPTIONS_PER_ACTION} options`);
+    return field;
+  });
+  const submit = action.submit === undefined ? "Submit" : readLine(action.submit, `${where}.submit`, 80);
+  return { path, title, ...description, endpoint, fields, submit };
+}
+
+function deepFreeze(value) {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) Object.values(Object.freeze(value)).forEach(deepFreeze);
+  return value;
+}
+
+/** No action may lead to a page that is itself rewritten, and with a list of paths every page must be on it. */
+function checkPaths(actions, paths, mustContain) {
+  actions.forEach((action, i) => {
+    if (mustContain && !paths.has(action.path)) refuse(`actions[${i}].path`, "is not an enrolled path");
+    if (paths.has(action.endpoint)) refuse(`actions[${i}].endpoint`, "must not be an enrolled page or a page with actions");
+  });
+}
+
+function prepare(config) {
+  const actions = readList(config === undefined ? [] : config, "actions", 0, MAX_DECLARED_ACTIONS).map((raw, i) => readAction(raw, `actions[${i}]`));
+  const byPath = new Map();
+  actions.forEach((action, i) => {
+    const others = byPath.get(action.path) ?? [];
+    if (others.some(other => other.endpoint === action.endpoint)) refuse(`actions[${i}].endpoint`, "is a duplicate for its path");
+    if (others.length === MAX_DECLARED_ACTIONS_PER_PATH) refuse(`actions[${i}].path`, `must not have more than ${MAX_DECLARED_ACTIONS_PER_PATH} actions`);
+    byPath.set(action.path, [...others, action]);
+  });
+  checkPaths(actions, new Set(byPath.keys()), false);
+  if (utf8Bytes(JSON.stringify(actions)) > MAX_DECLARED_BYTES) refuse("actions", "must not be larger than 64 KiB");
+  const prepared = deepFreeze({ version: 1, actions, paths: [...byPath.keys()].sort() });
+  PREPARED.set(prepared, byPath);
+  return prepared;
+}
+
+/** Whether `value` was returned by this module's prepareActions(). */
+export const isPreparedActions = value => PREPARED.has(value);
+
+/**
+ * Check a list of declared actions once, for use in every request. Returns a
+ * frozen `{ version: 1, actions, paths }`: the normalized actions, which JSON
+ * writes in the same way every time and this function accepts again, and the
+ * paths that have any. A list that is prepared already is returned as it is.
+ *
+ * Throws a TypeError for anything that is not exactly valid. Its message names the
+ * entry and the rule, and never repeats a configured value. With `options.paths`,
+ * the enrolled paths, every action must be on one of them and lead to none of them.
+ * @param {object[] | object} [config]
+ * @param {{ paths?: string[] }} [options]
+ */
+export function prepareActions(config, options) {
+  try {
+    const prepared = isPreparedActions(config) ? config : prepare(config);
+    const paths = options?.paths;
+    if (paths !== undefined) {
+      if (!Array.isArray(paths) || !paths.every(path => typeof path === "string" && path[0] === "/")) refuse("options.paths", "must be an array of exact paths");
+      checkPaths(prepared.actions, new Set(paths), true);
+    }
+    return prepared;
+  } catch (error) {
+    throw new TypeError(`Invalid actions: ${error instanceof Invalid ? error.message : "the configuration cannot be read"}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Declared actions: both formats
+
+const utf8Bytes = s => new TextEncoder().encode(s).byteLength;
+
+const HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+function escapeHtml(text, asciiOnly) {
+  const escaped = text.replace(/[&<>"']/g, c => HTML_ESCAPES[c]);
+  return asciiOnly ? escaped.replace(/[^\u0000-\u007f]/gu, c => `&#x${c.codePointAt(0).toString(16)};`) : escaped;
+}
+
+const SECTION_START = "<section data-marque-actions><h2>Actions</h2>";
+const SECTION_END = "</section>";
+
+function renderControl(field, escape) {
+  const name = `name="${escape(field.name)}"`;
+  const label = escape(field.label);
+  const required = field.required ? " required" : "";
+  const initial = field.default ?? field.defaultValue ?? null;
+  if (field.type === "checkbox") {
+    return `<p><label><input type="checkbox" ${name} value="${escape(field.value)}"${field.checked ? " checked" : ""}${required}> ${label}</label></p>`;
+  }
+  if (field.type === "number") {
+    const limits = ["min", "max", "step"].filter(key => field[key] !== undefined).map(key => ` ${key}="${escape(String(field[key]))}"`);
+    const value = initial === null ? "" : ` value="${escape(String(initial))}"`;
+    return `<p><label>${label} <input type="number" ${name}${limits.join("")}${value}${required}></label></p>`;
+  }
+  // Without a default, a disabled choice comes first, or the first option would be sent when nothing is chosen.
+  const options = field.options.map(option => `<option value="${escape(option.value)}"${option.value === initial ? " selected" : ""}>${escape(option.label)}</option>`);
+  if (initial === null) options.unshift('<option value="" disabled selected>Select</option>');
+  return `<p><label>${label} <select ${name}${required}>${options.join("")}</select></label></p>`;
+}
+
+function renderForm(action, asciiOnly) {
+  const escape = text => escapeHtml(text, asciiOnly);
+  const endpoint = action.endpoint[0] === "/" ? action.endpoint : new URL(action.endpoint).pathname;
+  const description = action.description ? `<p>${escape(action.description)}</p>` : "";
+  const controls = action.fields.map(field => renderControl(field, escape)).join("");
+  return (
+    `<form method="get" action="${escape(endpoint)}"><h3>${escape(action.title)}</h3>${description}${controls}` +
+    `<p><button type="submit">${escape(action.submit ?? "Submit")}</button></p></form>`
+  );
+}
+
+/**
+ * Declared actions, or their contracts, as one <section> of plain GET forms. No
+ * element has an id. With `asciiOnly`, other characters are numeric references.
+ */
+export function renderDeclaredActionsHtml(actions, options) {
+  if (actions.length === 0) return "";
+  return SECTION_START + actions.map(action => renderForm(action, options?.asciiOnly === true)).join("") + SECTION_END;
+}
+
+/** A declared action exactly as extractActions() describes its form. */
+function toContract({ title, description, endpoint: path, fields: declared }, url) {
+  const fields = declared.map(({ name, label, type, required, options, value, checked, ...rest }) => {
+    const field = { name, label, type, required, multiple: false };
+    if (type === "checkbox") {
+      return { ...field, value, checked, options: [{ value, label, selected: checked, group: null }], defaultValue: checked ? value : null };
+    }
+    const initial = rest.default ?? null;
+    if (type === "select") {
+      return { ...field, options: options.map(option => ({ ...option, selected: option.value === initial, group: null })), defaultValue: initial };
+    }
+    for (const key of ["min", "max", "step"]) if (rest[key] !== undefined) field[key] = String(rest[key]);
+    return { ...field, defaultValue: initial === null ? null : String(initial) };
+  });
+  const endpoint = url.origin + path;
+  return deepFreeze({ title, toolname: null, description: description ?? null, method: "GET", endpoint, uriTemplate: uriTemplate(endpoint, fields), fields });
+}
+
+/** The contracts of the actions declared for `path`, on the site of the public `url`. */
+export const toDeclaredActionContracts = (prepared, path, url) =>
+  (PREPARED.get(prepareActions(prepared)).get(path) ?? []).map(action => toContract(action, new URL(String(url))));
+
+/** The page's public URL: `{ url, reason }`. Only an address the operator states is trusted, never a request's. */
+function readPublicUrl(value) {
+  if (value === undefined || value === null) return { url: null, reason: "missing_public_url" };
+  const url = parseUrl(String(value));
+  const isPublic =
+    url !== null && isWeb(url) && !isInsecure(url) && url.username === "" && url.password === "" && !/(?:^|\.)invalid\.?$/i.test(url.hostname);
+  return isPublic ? { url, reason: null } : { url: null, reason: "invalid_public_url" };
+}
+
+/**
+ * The declared actions of one page: `{ reason, actions, path, url, declared }`, where
+ * `actions` is the prepared configuration. `reason` is null when some may be used, or "invalid_actions", "invalid_path",
+ * "no_actions_for_path", "missing_public_url", "invalid_public_url" or
+ * "url_path_mismatch". `path` defaults to that of `url`. Never throws.
+ */
+export function selectDeclaredActions({ actions, path, url }) {
+  const selection = { reason: "invalid_actions", actions: null, path: null, url: null, declared: [] };
+  try {
+    selection.actions = prepareActions(actions);
+    const byPath = PREPARED.get(selection.actions);
+    selection.reason = "invalid_public_url"; // should reading it throw
+    const address = readPublicUrl(url);
+    if (path !== undefined && !isExactPath(path)) return { ...selection, reason: "invalid_path" };
+    selection.path = path ?? address.url?.pathname ?? null;
+    selection.declared = byPath.get(selection.path) ?? [];
+    if (selection.declared.length === 0 && (selection.path !== null || byPath.size === 0)) return { ...selection, reason: "no_actions_for_path" };
+    if (address.url === null) return { ...selection, reason: address.reason };
+    if (address.url.pathname !== selection.path) return { ...selection, reason: "url_path_mismatch" };
+    return { ...selection, url: address.url, reason: null };
+  } catch {
+    return selection;
+  }
+}
+
+/**
+ * What the actions declared for `path` look like in both formats, without a page.
+ * Never throws. `options.url` is the page's public URL and is required. Returns a
+ * frozen `{ ok, reason, path, url, actions, html, markdown, htmlBytes, markdownBytes }`.
+ * `reason` is "ok", "no_actions_for_path" (also `ok`), or why the input was refused:
+ * see selectDeclaredActions().
+ */
+export function previewActions(actions, path, options) {
+  let url;
+  try {
+    url = options?.url;
+  } catch {
+    // Treated as missing.
+  }
+  const selection = selectDeclaredActions({ actions, path: path ?? null, url });
+  const contracts = selection.reason === null ? selection.declared.map(action => toContract(action, selection.url)) : [];
+  const html = contracts.length > 0 ? renderDeclaredActionsHtml(selection.declared) : "";
+  const markdown = contracts.length > 0 ? renderActions(contracts) : "";
+  return Object.freeze({
+    ok: selection.reason === null || selection.reason === "no_actions_for_path",
+    reason: selection.reason ?? "ok",
+    path: selection.path,
+    url: selection.url?.href ?? null,
+    actions: Object.freeze(contracts),
+    html,
+    markdown,
+    htmlBytes: utf8Bytes(html),
+    markdownBytes: utf8Bytes(markdown),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Declared actions: on a page
+
+/**
+ * What became of a page's declared actions, without anything the page or its
+ * configuration says. `status` is "applied", also when the page's own forms covered
+ * some ("applied_partial" as the reason), "skipped" or "none".
+ */
+export function declaredStatus(reason, { configured = 0, applied = 0, skippedDuplicate = 0, bytesAdded = null } = {}) {
+  const status = applied > 0 ? "applied" : reason === "not_configured" || reason === "no_actions_for_path" ? "none" : "skipped";
+  return { status, reason, configured, applied, skippedDuplicate, bytesAdded };
+}
+
+// Open elements a section must not be put into, besides SKIPPED ones: it would change their meaning or not be shown.
+const CLOSED_TO_SECTIONS = new Set("a caption details dl label menu ol plaintext summary table tbody td template tfoot th thead tr ul".split(" "));
+
+/**
+ * Where a section can be added to a page, or -1, the raw <base href> in effect, and
+ * whether an earlier one is in <select> or in HTML inside <svg> or <math>, where
+ * parsers disagree on whether it counts.
+ * It goes before the last </main> where a section is shown and keeps its meaning,
+ * else before such a </body>, else before </html> or at the end if those are left out.
+ * Follows readForms() in what is open, and html.mjs in what is a tag at all.
+ */
+function surveyPage(html, maxBytes) {
+  const root = { name: "#root", foreign: false, skip: false, shadow: false, blocks: false, metadata: true, inertBase: false, ambiguousBase: false };
+  const open = new OpenElements(root);
+  const forms = new Set(); // the open form, by whether <noscript> or the like is around it
+  const ends = new Map(); // "main", "body" or "html" -> the last end tag with room before it
+  const seen = new Set();
+  let baseHref;
+  let ambiguousBase = false;
+  const hasRoom = () => forms.size === 0 && !open.stack.some(frame => frame.blocks);
+
+  const onStart = ({ name, attrs, selfClosing }) => {
+    const get = key => (Object.hasOwn(attrs, key) ? decodeAttribute(attrs[key]) : undefined);
+    const isHidden = hidesElement(name, get) || inlineHiding(get("style")) === "unclear" || (Object.hasOwn(attrs, "style") && hasUnknownReference(attrs.style));
+    if (name === "html" || name === "body") root.blocks ||= isHidden;
+    if (name === "html" || name === "body" || name === "head") return;
+    open.beforeStart(name);
+    const frame = { ...open.top, name };
+    if (name === "svg" || name === "math") {
+      frame.foreign = true;
+      frame.ambiguousBase = false;
+    } else if (frame.foreign ? FOREIGN_HTML.has(name) : name === "select") frame.ambiguousBase = true;
+    if (!frame.foreign && (name === "template" || name === "noscript")) frame.inertBase = true;
+    if (frame.foreign || (SKIPPED.has(name) && !WIDGETS.has(name))) frame.skip = true;
+    if (name === "template") frame.shadow = true;
+    if (NO_METADATA.has(name)) frame.metadata = false;
+    frame.blocks = isHidden || SKIPPED.has(name) || CLOSED_TO_SECTIONS.has(name) || (name === "fieldset" && get("disabled") !== undefined);
+    if (name === "base" && baseHref === undefined && Object.hasOwn(attrs, "href")) {
+      if (!frame.inertBase && frame.ambiguousBase) ambiguousBase = true;
+      if (frame.metadata) baseHref = attrs.href;
+    }
+    if (name === "form" && !frame.foreign && !frame.shadow) forms.add(frame.skip);
+    if (VOID_ELEMENTS.has(name) || (frame.foreign && selfClosing)) return;
+    open.stack.push(frame);
+    if (open.stack.length > MAX_DEPTH) root.blocks = true;
+  };
+  const onSpan = span => {
+    if (span.kind !== "tag" || span.inert || root.blocks) return;
+    if (!span.end) return onStart(span);
+    const { name } = span;
+    if (name === "body" || name === "html" || (name === "main" && open.stack.some(frame => frame.name === name))) {
+      seen.add(name);
+      if (hasRoom()) ends.set(name, span.start);
+    }
+    if (name !== "form") return open.end(name);
+    if (!open.top.foreign && !open.top.shadow) forms.delete(open.top.skip);
+    const k = open.stack.findLastIndex(frame => frame.name === name);
+    if (k > 0) open.stack.splice(k, 1);
+  };
+
+  const isReadable = inspectHtml(html, { maxBytes, minTextLength: 1, onSpan }).html !== null;
+  let at = ends.get("main") ?? ends.get("body") ?? (seen.has("body") ? undefined : ends.get("html"));
+  // A final "</" is text, and would make a comment of the next tag.
+  if (at === undefined && !seen.has("body") && !seen.has("html") && hasRoom() && !html.endsWith("</")) at = html.length;
+  return { at: isReadable && !root.blocks ? (at ?? -1) : -1, baseHref, ambiguousBase };
+}
+
+/** Whether <base href> leaves every endpoint where the public URL has it. */
+function isSafeBase(baseHref, url, contracts) {
+  if (baseHref === undefined) return true;
+  if (hasUnknownReference(baseHref)) return false;
+  const base = parseUrl(trimAscii(decodeAttribute(baseHref)), url);
+  if (base?.origin !== url.origin) return false;
+  return contracts.every(({ endpoint }) => parseUrl(new URL(endpoint).pathname, base)?.href === endpoint);
+}
+
+/**
+ * The selected actions that can be added next to the page's own, given
+ * extractActions()'s result for those: `{ reason, declared, contracts, skippedDuplicate }`.
+ * An endpoint that a form on the page uses already is left to that form, also when
+ * the form was refused. A form without an address, driven by script, is no obstacle.
+ */
+export function admitDeclaredActions({ declared, url }, native, baseHref, ambiguousBase = false) {
+  const refused = (reason, skippedDuplicate = 0) => ({ reason, declared: [], contracts: [], skippedDuplicate });
+  if (native.reason !== "ok") return refused("unsafe_document_structure");
+  const taken = new Set(native.actions.map(action => action.endpoint));
+  for (const { visible, endpoint, reason } of native.rejected) {
+    if (visible && endpoint !== null && reason !== "missing_action" && reason !== "inert_action") taken.add(endpoint);
+  }
+  const admitted = declared.filter(action => !taken.has(url.origin + action.endpoint));
+  const contracts = admitted.map(action => toContract(action, url));
+  const skippedDuplicate = declared.length - admitted.length;
+  if (admitted.length === 0) return refused("duplicate_native_action", skippedDuplicate);
+  if (native.actions.length + admitted.length > MAX_ACTIONS) return refused("action_limit_exceeded", skippedDuplicate);
+  if (ambiguousBase || !isSafeBase(baseHref, url, contracts)) return refused("unsafe_document_base", skippedDuplicate);
+  return { reason: null, declared: admitted, contracts, skippedDuplicate };
+}
+
+/**
+ * Add a page's declared actions to its compact HTML. Never throws, and returns
+ * `compactHtml` itself whenever they cannot be added safely.
+ *
+ * `originalHtml` is the page before compaction, whose <style> elements say which
+ * of its own forms are shown. The result is read back, and is used only when every
+ * added form is an action with exactly the declared contract.
+ *
+ * `readNative` is for optimize() alone: it returns what extractActions() says of
+ * `originalHtml` for the same `url` and `maxBytes`, read once per request.
+ */
+export function projectHtmlActions(compactHtml, options, readNative) {
+  let configured = 0;
+  let skippedDuplicates = 0;
+  const unchanged = reason => ({
+    html: compactHtml, changed: false, appliedActions: [], skippedDuplicates,
+    diagnostic: { ...declaredStatus(reason, { configured, skippedDuplicate: skippedDuplicates }), format: null },
+  });
+  try {
+    const { originalHtml, actions, url: publicUrl, path, charset } = options;
+    const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_BYTES;
+    const selection = selectDeclaredActions({ actions, path, url: publicUrl });
+    configured = selection.declared.length;
+    if (selection.reason !== null) return unchanged(selection.reason);
+    const url = selection.url.href;
+    const source = typeof originalHtml === "string" ? originalHtml : compactHtml;
+
+    const page = surveyPage(compactHtml, maxBytes);
+    const native = readNative ? readNative() : extractActions(source, { url, maxBytes });
+    const { reason, declared, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, page.baseHref, page.ambiguousBase);
+    skippedDuplicates = skippedDuplicate;
+    if (reason !== null) return unchanged(reason);
+    if (page.at === -1) return unchanged("unsafe_document_structure");
+
+    const asciiOnly = (charset ?? declaredMetaCharset(source)) === "us-ascii";
+    const section = renderDeclaredActionsHtml(declared, { asciiOnly });
+    const html = compactHtml.slice(0, page.at) + section + compactHtml.slice(page.at);
+    if (utf8Bytes(html) > maxBytes) return unchanged("over_budget");
+    const { tokens, reason: outcome, overflow } = readTokens(html, maxBytes);
+    const isReadable = !overflow && (outcome === "no_change" || outcome === "optimized");
+    const found = isReadable ? extractActionsFromTokens(tokens, { url }).actions : [];
+    if (!contracts.every(expected => found.some(action => compareActionContracts(expected, action) === null))) return unchanged("unsafe_document_structure");
+    const applied = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", {
+      configured, applied: contracts.length, skippedDuplicate, bytesAdded: utf8Bytes(section),
+    });
+    return { html, changed: true, appliedActions: contracts, skippedDuplicates, diagnostic: { ...applied, format: "html" } };
+  } catch {
+    return unchanged("unsafe_document_structure");
+  }
+}
+
+const MAX_SECTIONS = 8; // sections looked at in one page
+
+/** The section Marque would write at `at` for these forms, some of which may be left out, or null. */
+function readSection(html, at, forms) {
+  let end = at + SECTION_START.length;
+  for (const form of forms) if (html.startsWith(form, end)) end += form.length;
+  return end > at + SECTION_START.length && html.startsWith(SECTION_END, end) ? html.slice(at, end + SECTION_END.length) : null;
+}
+
+/**
+ * A page without the section projectHtmlActions() added to it, for a caller that has
+ * only the finished HTML. The marker attribute proves nothing, as any page may
+ * contain it. A section is removed only when it is, byte for byte, what Marque
+ * writes for the selected actions, and
+ * - with `originalHtml`, the page has exactly one more of it than the original, or
+ * - without, it is where Marque would put it on the page that remains.
+ */
+export function withoutProjectedActions(html, { declared }, originalHtml, maxBytes) {
+  if (typeof html !== "string" || !html.includes(SECTION_START)) return html;
+  // As compaction leaves it: a comment removed from the original's own section must not make that one look added.
+  const original = typeof originalHtml === "string" ? (inspectHtml(originalHtml, { maxBytes, minTextLength: 1 }).html ?? originalHtml) : null;
+  const count = (page, section) => page.split(section).length - 1;
+  const renderings = [false, true].map(asciiOnly => declared.map(action => renderForm(action, asciiOnly)));
+  let last = null;
+  let at = html.length;
+  for (let looked = 0; looked < MAX_SECTIONS && at > 0; looked++) {
+    at = html.lastIndexOf(SECTION_START, at - 1);
+    if (at === -1) break;
+    const section = readSection(html, at, renderings[0]) ?? readSection(html, at, renderings[1]);
+    if (section === null || (original !== null && count(html, section) !== count(original, section) + 1)) continue;
+    const rest = html.slice(0, at) + html.slice(at + section.length);
+    if (surveyPage(rest, maxBytes).at === at) return rest;
+    if (original !== null) last ??= rest;
+  }
+  return last ?? html;
 }

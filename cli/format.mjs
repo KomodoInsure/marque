@@ -181,8 +181,21 @@ function responseSection(r, headers, verbose) {
 
 const counted = pairs => pairs.filter(([n]) => n > 0).map(([n, label]) => plural(n, label));
 
+/** All forms in one count that says how many need JavaScript. Nothing is claimed about the others, such as POST forms. */
+function formItems(forms) {
+  const total = list(forms).length;
+  const scriptOnly = list(forms).filter(f => f.usable === false).length;
+  if (total === 0) return [];
+  const count = plural(total, "form");
+  if (scriptOnly === 0) return [count];
+  if (scriptOnly === total) return [`${count} (not submittable without JS)`];
+  return [`${count} (${fmtInt(scriptOnly)} ${scriptOnly === 1 ? "requires" : "require"} JavaScript)`];
+}
+
 const keptItems = a => [
-  ...counted([[a.linksCount, "link"], [a.forms?.length, "form"], [a.declarativeTools?.length, "tool"]]),
+  ...counted([[a.linksCount, "link"]]),
+  ...formItems(a.forms),
+  ...counted([[a.declarativeTools?.length, "tool"]]),
   a.hasCanonical && "canonical",
   a.jsonLdCount > 0 && `${fmtInt(a.jsonLdCount)} JSON-LD`,
   a.hasAgentSearchMeta && "agent-search meta",
@@ -225,6 +238,38 @@ function resultSection(r, headers, verbose) {
   if (r.preview) pairs.push(["Preview", clean(r.preview)]);
   const title = !rewritten ? "Result" : markdown ? "Rewrite (Markdown)" : encodingOf(headers) ? "Rewrite (decoded HTML)" : "Rewrite";
   return table(title, pairs);
+}
+
+// --- Configured actions (only with --actions)
+
+const DELIVERY_STATUS = { delivered: "kept", markdown_only: "Markdown only", not_delivered: "MISSING", not_evaluated: "not checked", not_matched: "other path", refused: "REFUSED" };
+const DELIVERY_SHOWN = new Set(["refused", "not_delivered", "markdown_only", "delivered"]);
+const MAX_ENTRIES = 5; // by default; --verbose lists all
+
+/** How many of the page's configured actions a format has, or why that is not known. */
+function deliveredText(delivered, matched) {
+  return isNum(delivered) ? `${delivered} of ${matched} kept` : "not checked";
+}
+
+function configuredSection(r, verbose) {
+  const c = r.configuredActions;
+  if (!c || !isNum(c.total)) return [];
+  const pairs = [["In the file", isNum(c.matched) ? `${plural(c.total, "action")}, ${fmtInt(c.matched)} for this path` : plural(c.total, "action")]];
+  if (c.matched > 0 && isRewritten(r.decision)) {
+    const neverHtml = servesMarkdown(r) && r.agent?.deliveryMode === "markdown_only";
+    pairs.push(["Compact HTML", neverHtml ? "not served to markdown_only" : deliveredText(c.deliveredHtml, c.matched)]);
+    if (r.markdown?.requested) pairs.push(["Markdown", servesMarkdown(r) ? deliveredText(c.deliveredMarkdown, c.matched) : "not served; readers get the compact HTML"]);
+  } else if (c.matched > 0 && r.decision) pairs.push(["Added", "none, because the original page is kept"]);
+  // Entries for other paths matter only when someone asks for everything.
+  const entries = list(c.entries).filter(e => verbose || DELIVERY_SHOWN.has(e.status));
+  const shown = verbose ? entries : entries.slice(0, MAX_ENTRIES);
+  for (const e of shown) {
+    const where = e.path && e.endpoint ? `: ${clean(e.path)} -> ${clean(e.endpoint)}` : ""; // a refused entry's are not repeated
+    const reason = e.reason ? ` (${clean(e.reason).replaceAll("_", " ").replace("html", "HTML")}${isNum(e.field) ? `, field ${e.field}` : ""})` : "";
+    pairs.push([`Entry ${e.index}`, `${DELIVERY_STATUS[e.status] ?? clean(e.status)}${where}${e.toolname ? ` ${clean(e.toolname)}` : ""}${reason}`]);
+  }
+  if (entries.length > shown.length) pairs.push(["More", `${fmtInt(entries.length - shown.length)} more with --verbose`]);
+  return table("Configured actions", pairs);
 }
 
 // --- Assertions
@@ -315,6 +360,10 @@ function reviewNext(r) {
     has("js_action_registration_hint") && !equivalentVerified(r) &&
       "test a plain HTML equivalent and pass --expect-tool <name> --verified-equivalent <name>",
     has("visible_text_reduced") && "find the missing text",
+    has("js_only_form") && (r.configuredActions?.deliveredHtml > 0 || r.configuredActions?.deliveredMarkdown > 0
+      ? "confirm the configured actions cover the script-only form"
+      : "name the script-only form's fields or describe a GET action with --actions"),
+    has("configured_action_html_unavailable") && "confirm only Markdown readers need the configured action",
     has("markdown_fallback_to_html") && "confirm readers can use compact HTML instead of Markdown",
   ].filter(Boolean));
   const saved = String(r.preview ?? "").startsWith("written to");
@@ -343,7 +392,7 @@ export function formatHuman(r, { verbose = false } = {}) {
   sections.push(agentSection(r.agent), responseSection(r, headers, verbose));
   const optimized = verbose && headerMap(r.optimizedHeaders);
   if (optimized) sections.push(table("Local rewrite headers (simulated preview, not deployed)", allHeaderRows(optimized)));
-  sections.push(resultSection(r, headers, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));
+  sections.push(resultSection(r, headers, verbose), configuredSection(r, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));
   if (r.nextAction) sections.push(["Next", ...wrap(nextText(r, verbose), "  ")]);
   if (!verbose && headers) {
     const more = isRewritten(r.decision) ? "more headers, removed scripts, and finding codes" : "more headers and details";

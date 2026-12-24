@@ -1,5 +1,8 @@
-import { extractActions, extractActionsFromTokens, hidesElement, renderActions } from "./actions.mjs";
-import { BLOCK, DEFAULT_MIN_TEXT_LENGTH, HEADINGS, OpenElements, SCOPE, SKIPPED, VOID_ELEMENTS as VOID, cleanText, decodeAttribute, decodeEntities, inspectHtml } from "./html.mjs";
+import {
+  admitDeclaredActions, declaredStatus, extractActions, extractActionsFromTokens, hidesElement, renderActions, selectDeclaredActions,
+  withoutProjectedActions,
+} from "./actions.mjs";
+import { BLOCK, DEFAULT_MIN_TEXT_LENGTH, FOREIGN_HTML, HEADINGS, NO_METADATA, OpenElements, SCOPE, SKIPPED, VOID_ELEMENTS as VOID, cleanText, decodeAttribute, decodeEntities, inspectHtml } from "./html.mjs";
 import { DEFAULT_MAX_BYTES } from "./policy.mjs";
 
 // Deterministic HTML to Markdown (CommonMark plus GFM tables, strikethrough
@@ -33,9 +36,6 @@ const GRAPHICS = words("svg math canvas object");
 // Form controls take up space on the page, so the text around them is not glued together.
 const CONTROLS = words("input textarea select button");
 const LIVE_ROLES = words("alert log marquee status timer");
-
-// Elements whose <meta>, <link> and <base> say nothing about the page. Hidden elements are not among them.
-const NO_METADATA = words("template noscript svg math");
 
 // The robots rules a page may state; anything else in the tag is ignored.
 const ROBOTS_RULE = new RegExp(
@@ -76,6 +76,8 @@ function utf8Exceeds(s, limit) {
   if (s.length > limit) return true;
   return s.length * 3 > limit && new TextEncoder().encode(s).length > limit;
 }
+
+const utf8Bytes = s => new TextEncoder().encode(s).length;
 
 const positiveInt = (value, fallback) => (Number.isSafeInteger(value) && value > 0 ? value : fallback);
 
@@ -228,6 +230,8 @@ function makeNode(name, attrs, parent) {
     skip: parent !== null && parent.skip, // never rendered; such nodes are not attached to the tree
     foreign: parent !== null && parent.foreign, // <svg>, <math> or inside one
     metadata: parent === null || parent.metadata, // whether a <meta>, <link> or <base> in it is the page's own
+    inertBase: parent !== null && parent.inertBase, // <template>, <noscript> or inside one
+    ambiguousBase: parent !== null && parent.ambiguousBase, // where parsers disagree on whether a <base> counts
     live: parent !== null && parent.live, // a live region or inside one
     title: null, // the first <title> of an <svg>
     labelled: false, // its only content is its accessible name
@@ -247,7 +251,7 @@ const GAP = { ...makeNode("#gap", {}, null), drop: true };
  */
 function buildTree(tokens, stats) {
   const root = makeNode("#root", {}, null);
-  const doc = { root, title: "", canonicals: [], robots: [], baseHref: undefined };
+  const doc = { root, title: "", canonicals: [], robots: [], baseHref: undefined, ambiguousBase: false };
   const open = new OpenElements(root);
   const { stack } = open;
   let titleNode = null;
@@ -299,7 +303,10 @@ function buildTree(tokens, stats) {
         // Crawlers obey it anywhere in the page: outside <head>, and in hidden elements.
         if (parent.metadata && token(node, "name") === "robots") append(doc.robots, robotsRules(attr(node, "content") ?? ""));
       } else if (name === "base") {
-        if (parent.metadata && attrs.href !== undefined) doc.baseHref ??= attrs.href;
+        if (attrs.href !== undefined && doc.baseHref === undefined) {
+          if (!parent.inertBase && parent.ambiguousBase) doc.ambiguousBase = true; // for declared actions only
+          if (parent.metadata) doc.baseHref = attrs.href;
+        }
       } else if ((name === "br" || name === "hr" || name === "img") && !hidden) {
         attach(parent, node);
         if (name === "img") stats.visibleCharsBefore += countVisible(cleanText(attrs.alt ?? ""));
@@ -308,7 +315,11 @@ function buildTree(tokens, stats) {
     }
     // Only its accessible name can be rendered, see nameLabelled().
     if (!hidden && GRAPHICS.has(name) && token(node, "role") === "img") attach(parent, node);
-    if (name === "svg" || name === "math") node.foreign = true;
+    if (name === "svg" || name === "math") {
+      node.foreign = true;
+      node.ambiguousBase = false;
+    } else if (node.foreign ? FOREIGN_HTML.has(name) : name === "select") node.ambiguousBase = true;
+    if (!node.foreign && (name === "template" || name === "noscript")) node.inertBase = true;
     if (NO_METADATA.has(name)) node.metadata = false;
     if (node.foreign && t.selfClosing) return;
     if (name === "title" && !parentIsForeign && !parent.skip) titleNode ??= node;
@@ -1327,14 +1338,28 @@ function provenance(sourceUrl, canonical) {
  * ones that are read, because optimizeHtml() removes <style> elements that hide a
  * form and other elements that share its id. Leave it out only for a page that is
  * itself the original.
+ *
+ * `options.actions`, when not undefined or null, are declared actions: a list or
+ * prepareActions()'s result. Those for `options.path`, by default the path of
+ * `options.url`, are listed after the page's own. The result then also has
+ * `declaredActions`, `{ status, reason, configured, applied, skippedDuplicate,
+ * bytesAdded }`. Whatever is wrong with them, the Markdown is what it is without
+ * them. A section that projectHtmlActions() added to `compactHtml` is not read as
+ * part of the page.
  * @param {string} compactHtml
- * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string }} [options]
+ * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string, actions?: object[] | object | null, path?: string }} [options]
  */
 export function inspectMarkdown(compactHtml, options) {
+  return convertPage(compactHtml, options);
+}
+
+/** inspectMarkdown() for optimize() alone, which may read the original's forms itself: see projectHtmlActions(). */
+export function convertPage(compactHtml, options, readNative) {
   const stats = { visibleCharsBefore: 0, visibleCharsAfter: 0, headings: 0, links: 0, tables: 0, hasCanonical: false };
   let robotsDirectives = [];
   let canonical = null;
   let ambiguousCanonical = false;
+  let declaredActions = null;
   const result = (markdown, reason) => ({
     markdown,
     reason,
@@ -1343,16 +1368,26 @@ export function inspectMarkdown(compactHtml, options) {
     canonical,
     ambiguousCanonical,
     stats,
+    ...(declaredActions && { declaredActions }),
   });
   try {
     const maxBytes = positiveInt(options?.maxBytes, DEFAULT_MAX_BYTES);
     const minText = positiveInt(options?.minTextLength, DEFAULT_MIN_TEXT_LENGTH);
     const sourceUrl = sourceUrlOf(options?.url);
 
+    let page = compactHtml;
+    let selection = null;
+    if (options?.actions !== undefined && options.actions !== null) {
+      selection = selectDeclaredActions({ actions: options.actions, path: options.path, url: options.url });
+      const configured = selection.declared.length;
+      declaredActions = declaredStatus(selection.reason ?? "page_fallback", { configured });
+      if (selection.reason === null) page = withoutProjectedActions(compactHtml, selection, options.originalHtml, maxBytes);
+    }
+
     // Observer errors are swallowed by inspectHtml, so the callback only buffers.
     const tokens = [];
     let overflow = false;
-    const res = inspectHtml(compactHtml, {
+    const res = inspectHtml(page, {
       maxBytes,
       minTextLength: minText,
       onToken(t) {
@@ -1395,12 +1430,28 @@ export function inspectMarkdown(compactHtml, options) {
     // submit with a plain GET request are listed after the page.
     const actionOptions = { url: sourceUrl, allowedOrigins: options?.allowedOrigins, maxBytes };
     const hasForm = tokens.some(t => t.kind === "tag" && t.name === "form");
-    const { actions, rejected } =
+    const native =
       hasForm && typeof options?.originalHtml === "string"
-        ? extractActions(options.originalHtml, actionOptions)
+        ? (readNative ? readNative() : extractActions(options.originalHtml, actionOptions))
         : extractActionsFromTokens(tokens, actionOptions);
-    const complete = markdown + (actions.length > 0 ? `\n${renderActions(actions)}\n` : "");
+    const { rejected } = native;
+    let { actions } = native;
+    const withActions = list => markdown + (list.length > 0 ? `\n${renderActions(list)}\n` : "");
+    let complete = withActions(actions);
     if (utf8Exceeds(complete, maxBytes)) return result(null, "output_too_large");
+    if (selection?.reason === null) {
+      const { reason, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, doc.baseHref, doc.ambiguousBase);
+      const extended = reason === null ? withActions([...actions, ...contracts]) : "";
+      const problem = reason ?? (utf8Exceeds(extended, maxBytes) ? "over_budget" : null);
+      const counts = { configured: selection.declared.length, skippedDuplicate };
+      if (problem !== null) declaredActions = declaredStatus(problem, counts);
+      else {
+        const bytesAdded = utf8Bytes(extended) - utf8Bytes(complete);
+        declaredActions = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", { ...counts, applied: contracts.length, bytesAdded });
+        actions = [...actions, ...contracts];
+        complete = extended;
+      }
+    }
     return {
       ...result(complete, "ok"),
       ...(actions.length > 0 && { actions }),
@@ -1422,8 +1473,12 @@ export function inspectMarkdown(compactHtml, options) {
  * that list are ignored, and it has no effect on ordinary links. When `compactHtml`
  * is output of optimizeHtml(), pass the page it was made from as
  * `options.originalHtml`: only that page's <style> elements say which forms are hidden.
+ *
+ * `options.actions` adds actions declared for `options.path`, by default the path of
+ * `options.url`, which must then be the page's public URL. When they cannot be
+ * added, the Markdown is what it is without them; inspectMarkdown() says why.
  * @param {string} compactHtml output of optimizeHtml(), or the original page
- * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string }} [options]
+ * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string, actions?: object[] | object | null, path?: string }} [options]
  * @returns {string | null}
  */
 export function htmlToMarkdown(compactHtml, options) {

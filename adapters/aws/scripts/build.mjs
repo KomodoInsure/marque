@@ -4,11 +4,13 @@
 //   cd adapters/aws && npm run build          # or: npm run package (same thing)
 //   npm run build -- --public-paths '["/pricing"]' [--out /some/dir]
 //   npm run build -- --markdown-by-accept --observe-agents   # opt-ins, both off by default
+//   npm run build -- --actions ./site-actions.json           # bundle the site's read-only GET actions
 //
 // Writes (default adapters/aws/dist/):
 //   cloudfront-viewer-request.js   generated cloudfront-js-2.0 code (<= 10,240 bytes)
 //   lambda/                        handler.mjs, package.json, LICENSE, core/*.mjs, analytics/*.mjs
 //                                  (SAM CodeUri ./lambda)
+//                                  With --actions also marque.actions.json
 //   marque-lambda.zip              the same files at the zip root (Handler: handler.handler)
 //   consumer/                      consumer.mjs, package.json, LICENSE, analytics/*.mjs and the
 //                                  core/*.mjs they import (SAM CodeUri ./consumer; deployed only
@@ -17,7 +19,8 @@
 //   template.yaml                  self-contained template rendered from ONE public-path list:
 //                                  PublicPaths parameter, one exact-path CacheBehavior per
 //                                  path, and the generated function code in FunctionCode. The
-//                                  two opt-ins above are pinned parameters too
+//                                  two opt-ins above are pinned parameters too. SiteActions
+//                                  allows 'true' only with --actions, and defaults to 'false'
 //
 // Also exports buildAwsPackage(options) for tests.
 
@@ -35,6 +38,7 @@ import {
   compileCloudFrontViewerRequest,
   generateCloudFrontViewerRequestCode,
 } from "../cloudfront-viewer-request.mjs";
+import * as core from "../../../core/index.mjs";
 
 export const ADAPTER_DIR = fileURLToPath(new URL("..", import.meta.url));
 export const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
@@ -48,10 +52,13 @@ export const PUBLIC_PATHS_PLACEHOLDER = "__MARQUE_PUBLIC_PATHS_JSON__";
 export const PUBLIC_PATH_PLACEHOLDER = "__MARQUE_PUBLIC_PATH__";
 export const MARKDOWN_BY_ACCEPT_PLACEHOLDER = "__MARQUE_MARKDOWN_BY_ACCEPT__";
 export const OBSERVE_AGENTS_PLACEHOLDER = "__MARQUE_OBSERVE_AGENTS__";
+export const SITE_ACTIONS_PLACEHOLDER = "__MARQUE_SITE_ACTIONS__";
 export const BEHAVIOR_BEGIN_MARKER = "# @marque-enrolled-behavior";
 export const BEHAVIOR_END_MARKER = "# @end-marque-enrolled-behavior";
 export const ZIP_NAME = "marque-lambda.zip";
 export const CONSUMER_ZIP_NAME = "marque-analytics-consumer.zip";
+/** The site's actions inside the reader bundle. handler.mjs reads it from its own folder. */
+export const ACTIONS_FILE_NAME = "marque.actions.json";
 export const ZIP_BIN = "/usr/bin/zip";
 /** Fixed mtime for staged files so the zip is byte-for-byte reproducible. */
 export const STAGED_MTIME = new Date("2026-01-01T00:00:00Z");
@@ -372,12 +379,13 @@ function assertBuildFlags(flags) {
 /**
  * Render the source template for one list of public paths (pure; no I/O).
  * Replaces the PublicPaths, MarkdownByAccept and ObserveAgents placeholders, repeats the marked enrolled-behavior entry once
- * per path, and inlines the function code as a YAML literal block. Throws on any leftover
+ * per path, and inlines the function code as a YAML literal block. `siteActions` (the bundle has
+ * actions) lets SiteActions be 'true'; its default stays 'false'. Throws on any leftover
  * placeholder or a FunctionCode that does not round-trip byte-for-byte.
  */
-export function renderTemplate(sourceTemplate, { publicPaths, code, markdownByAccept = false, observeAgents = false }) {
+export function renderTemplate(sourceTemplate, { publicPaths, code, markdownByAccept = false, observeAgents = false, siteActions = false }) {
   const paths = validateBuildPublicPaths(publicPaths);
-  assertBuildFlags({ markdownByAccept, observeAgents });
+  assertBuildFlags({ markdownByAccept, observeAgents, siteActions });
   let text = sourceTemplate;
 
   // Pinned parameters: Default + the single AllowedValues entry, as YAML single-quoted strings.
@@ -391,6 +399,11 @@ export function renderTemplate(sourceTemplate, { publicPaths, code, markdownByAc
     if (text.split(quoted).length - 1 !== 2) throw new Error(`expected ${quoted} exactly twice (${name} Default and AllowedValues)`);
     text = text.split(quoted).join(yamlSingleQuoted(value));
   }
+
+  // SiteActions: its second AllowedValues entry exists only when there are actions to turn on.
+  const actionsLine = `      - '${SITE_ACTIONS_PLACEHOLDER}'\n`;
+  if (text.split(actionsLine).length - 1 !== 1) throw new Error(`expected '${SITE_ACTIONS_PLACEHOLDER}' exactly once (SiteActions AllowedValues)`);
+  text = text.replace(actionsLine, siteActions ? "      - 'true'\n" : "");
 
   // CacheBehaviors: repeat the marked prototype entry once per path.
   const lines = text.split("\n");
@@ -427,6 +440,10 @@ export function renderTemplate(sourceTemplate, { publicPaths, code, markdownByAc
       throw new Error(`rendered ${name} parameter does not match the build's value`);
     }
   }
+  const { default: actionsDefault, allowedValues } = templatePinnedParameter(text, "SiteActions");
+  if (actionsDefault !== "false" || allowedValues.join() !== (siteActions ? "false,true" : "false")) {
+    throw new Error("rendered SiteActions parameter does not match the build's actions");
+  }
   return text;
 }
 
@@ -435,6 +452,24 @@ function parsePublicPaths(raw) {
   const s = String(raw).trim();
   if (s.startsWith("[")) return JSON.parse(s);
   return s.split(",").map((p) => p.trim()).filter(Boolean);
+}
+
+/** The parsed --actions file. Its contents are never quoted in an error. */
+function readActionsFile(file) {
+  if (file === "") throw new Error("--actions needs a file");
+  let bytes;
+  try { bytes = readFileSync(file); } catch (error) { throw new Error(`cannot read the --actions file ${file} (${error?.code ?? "error"})`); }
+  let json;
+  // Fatal, or a damaged label would be published with replacement characters.
+  try { json = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new Error(`the --actions file ${file} is not valid UTF-8`); }
+  try { return JSON.parse(json); } catch { throw new Error(`the --actions file ${file} is not valid JSON`); }
+}
+
+/** The bundled file's text for these actions, or null for none. Throws core's TypeError on invalid ones. */
+function renderActions(actions, paths) {
+  if (actions === undefined) return null;
+  const prepared = core.prepareActions(actions, { paths });
+  return prepared.actions.length > 0 ? JSON.stringify(prepared.actions, null, 2) + "\n" : null;
 }
 
 function sha256(buf) {
@@ -452,15 +487,17 @@ function setMtimes(dir) {
 
 /**
  * Stage one Lambda bundle and zip it (files at the zip root; -X drops uid/gid extras so the zip
- * is reproducible). Every module is an unmodified copy of its source.
+ * is reproducible). Every module is an unmodified copy of its source. `extraFiles` maps further
+ * names at the root to their text.
  */
-function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, coreFiles, analyticsFiles, checkoutFallbacks, runtimePackages }) {
+function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, coreFiles, analyticsFiles, checkoutFallbacks, runtimePackages, extraFiles = {} }) {
   for (const sub of ["core", "analytics"]) mkdirSync(join(dir, sub), { recursive: true });
   writeFileSync(join(dir, entry), readFileSync(join(ADAPTER_DIR, entry)));
   for (const name of coreFiles) writeFileSync(join(dir, "core", name), readFileSync(join(CORE_DIR, name)));
   for (const name of analyticsFiles) writeFileSync(join(dir, "analytics", name), readFileSync(join(ANALYTICS_DIR, name)));
   writeFileSync(join(dir, "package.json"), JSON.stringify(packageJson, null, 2) + "\n");
   writeFileSync(join(dir, "LICENSE"), readFileSync(licensePath));
+  for (const [name, text] of Object.entries(extraFiles)) writeFileSync(join(dir, name), text);
   const checked = verifySelfContained(dir, { entry, checkoutFallbacks, runtimePackages });
   if (!checked.files.includes("LICENSE")) throw new Error("LICENSE missing from the staged bundle root");
   setMtimes(dir);
@@ -478,6 +515,8 @@ function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, co
  * @param {string} [options.lambdaOriginId] default "marque-reader-lambda"
  * @param {boolean} [options.markdownByAccept] default false
  * @param {boolean} [options.observeAgents] default false. Needs a core that exports its agent regex
+ * @param {object[]} [options.actions] the site's read-only GET actions, as core's prepareActions()
+ *   takes them, bundled as marque.actions.json. Default none; [] is none too
  * @param {string} [options.outDir] default adapters/aws/dist
  * @param {string} [options.zipBin] default /usr/bin/zip
  * @param {boolean} [options.quiet]
@@ -488,12 +527,14 @@ export async function buildAwsPackage({
   lambdaOriginId = DEFAULT_LAMBDA_ORIGIN_ID,
   markdownByAccept = false,
   observeAgents = false,
+  actions,
   outDir = DEFAULT_OUT_DIR,
   zipBin = ZIP_BIN,
   quiet = false,
   licensePath = REPO_LICENSE,
 } = {}) {
   const paths = validateBuildPublicPaths(publicPaths); // before anything touches outDir
+  const actionsJson = renderActions(actions, paths);
   outDir = resolve(outDir);
   if (outDir === resolve(ADAPTER_DIR) || outDir === resolve(REPO_ROOT) || !/dist|marque/i.test(outDir)) {
     throw new Error(`refusing to clean outDir ${outDir}: name it .../dist or include "marque"`);
@@ -516,7 +557,7 @@ export async function buildAwsPackage({
   const cfBytes = Buffer.byteLength(code, "utf8");
   if (cfBytes > MAX_CLOUDFRONT_FUNCTION_BYTES) throw new Error(`CloudFront Function is ${cfBytes} bytes (> ${MAX_CLOUDFRONT_FUNCTION_BYTES})`);
   compileCloudFrontViewerRequest(code); // syntax + cloudfront-js-2.0 subset check
-  const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code, markdownByAccept, observeAgents });
+  const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code, markdownByAccept, observeAgents, siteActions: actionsJson !== null });
   const readerAnalytics = analyticsRuntimeClosure(ANALYTICS_DIR, { entries: READER_ANALYTICS_ENTRIES, runtimePackages: READER_RUNTIME_PACKAGES });
   const readerCore = coreRuntimeClosure(CORE_DIR, readerAnalytics.coreFiles);
   // The consumer handles events only, never HTML: just the core files its analytics modules import.
@@ -538,6 +579,7 @@ export async function buildAwsPackage({
     dir: lambdaDir, zipPath: join(outDir, ZIP_NAME), zipBin, licensePath,
     packageJson: LAMBDA_PACKAGE_JSON, entry: "handler.mjs", coreFiles: readerCore, analyticsFiles: readerAnalytics.files,
     checkoutFallbacks: HANDLER_CHECKOUT_FALLBACKS, runtimePackages: READER_RUNTIME_PACKAGES,
+    extraFiles: actionsJson === null ? {} : { [ACTIONS_FILE_NAME]: actionsJson },
   });
 
   // 4. The analytics consumer Lambda. Always built; the template deploys it only on request.
@@ -557,6 +599,7 @@ export async function buildAwsPackage({
     lambdaOriginId,
     markdownByAccept,
     observeAgents,
+    actions: actionsJson === null ? null : { count: JSON.parse(actionsJson).length, bytes: Buffer.byteLength(actionsJson), sha256: sha256(actionsJson) },
     cloudFrontFunction: { path: cfPath, bytes: cfBytes, limit: MAX_CLOUDFRONT_FUNCTION_BYTES, sha256: sha256(code) },
     lambdaDir,
     stagedFiles: reader.files,
@@ -583,6 +626,7 @@ export async function buildAwsPackage({
       `  public paths           ${JSON.stringify(paths)}`,
       `  opt-ins                markdown by Accept ${markdownByAccept ? "on" : "off"}, observe agents ${observeAgents ? "on" : "off"}`,
       ...(observeAgents ? OBSERVE_AGENTS_NOTICE : []),
+      ...(summary.actions ? [`  site actions           ${summary.actions.count} in ${ACTIONS_FILE_NAME}, off until you deploy with SiteActions=true and PublicSiteOrigin`] : []),
       `  CloudFront Function    ${rel(cfPath)}  ${cfBytes} / ${MAX_CLOUDFRONT_FUNCTION_BYTES} bytes (${(100 * cfBytes / MAX_CLOUDFRONT_FUNCTION_BYTES).toFixed(1)}%)`,
       `  Lambda zip             ${rel(reader.zip.path)}  ${reader.zip.bytes} bytes  sha256 ${reader.zip.sha256.slice(0, 16)}`,
       `  consumer zip           ${rel(consumer.zip.path)}  ${consumer.zip.bytes} bytes  sha256 ${consumer.zip.sha256.slice(0, 16)}`,
@@ -621,6 +665,8 @@ function parseArgs(argv) {
     if (flag) opts[FLAG_OPTIONS[flag[1]]] = flag[2] !== "false";
     else if (a === "--public-paths") opts.publicPaths = parsePublicPaths(next());
     else if (a.startsWith("--public-paths=")) opts.publicPaths = parsePublicPaths(a.slice(15));
+    else if (a === "--actions") opts.actions = readActionsFile(next());
+    else if (a.startsWith("--actions=")) opts.actions = readActionsFile(a.slice(10));
     else if (a === "--out") opts.outDir = next();
     else if (a.startsWith("--out=")) opts.outDir = a.slice(6);
     else if (a === "--quiet") opts.quiet = true;

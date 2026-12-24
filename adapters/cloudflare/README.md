@@ -42,6 +42,8 @@ The Worker runs only on the exact paths you enroll. When a user-initiated AI ret
 
    It must be an `http` or `https` origin without a path, query, fragment, or credentials. While it is missing or invalid, readers keep getting compact HTML and no error is raised, so check for `Content-Type: text/markdown` after you deploy. In code, pass `markdown: true` and `siteOrigin` to `createWorker()`. The variable replaces `siteOrigin`, an invalid `siteOrigin` throws a `TypeError`, and an invalid variable never falls back to it.
 
+   To also tell readers about your site's own read-only GET endpoints, see [Read-only actions](#read-only-actions).
+
    Two more options are off by default. `MARQUE_MARKDOWN_BY_ACCEPT = "true"` also answers clients Marque has no name for when they prefer Markdown. `MARQUE_OBSERVE_AGENTS = "true"` counts more agents in analytics. See [Agents beyond the named readers](#agents-beyond-the-named-readers).
 
 4. **Deploy** from a checkout of the full repository because the Worker imports `../../core/index.mjs` and `../../analytics/index.mjs`.
@@ -88,6 +90,138 @@ curl -s -A "Claude-User/1.0" "$URL" | wc -c                 # smaller
 curl -s -A "Claude-User/1.0" "$URL?x=1" | wc -c             # query string passes through
 curl -s -A "Claude-User/1.0" -H "Cookie: a=b" "$URL" | wc -c # signed-in request passes through
 ```
+
+## Read-only actions
+
+Marque can tell readers about public GET endpoints on your site, such as a product finder or an availability lookup, on the pages you choose. It is off by default. You list each endpoint, and core adds it to the compact HTML as a form and to Markdown under `## Actions`. Browsers, crawlers, and every other bypassed request still get your origin's exact response.
+
+**Marque never calls an endpoint and cannot check it.** You are responsible for keeping it public, on the same site, safe to repeat, read-only, and working with a plain `GET`. Everything in the list is public, so never put a secret in it.
+
+### Set up
+
+1. **Enroll the page**, in the routes and in `MARQUE_PATHS`, as in [Setup](#setup). Do not enroll the endpoint.
+
+2. **Add the list and your site's origin** in `[vars]`:
+
+   ```toml
+   [vars]
+   MARQUE_PATHS = "/products"
+   MARQUE_SITE_ORIGIN = "https://www.example.com"
+   MARQUE_ACTIONS = '[{"path":"/products","title":"Check availability","endpoint":"/api/availability","fields":[{"name":"sku","label":"Product","type":"select","required":true,"options":[{"value":"desk","label":"Desk"},{"value":"chair","label":"Chair"}]},{"name":"store","label":"Store","type":"select","required":true,"options":[{"value":"north","label":"North"},{"value":"south","label":"South"}]}]}]'
+   ```
+
+   Each entry has `path`, `title`, `endpoint`, and `fields`, and can have `description` and `submit`. `endpoint` is root-relative. A field's `type` is `select`, `number`, or `checkbox`. [`core/README.md`](../../core/README.md#declared-actions-actions) owns the full format and its limits.
+
+3. **Dry-run, deploy, and check that the action is there.** An invalid list raises no error, so look for the endpoint in both formats:
+
+   ```sh
+   URL=https://www.example.com/products
+   curl -s -A "Claude-User/1.0" -H "Accept: text/html" "$URL" | grep -c "/api/availability"
+   curl -s -A "Claude-User/1.0" -H "Accept: text/markdown, text/html;q=0.9" "$URL" | grep -c "/api/availability"
+   curl -s "https://www.example.com/api/availability?sku=desk&store=north"   # the endpoint itself, without credentials
+   ```
+
+   The second command returns Markdown only with `MARQUE_MARKDOWN = "true"`. If it prints `0` while the first does not, see [Origins that serve their own Markdown](#origins-that-serve-their-own-markdown).
+
+### Settings
+
+| Variable | In code | Effect |
+| --- | --- | --- |
+| `MARQUE_ACTIONS` | `actions: [...]` | The list. Unset or empty keeps the code's list. Any other value replaces it, and `"[]"` means none. |
+| `MARQUE_SITE_ORIGIN` | `siteOrigin` | Required for actions, **even with Markdown off**. Must be `https`, or `http` on `localhost`, `127.0.0.1`, or `[::1]` for local testing. Markdown names endpoints with it, never with the request's own host. In compact HTML the form's address stays root-relative. |
+| `MARQUE_FETCH_HTML_FOR_ACTIONS` | `fetchHtmlForActions: true` | Off by default. See [below](#origins-that-serve-their-own-markdown). |
+
+What happens when something is wrong:
+
+| Problem | `createHandleRequest()` | `createWorker()` option | `MARQUE_ACTIONS` |
+| --- | --- | --- | --- |
+| `null`, or a malformed list, such as an endpoint that is also a page with actions | Throws `TypeError` | Throws `TypeError` | No actions, and the code's list is not used |
+| A page that is not enrolled, or an endpoint that is | Throws `TypeError` | No actions | No actions |
+| No usable site origin | Throws `TypeError` | No actions | No actions |
+
+- **All or nothing.** One bad entry turns off the whole list. Readers still get compact HTML or Markdown, without actions.
+- **`MARQUE_PATHS` counts too.** The list is checked against the paths in effect, so removing a page that an action names turns off every action. Change the two together.
+- A Worker cannot throw for a mismatch, because its paths and site origin may arrive in `env`.
+
+### Large lists
+
+Cloudflare allows [5 KB per variable](https://developers.cloudflare.com/workers/platform/limits/#environment-variables), and an action with several selects can take more than 1 KB. For a longer list, export the array from a `.mjs` file and replace the last line of `index.mjs`:
+
+```js
+import { actions } from "./my-actions.mjs";
+
+export default createWorker({ actions, siteOrigin: "https://www.example.com" });
+```
+
+`MARQUE_ACTIONS = "[]"` still turns that list off without a code change. In TOML, a single-quoted string cannot contain an apostrophe, so write one inside the JSON as `\u0027`.
+
+### Origins that serve their own Markdown
+
+Some site builders, Framer among them, choose a format by `Accept`. When an origin answers `Accept` with its own `text/markdown` response, Marque does not rewrite it, and configured actions are skipped.
+
+By default the Worker sends the reader's request on exactly as it came. Such an origin then answers readers that prefer Markdown with its own. Marque only rewrites HTML, so that answer passes through and **those readers never see the action**. To change that, turn on:
+
+```toml
+# in the same [vars] block
+MARQUE_FETCH_HTML_FOR_ACTIONS = "true"
+MARQUE_MARKDOWN = "true"
+```
+
+The Worker then asks the origin for `Accept: text/html`, but only when all of these hold:
+
+- the request is one Marque may rewrite, and actions are on
+- this exact page has an action
+- the request's `Accept` names `text/markdown`
+- it is not conditional (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`)
+- it is not signed (`Signature`, `Signature-Input`, `Signature-Agent`)
+
+Every other request goes out untouched, browsers included. Core still sees the original `Accept`, so a reader that prefers Markdown gets Marque's Markdown with the action.
+
+Know the tradeoffs before you turn it on:
+
+- Without `MARQUE_MARKDOWN`, those readers get compact HTML instead of the origin's Markdown.
+- If core cannot rewrite the page, for example because it is over 1 MiB or not public, they get the origin's full HTML, not its Markdown.
+- Cloudflare's cache does not separate copies by `Accept` by default. If you cache a page whose origin varies on it, one format can be served to everyone, with or without Marque. Check this before adding a Cache Rule.
+
+If you need other conditions, leave the option off and pass your own `upstream`. It runs for **every** request that reaches the Worker, so it has to leave the others alone:
+
+```js
+import { shouldOptimize } from "../../core/index.mjs";
+import { actions } from "./my-actions.mjs";
+
+const paths = ["/products"]; // the pages that have an action
+const KEEP = ["if-match", "if-none-match", "if-modified-since", "if-unmodified-since", "signature", "signature-input", "signature-agent"];
+
+async function fetchPage(request) {
+  const wantsMarkdown = /text\/markdown/i.test(request.headers.get("accept") || "");
+  if (!wantsMarkdown || KEEP.some((name) => request.headers.has(name)) || !shouldOptimize(request, paths)) return fetch(request);
+  const headers = new Headers(request.headers);
+  headers.set("accept", "text/html");
+  return fetch(new Request(request, { headers, redirect: "manual" }));
+}
+
+export default createWorker({ paths, actions, siteOrigin: "https://www.example.com", markdown: true, upstream: fetchPage });
+```
+
+This one covers the three named readers. With `markdownByAccept`, also pass `{ markdown: true, markdownByAccept: true }` to `shouldOptimize()`.
+
+### Turn it off
+
+Set `MARQUE_ACTIONS = "[]"` in `wrangler.toml` and deploy. Readers go back to the pages they got before, and no cache purge is needed, because actions are added after the cache.
+
+- **Deleting the variable is not a rollback** if the code sets `actions`. The code's list comes back.
+- Change `wrangler.toml` rather than the dashboard. A later `wrangler deploy` can overwrite a dashboard edit.
+- `MARQUE_PATHS = "off"` still turns off everything Marque does.
+
+### Limitations
+
+- **A small page may get no action.** Marque never sends more bytes than the original. When the action does not fit in compact HTML, readers get ordinary compact HTML without it, or your origin's page if that is not smaller either. Readers that prefer Markdown can still get the action there if it fits, or else ordinary Markdown without it if that is smaller. Markdown without the action never replaces compact HTML that has it. No event says that an action was left out, so check for the endpoint in both formats after you deploy.
+- **A form that is already on the page wins.** When one uses the same endpoint, core keeps it and does not add yours.
+- **Clients that `markdownByAccept` adds never get compact HTML.** They get Markdown with the action if it fits, ordinary Markdown without it if only that is smaller than the original, or your origin's page.
+- Requests to the endpoint go to your origin like any other. Your WAF, bot rules, and rate limits still apply and can block a reader.
+- Analytics gains no field, and no event contains a title, endpoint, or field. Byte counts include the action.
+- [Wrangler environments do not inherit `[vars]`](https://developers.cloudflare.com/workers/wrangler/environments/), so repeat these settings for staging.
+- A `*` anywhere in a live value fails the offline config check in `verify.mjs`.
 
 ## Agents beyond the named readers
 
@@ -463,7 +597,7 @@ node adapters/cloudflare/verify.mjs --json   # machine-readable report
 npm run verify:edge                          # same script, from the repository root
 ```
 
-The offline run reports `mode: offline-simulation`. It drives the real Worker module against the offline Kestrel origin behind an in-memory shared cache, and checks cache isolation, content preservation, bypasses, rollback on the same cache, and `wrangler.toml` config. It is a local simulation, not evidence about the live Cloudflare CDN.
+The offline run reports `mode: offline-simulation`. It drives the real Worker module against the offline Kestrel origin behind an in-memory shared cache, and checks cache isolation, content preservation, bypasses, rollback on the same cache, configured actions and turning them off, and `wrangler.toml` config. It is a local simulation, not evidence about the live Cloudflare CDN.
 
 To check a real deployment, pass `--base-url` explicitly. The script reaches the network only when `--base-url` is given. Run one phase at each step of the rollout:
 
@@ -490,6 +624,24 @@ node adapters/cloudflare/verify.mjs --base-url https://staging.example --phase r
 - **Bypasses against same-input browser probes.** `HEAD`, the query string, the cookie, `RSC: 1`, and `--excluded-path` probes are each compared with a browser request sent with the same method, query, or headers. A private excluded route such as `/account` (with `Set-Cookie`) and a `301` redirect (recorded, never followed) pass because the browser gets the same response. A `404`, a `5xx`, or an excluded page optimized for readers fails.
 - **`Cache-Control` is parsed by directive.** Reordered, extended, partial, or malformed values such as `no-store, private`, `private`, or `public, ext="unclosed` on a browser, `HEAD`, query, `--phase before`, or `--phase rollback` response fail the check.
 - **Visible reader cache hits fail.** Core strips the upstream `CF-Cache-Status` from transformed reader output only. A reader response that still shows `CF-Cache-Status: HIT`, `REVALIDATED`, or `STALE` therefore fails conservatively. An absent, `NONE`, or `UNKNOWN` status does not prove that no reader variant was cached. This reader check is separate from `cdnCacheProof`, which only describes the upstream original that browsers get. A browser `HIT` alone does not prove a cold start.
+
+### Checking a deployment with actions or Markdown (`--actions`, `--site-origin`, `--markdown`)
+
+`--phase on` compares reader pages byte for byte with what core produces, so a Worker with [actions](#read-only-actions) fails unless the script knows about them. Save the same JSON array in a file and pass it with the same site origin. If `MARQUE_MARKDOWN` is on, add `--markdown` to check both formats in one run:
+
+```sh
+node adapters/cloudflare/verify.mjs --base-url https://staging.example --phase on --path /products \
+  --actions ./actions.json --site-origin https://www.example.com --markdown
+```
+
+- `--markdown` adds a reader that sends `Accept: text/markdown, text/html;q=0.9`, as real assistants do. Its answer must be byte for byte what core makes from the browser's HTML: Markdown, or compact HTML when core falls back to it. It must also be private, vary on `User-Agent` and `Accept`, and, as Markdown, carry `X-Content-Type-Options: nosniff`.
+- This also checks [an origin that serves its own Markdown](#origins-that-serve-their-own-markdown), such as Framer. The run fails while the origin's Markdown still passes through, and passes once `MARQUE_FETCH_HTML_FOR_ACTIONS` is on.
+- `--actions` and `--markdown` each need `--site-origin` and work without the other. All three are only for `--phase on`. `--phase before` and `--phase rollback` check your origin's HTML, which never has actions.
+- The `--actions` file must be valid UTF-8. It may cover other pages too. The script exits `2` without echoing anything if the list is invalid, or if an endpoint in it is `--path`.
+- `--site-origin` is the deployment's `MARQUE_SITE_ORIGIN`, which can differ from `--base-url`.
+- The report's `actions` says how many entries `--path` has and whether they change the expected reader HTML. `changeReaderHtml: false` is not a failure. It means that core left the action out, usually because the page has no room for it or already has a form for the same endpoint.
+- With `--markdown`, `actions` also has `markdownContentType`, the expected format for the reader that prefers Markdown, and `changeReaderMarkdown`, whether the list changes that answer.
+- For a quick look without the script, use the `curl` commands in [Set up](#set-up).
 
 ### Pinning the origin with `--baseline-sha256`
 
@@ -579,6 +731,7 @@ For testing, or to roll back while keeping the routes, disable optimization in c
 
 - `MARQUE_PATHS = ""` does **not** disable Marque. An empty value counts as unset, so the Worker falls back to `DEFAULT_PATHS` and keeps optimizing.
 - `MARQUE_PATHS = "off"` (any value that is not an exact path), or `paths: []` in `createWorker`, disables optimization. Every request then streams through untouched.
+- `MARQUE_ACTIONS = "[]"` turns off [actions](#turn-it-off) only.
 
 After any rollback, confirm it with a fresh request by running `node adapters/cloudflare/verify.mjs --base-url https://staging.example --phase rollback`. To prove the origin is exactly as it was before the rollout, add `--baseline-sha256` with the `baseline.sha256` captured from `--phase before`. Any change to the origin HTML then fails the check. A poisoned shared cache that still serves compact HTML to browsers fails `--phase rollback` even without a pinned digest.
 
@@ -590,7 +743,7 @@ When rolling back a staged verification, leave the test Configuration Rule and e
 node --test adapters/cloudflare/cloudflare.test.mjs
 ```
 
-Runs the shared Kestrel acceptance suite against real core, checks the default Worker export on `/pricing`, verifies that `wrangler.toml` routes match the enrolled paths with no wildcards, tests each bypass header, runs the opt-in analytics against fake sinks, checks agent observation and Markdown by `Accept`, and checks that the import graph uses Web APIs only. When `bun` is installed, the suite runs under Bun as well.
+Runs the shared Kestrel acceptance suite against real core, checks the default Worker export on `/pricing`, verifies that `wrangler.toml` routes match the enrolled paths with no wildcards, tests each bypass header, runs the opt-in analytics against fake sinks, checks agent observation, Markdown by `Accept`, and configured actions, and checks that the import graph uses Web APIs only. When `bun` is installed, the suite runs under Bun as well.
 
 ```sh
 node --test integration/edge-verify.test.mjs

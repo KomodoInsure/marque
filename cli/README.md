@@ -71,6 +71,7 @@ every assertion holds and nothing needs review.
 | `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (1 MiB) |
 | `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
 | `--accept <value>` | File mode only. Simulates the client's `Accept` header, in place of the one `--markdown` implies. Never sent anywhere, and never echoed in the report (see [Other agents](#other-agents)) |
+| `--actions <file>` | JSON array of your site's configured actions. Adds those for this path and checks that they arrive (see [Configured actions](#configured-actions)) |
 | `--markdown-by-accept` | Turns on core's `markdownByAccept`. Needs `--markdown` to serve Markdown to a client that is not a named reader (see [Other agents](#other-agents)) |
 | `--expect-text <text>` | Text that must survive the rewrite. Matches any substring of the visible text after the rewrite, with whitespace normalized |
 | `--forbid-text <text>` | Text that must not appear after the rewrite. Matches any substring of the visible text, with whitespace normalized. Best for unambiguous retired copy, because a short value can match inside another number or phrase |
@@ -78,7 +79,7 @@ every assertion holds and nothing needs review.
 | `--expect-canonical <href>` | Canonical URL that must survive |
 | `--expect-form <spec>` | Form that must survive, `METHOD:/action` or `/action` |
 | `--expect-tool <name>` | Declarative tool that must stay usable |
-| `--expect-action <spec>` | `GET` form a reader can submit without JavaScript, with its fields and options unchanged: `GET:/action`, `/action` or a tool name (see [Actions](#actions)) |
+| `--expect-action <spec>` | `GET` form a reader can submit without JavaScript, with its fields and options unchanged, either the page's own or a configured action: `GET:/action`, `/action` or a tool name (see [Actions](#actions)) |
 | `--verified-equivalent <name>` | You confirmed by hand that a plain HTML equivalent of this tool works. It is never assumed |
 | `--json` | Machine-readable report on stdout |
 | `--verbose` | Adds the recorded safe headers, removed script and stylesheet labels, exact assertion reasons, and each finding with its code. Doesn't change `--json` or the exit code |
@@ -136,10 +137,13 @@ see what a live page serves, use [`marque measure`](#marque-measure).
   [follow the Markdown](#forms-and-tools-for-markdown-only-clients).
 - **Findings.** The usual findings, such as revealed CSS-hidden text and counter
   placeholders, come from the compact HTML, which the Markdown is made from.
-- **Fallback.** Core serves Markdown only when the page converts safely and the
-  result is smaller than the compact HTML. Otherwise the reader gets compact
-  HTML, the assertions check that HTML, and `markdown_fallback_to_html` makes
-  the result `review` (exit 2), never `pass`.
+- **Fallback.** Core normally serves Markdown only when the page converts safely
+  and the result is smaller than the compact HTML, or than the original page when
+  the HTML had nothing to remove. Otherwise a named reader gets compact HTML if there
+  is any, the assertions check that HTML, and `markdown_fallback_to_html` keeps the
+  result from passing: it is `review` (exit 2) unless something blocks it. The one
+  exception to the size rule is for
+  [configured actions that the HTML can't carry](#when-only-the-markdown-has-an-action).
 
 `--preview` and `--preview-out` output whatever the reader would get: the
 Markdown, or the compact HTML after a fallback.
@@ -171,7 +175,8 @@ Any difference blocks the check (exit 1) with a `reason`:
   form.
 - `action_` and a code from core: the form is there, but a reader can't submit it
   safely. Examples are `action_unsupported_method` (`POST`),
-  `action_missing_native_submit` (script-only), `action_sensitive_input`,
+  `action_missing_native_submit` or `action_missing_action` (script-only),
+  `action_unnamed_controls` (no field has a name), `action_sensitive_input`,
   `action_cross_origin_action`, `action_form_hidden` and
   `action_form_visibility_unclear` (CSS might hide it).
 - `html_` or `markdown_` and what changed on the way to that format:
@@ -181,6 +186,182 @@ Any difference blocks the check (exit 1) with a `reason`:
 
 When Markdown falls back to compact HTML, only the HTML is compared. The check
 never submits the form.
+
+### Forms that need JavaScript
+
+Page builders often ship a form that only a script can submit: no `action`, no
+`method`, and checkboxes or selects without a `name`. A reader can see it, but
+nothing it picks would ever be sent. The check reports each visible form whose
+fields all lack a name as `review` / `js_only_form`:
+
+- When every visible form needs JavaScript, the summary says
+  `1 form (not submittable without JS)`. When only some do, it counts them all
+  together: `2 forms (1 requires JavaScript)`. The others aren't necessarily `GET`
+  forms. The finding lists what is missing.
+- In `--json`, the form in `actions.forms` has `"usable": false` and `issues`, with
+  any of `missing_action`, `inert_action`, `missing_method`, `unnamed_controls`,
+  `controls_disabled`, `submit_hidden` and `missing_native_submit`. Any other form
+  a reader can't submit has them too, but without the finding.
+- `--expect-form` and `--expect-action` fail for it, with a reason such as
+  `form_missing_action` or `action_unnamed_controls`.
+
+To fix it, give the form an `action`, field names and a working submit button. If
+you can't change the page, describe a `GET` endpoint as a configured action. The
+finding stays, because the form itself still doesn't work.
+
+## Configured actions
+
+`--actions <file>` checks a page together with the
+[actions you configure](../README.md#optional-configured-actions) for your site.
+Use the same file as your adapter.
+
+```json
+[
+  {
+    "path": "/products",
+    "title": "Check availability",
+    "endpoint": "/api/availability",
+    "fields": [
+      {
+        "name": "sku",
+        "label": "Product",
+        "type": "select",
+        "required": true,
+        "options": [
+          { "value": "desk", "label": "Desk" },
+          { "value": "chair", "label": "Chair" }
+        ]
+      },
+      {
+        "name": "store",
+        "label": "Store",
+        "type": "select",
+        "required": true,
+        "options": [
+          { "value": "north", "label": "North" },
+          { "value": "south", "label": "South" }
+        ]
+      }
+    ]
+  }
+]
+```
+
+```sh
+# a live page
+marque check https://www.example.com/products --actions actions.json
+
+# a saved copy, as compact HTML
+marque check --file page.html --public --url https://www.example.com/products \
+  --actions actions.json --expect-action GET:/api/availability
+
+# the same copy, in Markdown
+marque check --file page.html --public --url https://www.example.com/products \
+  --actions actions.json --markdown --expect-action GET:/api/availability
+```
+
+**The file covers the whole site.** Only entries whose `path` is exactly the page's
+path are added, so `/products/` doesn't match `/products`. If none match,
+the check runs as usual and adds the info finding `configured_actions_no_match`.
+
+**Every entry is checked before anything is requested**, also those for other pages.
+One bad entry refuses the file: exit 4 with `invalid_actions_config`. The message
+gives the entry's position and the rule, never a value from your file. The
+[field rules and limits](../integration/ADAPTER_ROUTES.md#configured-actions-actions)
+are the ones every adapter uses. An endpoint can't be the checked page or a page
+that has actions itself. The check doesn't know your other enrolled paths, so an
+endpoint on one of those is refused only when you build or deploy.
+
+**With `--file`, also pass the page's real `--url`.** Actions belong to a site, so
+without it, or with a `.invalid` host, the check is a usage error (exit 5). The
+address must be `https:`, or `http:` on a loopback host such as `127.0.0.1`.
+
+**A live page may not send HTML to a reader.** URL mode sends one `GET` that sets
+only a `User-Agent`, without `Accept: text/html` or `Accept: text/markdown`, and
+reports the status and `Content-Type` it gets as they are. Some hosts or site
+builders may already answer a reader's `User-Agent` with `text/markdown` or a
+response that isn't public. Then `marque check <url>` is a bypass (exit 3), with `not_html` or
+the reason for that status or cache header, and your actions aren't tried.
+
+To test the actions on that page without changing the live site, save its HTML
+(request it with `Accept: text/html`) and check the file:
+
+```sh
+marque check --file page.html --public --url https://www.example.com/products \
+  --actions actions.json --expect-action GET:/api/availability
+```
+
+Add `--markdown` to check the Markdown too. This shows what Marque's core does with
+the saved HTML, not what the live page serves.
+
+### What is checked
+
+- Each action for this page must be in the compact HTML as a visible form, with
+  exactly the configured endpoint, fields and values. With `--markdown`, the served
+  Markdown must list it too. Otherwise the result is `blocked`, with the finding
+  `configured_action_not_delivered` or `configured_action_not_in_markdown`. You
+  don't need `--expect-action` for this. Attributes that claim a form came from
+  Marque count for nothing, and neither does a form of the page's own that its CSS
+  hides or may hide.
+- An action that [only the Markdown has](#when-only-the-markdown-has-an-action) is
+  not blocked, but a named reader's check still needs review.
+- `--expect-action` accepts the page's own form or a configured action. If both have
+  the endpoint you name, both must arrive. When Markdown is served, a configured
+  action only has to be in the Markdown.
+- The check never calls an action's endpoint. In URL mode it sends one `GET`, to the
+  page. Test the endpoint yourself.
+
+`configuredActions` in `--json` has `total`, `matched`, `deliveredHtml`,
+`deliveredMarkdown` (`null` when Markdown wasn't served) and `entries`. Each entry
+has a `status` (`delivered`, `markdown_only`, `not_delivered`, `not_matched`,
+`not_evaluated` or `refused`) and a `reason`. `markdown_only` means that a named
+reader gets the action in Markdown but not in HTML, and `reason` says why.
+
+### When only the Markdown has an action
+
+Sometimes the compact HTML can't carry an action, for example because of
+`over_budget`, `no_change` or `unsafe_document_structure`
+([what these mean](#when-an-action-is-left-out)). Core then still serves a named
+reader Markdown with the action, as long as it is smaller than the **original** page,
+even if it is larger than the compact HTML without the action. The reverse never
+happens: Markdown without the actions never replaces compact HTML that has them.
+
+With `--markdown`, `--expect-action` then checks the served Markdown. For a configured
+action it passes with `configured_action_contract_kept_in_markdown`, and blocks (exit 1)
+if the Markdown omits or changes the action. The rest depends on the client:
+
+| Client | When the Markdown keeps the action | In `--json` |
+| --- | --- | --- |
+| Named reader | `review` (exit 2) with `configured_action_html_unavailable`, because the same reader gets HTML without the action when it doesn't send `Accept: text/markdown` | `status` is `markdown_only`, and `reason` is why the HTML lacks it |
+| [Markdown-only client](#other-agents) (`--markdown --markdown-by-accept` and another `User-Agent`) | Can `pass` (exit 0). It never gets compact HTML, so neither `configured_action_html_unavailable` nor `configured_action_not_delivered` appears | `status` is `delivered`, and `reason` is `null` |
+
+For both, `deliveredHtml` and `deliveredMarkdown` count what each format really has, so
+one such action gives `0` and `1`. Any other finding or failed assertion still counts
+toward the result.
+
+### When an action is left out
+
+These reasons say why the compact HTML lacks an action. The Markdown may
+[still have it](#when-only-the-markdown-has-an-action).
+
+| `reason` | What happened |
+| --- | --- |
+| `over_budget` | With the actions, the compact HTML would not be smaller than the original, or would pass `--max-bytes`. The HTML is served without them. Shorten the actions or remove them |
+| `no_change` | There is nothing to remove from the page's HTML, so it stays as it is |
+| `duplicate_native_action` | A form on the page already uses the endpoint, and it differs from your action |
+| `unsafe_document_base` | The page's `<base href>` would lead the action elsewhere |
+| `unsafe_document_structure` | There is no safe place for it in the page's markup |
+
+`--preview` and `--preview-out` show exactly what a reader would get. When Markdown
+falls back, that is the compact HTML. If a configured action is missing from it, the
+check is `blocked` with `configured_action_not_delivered`. When the original page is
+kept, there is no preview.
+
+### Roll back
+
+Leave out `--actions`, or use a file with `[]`, and the check is what it was before.
+On your host, remove the setting and redeploy, as your adapter's guide describes.
+Your page, its scripts and what browsers get were never changed.
 
 ## Other agents
 
@@ -311,7 +492,8 @@ adds the recorded safe headers, asset labels and finding codes. `--json` always 
 `verdict`, `exitCode`, `mode`, `simulated`, `target { type, path }`,
 `status`, `responseHeaders`, `optimizedHeaders`,
 `decision { outcome, reason, bytesBefore, bytesAfter, bytesSaved, percentSaved }`,
-`assertions`, `findings`, `actions`, `removedAssets` (only after a rewrite), and
+`assertions`, `findings`, `actions`, `removedAssets` (only after a rewrite),
+`configuredActions` (only with [`--actions`](#configured-actions)), and
 `nextAction`, a one-line next step. For `review` it names what to check for
 each review finding on the page. For `pass` it covers this exact path only:
 the checks verify markup, not live cache isolation or staging behavior.

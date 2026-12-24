@@ -2325,7 +2325,7 @@ ${"<p>Every plan includes support, exports and an audit log.</p>".repeat(5)}${fo
 async function loadWithSpies() {
   return withTmp(async (tmp) => {
     const real = (file) => JSON.stringify(new URL(`../../${file}`, import.meta.url).href);
-    for (const name of ["html", "markdown", "negotiation", "optimize"]) {
+    for (const name of ["actions", "html", "markdown", "negotiation", "optimize"]) {
       await put(path.join(tmp, "core", `${name}.mjs`), `export * from ${real(`core/${name}.mjs`)};\n`);
     }
     await put(path.join(tmp, "core", "index.mjs"), `

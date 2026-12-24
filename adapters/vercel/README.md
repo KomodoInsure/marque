@@ -10,7 +10,7 @@ adapters/vercel/
                    and robots rules a page's Markdown carries as headers
   handler.mjs      createHandler({ paths, upstream?, loadPage?, analytics?, waitUntil?, cache?, markdown?,
                    markdownByAccept?, observeAgents?, trustVercelVerifiedBot?, getAgentEvidence?,
-                   siteOrigin?, metrics? }) -> { GET, HEAD, ... }
+                   siteOrigin?, metrics?, actions? }) -> { GET, HEAD, ... }
   cache.mjs        re-exports ../../cache/index.mjs, the optional compact page cache, for existing imports
   CACHE.md         guide to the compact page cache
   contracts.mjs    path and site origin checks, header names, and the Vary, Link, X-Robots-Tag, region,
@@ -25,10 +25,11 @@ adapters/vercel/
   prebuilt-runtime.mjs   createPrebuiltMiddleware({ paths, pages, responseHeaders?, analytics?, markdown?,
                    markdownByAccept?, observeAgents?, getAgentEvidence?, markdownHeaders?, metrics? }), the Edge runtime that serves those compact pages
   middleware.mjs   createMiddleware({ paths, loadPage, analytics?, responseHeaders?, markdown?,
-                   markdownByAccept?, observeAgents?, trustVercelVerifiedBot?, getAgentEvidence?, siteOrigin?, metrics? }) for custom Edge middleware that loads and optimizes original HTML per request
+                   markdownByAccept?, observeAgents?, trustVercelVerifiedBot?, getAgentEvidence?, siteOrigin?, metrics?, actions? }) for custom Edge middleware that loads and optimizes original HTML per request
   verify-pilot.mjs preview verifier for one enrolled path and one control path, with an offline rehearsal
   vercel.test.mjs, cache.test.mjs, overlay.test.mjs, prebuilt.test.mjs, markdown-metrics.test.mjs,
-  agent-observation.test.mjs, agent-observation-dynamic.test.mjs, verify-pilot.test.mjs   offline test suites
+  agent-observation.test.mjs, agent-observation-dynamic.test.mjs, actions-dynamic.test.mjs,
+  verify-pilot.test.mjs   offline test suites
 ```
 
 Before enrolling a Next.js or React route, run the raw-response check in [`core/README.md`](../../core/README.md#checking-a-page-before-enrolling) to confirm prices and caveats exist in pre-hydration HTML and are free of streamed Suspense fallbacks or CSS-hidden conflicts.
@@ -200,6 +201,91 @@ See [`CACHE.md`](./CACHE.md#share-pages-between-instances) for details and [`cac
 3. Repeat a reader request with `Cookie: a=b` and confirm that it returns the full page.
 4. Change the page and confirm that readers get the new version once the upstream lifetime has passed. With a shared store, also `await` a purge and confirm that the next reader request gets the new version.
 5. To roll back, set `cache: false` or remove `cache`, then redeploy. Readers still get compact pages, optimized on each request.
+
+## Opt-in site actions (dynamic routes)
+
+Off by default. Name a read-only `GET` endpoint on your own site, and Marque describes it on the enrolled page you choose, as a form in compact HTML and under `## Actions` in Markdown. Use this when a page has a search or lookup that only works with JavaScript, so that an AI reader cannot see how to call it. This section is about `createHandler`, `createHandleRequest`, and `createMiddleware`, which optimize pages per request.
+
+Put the configuration in one module. This one describes an availability lookup at `/api/availability` on the page `/products`:
+
+```js
+// lib/marque-actions.mjs
+export const MARQUE_PATHS = ["/products", "/pricing"];
+export const SITE_ORIGIN = "https://example.com"; // your public origin, also on previews
+export const ACTIONS = [{
+  path: "/products",
+  title: "Check availability",
+  endpoint: "/api/availability",
+  fields: [
+    { name: "sku", label: "Product", type: "select", required: true, options: [{ value: "desk", label: "Desk" }, { value: "chair", label: "Chair" }] },
+    { name: "store", label: "Store", type: "select", required: true, options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+  ],
+}];
+```
+
+**Next.js App Router.** Pass it to the handler. The rewrites do not change, apart from any path you newly enroll:
+
+```js
+// app/api/marque/[...path]/route.js
+import { createHandler } from "../../../../lib/marque/adapters/vercel/handler.mjs";
+import { ACTIONS, MARQUE_PATHS, SITE_ORIGIN } from "../../../../lib/marque-actions.mjs";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
+export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
+  paths: MARQUE_PATHS, actions: ACTIONS, siteOrigin: SITE_ORIGIN,
+});
+```
+
+**Standalone Vercel Functions.** Make the same call in the function file of each enrolled path, here `api/marque/products.mjs`, with the imports starting at `../../lib/`.
+
+**Your own middleware.** `createMiddleware` takes the same two options:
+
+```js
+const marque = createMiddleware({ paths: MARQUE_PATHS, loadPage, actions: ACTIONS, siteOrigin: SITE_ORIGIN });
+```
+
+Copy `core/` and `adapters/vercel/` together when you upgrade. With an older `core/`, the build fails on the missing `prepareActions` export.
+
+### Rules for the configuration
+
+- **The endpoint is yours.** It must be on the same origin, answer a plain `GET`, and change nothing. Marque describes it and never calls it, so Marque cannot check any of that. It may not be an enrolled path, or be under `prefix` (`/api/marque`) in the handler or `internalPath` in the middleware.
+- **`siteOrigin` is required, even with `markdown: false`.** It is never inferred from the request, whose host may be a preview. It must be `https`, or `http` on a loopback host such as `http://127.0.0.1:3000` for local testing.
+- **Mistakes stop the start.** `null`, an unknown key, or a `path` that is not enrolled throws a `TypeError`. `undefined` and `[]` mean off. There is no environment variable for `actions`.
+
+### Who gets the action
+
+| Request for a page with an action | Answer |
+| --- | --- |
+| Reader that does not prefer Markdown, or any reader with `markdown: false` | Compact HTML with the action, if it fits; otherwise ordinary compact HTML without it. Never Markdown |
+| Reader that prefers Markdown, with [`markdown: true`](#opt-in-markdown) | If both formats can carry the action, the smaller one. If only one can, that one: Markdown with the action then only has to be smaller than the original, even if compact HTML without the action is smaller still. If neither can, ordinary Markdown or compact HTML without the action |
+| Other client that prefers Markdown, with [`markdownByAccept: true`](#other-agents) | Markdown with the action, if it fits; otherwise smaller ordinary Markdown without the action when only that fits, or the original page. Never compact HTML |
+| Everyone else, such as browsers and crawlers | The original page, unchanged |
+
+- **Your own `htmlToMarkdown` is not called on these paths.** Core writes their Markdown, so a converter cannot drop or change an action. It still runs for every other enrolled path. Your own `prefersMarkdown` works as before.
+- **These paths skip the [compact page cache](./CACHE.md#which-requests-use-it).** Each reader request loads the page again, even with `cache: true` or a shared store. Other enrolled paths are cached as before.
+- **Events do not change.** They have no field for actions, and calls to your endpoint appear only in your own logs.
+
+### Check that the action fits
+
+Every rewritten page must be smaller than the original, action included. The two formats are checked separately, so an action can fit in one and not in the other, and a reader that prefers Markdown gets the one that has it. When neither can carry the action, the [usual size rule](#opt-in-markdown) applies, and the client gets the ordinary compact HTML or Markdown **without** it, as if you had not configured it. Nothing in the events says so. Check both formats after each deployment, and again when the page or the action changes:
+
+```sh
+PAGE=https://example.com/products
+curl -s -A 'Claude-User/1.0' -H 'Accept: text/html' "$PAGE" | grep -c '/api/availability'
+curl -s -A 'Claude-User/1.0' -H 'Accept: text/markdown' "$PAGE" | grep '^- Endpoint:.*/api/availability' # needs markdown: true
+```
+
+The first command must print at least `1`, and the second must print the endpoint on `https://example.com`. If your page already mentions the endpoint, search for the action's title instead. If the action is missing, shorten its labels and options. If only the first prints `0`, compact HTML could not carry the action, and only readers that prefer Markdown get it. If only the second prints nothing, the reader got compact HTML with the action instead, because the Markdown could not carry it or was no smaller.
+
+### Turning it off, and limits
+
+To roll back, remove `actions` and redeploy. No cache needs purging, because no page with an action was ever stored.
+
+- Actions belong to exact enrolled paths. There are no patterns, and one action does not apply to several pages.
+- Only `GET` endpoints on the site's own origin can be described.
+- A page that core refuses to optimize gets no action either.
 
 ## Augmenting an existing Vercel build (`overlay.mjs` / `marque/vercel/overlay`)
 
@@ -490,6 +576,8 @@ The build also runs `core.optimize()` on each enrolled page, verifies the exact 
 
 **Refreshing pages.** Compact pages change only when you build. Rebuild and redeploy every time the site changes.
 
+**Read-only actions.** `--actions` adds a GET lookup you declare to an enrolled page's compact HTML and Markdown. See [`PREBUILT-ACTIONS.md`](./PREBUILT-ACTIONS.md).
+
 `--trailing-slash` and `--clean-urls` add `308` redirects like the `vercel.json` settings of the same names. Use the ones your site uses today. The trailing-slash redirect also applies to files without an extension, including those under `/.well-known/`. With both options, every page must be a `<name>/index.html` file. The build refuses flat files such as `about.html`, because Vercel's Build Output overrides cannot serve them at a trailing-slash URL.
 
 **Static files only.** The deployment is your files plus the generated `config.json`. Your `vercel.json` is not read, and custom redirects and rewrites and serverless functions are not carried over. A custom `404.html` is not supported either, so the build refuses a site that has one, with or without `--off`. If your site needs any of them, use [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay).
@@ -679,7 +767,7 @@ node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
 `buildNativeStaticOutput` and `createMiddleware` take the same `markdown` and `siteOrigin` options. The builders convert each page at build time. `createHandler` and `createMiddleware` convert it on each request.
 
 - **Who gets it.** `Accept` must name `text/markdown`. A tie with `text/html` means HTML, and so does a missing or malformed `Accept`, or one with only wildcards.
-- **Only when it is smaller.** Markdown is served only when it has fewer bytes than both the original and the compact HTML. A page that is not smaller, or does not convert, gets compact HTML. A failed conversion never costs a reader the page.
+- **Only when it is smaller.** Markdown is served only when it has fewer bytes than both the original and the compact HTML. A page that is not smaller, or does not convert, gets compact HTML. A failed conversion never costs a reader the page. There is one exception, on dynamic routes (`createHandler`, `createMiddleware`): when compact HTML cannot carry a [configured action](#opt-in-site-actions-dynamic-routes) but Markdown smaller than the original can, a reader that prefers Markdown gets that Markdown, even if the compact HTML without the action is smaller. Static builds have no such exception, and neither do pages without an action or where both formats, or neither, carry it.
 - **Pages with nothing to strip.** `createHandler` and `createMiddleware` can still serve such a page as Markdown if that is smaller than its HTML. Otherwise the original answers, unchanged. A static build refuses the page, with or without `--markdown`.
 - **`siteOrigin`.** Your site's exact public `http` or `https` origin, with no path, query, or credentials. Anything else throws, and the CLIs exit `1`. Relative links and canonical URLs resolve against it, never against the request's host, which can be a preview's. It is optional: without it, relative links stay relative, there is no `Source:` line, and only an absolute canonical URL is used.
 

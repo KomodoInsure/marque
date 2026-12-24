@@ -83,12 +83,16 @@ function analyticsOptions(analytics) {
  * @param {() => string | undefined} [options.readRegion] for `metrics`; defaults to the VERCEL_REGION variable
  * @param {(html: string, options: { url?: string, originalHtml?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
  * @param {(accept: string | null) => boolean} [options.prefersMarkdown] defaults to core's
+ * @param {object[]} [options.actions] none by default: read-only GET actions of the site's own that its pages do not
+ *   show as a form, each for one enrolled path, as core's prepareActions() takes them. They are added to that page's
+ *   compact HTML and Markdown when the result is still smaller than the original. Needs `siteOrigin`, also without
+ *   `markdown`. Marque never calls an endpoint, and `htmlToMarkdown` is not used for a page with an action
  * @returns {(request: Request, context?: { waitUntil?: Function }) => Promise<Response>}
  */
 export function createMiddleware({
   paths, loadPage, analytics, waitUntil, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, responseHeaders,
   markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
-  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createMiddleware needs a non-empty array of exact paths");
   for (const path of paths) assertExactPath(path);
@@ -103,7 +107,10 @@ export function createMiddleware({
   if (enrolled.some(isInternalPath)) throw new TypeError(`marque: ${internalPath} is reserved for the middleware function`);
 
   const active = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
-  const extras = createServingExtras({ markdown, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown });
+  const extras = createServingExtras({
+    markdown, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+    actions, paths: enrolled, reservedPath: internalPath,
+  });
   const headersFor = new Map(enrolled.map((path) =>
     [path, checkResponseHeaders(typeof responseHeaders === "function" ? responseHeaders(path) : responseHeaders)]));
   const readEvidence = createServingEvidenceReader({ getAgentEvidence, trustVercelVerifiedBot: active.trustVercelVerifiedBot });
@@ -161,6 +168,12 @@ export function createMiddleware({
   const markdownVersion = (request, page, { path, evidence, stopwatch }) =>
     extras.representMarkdownOnly(request, withSiteHeaders(page, path), enrolled, stopwatch, { path, evidence, finishHeaders: stripHeaders });
 
+  /** The same for any client of a page with an action: core makes the whole answer, compact HTML included. */
+  const actionVersion = (request, page, { path, evidence, isReader, wantsMarkdown, stopwatch }) =>
+    extras.representWithActions(request, withSiteHeaders(page, path), enrolled, stopwatch, {
+      path, evidence, isReader, wantsMarkdown, finishHeaders: stripHeaders,
+    });
+
   async function respond(request, path, { serving: evidence, failed: evidenceFailed }, tracker, stopwatch) {
     if (request.method !== "GET") return nextResponse();
     stopwatch.resume();
@@ -194,7 +207,8 @@ export function createMiddleware({
     const page = typeof loaded === "string" ? staticPageResponse(loaded) : loaded;
     if (!isResponseLike(page)) throw new TypeError("marque: loadPage must return a string, Response, or null");
 
-    const { served, decision } = await (isReader ? readerVersion : markdownVersion)(request, page, { path, evidence, wantsMarkdown, stopwatch });
+    const readVersion = extras.hasActions(path) ? actionVersion : isReader ? readerVersion : markdownVersion;
+    const { served, decision } = await readVersion(request, page, { path, evidence, isReader, wantsMarkdown, stopwatch });
     if (decision) tracker?.observeDecision(decision);
     if (served === null) {
       tracker?.recordResponse(page, { rewritten: false, ...extras.eventFields(originalFormat(page), stopwatch) });
