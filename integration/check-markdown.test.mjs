@@ -292,6 +292,16 @@ describe("--markdown: assertions", () => {
     const leakCheck = await runFile(encodedQuery, ["--json"]);
     assert.ok(!leakCheck.out.includes(canary), "CLI JSON must not leak encoded query parameters");
     assert.ok(!leakCheck.out.includes("session="), "CLI JSON must not leak encoded query keys");
+
+    // Original ambiguous_form_ownership caused by a stripped <style id=f> is reported as unsafe, not damaged.
+    const dupIdHtml = page({ body: `<style id="f">p{color:black}</style><form id="f" action="/go"><input form="f" name="q"><button>Go</button></form>` });
+    const dupIdAnalysis = analyzeHtml({ originalHtml: dupIdHtml, transformedHtml: compactOf(dupIdHtml), baseUrl: TARGET });
+    const dupIdMd = inspectMarkdown(compactOf(dupIdHtml), { url: TARGET, originalHtml: dupIdHtml }).markdown;
+    const dupIdCmp = compareMarkdownActions({ analysis: dupIdAnalysis, markdown: dupIdMd });
+    assert.deepEqual(dupIdCmp.omissions, { unsafe: 1, limit: 0, damaged: 0 });
+    const dupIdCli = await runFile(dupIdHtml, ["--json"]);
+    assert.match(finding(dupIdCli.report, "markdown_omits_forms")?.message ?? "", /safely submit/);
+    assert.doesNotMatch(finding(dupIdCli.report, "markdown_omits_forms")?.message ?? "", /missing or changed/);
   });
 
   test("a contract that changes on the way to Markdown is blocked", () => {

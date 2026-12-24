@@ -451,11 +451,12 @@ test("inline styles hide with comments, escapes and strings in them", () => {
   for (const style of [
     "display: /* c */ none", "display/**/:/**/none", "/* a */display:none/* b */", "color:red;/*;*/visibility:/**/hidden", "display:none!important",
     "display:n\\6f ne", "content:'/*';display:none", "background:url(a/*b);display:none", "content:';';DISPLAY:NONE", "display&#58none", "content-visibility:hidden",
+    'display:none;display:"block"', "display:none!important;display:block",
   ]) {
     rejects(form("<input name=q>", `action="/go" style="${style}"`), "form_hidden");
     rejects(`<div style="${style}">${form("<input name=q>")}</div>`, "form_hidden");
   }
-  for (const style of ["display:block", "content:'display:none'", "/* display:none */color:red", "--display:none", "display:none-such", "background:url(x;display:none)"]) {
+  for (const style of ["display:block", "display:none;display:block", "content:'display:none'", "/* display:none */color:red", "--display:none", "display:none-such", "background:url(x;display:none)"]) {
     assert.equal(only(form("<input name=q>", `action="/go" style="${style}"`)).fields.length, 1, style);
   }
   rejects(form("<input name=q>", 'action="/go" style="display:var(--shown)"'), "form_visibility_unclear");
@@ -536,6 +537,7 @@ test("references this module cannot read reject the form", () => {
   rejects(`<p id="&UnderBar;f"></p><form id=f action="/go"><input name=q></form><button form=f>Go</button>`, "ambiguous_form_ownership");
   assert.equal(only(form("<input name=q>", 'action="/go?a=1&b=2&amp;c;"')).endpoint, "https://aster.example/go");
   assert.deepEqual(values(fieldOf("<select name=s><option>a&#98c<option>x&ampy</select>")), ["abc", "x&y"]);
+  assert.deepEqual(values(fieldOf("<select name=s><option>&nbsp;North&nbsp;</option><option>  South  </option></select>")), ["\u00a0North\u00a0", "South"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -587,10 +589,17 @@ test("a required control nobody can satisfy rejects the form", () => {
     "<input type=checkbox name=a required hidden>", "<input type=radio name=a required hidden>", "<input name=a required hidden>", "<input required hidden>", "<textarea name=a required hidden></textarea>",
     "<select name=a required hidden><option value=''>Choose</select>", "<div style='display:none'><input type=checkbox name=a required></div>",
     "<input type=number name=n required hidden value=NaN>", "<input type=number name=n required hidden value=12px>", "<input type=date name=d required hidden value=not-a-date>",
-    "<input type=date name=d required hidden value=2026-02-31>", "<input type=email name=e required hidden value=not-an-email>", "<input type=url name=u required hidden value=not-a-url>",
+    "<input type=date name=d required hidden value=2026-02-31>", "<input type=month name=m required hidden value=0000-12>", "<input type=week name=w required hidden value=2025-W53>",
+    "<input type=week name=w required hidden value=0000-W01>", "<input type=email name=e required hidden value=not-an-email>", "<input type=url name=u required hidden value=not-a-url>",
     "<input name=a required hidden value=1 pattern='[a-z]+'>",
+    "<input type=radio name=r value=a required disabled><input type=radio name=r value=b hidden>",
   ]) rejects(form(`<input name=q>${control}`), "required_field_hidden");
-  assert.deepEqual(fieldsOf("<input type=number name=n hidden value=NaN><input name=q>").map(f => f.name), ["q"], "invalid number value sanitizes to empty");
+  assert.deepEqual(fieldsOf("<input type=number name=n hidden value=NaN><input type=month name=m hidden value=0000-12><input type=week name=w hidden value=2025-W53><input name=q>").map(f => f.name), ["q"], "invalid number/month/week values sanitize to empty");
+  assert.deepEqual(fieldsOf("<input type=week name=w required hidden value=2026-W53>").map(f => [f.type, f.defaultValue]), [["hidden", "2026-W53"]]);
+  assert.deepEqual(fieldsOf("<input type=week name=w required hidden value=2020-W53>").map(f => [f.type, f.defaultValue]), [["hidden", "2020-W53"]]);
+  const radioReq = fieldOf("<input type=radio name=r value=a required disabled><input type=radio name=r value=b>");
+  assert.equal(radioReq.required, true, "disabled required radio still makes its radio group required");
+  assert.deepEqual(values(radioReq), ["b"]);
   for (const control of ["<input type=checkbox name=a required hidden checked value=1>", "<input name=a required hidden value=1>", "<input type=number name=a required hidden value=1>", "<input type=radio name=a hidden value=0 required><input type=radio name=a hidden value=1 checked>"]) {
     assert.deepEqual(fieldsOf(control).map(f => [f.type, f.defaultValue]), [["hidden", "1"]], control);
   }

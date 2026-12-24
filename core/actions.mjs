@@ -205,7 +205,14 @@ function readDeclaration(text) {
 /** Whether an inline style hides its element: true, false or "unclear". */
 function inlineHiding(style) {
   if (!style || !/none|hidden|collapse|\\|\(/i.test(style)) return false;
-  const states = splitCss(normalizeCss(style), ";").map(text => readDeclaration(text)?.state);
+  const winners = new Map();
+  for (const text of splitCss(normalizeCss(style), ";")) {
+    const decl = readDeclaration(text);
+    if (!decl) continue;
+    const prev = winners.get(decl.property);
+    if (!prev || decl.important || !prev.important) winners.set(decl.property, decl);
+  }
+  const states = [...winners.values()].map(d => d.state);
   return states.includes("hide") || (states.includes("unclear") && "unclear");
 }
 
@@ -871,7 +878,7 @@ const exact = value => {
   if (value === null || value.length > MAX_VALUE) throw new Refusal("limit_exceeded");
   return value;
 };
-const optionText = option => exact(exactText(option.sink)).replace(/[\t\n\f\r ]+/g, " ").trim();
+const optionText = option => trimAscii(exact(exactText(option.sink)).replace(/[\t\n\f\r ]+/g, " "));
 const optionValue = option => exact(option.value ?? optionText(option));
 
 /** The values a <select> submits when it is left alone. */
@@ -886,8 +893,6 @@ function selectedValues(select) {
 }
 
 const VALID_NUMBER = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
-const VALID_MONTH = /^\d{4,}-(?:0[1-9]|1[0-2])$/;
-const VALID_WEEK = /^\d{4,}-W(?:0[1-9]|[1-4]\d|5[0-3])$/;
 const VALID_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?$/;
 const VALID_EMAIL = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 
@@ -902,6 +907,22 @@ function isValidCalendarDate(s) {
   return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
 }
 
+function isValidMonth(s) {
+  const m = /^(\d{4,})-(0[1-9]|1[0-2])$/.exec(s);
+  return m !== null && Number(m[1]) >= 1;
+}
+
+function isValidWeek(s) {
+  const m = /^(\d{4,})-W(0[1-9]|[1-4]\d|5[0-3])$/.exec(s);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const week = Number(m[2]);
+  if (year < 1) return false;
+  if (week <= 52) return true;
+  // ISO 8601 / HTML Standard: a year has 53 weeks iff Jan 1 or Dec 31 is Thursday.
+  return new Date(Date.UTC(year, 0, 1)).getUTCDay() === 4 || new Date(Date.UTC(year, 11, 31)).getUTCDay() === 4;
+}
+
 function sanitizeInputValue(type, raw) {
   switch (type) {
     case "number":
@@ -909,9 +930,9 @@ function sanitizeInputValue(type, raw) {
     case "date":
       return isValidCalendarDate(raw) ? raw : "";
     case "month":
-      return VALID_MONTH.test(raw) ? raw : "";
+      return isValidMonth(raw) ? raw : "";
     case "week":
-      return VALID_WEEK.test(raw) ? raw : "";
+      return isValidWeek(raw) ? raw : "";
     case "time":
       return VALID_TIME.test(raw) ? raw : "";
     case "datetime-local": {
@@ -966,7 +987,7 @@ function isHiddenValueValid(control, value) {
  * Refuse a form that a browser would not submit, whatever a reader fills in, or
  * whose required control no parameter stands for.
  */
-function checkRequired(controls) {
+function checkRequired(controls, requiredRadioGroups) {
   const checkedRadios = new Set(controls.filter(c => c.type === "radio" && isChecked(c)).map(c => c.name));
   const isMet = control => {
     if (control.type === "radio") return isChecked(control) || (control.name !== "" && checkedRadios.has(control.name));
@@ -975,7 +996,9 @@ function checkRequired(controls) {
     return isHiddenValueValid(control, ownValue(control));
   };
   for (const control of controls) {
-    if (control.role !== "field" || control.disabled || !isRequired(control)) continue;
+    if (control.role !== "field" || control.disabled) continue;
+    const req = isRequired(control) || (control.type === "radio" && control.name !== "" && requiredRadioGroups.has(control.name));
+    if (!req) continue;
     if (control.hidden && !isMet(control)) throw new Refusal("required_field_hidden");
     if (!control.hidden && control.name === "") throw new Refusal("required_field_unnamed");
   }
@@ -985,12 +1008,12 @@ const withDefaults = (field, values) =>
   field.multiple ? { ...field, defaultValues: values } : { ...field, defaultValue: values[0] ?? null };
 
 /** One submittable field from every enabled control that shares its name. */
-function describeField(name, controls) {
+function describeField(name, controls, requiredRadioGroups) {
   const kinds = new Set(controls.map(c => (c.role === "hidden" || (c.hidden && c.role === "field") ? "hidden" : c.type)));
   if (kinds.size > 1) throw new Refusal("ambiguous_field");
   const [type] = kinds;
   const [first] = controls;
-  const required = controls.some(isRequired);
+  const required = controls.some(isRequired) || (type === "radio" && requiredRadioGroups.has(name));
   const field = { name, label: labelOf(first), type, required, multiple: controls.length > 1 };
 
   if (type === "hidden") {
@@ -1068,7 +1091,11 @@ const submitText = control =>
   null;
 
 function describeFields(form) {
-  checkRequired(form.controls);
+  // HTML Standard: a radio button group is required if any radio in the group has `required`, even if disabled.
+  const requiredRadioGroups = new Set(
+    form.controls.filter(c => c.type === "radio" && c.name !== "" && isRequired(c)).map(c => exact(c.name)),
+  );
+  checkRequired(form.controls, requiredRadioGroups);
   const groups = new Map();
   for (const control of form.controls) {
     if (control.disabled || control.name === "" || (control.role !== "field" && control.role !== "hidden")) continue;
@@ -1078,7 +1105,7 @@ function describeFields(form) {
   }
   const fields = [];
   for (const [name, controls] of groups) {
-    const field = describeField(name, controls);
+    const field = describeField(name, controls, requiredRadioGroups);
     if (field) fields.push(field);
   }
   const submit = describeSubmit(form.controls);

@@ -302,7 +302,7 @@ async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrig
  * @param {boolean} [options.markdown] also build Markdown variants
  * @param {string | null} [options.siteOrigin] the site's exact public origin, such as "https://example.com".
  *   Markdown names its source and resolves links with it. Without it, links stay as written
- * @param {(html: string, options: { url?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
+ * @param {(html: string, options: { url?: string, originalHtml?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
  * @param {(path: string, markdown: string) => unknown} [options.writeMarkdown]
  * @param {(path: string) => unknown} [options.removeMarkdown] like remove, for the Markdown variant
  * @param {() => Iterable<string> | Promise<Iterable<string>>} [options.listExistingMarkdown]
@@ -552,7 +552,7 @@ async function pruneEmptyDirs(dir) {
  * canonical URL. A page with nothing to remove gets its Markdown without an
  * index.html. A build without `markdown` removes both kinds of file. `siteOrigin`,
  * `htmlToMarkdown` and `markdownSkipped` are as in buildVariants.
- * @param {{ distDir: string, outDir?: string, paths: string[], markdown?: boolean, siteOrigin?: string | null, htmlToMarkdown?: (html: string, options: { url?: string }) => string | null }} options
+ * @param {{ distDir: string, outDir?: string, paths: string[], markdown?: boolean, siteOrigin?: string | null, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string }) => string | null }} options
  */
 export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, paths, markdown = false, siteOrigin = null, htmlToMarkdown }) {
   if (typeof distDir !== "string" || distDir === "") throw new TypeError("generateStaticDir: distDir is required");
@@ -733,7 +733,7 @@ function buildRequest(origin, p) {
  * `siteOrigin` is as in buildVariants.
  * `metrics: true` adds the format and Marque's processing time to each analytics
  * event, and does nothing without `analytics`. Both are off by default.
- * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, metrics?: boolean, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string }) => string | null }} options
+ * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, metrics?: boolean, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string }) => string | null }} options
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
 export async function createHandleRequest({

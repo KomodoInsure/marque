@@ -1288,11 +1288,12 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     hasAgentSearchMeta: trans.hasAgentSearchMeta,
   };
 
-  // Core's own reading of the forms in the compact HTML, which has lost the
-  // <style> elements that say which ones are hidden. Read only when asked for.
+  // Core's own reading of the forms in the original and compact HTML, read only when asked for.
+  let originalActions;
   let compactActions;
   let hidesByCss;
   const isHidden = (name, attrs) => (hidesByCss ??= cssHiding(original.tokens))(name, attrs);
+  const readOriginal = () => (originalActions ??= readActions(original, { url: base }));
   const readCompact = () => (compactActions ??= readActions(compact, { url: base, isHidden }));
 
   // ---- OPT-03: unfinished React Suspense streaming
@@ -1516,9 +1517,9 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
 
   const expectedActions = [];
   if (want.expectAction.length > 0) {
-    const originalActions = readActions(original, { url: base });
+    const origActions = readOriginal();
     for (const t of want.expectAction) {
-      const { matched, ok, reason } = checkAction(t, originalActions, readCompact(), base);
+      const { matched, ok, reason } = checkAction(t, origActions, readCompact(), base);
       expectedActions.push(matched);
       results.push({ kind: "expect-action", target: echoTarget("expect-action", t, base), ok, reason });
     }
@@ -1536,7 +1537,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     visibleCharsBefore: orig.visibleChars,
     visibleCharsAfter: trans.visibleChars,
   });
-  actionState.set(analysis, { expected: expectedActions, readCompact });
+  actionState.set(analysis, { expected: expectedActions, readOriginal, readCompact });
   return analysis;
 }
 
@@ -1554,13 +1555,25 @@ const LIMIT_REASONS = new Set(["limit_exceeded", "too_many_actions"]);
  */
 export function compareMarkdownActions({ analysis, markdown }) {
   const listed = parseMarkdownActions(markdown);
-  const { expected, readCompact } = actionState.get(analysis) ?? { expected: [], readCompact: () => ({ reason: "not_read" }) };
+  const { expected, readOriginal, readCompact } = actionState.get(analysis) ?? {
+    expected: [],
+    readOriginal: () => ({ reason: "not_read" }),
+    readCompact: () => ({ reason: "not_read" }),
+  };
   const compact = readCompact();
   const missing = (action) => contractProblem(action, listed, "markdown");
   const omissions = { unsafe: 0, limit: 0, damaged: 0 };
   if (compact.reason === "ok") {
     for (const x of compact.rejected) if (x.visible) omissions[LIMIT_REASONS.has(x.reason) ? "limit" : "unsafe"]++;
-    omissions.damaged = compact.actions.filter((x) => missing(x) !== null).length;
+    const missingFromMd = compact.actions.filter((x) => missing(x) !== null);
+    if (missingFromMd.length > 0) {
+      const orig = readOriginal();
+      for (const x of missingFromMd) {
+        if (orig.reason !== "ok") omissions.limit++;
+        else if (contractProblem(x, orig.actions, "html") !== null) omissions.unsafe++;
+        else omissions.damaged++;
+      }
+    }
   } else omissions.limit = analysis.actions.forms.length;
   const omittedForms = omissions.unsafe + omissions.limit + omissions.damaged;
   const assertions = analysis.assertions
