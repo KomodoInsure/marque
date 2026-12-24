@@ -2200,3 +2200,16 @@ describe("static: opt-in Markdown and metrics", () => {
     assert.match(readme, /`nginx\.conf` and `Caddyfile` serve compact HTML only/);
   });
 });
+
+test("a form that the page's CSS hides is in no Markdown variant, whatever read() returns", async () => {
+  const form = (name, attrs = "") => `<form action="/${name}" ${attrs}><input name="q"><button>Go</button></form>`;
+  const html = `<!doctype html><html><head><title>Plans</title><style>.hide{display:none}</style><script src="/a.js"></script></head><body><main><h1>Plans</h1>
+${"<p>Every plan includes support, exports and an audit log.</p>".repeat(5)}${form("shown")}${form("concealed", 'class="hide"')}${"<div class='decorative-spacer-with-a-long-name'></div>".repeat(20)}</main></body></html>`;
+  const respond = () => new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+  for (const read of [() => html, respond]) {
+    const { markdownVariants, errors, markdownSkipped } = await buildVariants({ paths: ["/plans"], read, markdown: true, siteOrigin: "https://example.com" });
+    assert.deepEqual([errors, markdownSkipped], [[], []]);
+    assert.match(markdownVariants.get("/plans"), /## Actions[^]*\/shown/);
+    assert.doesNotMatch(markdownVariants.get("/plans"), /concealed/);
+  }
+});

@@ -26,8 +26,8 @@ npm pack                          # optional: marque-0.3.0.tgz in the current di
 Every curated file is required, including the whole CLI (`cli/check.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`, `README.md`,
 `MEASURE.md`),
-the Markdown converter (`core/markdown.mjs`), the `Accept` negotiation module (`core/negotiation.mjs`) and
-their tests (`core/markdown.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`),
+the Markdown converter (`core/markdown.mjs`), the form reader (`core/actions.mjs`), the `Accept` negotiation module (`core/negotiation.mjs`) and
+their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`),
 the portable cache and its guide (`cache/index.mjs`, `policy.mjs`, `memory.mjs`, `front.mjs`, `redis.mjs`,
 `README.md`) with its store conformance suite and tests (`conformance.mjs`, `cache.test.mjs`,
 `redis.test.mjs`, and the opt-in live suite `redis-live.mjs`),

@@ -22,7 +22,8 @@
 //   possible_counter_placeholder  a standalone zero ("0K") with animation or
 //     counter evidence loses the script that would have counted it up.
 
-import { inspectHtml } from "../core/html.mjs";
+import { compareActionContracts, controlRole, cssHiding, extractActionsFromTokens, hidesElement, parseMarkdownActions, submitProblem } from "../core/actions.mjs";
+import { decodeAttribute, hasUnknownReference, inspectHtml } from "../core/html.mjs";
 
 const DEFAULT_BASE = "https://example.invalid/";
 
@@ -528,23 +529,13 @@ function scriptType(attrs) {
 }
 
 /**
- * Whether an element hides its subtree. `hidden` (except "until-found") and a
- * closed <dialog> follow core's rule; aria-hidden, `inert` and inline
- * display/visibility are diagnostics core does not apply. Core reports the
- * first two per token as well, but without implied end tags an unclosed
+ * Whether an element hides its subtree, by core's rule for forms and Markdown.
+ * Core's token flags are not enough: without implied end tags an unclosed
  * `<p hidden>` would hide every later sibling paragraph, so the element stack
  * here (which closes <p>, <li>, <td>... like a browser) decides.
  */
-function selfHidden(name, attrs, isHtml) {
-  if (!isHtml) return false;
-  const h = attrs.get("hidden");
-  if (h !== undefined && !/^until-found$/i.test(h)) return true;
-  if (name === "dialog" && !attrs.has("open")) return true;
-  if ((attrs.get("aria-hidden") ?? "").trim().toLowerCase() === "true") return true;
-  if (attrs.has("inert")) return true;
-  const style = attrs.get("style");
-  return Boolean(style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(style));
-}
+const selfHidden = (name, attrs, isHtml) =>
+  isHtml && hidesElement(name, (key) => (attrs.has(key) ? decodeAttribute(attrs.get(key)) : undefined));
 
 function inertHref(raw) {
   const v = String(raw).replace(/[\u0000-\u0020\u007f-\u009f]/g, "");
@@ -577,7 +568,7 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
     canonical: [], // resolve keys
     links: [], // { key, raw, usable }
     forms: [], // see the <form> branch of onStartTag
-    controls: [], // { role, owner, formAttr, hidden, disabled }, associated after the walk
+    controls: [], // { role, owner, formAttr, hidden, disabled }, given to their forms after the walk
     jsonLdCount: 0,
     hasAgentSearchMeta: false,
     suspenseMarkers: [],
@@ -890,45 +881,36 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
         doc.links.push({ raw, key: resolveKey(raw, baseUrl), usable: !effHidden && !inertHref(raw) });
       }
       if (name === "form") {
-        const method = (attrs.get("method") ?? "get").trim().toUpperCase().replace(/[^A-Z]/g, "").slice(0, 16) || "GET";
+        const method = decodeAttribute(attrs.get("method") ?? "get").trim().toUpperCase().replace(/[^A-Z]/g, "").slice(0, 16) || "GET";
         const rawAction = attrs.get("action") ?? "";
-        const actionRef = rawAction.trim() === "" ? baseUrl : rawAction;
+        const decodedAction = decodeAttribute(rawAction);
+        // Unknown character references (such as &quest; or &num;) can smuggle query or fragment
+        // secrets past URL parsing; truncate before the first "&" before redacting the path.
+        const safeActionRef = hasUnknownReference(rawAction) ? decodedAction.slice(0, decodedAction.indexOf("&")) : decodedAction;
+        const actionRef = safeActionRef.trim() === "" ? baseUrl : safeActionRef;
         el.form = {
           method,
           actionKey: resolveKey(actionRef, baseUrl),
           action: redactUrlPath(actionRef, baseUrl),
-          toolname: attrs.has("toolname") ? safeIdent(attrs.get("toolname")) || null : null,
+          toolname: attrs.has("toolname") ? safeIdent(decodeAttribute(attrs.get("toolname"))) || null : null,
           visible: !effHidden,
-          domId: attrs.get("id") ?? null, // matching only, never output
-          fields: 0,
-          enabledFields: 0,
-          submits: 0, // native submit controls associated with the form
-          visibleSubmits: 0,
-          usableSubmits: 0, // visible and enabled
+          domId: attrs.has("id") ? decodeAttribute(attrs.get("id")) : null, // matching only, never output
+          controls: [], // the native submit controls and fields associated with the form
         };
         doc.forms.push(el.form);
       }
-      if (name === "input" || name === "select" || name === "button" || name === "textarea") {
-        const type = (attrs.get("type") ?? "").trim().toLowerCase();
-        let role = "field";
-        // Native submit controls only: <button> with no/empty/"submit" type,
-        // <input type=submit|image>. type=button/reset never submit without script.
-        if (name === "button") role = type === "" || type === "submit" ? "submit" : "other";
-        else if (name === "input") {
-          if (type === "submit" || type === "image") role = "submit";
-          else if (type === "hidden" || type === "button" || type === "reset") role = "other";
-        }
+      // type=button/reset never submit without script, and hidden inputs are no field a reader fills in.
+      const role = controlRole(name, decodeAttribute(attrs.get("type") ?? ""));
+      if ((role === "submit" || role === "field") && !stack.some((x) => x.name === "datalist")) {
         // Association is resolved after the walk: a `form` attribute names the
         // owner by id (it may come later in the document) and overrides nesting.
-        if (role !== "other") {
-          doc.controls.push({
-            role,
-            owner: attrs.has("form") ? null : nearestForm(),
-            formAttr: attrs.has("form") ? attrs.get("form") : null,
-            hidden: effHidden,
-            disabled,
-          });
-        }
+        doc.controls.push({
+          role,
+          owner: attrs.has("form") ? null : nearestForm(),
+          formAttr: attrs.has("form") ? attrs.get("form") : null,
+          hidden: effHidden,
+          disabled,
+        });
       }
       if (!effHidden) {
         const mountLabel = MOUNT_IDS.get(id) ?? (attrs.has("data-reactroot") ? "[data-reactroot]" : name === "main" ? "main" : null);
@@ -966,15 +948,7 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
   popTo(0);
   for (const c of doc.controls) {
     const form = c.formAttr === null ? c.owner : c.formAttr === "" ? null : doc.forms.find((f) => f.domId === c.formAttr) ?? null;
-    if (!form) continue; // detached or pointing at no form: never rescues one
-    if (c.role === "submit") {
-      form.submits++;
-      if (!c.hidden) form.visibleSubmits++;
-      if (!c.hidden && !c.disabled) form.usableSubmits++;
-    } else if (!c.hidden) {
-      form.fields++;
-      if (!c.disabled) form.enabledFields++;
-    }
+    form?.controls.push(c); // detached or pointing at no form: never rescues one
   }
   return doc;
 }
@@ -1005,7 +979,12 @@ function styleTextOf(tokens) {
  * The document's own <style> rules are always applied. Throws
  * (error.code "unparseable_html") when core cannot tokenize the input.
  */
-export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map() } = {}) {
+export function extractDocument(html, options) {
+  return readDocument(html, options).doc;
+}
+
+/** extractDocument() with the token stream it read, to read the page's forms from. */
+function readDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map() } = {}) {
   if (typeof html !== "string") throw new TypeError("html must be a string");
   const base = validBase(baseUrl);
   const { tokens, reason } = tokenizeWithCore(html);
@@ -1018,7 +997,7 @@ export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE, r
     responsiveShow: removedConditions(responsiveShow, mediaShow),
   });
   if (reason === "streamed_suspense") doc.suspenseMarkers.push("core: unresolved streamed boundary");
-  return {
+  const summary = {
     coreReason: reason,
     text: normalizeText(doc.visible.join("")),
     hiddenText: normalizeText(doc.hidden.join("")),
@@ -1049,6 +1028,7 @@ export function extractDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE, r
     hasAgentSearchMeta: doc.hasAgentSearchMeta,
     suspenseMarkers: doc.suspenseMarkers,
   };
+  return { doc: summary, tokens };
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,17 +1055,13 @@ function removedFrom(a, b, key = (x) => x) {
 
 /**
  * Why a visible form cannot be submitted without JavaScript, or null when it
- * can. It needs a visible, enabled native submit control (<button> of submit
- * type, <input type=submit|image>) associated with it; implicit submission
- * and script-driven type=button controls are not proof. When it has fields,
- * at least one must be enabled.
+ * can: its action is not HTTP(S), or core's submitProblem().
  */
 function formBlocker(f) {
   if (f.actionKey === null) return "form_inert_action"; // javascript:, data:, mailto:, invalid URL
-  if (f.submits === 0) return "form_missing_native_submit";
-  if (f.usableSubmits === 0) return f.visibleSubmits > 0 ? "form_controls_disabled" : "form_submit_hidden";
-  if (f.fields > 0 && f.enabledFields === 0) return "form_controls_disabled";
-  return null;
+  const problem = submitProblem(f.controls);
+  if (problem === null) return null;
+  return problem === "submit_disabled" ? "form_controls_disabled" : `form_${problem}`;
 }
 
 const BLOCKER_PRIORITY = ["form_inert_action", "form_controls_disabled", "form_submit_hidden", "form_missing_native_submit"];
@@ -1161,6 +1137,62 @@ function looksLikeCounter(zero, content) {
   return tabular || counting || (reveal && (revealMoves || metric));
 }
 
+// --expect-action takes a tool name, or a method and URL like --expect-form.
+const TOOL_SPEC = /^[\w.-]+$/;
+
+/**
+ * The actions and rejected forms `spec` names in an extractActions() result.
+ * `otherMethod`: only its method keeps something from matching.
+ */
+function matchActions({ actions, rejected }, spec, base) {
+  const { method, key } = parseFormTarget(spec, base);
+  const wanted = method ?? "GET";
+  const named = TOOL_SPEC.test(spec) ? (x) => x.toolname === spec : (x) => key !== null && x.endpoint !== null && resolveKey(x.endpoint, base) === key;
+  const inMethod = TOOL_SPEC.test(spec) || method === null ? () => true : (x) => x.method === wanted;
+  return {
+    actions: actions.filter((x) => named(x) && inMethod(x)),
+    rejected: rejected.filter((x) => named(x) && inMethod(x)),
+    otherMethod: [...actions, ...rejected].some((x) => named(x) && !inMethod(x)),
+  };
+}
+
+/** Why `expected` has no equal among `candidates`: the reason code of the closest difference, or null when it has one. */
+function contractProblem(expected, candidates, layer) {
+  const problems = candidates.map((candidate) => compareActionContracts(expected, candidate));
+  if (problems.includes(null)) return null;
+  const same = candidates.findIndex((x) => x.endpoint === expected.endpoint && x.toolname === expected.toolname);
+  const nearest = same !== -1 ? same : candidates.findIndex((x) => x.endpoint === expected.endpoint || (expected.toolname !== null && x.toolname === expected.toolname));
+  return `${layer}_${nearest === -1 ? "action_missing" : problems[nearest]}`;
+}
+
+/** Check one --expect-action between the original page and the compact HTML. `matched` holds the original's contracts. */
+function checkAction(spec, original, compact, base) {
+  const before = matchActions(original, spec, base);
+  if (before.actions.length === 0) {
+    if (original.reason !== "ok") return { matched: [], ok: false, reason: `action_${original.reason}` };
+    if (before.rejected.length > 0) return { matched: [], ok: false, reason: `action_${before.rejected[0].reason}` };
+    return { matched: [], ok: false, reason: before.otherMethod ? "action_method_mismatch" : "action_not_found" };
+  }
+  for (const action of before.actions) {
+    const problem = contractProblem(action, compact.actions, "html");
+    if (problem) return { matched: before.actions, ok: false, reason: problem };
+  }
+  return { matched: before.actions, ok: true, reason: "action_contract_kept" };
+}
+
+/**
+ * What analyzeHtml() knows about a page's actions, for compareMarkdownActions()
+ * only: { expected, readCompact() }. It holds page content and full URLs, so it is
+ * kept beside the result, where no report or JSON can pick it up.
+ */
+const actionState = new WeakMap();
+
+/** Core's reading of the forms in a page that readDocument() tokenized. */
+function readActions({ doc, tokens }, options) {
+  if (doc.coreReason === "streamed_suspense") return { actions: [], rejected: [], reason: doc.coreReason };
+  return extractActionsFromTokens(tokens, options);
+}
+
 function parseFormTarget(target, baseUrl) {
   const m = /^([A-Za-z]+):(?!\/\/)(.*)$/.exec(target);
   const method = m ? m[1].toUpperCase() : null;
@@ -1185,6 +1217,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     expectCanonical: list(a.expectCanonical),
     expectForm: list(a.expectForm),
     expectTool: list(a.expectTool),
+    expectAction: list(a.expectAction),
     verifiedEquivalents: new Set(list(a.verifiedEquivalents)),
   };
 
@@ -1194,28 +1227,30 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     for (const [kind, key] of [
       ["expect-text", "expectText"], ["forbid-text", "forbidText"], ["expect-link", "expectLink"],
       ["expect-canonical", "expectCanonical"], ["expect-form", "expectForm"], ["expect-tool", "expectTool"],
+      ["expect-action", "expectAction"],
     ]) {
       for (const t of want[key]) results.push({ kind, target: echoTarget(kind, t, base), ok: false, reason });
     }
   };
 
-  let orig;
-  let trans;
+  let original;
+  let compact;
   if (typeof originalHtml !== "string" || typeof transformedHtml !== "string") {
     add("invalid_input", "block", "Original and transformed HTML must both be strings; nothing was analyzed.");
     failAll("analysis_incomplete");
     return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: 0, visibleCharsAfter: 0 });
   }
   try {
-    orig = extractDocument(originalHtml, { baseUrl: base });
+    original = readDocument(originalHtml, { baseUrl: base });
   } catch (error) {
     if (error?.code !== "unparseable_html") throw error;
     add("unparseable_html", "block", `The original HTML could not be tokenized (${error.message.replace(/^cannot parse HTML: /, "")}); nothing can be verified.`);
     failAll("analysis_incomplete");
     return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: 0, visibleCharsAfter: 0 });
   }
+  const orig = original.doc;
   try {
-    trans = extractDocument(transformedHtml, {
+    compact = readDocument(transformedHtml, {
       baseUrl: base,
       hiddenClasses: orig.cssHidingSelectors,
       responsiveHide: orig.mediaHidingSelectors,
@@ -1227,6 +1262,8 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     failAll("analysis_incomplete");
     return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: orig.visibleChars, visibleCharsAfter: 0 });
   }
+
+  const trans = compact.doc;
 
   // ---- removed assets (labels are redacted when recorded)
   const removedScripts = removedFrom(orig.scripts, trans.scripts, (x) => x.label);
@@ -1250,6 +1287,13 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     jsonLdCount: trans.jsonLdCount,
     hasAgentSearchMeta: trans.hasAgentSearchMeta,
   };
+
+  // Core's own reading of the forms in the compact HTML, which has lost the
+  // <style> elements that say which ones are hidden. Read only when asked for.
+  let compactActions;
+  let hidesByCss;
+  const isHidden = (name, attrs) => (hidesByCss ??= cssHiding(original.tokens))(name, attrs);
+  const readCompact = () => (compactActions ??= readActions(compact, { url: base, isHidden }));
 
   // ---- OPT-03: unfinished React Suspense streaming
   const suspense = [
@@ -1470,7 +1514,17 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     }
   }
 
-  if (results.some((r) => r.ok && (r.kind === "expect-link" || r.kind === "expect-form" || r.kind === "expect-tool"))) {
+  const expectedActions = [];
+  if (want.expectAction.length > 0) {
+    const originalActions = readActions(original, { url: base });
+    for (const t of want.expectAction) {
+      const { matched, ok, reason } = checkAction(t, originalActions, readCompact(), base);
+      expectedActions.push(matched);
+      results.push({ kind: "expect-action", target: echoTarget("expect-action", t, base), ok, reason });
+    }
+  }
+
+  if (results.some((r) => r.ok && ["expect-link", "expect-form", "expect-tool", "expect-action"].includes(r.kind))) {
     add(
       "structural_check_only",
       "info",
@@ -1478,10 +1532,45 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     );
   }
 
-  return finish(findings, results, actions, removedAssets, {
+  const analysis = finish(findings, results, actions, removedAssets, {
     visibleCharsBefore: orig.visibleChars,
     visibleCharsAfter: trans.visibleChars,
   });
+  actionState.set(analysis, { expected: expectedActions, readCompact });
+  return analysis;
+}
+
+const LIMIT_REASONS = new Set(["limit_exceeded", "too_many_actions"]);
+
+/**
+ * Compare the actions of the compact HTML with those the served Markdown lists.
+ * `omittedForms` counts the visible forms the Markdown does not offer, and
+ * `omissions`, present when there are any, says how many of them are `unsafe` to
+ * offer, went over a `limit` of core's, or are `damaged`: an action that the
+ * Markdown lacks or changes. `assertions` are the expect-action results of
+ * `analysis`, the very object analyzeHtml() returned, updated: one that failed in
+ * the HTML keeps its reason.
+ * @param {{ analysis: object, markdown: string }} input
+ */
+export function compareMarkdownActions({ analysis, markdown }) {
+  const listed = parseMarkdownActions(markdown);
+  const { expected, readCompact } = actionState.get(analysis) ?? { expected: [], readCompact: () => ({ reason: "not_read" }) };
+  const compact = readCompact();
+  const missing = (action) => contractProblem(action, listed, "markdown");
+  const omissions = { unsafe: 0, limit: 0, damaged: 0 };
+  if (compact.reason === "ok") {
+    for (const x of compact.rejected) if (x.visible) omissions[LIMIT_REASONS.has(x.reason) ? "limit" : "unsafe"]++;
+    omissions.damaged = compact.actions.filter((x) => missing(x) !== null).length;
+  } else omissions.limit = analysis.actions.forms.length;
+  const omittedForms = omissions.unsafe + omissions.limit + omissions.damaged;
+  const assertions = analysis.assertions
+    .filter((r) => r.kind === "expect-action")
+    .map((r, i) => {
+      if (!r.ok) return r;
+      const problem = expected[i] ? expected[i].map(missing).find((x) => x !== null) : "markdown_not_compared";
+      return problem ? { ...r, ok: false, reason: problem } : { ...r, reason: "action_contract_kept_in_markdown" };
+    });
+  return { omittedForms, ...(omittedForms > 0 && { omissions }), assertions };
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,8 +1707,8 @@ function destinationKey(raw, base) {
 
 /**
  * Evaluate the text, link and canonical assertions against the Markdown core
- * serves. Forms and tools do not exist in Markdown, so analyzeHtml() keeps
- * those. Results have the same shape as analyzeHtml()'s `assertions`.
+ * serves. Forms and tools are checked in the HTML by analyzeHtml(), and actions
+ * by compareMarkdownActions(). Results have the same shape as analyzeHtml()'s `assertions`.
  * @param {{ markdown: string, assertions?: object, baseUrl?: string }} input
  */
 export function analyzeMarkdownAssertions({ markdown, assertions = {}, baseUrl = DEFAULT_BASE } = {}) {
@@ -1654,9 +1743,10 @@ export function analyzeMarkdownAssertions({ markdown, assertions = {}, baseUrl =
   return results;
 }
 
-function echoTarget(kind, t, base) {
+/** An assertion's target as reports show it: URLs are reduced to a redacted path. */
+export function echoTarget(kind, t, base) {
   if (kind === "expect-link" || kind === "expect-canonical") return redactUrlPath(t, base);
-  if (kind === "expect-form") {
+  if (kind === "expect-form" || (kind === "expect-action" && !TOOL_SPEC.test(t))) {
     const { method, path } = parseFormTarget(t, base);
     return `${method ? `${method}:` : ""}${redactUrlPath(path, base)}`;
   }

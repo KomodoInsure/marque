@@ -86,7 +86,7 @@ const BROWSER_UA = NON_READER_USER_AGENTS.Chrome;
 const SPDX = "AGPL-3.0-only";
 const EXPECTED_BUNDLE = [
   "LICENSE", "analytics/aws.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-  "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+  "core/actions.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
   "handler.mjs", "package.json",
 ];
 /** The consumer never sees HTML, so it has no page optimizer. */
@@ -1020,7 +1020,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     const root = pathToFileURL(extractDir + path.sep).href;
     const fileUrls = out.seen.map((s) => s.url).filter((u) => u.startsWith("file:"));
     const modules = new Set(fileUrls);
-    assert.equal(modules.size, 11, `expected handler + 7 core + 3 analytics modules, saw ${[...modules].join(", ")}`);
+    assert.equal(modules.size, 12, `expected handler + 8 core + 3 analytics modules, saw ${[...modules].join(", ")}`);
     for (const u of fileUrls) assert.ok(u.startsWith(root), `module resolved outside the extract dir: ${u}`);
     for (const u of out.seen.map((s) => s.url)) assert.ok(u.startsWith("file:") || u.startsWith("node:"), u);
     assert.ok(!JSON.stringify(out.seen).includes(REPO_ROOT), "no reference back into the checkout");
@@ -1094,7 +1094,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     return { statusCode, sent };`;
 
   test("the reader loads the queue modules only with durable analytics on, and then from inside the zip", () => {
-    assert.equal(READER_COLD_START.length, 11);
+    assert.equal(READER_COLD_START.length, 12);
     const off = runExtracted(extractDir, serve("undefined"));
     assert.deepEqual([off.result, off.files], [{ statusCode: 200, sent: [] }, READER_COLD_START]);
 

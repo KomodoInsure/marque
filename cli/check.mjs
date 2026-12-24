@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as core from "../core/index.mjs";
 import { inspectHtml } from "../core/html.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
-import { analyzeHtml, analyzeMarkdownAssertions, redactUrlPath } from "./analyze.mjs";
+import { analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, redactUrlPath } from "./analyze.mjs";
 import { formatHuman, formatJson, sanitize } from "./format.mjs";
 import { extractSafeHeaders } from "./headers.mjs";
 import {
@@ -67,6 +67,9 @@ Assertions (repeatable):
   --expect-canonical <href>  Canonical URL that must survive
   --expect-form <spec>       Form that must survive, e.g. GET:/plan-fit/result
   --expect-tool <name>       Declarative tool that must stay usable
+  --expect-action <spec>     GET form a reader can submit without JavaScript, whose
+                             endpoint, fields and options must survive, also in
+                             Markdown: GET:/path, /path or a tool name
   --verified-equivalent <name>
                              Operator-verified plain HTML equivalent for a tool
 
@@ -104,6 +107,7 @@ const LIST_OPTIONS = new Map([
   ["expect-canonical", "expectCanonical"],
   ["expect-form", "expectForm"],
   ["expect-tool", "expectTool"],
+  ["expect-action", "expectAction"],
   ["verified-equivalent", "verifiedEquivalent"],
 ]);
 const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown"]);
@@ -126,6 +130,7 @@ export function parseArgs(argv) {
     expectCanonical: [],
     expectForm: [],
     expectTool: [],
+    expectAction: [],
     verifiedEquivalent: [],
     public: false,
     json: false,
@@ -233,6 +238,7 @@ export function buildPlan(opts) {
     ["expectCanonical", "expect-canonical"],
     ["expectForm", "expect-form"],
     ["expectTool", "expect-tool"],
+    ["expectAction", "expect-action"],
     ["verifiedEquivalent", "verified-equivalent"],
   ]) {
     if (opts[key].some(v => v.trim() === "")) throw new UsageError(`--${flag} must not be empty`);
@@ -257,6 +263,7 @@ export function buildPlan(opts) {
       expectCanonical: opts.expectCanonical,
       expectForm: opts.expectForm,
       expectTool: opts.expectTool,
+      expectAction: opts.expectAction,
       verifiedEquivalents: opts.verifiedEquivalent,
     },
     json: opts.json,
@@ -275,27 +282,14 @@ const ASSERTION_KINDS = [
   ["expectCanonical", "expect-canonical"],
   ["expectForm", "expect-form"],
   ["expectTool", "expect-tool"],
+  ["expectAction", "expect-action"],
 ];
-
-/** Echo an operator target without full URLs: links/canonicals/forms become redacted paths. */
-function echoTarget(kind, target, baseUrl) {
-  try {
-    if (kind === "expect-link" || kind === "expect-canonical") return redactUrlPath(target, baseUrl);
-    if (kind === "expect-form") {
-      const m = /^([A-Za-z]+):(?!\/\/)(.*)$/.exec(target);
-      return m ? `${m[1].toUpperCase()}:${redactUrlPath(m[2], baseUrl)}` : redactUrlPath(target, baseUrl);
-    }
-  } catch {
-    return "[redacted]";
-  }
-  return target;
-}
 
 /** Assertions listed as not evaluated (ok: null), for runs that never reach analysis. */
 function unevaluatedAssertions(assertions, reason, baseUrl) {
   const out = [];
   for (const [key, kind] of ASSERTION_KINDS) {
-    for (const target of assertions[key]) out.push({ kind, target: echoTarget(kind, target, baseUrl), ok: null, reason });
+    for (const target of assertions[key] ?? []) out.push({ kind, target: echoTarget(kind, target, baseUrl), ok: null, reason });
   }
   return out;
 }
@@ -497,7 +491,7 @@ function finish(report, verdict) {
  * Fill in report.markdown for a real rewrite and return the compact HTML, which
  * is the served page itself unless that is Markdown.
  */
-function compareMarkdown(report, { served, output, originalBytes, plan }) {
+function compareMarkdown(report, { served, output, originalBytes, originalHtml, plan }) {
   const { decision } = report;
   let compactHtml = output;
   let htmlBytesAfter = decision.bytesAfter;
@@ -510,7 +504,7 @@ function compareMarkdown(report, { served, output, originalBytes, plan }) {
   }
   let fallbackReason = null;
   if (!served) {
-    const { markdown, reason } = inspectMarkdown(compactHtml, { url: plan.url.href, maxBytes: plan.maxBytes });
+    const { markdown, reason } = inspectMarkdown(compactHtml, { url: plan.url.href, maxBytes: plan.maxBytes, originalHtml });
     if (markdown === null) fallbackReason = reason;
     else fallbackReason = Buffer.byteLength(markdown, "utf8") >= htmlBytesAfter ? "not_smaller" : "not_served";
   }
@@ -667,7 +661,7 @@ export async function check(plan, io = {}) {
     let transformedHtml = transformedOutput;
     if (plan.markdown) {
       report.decision.format = markdownServed ? "markdown" : "html";
-      transformedHtml = compareMarkdown(report, { served: markdownServed, output: transformedOutput, originalBytes, plan });
+      transformedHtml = compareMarkdown(report, { served: markdownServed, output: transformedOutput, originalBytes, originalHtml, plan });
     }
     const input = { assertions: plan.assertions, baseUrl: plan.url.href };
     analysis = analyzeHtml({ originalHtml, transformedHtml, ...input });
@@ -692,6 +686,18 @@ export async function check(plan, io = {}) {
   return { report: finish(report, verdict), transformedOutput };
 }
 
+const OMISSIONS = [
+  ["unsafe", "that a reader can't safely submit with GET and no JavaScript"],
+  ["limit", "that went over a limit of core's form reader"],
+  ["damaged", "whose action is missing or changed in the Markdown"],
+];
+
+/** Why forms are left out, with a count for each reason when there are several. */
+function describeOmissions(omissions) {
+  const stated = OMISSIONS.filter(([cause]) => omissions[cause] > 0);
+  return stated.map(([cause, text]) => (stated.length === 1 ? text : `${text} (${omissions[cause]})`)).join(" or ");
+}
+
 /**
  * Apply --markdown to an analyzeHtml() result. `markdown` is the served
  * Markdown, or null when the reader gets compact HTML after all.
@@ -706,17 +712,20 @@ function withMarkdown(analysis, report, markdown, input) {
     });
     return { ...analysis, findings };
   }
-  if (analysis.actions.forms.length > 0) {
+  const { omittedForms, omissions, assertions: actions } = compareMarkdownActions({ analysis, markdown });
+  if (omittedForms > 0) {
     findings.push({
       code: "markdown_omits_forms",
       severity: "info",
-      message: "Markdown has no forms, so form and tool checks describe the compact HTML only.",
+      message:
+        `Markdown leaves out ${omittedForms} visible form${omittedForms === 1 ? "" : "s"} ${describeOmissions(omissions)}, ` +
+        "so form and tool checks describe the compact HTML only.",
     });
   }
   // The HTML results for text, links and the canonical URL are replaced, so the
   // verdict is derived again from what is left.
   const structural = analysis.assertions.filter(a => a.kind === "expect-form" || a.kind === "expect-tool");
-  const assertions = [...analyzeMarkdownAssertions({ markdown, ...input }), ...structural];
+  const assertions = [...analyzeMarkdownAssertions({ markdown, ...input }), ...structural, ...actions];
   return { ...analysis, status: "pass", findings, assertions };
 }
 

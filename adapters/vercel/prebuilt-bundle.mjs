@@ -205,12 +205,12 @@ export function estimateCompressedBytes(bytes) {
  * A compact page's Markdown and its UTF-8 bytes, or null when it is not worth serving: core has none for
  * the page, or it is not smaller than the HTML. The page keeps its compact HTML either way.
  */
-async function convertToMarkdown(compactHtml, htmlToMarkdown, { url, maxBytes }) {
+async function convertToMarkdown(compactHtml, htmlToMarkdown, { url, maxBytes, originalHtml }) {
   // Loaded only here, so a build without Markdown never reads the converter.
   const convert = htmlToMarkdown ?? (await import("../../core/markdown.mjs")).htmlToMarkdown;
   let text;
   try {
-    text = await convert(compactHtml, { url });
+    text = await convert(compactHtml, { url, originalHtml });
   } catch {
     return null;
   }
@@ -268,6 +268,7 @@ export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
   const converted = markdown
     ? await convertToMarkdown(compiled.html, htmlToMarkdown, {
       url: origin === null ? undefined : new URL(enrolledPath, origin).href, maxBytes: Math.min(bytesBefore, bytesAfter),
+      originalHtml: html,
     })
     : null;
   if (converted) Object.assign(compiled, { markdown: converted.text, markdownBytesAfter: converted.bytes.length });

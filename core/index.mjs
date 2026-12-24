@@ -5,4 +5,5 @@ export { shouldOptimize, DEFAULT_MAX_BYTES, UNSAFE_REQUEST_HEADERS } from "./pol
 export { optimize } from "./optimize.mjs";
 export { optimizeHtml } from "./html.mjs";
 export { htmlToMarkdown } from "./markdown.mjs";
+export { extractActions } from "./actions.mjs";
 export { prefersMarkdown } from "./negotiation.mjs";

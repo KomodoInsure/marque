@@ -5,7 +5,7 @@ Marque core is a portable optimizer for approved public HTML pages. When a user-
 The runtime is plain ESM JavaScript with zero dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`), so it runs unchanged on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun, and AWS Lambda. It makes no network calls, no AI calls, and no telemetry. The same input always produces the same output.
 
 ```js
-import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, prefersMarkdown } from "marque";
+import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, extractActions, prefersMarkdown } from "marque";
 // Equivalent subpath export: "marque/core", or "./core/index.mjs" in a source checkout.
 
 const paths = ["/pricing", "/guides/migration"];
@@ -31,7 +31,7 @@ npm install /path/to/marque/marque-0.3.0.tgz
 
 The `marque-0.3.0.tgz` tarball ships five things.
 
-- The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
+- The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
 - The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
 - Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
 - The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
@@ -122,7 +122,7 @@ Avoid `curl -s https://example.com/pricing | grep '$49'`. It gives false positiv
 
 ## API
 
-These ten exports are stable for adapters.
+These eleven exports are stable for adapters.
 
 | Export | Signature | Notes |
 | --- | --- | --- |
@@ -131,6 +131,7 @@ These ten exports are stable for adapters.
 | `optimize` | `(request, response, paths, options?) => Promise<Response>` | Returns either a rewritten `Response` or the original `response` object, unread. |
 | `optimizeHtml` | `(html: string, options?) => string` | Synchronous string transform for static builds. Returns `html` unchanged when it does not transform. |
 | `htmlToMarkdown` | `(html: string, options?) => string \| null` | Synchronous. Converts a page, compact or original, to Markdown. Returns `null` when it cannot convert without losing content, and never throws. |
+| `extractActions` | `(html: string, options?) => { actions, rejected, reason }` | Synchronous. Lists the forms a reader can submit without JavaScript, and why the others were rejected. Never throws. See [Actions](#actions-extractactions). |
 | `prefersMarkdown` | `(acceptHeader: unknown) => boolean` | Synchronous. Returns `true` only when an `Accept` value prefers `text/markdown` to HTML. Never throws. |
 | `DEFAULT_MAX_BYTES` | `1048576` | Default 1 MiB input size cap. |
 | `READER_PATTERN_SOURCE` | `string` | Exact RegExp source `(?:^\|[\s(;])(?:ChatGPT-User\|Claude-User\|Perplexity-User)(?=\/\|[\s;)]\|$)`. |
@@ -139,7 +140,7 @@ These ten exports are stable for adapters.
 
 `isReader` builds its RegExp directly from `READER_PATTERN_SOURCE` and `READER_PATTERN_FLAGS`. The pattern uses ES5 syntax only (a lookahead with no lookbehind, named groups, `\p{...}`, or `u`/`s` flags), so runtimes such as CloudFront Functions (`cloudfront-js-2.0`) can inline it verbatim at build time.
 
-`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void` and `onProcessingStart?: () => void`, and `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` observer) are ignored.
+`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void`, `onProcessingStart?: () => void` and `onOriginalHtml?: (html) => void`. `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source, and `originalHtml` and `allowedOrigins`, which decide the [actions](#actions-extractactions) it lists. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` observer) are ignored.
 
 ### Serving Markdown (`markdown`)
 
@@ -158,6 +159,23 @@ Every request, response, and HTML check still runs first, so this option never m
 Otherwise the reader gets the compact HTML, or the original response if there was nothing to remove. A page with nothing to remove can still be served as smaller Markdown.
 
 Markdown names the page's URL as its source and resolves relative links against it. That URL is `request.url` unless you pass `options.url`. If your adapter's request points at a private origin host, pass the public page URL, or `null` to leave out the `Source:` line and keep links root-relative (`/guides/migration`). An invalid `url` acts like `null` and never falls back to `request.url`.
+
+### Actions (`extractActions`)
+
+A form is markup, not prose, so Markdown would lose it. When a page has forms a reader can submit with a plain `GET` request, its Markdown ends with an `## Actions` section made from the same HTML. For each form it gives the endpoint, a query template, and a table of parameters with their types, defaults and exact allowed values. If the section makes the Markdown larger than the compact HTML, the reader gets the HTML. `extractActions(html, { url, allowedOrigins })` returns the same data.
+
+Read the forms from the original page. `optimizeHtml` removes the `<style>` elements that hide a form, and elements that share its `id`. `optimize` takes care of this. When you convert compact HTML yourself, pass the page it came from: `htmlToMarkdown(optimizeHtml(html), { url, originalHtml: html })`.
+
+A form is an action only when all of these hold. Any doubt puts it in `rejected` with a `reason` code instead.
+
+- It is visible, has an explicit `action`, uses `GET`, and has a visible, enabled native submit control. `type="button"` does not count.
+- No CSS in the page hides it, inline or in a `<style>` element. A rule that only might hide it, such as one in a media query or with a descendant selector, rejects it as `form_visibility_unclear`. External stylesheets are not read.
+- The endpoint is `https:` on the page's own origin, or on one listed in `allowedOrigins`. `http:` works only on the origin of a page on `localhost`, `127.0.0.1` or `[::1]`. Without `url`, only root-relative actions are accepted.
+- No field is a password or file, or has a name that suggests a token, session or other credential.
+- No submit control overrides the form (`formaction`, `formmethod`, `formenctype`, `formtarget`), and every control's owner and meaning is clear. An `id` that any other element shares, or a character reference core does not know, makes them unclear.
+- Every required control can be filled in, and one table can say what is required. A required checkbox that shares its name with others, for example, rejects the form as `ambiguous_required`.
+
+As in a browser, submitting a `GET` form replaces any query in its `action`, so `endpoint` never has one. In `uriTemplate`, hidden fields appear with their fixed values, each as often as the form has them, and a repeated field is an RFC 6570 expression such as `{&tags*}`. A text field that several controls share says how many there are, as `count` and as `text, repeated 3 times`. A hidden control with no value, often a trap for bots, is left out.
 
 ### Decision reporting (`onDecision`)
 
@@ -191,12 +209,17 @@ The snapshot carries only these codes and counts, never body text, URLs, paths, 
 
 When `options.onProcessingStart` is a function, `optimize` calls it with no arguments, at most once, after the whole body has been read and before any work on it. Time from there to `onDecision` to measure Marque's own work without the origin download. It is never called on a bypass, a failed body read (`too_large`, `binary_body` or `stream_error` while reading), or an empty body. Non-function values are ignored, and a callback that throws or rejects never changes the response.
 
+### The original page (`onOriginalHtml`)
+
+When `options.onOriginalHtml` is a function, `optimize` calls it with the original page's decoded text just before it returns compact HTML. An adapter that converts that HTML to Markdown itself passes the text on to `htmlToMarkdown` as `originalHtml`. It is not called when `optimize` returns Markdown or the original response, and its errors never change the response.
+
 ### Internal module exports
 
-`core/index.mjs` keeps exactly the ten exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
+`core/index.mjs` keeps exactly the eleven exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
 
 - `core/policy.mjs`: `requestEligibility(request, paths)` returns `{ ok: true }` or `{ ok: false, reason }`, and `inspectResponseEligibility(response, maxBytes)` returns `{ ok: true, charset }` or `{ ok: false, reason }`. Neither throws, and both use the `bypass` reason codes listed above. `shouldOptimize` and `responseEligibility` are thin wrappers over them. A missing or invalid `maxBytes` means `DEFAULT_MAX_BYTES`. `parseDirectives`, `directives`, `parseHtmlContentType`, and `CDN_CACHE_HEADERS` are exported here too.
 - `core/optimize.mjs`: the header rules used for Markdown responses. `mergeRobotsTag(existingHeader, metaDirectives)` returns the merged `X-Robots-Tag` or `null`, `hasCanonicalLinkHeader(linkValue)` tells whether a `Link` value already names a canonical URL, and `formatCanonicalLink(canonicalUrl)` returns a `Link` entry, or `null` for an unusable URL.
+- `core/actions.mjs`: `extractActionsFromTokens(tokens, options?)` works on buffered `inspectHtml` tokens, `cssHiding(tokens)` returns a function of an element's name and raw attributes that says whether the page's `<style>` elements hide it (`true`, `false` or `"unclear"`), `renderActions(actions)` writes the Markdown section and `parseMarkdownActions(markdown)` reads it back. `compareActionContracts(expected, actual)` returns `null`, or a reason code for the first difference in tool name, method, endpoint, fields, required or repeated flags, allowed or fixed values, or query template.
 - `core/html.mjs`: `inspectHtml(html, options?)` runs the transform in one tokenizer pass and returns `{ html, changed, reason, stats }`, where `reason` is `optimized`, `no_change`, or a fallback code with `html: null`. Its `options.onToken` observer receives one plain object per token, with `kind` of `script`, `style`, `link`, `comment`, `tag`, or `text`. Tokens carry `inert` (inside an inert `<template>`), and `tag` and `text` tokens also carry `hidden` (inside a hidden element or closed `<dialog>`). Observer errors are ignored. `optimize` never passes `onToken` through.
 
 ### Platforms that cannot import the core

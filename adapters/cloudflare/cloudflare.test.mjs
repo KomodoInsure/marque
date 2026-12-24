@@ -483,9 +483,9 @@ describe("cloudflare: Workers runtime portability", () => {
     assert.deepEqual(files, [
       "adapters/cloudflare/index.mjs",
       "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-      "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+      "core/actions.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
     ]);
-    assert.equal(files.length, 11);
+    assert.equal(files.length, 12);
     for (const file of graph) {
       const source = readFileSync(file, "utf8");
       assert.doesNotMatch(source, /\bimport\s*\(/, `${file} uses dynamic import()`);

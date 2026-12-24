@@ -304,10 +304,15 @@ function setHeadHeaders(headers, md) {
  * most once, after the whole body has been read and before any work on it, so
  * a caller can time that work without the download. It is not called on a
  * bypass, a failed read or an empty body. Its errors never affect serving.
+ *
+ * `options.onOriginalHtml`, when a function, is called with the original page's
+ * decoded text at most once, just before a compact HTML result is returned. An
+ * adapter that converts that result to Markdown itself passes the text on to
+ * htmlToMarkdown() as `originalHtml`. Its errors never affect serving.
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
@@ -411,7 +416,7 @@ export async function optimize(request, response, paths, options = {}) {
     if (markdownEnabled && prefersMarkdown(request.headers.get("accept"))) {
       const pageUrl = options?.url;
       const url = pageUrl === undefined ? request.url : (pageUrl ?? undefined);
-      const md = inspectMarkdown(inspected.html, { url, maxBytes, minTextLength: options?.minTextLength });
+      const md = inspectMarkdown(inspected.html, { url, maxBytes, minTextLength: options?.minTextLength, originalHtml: html });
       if (md.markdown !== null) {
         const mdBytes = new TextEncoder().encode(md.markdown);
         // Markdown is served only when it is the smallest version of the page.
@@ -423,6 +428,15 @@ export async function optimize(request, response, paths, options = {}) {
     if (compactBytes === null) {
       report("unchanged", "no_change", size, size);
       return response;
+    }
+    const onOriginalHtml = options?.onOriginalHtml;
+    if (typeof onOriginalHtml === "function") {
+      try {
+        const ret = onOriginalHtml(html);
+        if (ret != null && typeof ret.then === "function") ret.then(undefined, () => {});
+      } catch {
+        // Callback errors and rejected promises never affect serving.
+      }
     }
     return rewrite(compactBytes, "html");
   } catch {

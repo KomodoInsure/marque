@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { htmlToMarkdown, inspectMarkdown } from "./markdown.mjs";
+import { parseMarkdownActions } from "./actions.mjs";
 import { optimizeHtml } from "./html.mjs";
+import { renderPlanFitForm } from "../examples/agent-discovery/pages.mjs";
 
 const URL_ = "https://aster.example/pricing/";
 // Enough visible text that the shell heuristic never interferes.
@@ -858,6 +860,98 @@ test("visually hidden text and Declarative Shadow DOM are content", () => {
   eq('<template><template shadowrootmode="open">LEAK</template></template>shown', "shown");
   // An end tag never closes past the template.
   eq('<div><template shadowrootmode="open">a</div>b</template>c</div>', "abc");
+});
+
+// ---------------------------------------------------------------------------
+// Actions
+
+const SEARCH = '<form action="/search"><label>Query <input name="q" required></label><select name="in"><option value="">All</option><option>unknown</option></select><button>Search</button></form>';
+
+test("a form a reader can submit is listed after the page, and its prose stays in place", () => {
+  assert.equal(
+    doc(`<h1>Top</h1>${SEARCH}`, "", { url: URL_ }),
+    `Source: ${URL_}
+
+# Top
+
+Query
+
+${FILLER}
+
+## Actions
+
+### Search
+
+- Endpoint: \`GET https://aster.example/search\`
+- Query template: \`GET https://aster.example/search?q={q}&in={in}\`
+
+| Parameter | Label | Type | Required | Default | Values |
+| --- | --- | --- | --- | --- | --- |
+| \`q\` | Query | text | yes |  |  |
+| \`in\` |  | select | no | \`""\` | \`""\`: All, \`unknown\` |
+`,
+  );
+});
+
+test("Linden Vale's plan-fit form survives Markdown and stays smaller than compact HTML", () => {
+  const compact = optimizeHtml(renderPlanFitForm());
+  const url = "https://linden.example/plan-fit";
+  const { markdown, reason, actions, rejectedActions } = inspectMarkdown(compact, { url });
+  assert.equal(reason, "ok");
+  assert.deepEqual([actions.length, actions[0].fields.length, rejectedActions], [1, 6, undefined]);
+  assert.deepEqual(parseMarkdownActions(markdown), actions);
+  assert.ok(new TextEncoder().encode(markdown).length < new TextEncoder().encode(compact).length);
+  assert.equal(htmlToMarkdown(compact, { url }), markdown);
+});
+
+test("other forms add nothing to the Markdown and are reported beside it", () => {
+  const form = (attrs, body = "<input name=q><button>Go</button>") => `<form ${attrs}>${body}</form>`;
+  for (const [html, reason] of [
+    [form('action="/x" method="post"'), "unsupported_method"],
+    [form(""), "missing_action"],
+    [form('action="/x"', "<input name=q><button type=button>Go</button>"), "missing_native_submit"],
+    [form('action="/x"', '<input type=hidden name=csrf_token value=LEAK><button>Go</button>'), "sensitive_input"],
+    [form('action="https://other.example/x"'), "cross_origin_action"],
+    [form('action="/x" hidden'), "form_hidden"],
+  ]) {
+    const result = inspectMarkdown(page(`<h1>Top</h1>${html}<p>${FILLER}</p>`), { url: URL_ });
+    assert.equal(result.markdown, `Source: ${URL_}\n\n# Top\n\n${FILLER}\n`, reason);
+    assert.deepEqual([result.actions, result.rejectedActions.map(r => r.reason)], [undefined, [reason]]);
+  }
+});
+
+test("actions change neither the stats nor the quality check, and count towards maxBytes", () => {
+  const html = body => page(`<h1>Top</h1><p>${FILLER}</p>${body}`);
+  const { stats } = inspectMarkdown(html(SEARCH), { url: URL_ });
+  assert.deepEqual(stats, { visibleCharsBefore: 39, visibleCharsAfter: 39, headings: 1, links: 0, tables: 0, hasCanonical: false });
+  assert.equal(inspectMarkdown(page(`<div inert>${FILLER}</div>${SEARCH}`), { url: URL_ }).reason, "poor_conversion");
+  const input = html(SEARCH);
+  assert.equal(inspectMarkdown(input, { url: `${URL_}${"x".repeat(100)}`, maxBytes: input.length }).reason, "output_too_large");
+});
+
+test("forms that CSS hides never reach the Markdown, from the original or the compact page", () => {
+  const visible = page(`<h1>Top</h1>${SEARCH}<p>${FILLER}</p>`);
+  assert.match(htmlToMarkdown(visible, { url: URL_ }), /## Actions/);
+  for (const [css, attrs, reason] of [
+    [".hide{display:none}", 'class="hide"', "form_hidden"],
+    ["", 'style="display: /* c */ none"', "form_hidden"],
+    ["@media (max-width:600px){.hide{display:none}}", 'class="hide"', "form_visibility_unclear"],
+    ["main .hide{visibility:hidden}", 'class="hide"', "form_visibility_unclear"],
+  ]) {
+    const original = page(`<style>${css}</style><h1>Top</h1>${SEARCH.replace("<form", `<form ${attrs}`)}<p>${FILLER}</p>`);
+    for (const [html, options] of [[original, {}], [optimizeHtml(original), { originalHtml: original }]]) {
+      const { markdown, actions, rejectedActions } = inspectMarkdown(html, { url: URL_, ...options });
+      assert.doesNotMatch(markdown, /## Actions|\/search/, css);
+      assert.deepEqual([actions, rejectedActions.map(r => r.reason)], [undefined, [reason]]);
+      assert.equal(htmlToMarkdown(html, { url: URL_, ...options }), markdown);
+    }
+  }
+});
+
+test("the original page also says what else has a form's id", () => {
+  const original = page(`<script id="f"></script><h1>Top</h1><p>${FILLER}</p><form id="f" action="/x"><input name="q"></form><button form="f">Go</button>`);
+  const { actions, rejectedActions } = inspectMarkdown(optimizeHtml(original), { url: URL_, originalHtml: original });
+  assert.deepEqual([actions, rejectedActions.map(r => r.reason)], [undefined, ["ambiguous_form_ownership"]]);
 });
 
 // ---------------------------------------------------------------------------

@@ -98,7 +98,7 @@ const ANALYTICS_DEV_FILES = ["analytics/posthog-dashboard.mjs"];
 /** The exact contents of the two example folders, in the order an archive lists them. */
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
-const CORE_FILES = ["index", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
+const CORE_FILES = ["index", "actions", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
 const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
@@ -107,8 +107,10 @@ const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
 const SHIPPED = [
   "CONTRIBUTING.md",
   ...HOST_ASSETS,
+  "core/actions.mjs",
   "core/markdown.mjs",
   "core/negotiation.mjs",
+  "core/actions.test.mjs",
   "core/markdown.test.mjs",
   "core/negotiation.test.mjs",
   "core/optimize-markdown.test.mjs",
@@ -184,6 +186,7 @@ const CORE_EXPORTS = [
   "READER_PATTERN_FLAGS",
   "READER_PATTERN_SOURCE",
   "UNSAFE_REQUEST_HEADERS",
+  "extractActions",
   "htmlToMarkdown",
   "isReader",
   "optimize",
@@ -2141,7 +2144,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   assert.ok(pack.includes("HOST_ASSET_FILES"), "pack smoke test derives host assets from the manifest");
   assert.ok(pack.includes("package/CONTRIBUTING.md"), "pack smoke test checks CONTRIBUTING.md");
   assert.ok(pack.includes("package/assets/"), "pack smoke test checks package/assets/");
-  for (const f of ["core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
+  for (const f of ["core/actions.mjs", "core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
 
   // The reproducible package is built twice, holds what npm pack holds, and installs from a vendored, pinned copy.
   const vendored = code.slice(code.indexOf("Reproducible npm package release"), code.indexOf("Reproducible source release"));

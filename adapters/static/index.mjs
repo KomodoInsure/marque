@@ -172,7 +172,8 @@ function isResponseLike(value) {
  * `allowUnchanged` also accepts a page that passed every one of those checks and
  * simply had nothing to remove (core's "no_change"). It comes back as it was, with
  * `changed: false`, and is only good for making Markdown.
- * @returns {Promise<{ html: string, rawBytes: number, changed: boolean }>}
+ * @returns {Promise<{ html: string, rawBytes: number, changed: boolean, originalHtml: string }>} `originalHtml`
+ *   is the page before core changed it, whose <style> elements say which of its forms are hidden
  */
 async function toVariant(p, source, { allowUnchanged = false } = {}) {
   if (source == null) throw new Error("source page is missing");
@@ -184,7 +185,7 @@ async function toVariant(p, source, { allowUnchanged = false } = {}) {
     if (!html || (!changed && !(allowUnchanged && isUnchanged))) {
       throw new Error("core could not optimize this page (unsupported or nothing to remove)");
     }
-    return { html, rawBytes: Buffer.byteLength(source, "utf8"), changed };
+    return { html, rawBytes: Buffer.byteLength(source, "utf8"), changed, originalHtml: source };
   }
   if (isResponseLike(source)) {
     if (source.status !== 200) {
@@ -193,7 +194,11 @@ async function toVariant(p, source, { allowUnchanged = false } = {}) {
     }
     const probe = new Request(PROBE_ORIGIN + p, { headers: { "user-agent": PROBE_UA } });
     let decision = null;
-    const result = await optimize(probe, source, [p], { onDecision: d => { decision = d; } });
+    let original = null;
+    const result = await optimize(probe, source, [p], {
+      onDecision: d => { decision = d; },
+      onOriginalHtml: text => { original = text; },
+    });
     const changed = result !== source;
     // Core reports "no_change" only after every response and HTML check has passed.
     if (!changed && !(allowUnchanged && decision?.outcome === "unchanged" && decision.reason === "no_change")) {
@@ -202,7 +207,7 @@ async function toVariant(p, source, { allowUnchanged = false } = {}) {
     }
     const html = await result.text();
     if (html.length === 0) throw new Error(changed ? "optimized page is empty" : "source page is empty");
-    return { html, rawBytes: decision?.bytesBefore ?? Buffer.byteLength(html, "utf8"), changed };
+    return { html, rawBytes: decision?.bytesBefore ?? Buffer.byteLength(html, "utf8"), changed, originalHtml: original ?? html };
   }
   throw new Error("read() must return a string, a Response or null");
 }
@@ -256,9 +261,9 @@ function pageHeaders({ robotsDirectives, canonical, ambiguousCanonical }) {
  * Core reads the page's robots rules and canonical URL whichever converter wrote the text.
  * @returns {Promise<{ markdown: string, headers: Record<string, string> }>}
  */
-async function toMarkdown(p, { html, rawBytes }, convert, siteOrigin) {
+async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrigin) {
   if (typeof convert !== "function") throw new Error("no HTML to Markdown converter is available");
-  const options = siteOrigin === null ? {} : { url: siteOrigin + p };
+  const options = { originalHtml, ...(siteOrigin !== null && { url: siteOrigin + p }) };
   const inspected = inspectMarkdown(html, options);
   const markdown = convert === coreHtmlToMarkdown ? inspected.markdown : await convert(html, options);
   if (typeof markdown !== "string" || markdown.trim() === "") throw new Error("this page could not be converted to Markdown");

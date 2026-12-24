@@ -176,7 +176,7 @@ const ADAPTER_ENTRYPOINTS = [
 if (existsSync(path.join(ROOT, "adapters/aws/consumer.mjs"))) ADAPTER_ENTRYPOINTS.push("adapters/aws/consumer.mjs");
 
 /** The Markdown converter and the Accept rules. Every adapter gets both from core, so they must run wherever core does. */
-const CORE_REPRESENTATION_MODULES = ["core/markdown.mjs", "core/negotiation.mjs"];
+const CORE_REPRESENTATION_MODULES = ["core/actions.mjs", "core/markdown.mjs", "core/negotiation.mjs"];
 /** The measuring tool: packed with the CLI, but not a command that installing the package adds. */
 const MEASURE_CLI = ["cli/measure.mjs"];
 

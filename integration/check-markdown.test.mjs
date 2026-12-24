@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { inspectHtml } from "../core/html.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
-import { analyzeMarkdownAssertions } from "../cli/analyze.mjs";
+import { analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions } from "../cli/analyze.mjs";
 import { EXIT_CODES, HELP, check, runCheck, runCli } from "../cli/check.mjs";
 import { formatHuman } from "../cli/format.mjs";
 import { extractSafeHeaders } from "../cli/headers.mjs";
@@ -239,15 +239,162 @@ describe("--markdown: assertions", () => {
     assert.deepEqual(results(none.report), { "expect-canonical /pricing": [false, "no_canonical"] });
   });
 
-  test("forms and tools are still checked in the compact HTML, and a note says so", async () => {
-    const { code, report } = await runFile(page({ body: FORM }), ["--json", "--expect-form", "GET:/quote", "--expect-tool", "get_quote"]);
+  test("forms and tools are still checked in the compact HTML, and a note says when Markdown omits a form", async () => {
+    const args = ["--json", "--expect-form", "GET:/quote", "--expect-tool", "get_quote"];
+    const { code, report } = await runFile(page({ body: FORM }), args);
     assert.equal(code, EXIT_CODES.pass);
+    assert.equal(report.decision.format, "markdown");
     assert.deepEqual(report.assertions.map(a => a.reason), ["visible_form_found", "declarative_form_tool"]);
-    assert.equal(finding(report, "markdown_omits_forms")?.severity, "info");
+    assert.equal(finding(report, "markdown_omits_forms"), undefined, "the only form is listed as an action");
+
+    for (const other of [
+      FORM.replace('"get"', '"post"'),
+      FORM.replace('type="submit"', 'type="button"'),
+      '<form><input name="q"><button>Go</button></form>',
+      FORM.replace("<label", '<input type="hidden" name="csrf_token" value="x"><label'),
+    ]) {
+      const mixed = await runFile(page({ body: FORM + other }), args);
+      assert.equal(mixed.code, EXIT_CODES.pass);
+      assert.equal(finding(mixed.report, "markdown_omits_forms")?.severity, "info", other);
+      assert.match(finding(mixed.report, "markdown_omits_forms").message, /leaves out 1 visible form that/);
+      assertPrivate(mixed.out);
+    }
+    const hidden = await runFile(page({ body: `${FORM}<div hidden>${FORM.replace('"get"', '"post"')}</div>` }));
+    assert.equal(finding(hidden.report, "markdown_omits_forms"), undefined, "nobody could use a hidden form anyway");
+
     const missing = await runFile(PAGE, ["--json", "--expect-tool", "get_quote"]);
     assert.equal(missing.code, EXIT_CODES.blocked);
     assert.ok(finding(missing.report, "missing_required_tool"));
     assert.equal(finding(missing.report, "markdown_omits_forms"), undefined);
+  });
+
+  test("--expect-action follows the contract into the Markdown", async () => {
+    const lv = await runFile(F.LV_PLAIN_FORM_HTML, ["--json", "--expect-action", "GET:/plan-fit/result", "--expect-action", "/plan-fit/result"], { url: `${F.LV_ORIGIN}/plan-fit` });
+    assert.equal(lv.report.decision.format, "markdown");
+    assert.deepEqual(results(lv.report), {
+      "expect-action GET:/plan-fit/result": [true, "action_contract_kept_in_markdown"],
+      "expect-action /plan-fit/result": [true, "action_contract_kept_in_markdown"],
+    });
+    assert.notEqual(lv.code, EXIT_CODES.blocked);
+
+    const tool = await runFile(page({ body: FORM }), ["--json", "--expect-action", "get_quote", "--expect-action", `GET:${SITE}/quote?k=secret-ref`]);
+    assert.equal(tool.code, EXIT_CODES.pass);
+    assert.deepEqual(tool.report.assertions.map(a => [a.target, a.ok]), [["get_quote", true], ["GET:/quote", true]]);
+    assertPrivate(tool.out);
+
+    const fallback = await runFile(page({ wrap: 140, body: FORM }), ["--json", "--expect-action", "/quote"]);
+    assert.equal(fallback.report.decision.format, "html");
+    assert.equal(fallback.report.assertions[0].ok, false, "core gives up on forms nested this deep too");
+
+    // Encoded query characters in action attributes must never leak into CLI JSON reports.
+    const canary = "SESSION_CANARY_98765";
+    const encodedQuery = page({ body: `<form action="/go&quest;session=${canary}"><input name="q"><button>Go</button></form>` });
+    const leakCheck = await runFile(encodedQuery, ["--json"]);
+    assert.ok(!leakCheck.out.includes(canary), "CLI JSON must not leak encoded query parameters");
+    assert.ok(!leakCheck.out.includes("session="), "CLI JSON must not leak encoded query keys");
+  });
+
+  test("a contract that changes on the way to Markdown is blocked", () => {
+    const html = page({
+      body: `<form action="/quote" toolname="get_quote"><input name="seats" required><select name="plan"><option value="a">A</option><option value="unknown">Unknown</option></select>
+<input type="checkbox" name="t" value="1"><input type="checkbox" name="t" value="2"><button>Quote</button></form>`,
+    });
+    const analysis = analyzeHtml({ originalHtml: html, transformedHtml: compactOf(html), baseUrl: TARGET, assertions: { expectAction: ["/quote"] } });
+    const markdown = markdownOf(html);
+    const run = (from, to) => {
+      assert.ok(markdown.includes(from), from);
+      return compareMarkdownActions({ analysis, markdown: markdown.replace(from, to) });
+    };
+    assert.deepEqual(run("## Actions", "## Actions"), {
+      omittedForms: 0,
+      assertions: [{ kind: "expect-action", target: "/quote", ok: true, reason: "action_contract_kept_in_markdown" }],
+    });
+    for (const [from, to, reason] of [
+      ["## Actions", "## Other", "markdown_action_missing"],
+      ["- Endpoint: `GET https://kestrel.example/quote`", "- Endpoint: `GET https://kestrel.example/other`", "markdown_endpoint_changed"],
+      ["- Endpoint: `GET", "- Endpoint: `POST", "markdown_method_changed"],
+      ["| `plan` |", "| `plans` |", "markdown_field_dropped"],
+      ["`unknown`: Unknown", "`other`: Unknown", "markdown_values_changed"],
+      ["| text | yes |", "| text | no |", "markdown_required_changed"],
+      ["checkbox, repeated", "checkbox", "markdown_repeated_changed"],
+      ["(`get_quote`)", "", "markdown_toolname_changed"],
+    ]) {
+      const { omittedForms, omissions, assertions } = run(from, to);
+      assert.deepEqual([omittedForms, assertions[0].ok, assertions[0].reason], [1, false, reason]);
+      assert.deepEqual(omissions, { unsafe: 0, limit: 0, damaged: 1 });
+    }
+  });
+
+  test("a query template or a repeated control that changes on the way to Markdown is blocked", () => {
+    const body = `<form action="/quote"><input name="seats" required><input name="who" required><input name="who" required><input name="who" required>
+<input type="hidden" name="src" value="web"><input type="hidden" name="src" value="web"><input type="hidden" name="src" value="web"><button>Quote</button></form>`;
+    const html = page({ body });
+    const run = markdown => {
+      const analysis = analyzeHtml({ originalHtml: html, transformedHtml: compactOf(html), baseUrl: TARGET, assertions: { expectAction: ["/quote"] } });
+      return compareMarkdownActions({ analysis, markdown }).assertions[0];
+    };
+    const markdown = markdownOf(html);
+    const template = "- Query template: `GET https://kestrel.example/quote?seats={seats}&src=web&src=web&src=web{&who*}`";
+    assert.ok(markdown.includes(template), markdown);
+    assert.deepEqual([run(markdown).ok, run(markdown).reason], [true, "action_contract_kept_in_markdown"]);
+    for (const [from, to, reason] of [
+      [`${template}\n`, "", "markdown_template_changed"],
+      ["template: `GET", "template: `POST", "markdown_template_changed"],
+      ["template: `GET https://kestrel.example", "template: `GET https://other.example", "markdown_template_changed"],
+      ["?seats={seats}&", "?", "markdown_template_changed"],
+      ["&src=web&src=web&src=web", "&src=web&src=web", "markdown_template_changed"],
+      ["&src=web{", "&src=evil{", "markdown_template_changed"],
+      ["repeated 3 times", "repeated 2 times", "markdown_repeated_changed"],
+      ["`web`, `web`, `web`", "`web`, `web`", "markdown_values_changed"],
+    ]) {
+      assert.ok(markdown.includes(from), from);
+      const { ok, reason: actual } = run(markdown.replace(from, to));
+      assert.deepEqual([ok, actual], [false, reason], from);
+    }
+  });
+
+  test("a form that CSS hides is in neither the served Markdown nor the note about omitted forms", async () => {
+    for (const [css, attrs, reason, isVisible] of [
+      [".hide{display:none}", 'class="hide"', "action_form_hidden", false],
+      ["", 'style="display: /* c */ none"', "action_form_hidden", false],
+      ["@media (max-width:600px){.hide{display:none}}", 'class="hide"', "action_form_visibility_unclear", true],
+    ]) {
+      const html = page({ head: `<style>${css}</style>`, body: FORM.replace("<form", `<form ${attrs}`) });
+      const preview = await runFile(html, ["--preview"]);
+      assert.match(preview.out, /^# Pricing$/m);
+      assert.doesNotMatch(preview.out, /## Actions|\/quote/, "the served page itself");
+      const { code, report } = await runFile(html, ["--json", "--expect-action", "/quote"]);
+      assert.deepEqual([code, report.decision.format, report.assertions[0].reason], [EXIT_CODES.blocked, "markdown", reason]);
+      assert.equal(Boolean(finding(report, "markdown_omits_forms")), isVisible, css);
+      const served = inspectMarkdown(compactOf(html), { url: TARGET, originalHtml: html });
+      assert.equal(report.decision.bytesAfter, bytes(served.markdown), "what is served is what is checked");
+      assert.doesNotMatch(served.markdown, /## Actions|kestrel\.example\/quote/);
+    }
+  });
+
+  test("forms that native submission would refuse are never offered", async () => {
+    for (const [body, reason] of [
+      [FORM.replace('<button type="submit">Quote</button>', '<input type="submit ">'), "action_missing_native_submit"],
+      [FORM.replace('<button type="submit">Quote</button>', "<datalist><button>Quote</button></datalist>"), "action_missing_native_submit"],
+      [FORM.replace("<button", '<input type="checkbox" name="ok" required hidden><button'), "action_required_field_hidden"],
+      [FORM.replace("<button", '<select name="p" required><option disabled>None</option></select><button'), "action_required_field_unsatisfiable"],
+      [FORM.replace("<button", '<button type="bogus" formaction="/other">x</button><button'), "action_unsupported_submitter_override"],
+      [FORM.replace("<button", '<input type="checkbox" name="t" value="1" required><input type="checkbox" name="t" value="2"><button'), "action_ambiguous_required"],
+    ]) {
+      const { code, report } = await runFile(page({ body }), ["--json", "--expect-action", "/quote"]);
+      assert.deepEqual([code, report.decision.format, report.assertions[0].reason], [EXIT_CODES.blocked, "markdown", reason]);
+      assert.doesNotMatch(inspectMarkdown(compactOf(page({ body })), { url: TARGET, originalHtml: page({ body }) }).markdown, /## Actions/);
+    }
+  });
+
+  test("the note about omitted forms names every cause", async () => {
+    const many = FORM.repeat(33) + FORM.replace('"get"', '"post"');
+    const { report } = await runFile(page({ body: many }));
+    assert.match(finding(report, "markdown_omits_forms").message,
+      /^Markdown leaves out 2 visible forms that a reader can't safely submit with GET and no JavaScript \(1\) or that went over a limit of core's form reader \(1\), so /);
+    const html = page({ body: FORM });
+    const analysis = analyzeHtml({ originalHtml: html, transformedHtml: compactOf(html), baseUrl: TARGET });
+    assert.deepEqual(compareMarkdownActions({ analysis, markdown: "# Nothing" }), { omittedForms: 1, omissions: { unsafe: 0, limit: 0, damaged: 1 }, assertions: [] });
   });
 
   test("a verified equivalent link still satisfies a tool", async () => {
@@ -495,7 +642,7 @@ describe("marque measure dispatcher", () => {
     await mkdir(join(copy, "core"));
     await writeFile(join(copy, "package.json"), '{"type":"module"}');
     for (const f of ["check", "analyze", "format", "headers", "transport"]) await copyFile(join(ROOT, `cli/${f}.mjs`), join(copy, `cli/${f}.mjs`));
-    for (const f of ["index", "reader", "policy", "optimize", "html", "markdown", "negotiation"]) {
+    for (const f of ["index", "reader", "policy", "optimize", "html", "actions", "markdown", "negotiation"]) {
       await copyFile(join(ROOT, `core/${f}.mjs`), join(copy, `core/${f}.mjs`));
     }
     const html = join(copy, "page.html");

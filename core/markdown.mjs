@@ -1,4 +1,5 @@
-import { DEFAULT_MIN_TEXT_LENGTH, inspectHtml } from "./html.mjs";
+import { extractActions, extractActionsFromTokens, hidesElement, renderActions } from "./actions.mjs";
+import { BLOCK, DEFAULT_MIN_TEXT_LENGTH, HEADINGS, OpenElements, SCOPE, SKIPPED, VOID_ELEMENTS as VOID, cleanText, decodeAttribute, decodeEntities, inspectHtml } from "./html.mjs";
 import { DEFAULT_MAX_BYTES } from "./policy.mjs";
 
 // Deterministic HTML to Markdown (CommonMark plus GFM tables, strikethrough
@@ -21,17 +22,11 @@ const words = list => new Set(list.split(" "));
 // ---------------------------------------------------------------------------
 // Element categories
 
-const VOID = words("area base br col embed hr img input keygen link meta param source track wbr");
-const HEADINGS = words("h1 h2 h3 h4 h5 h6");
 const LISTS = words("ul ol menu dir");
 const PREFORMATTED = words("pre listing");
 const CODE = words("code kbd samp tt");
 
-// Never page prose: raw text, foreign content, embedded media and form widgets.
-const SKIPPED = words(
-  "script style noscript svg math iframe noembed noframes xmp object embed canvas audio video source track map area param " +
-    "input textarea select option optgroup datalist button",
-);
+const ROW_GROUPS = words("tbody tfoot thead");
 
 // Skipped elements that role="img" can turn into a labelled picture.
 const GRAPHICS = words("svg math canvas object");
@@ -39,59 +34,8 @@ const GRAPHICS = words("svg math canvas object");
 const CONTROLS = words("input textarea select button");
 const LIVE_ROLES = words("alert log marquee status timer");
 
-const BLOCK = words(
-  "address article aside blockquote caption center dd details dialog dir div dl dt fieldset figcaption figure footer form " +
-    "h1 h2 h3 h4 h5 h6 header hgroup hr legend li listing main menu nav ol p plaintext pre search section summary table " +
-    "tbody td tfoot th thead tr ul",
-);
-
-// WHATWG tree construction: the "special" category, the formatting elements,
-// scope boundaries and the start tags that close an open <p>.
-const SPECIAL = words(
-  "address applet article aside blockquote button caption center dd details dir div dl dt fieldset figcaption figure footer " +
-    "form frameset h1 h2 h3 h4 h5 h6 header hgroup iframe li listing main marquee menu nav noembed noframes noscript object " +
-    "ol p plaintext pre search section select summary table tbody td template textarea tfoot th thead title tr ul xmp",
-);
-const FORMATTING = words("a b big code em font i nobr s small strike strong tt u");
-const SCOPE = words("applet caption marquee object table td template th");
-const LIST_SCOPE = new Set([...SCOPE, "ol", "ul"]);
-const BUTTON_SCOPE = new Set([...SCOPE, "button"]);
-const TABLE_SCOPE = words("table template");
-const TABLE_PARTS = words("caption tbody td tfoot th thead tr");
-const ROW_GROUPS = words("tbody tfoot thead");
-const P_ONLY = words("p");
-const TEMPLATE_ONLY = words("template");
-const NOTHING = new Set();
-const P_CLOSERS = words(
-  "address article aside blockquote center dd details dialog dir div dl dt fieldset figcaption figure footer form h1 h2 h3 " +
-    "h4 h5 h6 header hgroup hr li listing main menu nav ol p plaintext pre search section summary table ul xmp",
-);
-
-// Implied end tags in tables and selects: start tag -> [elements it closes, elements that stop the search].
-const ROW_GROUP_RULE = [words("caption colgroup tbody thead tfoot tr td th"), TABLE_SCOPE];
-const CELL_RULE = [words("td th"), words("tr table template")];
-const IMPLIED = new Map([
-  ["tbody", ROW_GROUP_RULE],
-  ["thead", ROW_GROUP_RULE],
-  ["tfoot", ROW_GROUP_RULE],
-  ["tr", [words("caption tr td th"), words("table tbody thead tfoot template")]],
-  ["td", CELL_RULE],
-  ["th", CELL_RULE],
-  ["option", [words("option"), words("select datalist optgroup template")]],
-  ["optgroup", [words("optgroup option"), words("select template")]],
-]);
-
 // Elements whose <meta>, <link> and <base> say nothing about the page. Hidden elements are not among them.
 const NO_METADATA = words("template noscript svg math");
-
-// HTML start tags that end an unclosed <svg> or <math>, and the foreign
-// elements inside which they do not. <meta> is left out, so that one in an
-// image is not taken for the page's own.
-const FOREIGN_BREAKOUT = words(
-  "b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu nobr ol p " +
-    "pre ruby s small span strong strike sub sup table tt u ul var",
-);
-const FOREIGN_HTML = words("foreignobject desc title annotation-xml mi mo mn ms mtext");
 
 // The robots rules a page may state; anything else in the tag is ignored.
 const ROBOTS_RULE = new RegExp(
@@ -112,71 +56,6 @@ class Bail extends Error {
 
 // ---------------------------------------------------------------------------
 // Character references and text
-
-const NAMED = new Map();
-const nameRun = (first, names) =>
-  names.split(" ").forEach((name, k) => {
-    if (name !== "-") NAMED.set(name, String.fromCharCode(first + k));
-  });
-nameRun(
-  0xa0,
-  "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para " +
-    "middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave " +
-    "Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute " +
-    "Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave " +
-    "iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml",
-);
-nameRun(
-  0x391,
-  "Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho - Sigma Tau Upsilon Phi Chi Psi Omega",
-);
-nameRun(
-  0x3b1,
-  "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigmaf sigma tau upsilon phi chi psi omega",
-);
-for (const entry of (
-  "amp:26 AMP:26 lt:3c LT:3c gt:3e GT:3e quot:22 QUOT:22 apos:27 COPY:a9 REG:ae trade:2122 TRADE:2122 Tab:9 NewLine:a excl:21 " +
-  "num:23 dollar:24 percnt:25 lpar:28 rpar:29 ast:2a plus:2b comma:2c period:2e sol:2f colon:3a semi:3b equals:3d quest:3f " +
-  "commat:40 lsqb:5b lbrack:5b bsol:5c rsqb:5d rbrack:5d Hat:5e lowbar:5f grave:60 lcub:7b lbrace:7b verbar:7c vert:7c " +
-  "rcub:7d rbrace:7d half:bd OElig:152 oelig:153 Scaron:160 scaron:161 Yuml:178 fnof:192 circ:2c6 tilde:2dc thetasym:3d1 " +
-  "upsih:3d2 piv:3d6 ensp:2002 emsp:2003 numsp:2007 puncsp:2008 thinsp:2009 hairsp:200a zwnj:200c zwj:200d lrm:200e rlm:200f " +
-  "hyphen:2010 dash:2010 ndash:2013 mdash:2014 horbar:2015 lsquo:2018 rsquo:2019 sbquo:201a ldquo:201c rdquo:201d bdquo:201e " +
-  "dagger:2020 Dagger:2021 bull:2022 hellip:2026 permil:2030 prime:2032 Prime:2033 lsaquo:2039 rsaquo:203a oline:203e " +
-  "frasl:2044 euro:20ac incare:2105 image:2111 numero:2116 copysr:2117 weierp:2118 real:211c ohm:3a9 alefsym:2135 larr:2190 " +
-  "uarr:2191 rarr:2192 darr:2193 harr:2194 varr:2195 crarr:21b5 lArr:21d0 uArr:21d1 rArr:21d2 dArr:21d3 hArr:21d4 forall:2200 " +
-  "part:2202 exist:2203 empty:2205 nabla:2207 isin:2208 notin:2209 ni:220b prod:220f sum:2211 minus:2212 lowast:2217 " +
-  "radic:221a prop:221d infin:221e ang:2220 and:2227 or:2228 cap:2229 cup:222a int:222b there4:2234 sim:223c cong:2245 " +
-  "asymp:2248 approx:2248 ne:2260 equiv:2261 le:2264 ge:2265 sub:2282 sup:2283 nsub:2284 sube:2286 supe:2287 oplus:2295 " +
-  "otimes:2297 perp:22a5 sdot:22c5 lceil:2308 rceil:2309 lfloor:230a rfloor:230b lang:27e8 rang:27e9 loz:25ca starf:2605 " +
-  "star:2606 phone:260e spades:2660 clubs:2663 hearts:2665 diams:2666 check:2713 checkmark:2713 cross:2717"
-).split(" ")) {
-  const [name, hex] = entry.split(":");
-  NAMED.set(name, String.fromCharCode(parseInt(hex, 16)));
-}
-// Numeric references 0x80-0x9f mean windows-1252, e.g. "&#151;" is an em dash.
-const WINDOWS_1252 =
-  "\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f" +
-  "\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178";
-
-/**
- * Decode character references exactly once. The closing ";" is required, so
- * "&sectionNum=" and "&part=" in legal URLs, and "D&O", stay as written.
- */
-function decodeEntities(s) {
-  if (!s.includes("&")) return s;
-  return s.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]{1,31}));/g, (match, dec, hex, name) => {
-    if (name !== undefined) return NAMED.get(name) ?? match;
-    const cp = dec !== undefined ? parseInt(dec, 10) : parseInt(hex, 16);
-    if (cp >= 0x80 && cp <= 0x9f) return WINDOWS_1252[cp - 0x80];
-    if (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\ufffd";
-    return String.fromCodePoint(cp);
-  });
-}
-
-// C0 and C1 controls (except tab, LF, FF and CR), DEL and the bidi embedding,
-// override and isolate characters, which can make text read as something else.
-const UNSAFE_CHARS = /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
-const cleanText = s => decodeEntities(s).replace(UNSAFE_CHARS, "");
 
 // Whitespace that collapses in prose. NBSP becomes an ordinary space.
 const SPACES = /[\t\n\f\r \u00a0\u2028\u2029]+/g;
@@ -334,19 +213,8 @@ function distinctCanonicals(hrefs, base) {
 // ---------------------------------------------------------------------------
 // Tree
 
-/**
- * Whether an element hides its subtree. This is the rule cli/analyze.mjs uses:
- * core's `hidden` token flag is not enough, because without implied end tags an
- * unclosed `<p hidden>` would hide every later sibling.
- */
-function selfHidden(node) {
-  const { attrs } = node;
-  if (attrs.hidden !== undefined && !/^until-found$/i.test(attrs.hidden)) return true;
-  if (node.name === "dialog" && attrs.open === undefined) return true;
-  if (attrs.inert !== undefined || token(node, "aria-hidden") === "true") return true;
-  const style = attr(node, "style");
-  return Boolean(style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(style));
-}
+/** Whether an element hides its subtree, see hidesElement(). */
+const selfHidden = node => hidesElement(node.name, name => (node.attrs[name] === undefined ? undefined : decodeAttribute(node.attrs[name])));
 
 /** Whether an element announces changes: its label describes a state, not the page. */
 const isLive = node => node.attrs["aria-live"] !== undefined || node.name === "output" || LIVE_ROLES.has(token(node, "role"));
@@ -380,10 +248,11 @@ const GAP = { ...makeNode("#gap", {}, null), drop: true };
 function buildTree(tokens, stats) {
   const root = makeNode("#root", {}, null);
   const doc = { root, title: "", canonicals: [], robots: [], baseHref: undefined };
-  const stack = [root];
+  const open = new OpenElements(root);
+  const { stack } = open;
   let titleNode = null;
 
-  const top = () => stack[stack.length - 1];
+  const top = () => open.top;
   const attach = (parent, child) => {
     parent.children.push(child);
     if (!BLOCK.has(child.name) && !child.hasBlock) return;
@@ -392,48 +261,19 @@ function buildTree(tokens, stats) {
       if (BLOCK.has(up.name)) break;
     }
   };
-  /** Index of the innermost open element in `names`, or -1 when one in `stops` comes first. */
-  const findOpen = (names, stops) => {
-    for (let k = stack.length - 1; k > 0; k--) {
-      if (names.has(stack[k].name)) return k;
-      if (stops.has(stack[k].name)) return -1;
-    }
-    return -1;
-  };
-  const closeFrom = k => {
-    if (k > 0) stack.length = k;
-  };
-
-  const closeImplied = name => {
-    if (P_CLOSERS.has(name)) closeFrom(findOpen(P_ONLY, BUTTON_SCOPE));
-    if (HEADINGS.has(name) && HEADINGS.has(top().name)) stack.pop();
-    if (name === "li" || name === "dt" || name === "dd") {
-      for (let k = stack.length - 1; k > 0; k--) {
-        const open = stack[k].name;
-        if (name === "li" ? open === "li" : open === "dt" || open === "dd") return closeFrom(k);
-        if (SPECIAL.has(open) && open !== "address" && open !== "div" && open !== "p") return;
-      }
-      return;
-    }
-    const rule = IMPLIED.get(name);
-    if (!rule) return;
-    let from = -1;
-    for (let k = stack.length - 1; k > 0 && !rule[1].has(stack[k].name); k--) if (rule[0].has(stack[k].name)) from = k;
-    closeFrom(from);
-  };
 
   /** A second <a> ends the first one, as nested links do not exist. */
   const endOpenLink = () => {
     let blockBetween = false;
     for (let k = stack.length - 1; k > 0; k--) {
-      const open = stack[k];
-      if (open.name === "a") {
-        if (blockBetween) delete open.attrs.href; // it swallowed whole blocks: keep the text, lose that link
-        else closeFrom(k);
+      const element = stack[k];
+      if (element.name === "a") {
+        if (blockBetween) delete element.attrs.href; // it swallowed whole blocks: keep the text, lose that link
+        else open.closeFrom(k);
         return;
       }
-      if (SCOPE.has(open.name)) return;
-      if (BLOCK.has(open.name)) blockBetween = true;
+      if (SCOPE.has(element.name)) return;
+      if (BLOCK.has(element.name)) blockBetween = true;
     }
   };
 
@@ -445,16 +285,9 @@ function buildTree(tokens, stats) {
     }
     if (name === "head") return;
 
-    if (top().foreign && FOREIGN_BREAKOUT.has(name)) {
-      let k = stack.length - 1;
-      while (stack[k].foreign && !FOREIGN_HTML.has(stack[k].name)) k--;
-      if (!stack[k].foreign) closeFrom(k + 1);
-    }
+    open.beforeStart(name);
     const parentIsForeign = top().foreign;
-    if (!parentIsForeign) {
-      closeImplied(name);
-      if (name === "a") endOpenLink();
-    }
+    if (!parentIsForeign && name === "a") endOpenLink();
 
     const parent = top();
     const node = makeNode(name, attrs, parent);
@@ -490,33 +323,12 @@ function buildTree(tokens, stats) {
 
   const onEndTag = name => {
     if (name === "br" && !top().skip) attach(top(), makeNode("br", {}, top())); // </br> is a <br>
-    if (name === "template") return closeFrom(findOpen(new Set([name]), NOTHING));
-    if (HEADINGS.has(name)) return closeFrom(findOpen(HEADINGS, SCOPE));
-    if (TABLE_PARTS.has(name)) return closeFrom(findOpen(new Set([name]), TABLE_SCOPE));
-    if (name === "table") return closeFrom(findOpen(new Set([name]), TEMPLATE_ONLY));
-    if (name === "p") return closeFrom(findOpen(P_ONLY, BUTTON_SCOPE));
-    if (name === "li") return closeFrom(findOpen(new Set([name]), LIST_SCOPE));
-    if (FORMATTING.has(name)) {
-      let blockBetween = false;
-      for (let k = stack.length - 1; k > 0; k--) {
-        if (stack[k].name === name) {
-          // Like the adoption agency: blocks opened inside stay open, so a stray
-          // </b> never ends a hidden <div> early.
-          if (blockBetween) stack.splice(k, 1);
-          else closeFrom(k);
-          return;
-        }
-        if (SCOPE.has(stack[k].name)) return;
-        if (SPECIAL.has(stack[k].name)) blockBetween = true;
-      }
-      return;
-    }
-    const scoped = SPECIAL.has(name) || BLOCK.has(name) || SKIPPED.has(name) || name === "label";
-    closeFrom(findOpen(new Set([name]), scoped ? SCOPE : SPECIAL));
+    open.end(name);
   };
 
   for (const t of tokens) {
     if (t.inert) continue; // everything in or on an inert <template>
+    if (t.kind === "script" || t.kind === "style") continue; // read for the page's forms only
     if (t.kind === "link") {
       const link = makeNode("link", t.attrs, top());
       if (link.metadata && token(link, "rel").split(/\s+/).includes("canonical")) doc.canonicals.push(t.attrs.href);
@@ -1504,10 +1316,19 @@ function provenance(sourceUrl, canonical) {
  * several different ones gets none, and `ambiguousCanonical` is true.
  *
  * `stats` is complete for "ok", "output_too_large" and "poor_conversion".
- * visibleCharsAfter excludes provenance lines, a title taken from <title> and
- * link destinations.
+ * visibleCharsAfter excludes provenance lines, a title taken from <title>, link
+ * destinations and the "## Actions" section.
+ *
+ * `actions` and `rejectedActions` are extractActions()'s two lists for the page's
+ * forms. Each is present only when it is not empty and the reason is "ok". The
+ * actions are also what the "## Actions" section at the end of the Markdown says.
+ *
+ * `options.originalHtml` is the page `compactHtml` was made from. Its forms are the
+ * ones that are read, because optimizeHtml() removes <style> elements that hide a
+ * form and other elements that share its id. Leave it out only for a page that is
+ * itself the original.
  * @param {string} compactHtml
- * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number }} [options]
+ * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string }} [options]
  */
 export function inspectMarkdown(compactHtml, options) {
   const stats = { visibleCharsBefore: 0, visibleCharsAfter: 0, headings: 0, links: 0, tables: 0, hasCanonical: false };
@@ -1535,7 +1356,7 @@ export function inspectMarkdown(compactHtml, options) {
       maxBytes,
       minTextLength: minText,
       onToken(t) {
-        if (t.kind !== "tag" && t.kind !== "text" && t.kind !== "link") return; // scripts, styles and comments
+        if (t.kind === "comment") return;
         if (tokens.length < MAX_TOKENS) tokens.push(t);
         else overflow = true;
       },
@@ -1570,8 +1391,21 @@ export function inspectMarkdown(compactHtml, options) {
 
     const title = env.hasH1 ? [] : headingBlock(1, [text(doc.title, ctx)], stats);
     const markdown = [title[0]?.text, provenance(sourceUrl, canonical), body].filter(Boolean).join("\n\n") + "\n";
-    if (utf8Exceeds(markdown, maxBytes)) return result(null, "output_too_large");
-    return result(markdown, "ok");
+    // Forms are widgets, not prose, so the tree drops them. Those a reader can
+    // submit with a plain GET request are listed after the page.
+    const actionOptions = { url: sourceUrl, allowedOrigins: options?.allowedOrigins, maxBytes };
+    const hasForm = tokens.some(t => t.kind === "tag" && t.name === "form");
+    const { actions, rejected } =
+      hasForm && typeof options?.originalHtml === "string"
+        ? extractActions(options.originalHtml, actionOptions)
+        : extractActionsFromTokens(tokens, actionOptions);
+    const complete = markdown + (actions.length > 0 ? `\n${renderActions(actions)}\n` : "");
+    if (utf8Exceeds(complete, maxBytes)) return result(null, "output_too_large");
+    return {
+      ...result(complete, "ok"),
+      ...(actions.length > 0 && { actions }),
+      ...(rejected.length > 0 && { rejectedActions: rejected }),
+    };
   } catch (error) {
     return result(null, error instanceof Bail ? error.reason : "conversion_error");
   }
@@ -1581,8 +1415,15 @@ export function inspectMarkdown(compactHtml, options) {
  * Markdown for a public HTML page, or null when it cannot be converted without
  * losing content. Never throws. `options.url` is the page's own URL: it resolves
  * relative links and is named as the source.
+ *
+ * Forms a reader can submit are listed in a final "## Actions" section. Their
+ * endpoint must be on the page's own origin or on an https: origin named in
+ * `options.allowedOrigins`, such as "https://api.example.com". Other entries in
+ * that list are ignored, and it has no effect on ordinary links. When `compactHtml`
+ * is output of optimizeHtml(), pass the page it was made from as
+ * `options.originalHtml`: only that page's <style> elements say which forms are hidden.
  * @param {string} compactHtml output of optimizeHtml(), or the original page
- * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number }} [options]
+ * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string }} [options]
  * @returns {string | null}
  */
 export function htmlToMarkdown(compactHtml, options) {

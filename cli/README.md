@@ -76,6 +76,7 @@ every assertion holds and nothing needs review.
 | `--expect-canonical <href>` | Canonical URL that must survive |
 | `--expect-form <spec>` | Form that must survive, `METHOD:/action` or `/action` |
 | `--expect-tool <name>` | Declarative tool that must stay usable |
+| `--expect-action <spec>` | `GET` form a reader can submit without JavaScript, with its fields and options unchanged: `GET:/action`, `/action` or a tool name (see [Actions](#actions)) |
 | `--verified-equivalent <name>` | You confirmed by hand that a plain HTML equivalent of this tool works. It is never assumed |
 | `--json` | Machine-readable report on stdout |
 | `--verbose` | Adds the recorded safe headers, removed script and stylesheet labels, exact assertion reasons, and each finding with its code. Doesn't change `--json` or the exit code |
@@ -123,10 +124,12 @@ see what a live page serves, use [`marque measure`](#marque-measure).
   `Source:` and `Canonical:` lines at the top. A title taken from `<title>`
   counts as text.
 - **Forms and tools.** The Markdown keeps visible `<label>` text and the copy
-  around a form. It leaves out form controls with their entered values and
-  options, buttons, and hidden elements. `--expect-form` and `--expect-tool`
-  still check the compact HTML, so a pass doesn't mean the Markdown offers that
-  action. The info finding `markdown_omits_forms` says when the page has a form.
+  around a form, and lists each form a reader can safely submit with `GET` in an
+  `## Actions` section. It leaves out every other form, such as `POST` and
+  script-only ones, and the info finding `markdown_omits_forms` says how many
+  and why.
+  `--expect-form` and `--expect-tool` still check the compact HTML, so use
+  `--expect-action` to check that the Markdown offers an action.
 - **Findings.** The usual findings, such as revealed CSS-hidden text and counter
   placeholders, come from the compact HTML, which the Markdown is made from.
 - **Fallback.** Core serves Markdown only when the page converts safely and the
@@ -144,6 +147,36 @@ and a `markdown` object: `requested`, `served`, `fallbackReason`,
 served. `fallbackReason` is a code such as `not_smaller`, `too_deep` or
 `ambiguous_price_superscript`, or the bypass or error reason when nothing was rewritten.
 Without `--markdown`, neither field appears.
+
+## Actions
+
+```sh
+marque check https://www.example.com/plan-fit --markdown --expect-action GET:/plan-fit/result
+```
+
+`--expect-action` finds the form in the original page and requires that a reader
+can submit it without JavaScript. It then compares the original with the compact
+HTML, and with `--markdown` also the compact HTML with the served Markdown. The
+tool name, method, endpoint, field names, required and repeated flags, allowed
+option values, fixed hidden values and query template must all match. If several forms share an
+endpoint, each one a reader can submit must survive.
+
+Any difference blocks the check (exit 1) with a `reason`:
+
+- `action_not_found` or `action_method_mismatch`: the original page has no such
+  form.
+- `action_` and a code from core: the form is there, but a reader can't submit it
+  safely. Examples are `action_unsupported_method` (`POST`),
+  `action_missing_native_submit` (script-only), `action_sensitive_input`,
+  `action_cross_origin_action`, `action_form_hidden` and
+  `action_form_visibility_unclear` (CSS might hide it).
+- `html_` or `markdown_` and what changed on the way to that format:
+  `action_missing`, `endpoint_changed`, `field_dropped`, `field_added`,
+  `required_changed`, `repeated_changed`, `values_changed`,
+  `toolname_changed` or `template_changed`.
+
+When Markdown falls back to compact HTML, only the HTML is compared. The check
+never submits the form.
 
 ## Privacy
 

@@ -1443,3 +1443,30 @@ describe("vercel markdown and metrics: assertPortableBundle", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------- forms
+
+describe("a form that CSS hides", () => {
+  const form = (name, attrs = "") => `<form action="/${name}" ${attrs}><input name="q"><button>Go</button></form>`;
+  const HTML = pageOf({
+    head: `<style>.hide{display:none}</style><script>${"/* analytics */".repeat(40)}</script>`,
+    body: `${LIMITS.repeat(3)}${form("shown")}${form("concealed", 'class="hide"')}${form("commented", 'style="display:/**/none"')}${"<div class='decorative-spacer-with-a-long-name'></div>".repeat(20)}`,
+  });
+  const assertActions = (markdown) => {
+    assert.match(markdown, /## Actions[^]*\/shown/);
+    assert.doesNotMatch(markdown, /concealed|commented/);
+  };
+  const request = () => new Request(`${BASE}/coverage/`, { headers: { "user-agent": USER_AGENTS.readers["Claude-User"], ...WANTS_MARKDOWN } });
+  const respond = () => new Response(HTML, { headers: { "content-type": HTML_TYPE, "cache-control": "public, max-age=60" } });
+
+  test("is in no Markdown: built ahead of time, by the request handler or by the middleware", async () => {
+    const { page } = await optimizeEnrolledHtml(Buffer.from(HTML), "/coverage/", "index.html", { markdown: true, siteOrigin: SITE_ORIGIN });
+    assertActions(page.markdown);
+    const options = { paths: ["/coverage/"], markdown: true, siteOrigin: SITE_ORIGIN };
+    for (const serve of [createHandleRequest({ ...options, upstream: respond }), createMiddleware({ ...options, loadPage: respond }), createMiddleware({ ...options, loadPage: () => HTML })]) {
+      const response = await serve(request());
+      assert.equal(response.headers.get("content-type"), MARKDOWN_TYPE);
+      assertActions(await response.text());
+    }
+  });
+});

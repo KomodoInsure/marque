@@ -127,12 +127,12 @@ export function createMiddleware({
     if (!isResponseLike(page)) throw new TypeError("marque: loadPage must return a string, Response, or null");
 
     const optimized = await extras.optimizePage(request, page, enrolled, stopwatch);
-    const { response: compact, rewritten, decision } = optimized;
+    const { response: compact, rewritten, decision, originalHtml } = optimized;
     if (decision) tracker?.observeDecision(decision);
     let served = null;
     if (rewritten) {
       finishHeaders(compact.headers, path);
-      served = await extras.represent(compact, wantsMarkdown ? { path, decision } : undefined);
+      served = await extras.represent(compact, wantsMarkdown ? { path, decision, originalHtml } : undefined);
     } else if (wantsMarkdown) {
       served = await extras.representUnchanged(optimized, { path, finishHeaders: (headers) => finishHeaders(headers, path) });
     }
