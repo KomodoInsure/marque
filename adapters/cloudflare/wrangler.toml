@@ -15,8 +15,16 @@ routes = [
 # exact paths only). The routes above must list the same paths.
 # [vars]
 # MARQUE_PATHS = "/pricing,/guides/migration"
-# Optional, default off: add no-transform to generated reader HTML only.
+# Optional, default off: add no-transform to generated reader copies only.
 # MARQUE_READER_NO_TRANSFORM = "true"
+# Optional, default off: answer readers whose Accept header prefers Markdown with
+# Markdown, and add the format and processing time to analytics events. Exactly
+# "true" turns one on; exactly "false" also turns off the option set in code.
+# Markdown also needs SITE_ORIGIN, your site's exact public origin. Its links use
+# that, never the request's host. Missing or invalid: readers keep compact HTML.
+# MARQUE_MARKDOWN = "true"
+# MARQUE_SITE_ORIGIN = "https://kestrel.example"
+# MARQUE_METRICS = "true"
 # Optional, default off: response analytics settings, also under [vars].
 # MARQUE_ANALYTICS_ENV = "production"
 # MARQUE_ANALYTICS_JSON = "true"

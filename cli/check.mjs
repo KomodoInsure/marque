@@ -7,7 +7,9 @@ import { realpathSync } from "node:fs";
 import { access, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as core from "../core/index.mjs";
-import { analyzeHtml, redactUrlPath } from "./analyze.mjs";
+import { inspectHtml } from "../core/html.mjs";
+import { inspectMarkdown } from "../core/markdown.mjs";
+import { analyzeHtml, analyzeMarkdownAssertions, redactUrlPath } from "./analyze.mjs";
 import { formatHuman, formatJson, sanitize } from "./format.mjs";
 import { extractSafeHeaders } from "./headers.mjs";
 import {
@@ -39,6 +41,7 @@ export const HELP = `Usage:
   marque check --file <path> [--public] [options]
   marque check --help
   marque report [file] [--json]   Summarize analytics events (see marque report --help)
+  marque measure <url> [--rounds N] [--json]   Measure live bytes & TTFB (3 requests/round; see cli/MEASURE.md)
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
 would request it, and reports whether enrolling that exact path is safe.
@@ -54,6 +57,8 @@ Input:
   --user-agent <ua>          Reader User-Agent (default "${DEFAULT_USER_AGENT}")
   --timeout-ms <ms>          URL fetch timeout, ${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS} (default ${DEFAULT_TIMEOUT_MS})
   --max-bytes <n>            Max response bytes (default ${core.DEFAULT_MAX_BYTES})
+  --markdown                 Check what a reader that asks for Markdown would get
+                             (converted locally; the live request is unchanged)
 
 Assertions (repeatable):
   --expect-text <text>       Visible text that must survive the rewrite
@@ -68,8 +73,8 @@ Assertions (repeatable):
 Output:
   --json                     Machine-readable JSON report
   --verbose                  Show response headers and extra diagnostics
-  --preview                  Print the rewritten HTML to stdout (summary on stderr)
-  --preview-out <path>       Write the rewritten HTML to a new local file
+  --preview                  Print the rewritten page to stdout (summary on stderr)
+  --preview-out <path>       Write the rewritten page to a new local file
   --force                    Let --preview-out overwrite an existing file
 
 Exit codes:
@@ -101,7 +106,7 @@ const LIST_OPTIONS = new Map([
   ["expect-tool", "expectTool"],
   ["verified-equivalent", "verifiedEquivalent"],
 ]);
-const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help"]);
+const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown"]);
 
 function parseIntStrict(raw, name, min, max) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`--${name} must be an integer`);
@@ -127,6 +132,7 @@ export function parseArgs(argv) {
     preview: false,
     force: false,
     verbose: false,
+    markdown: false,
     help: false,
     seen: new Set(),
   };
@@ -258,6 +264,7 @@ export function buildPlan(opts) {
     previewOut: opts["preview-out"],
     force: opts.force,
     verbose: opts.verbose,
+    markdown: opts.markdown,
   };
 }
 
@@ -354,6 +361,7 @@ const REVIEW_GUIDANCE = {
   responsive_duplicate_content: "render each section once and adjust its layout with CSS",
   // No --forbid-text here: forbidding "0K users" would also block "20K users".
   possible_counter_placeholder: "put final counts in the initial HTML or omit counters before hydration",
+  markdown_fallback_to_html: "confirm compact HTML is enough where Markdown was expected",
 };
 // Codes that share guidance are mentioned once.
 const REVIEW_GROUP = {
@@ -453,6 +461,19 @@ function baseReport(plan) {
     responseHeaders: null, // safe view of what the origin sent (extractSafeHeaders)
     optimizedHeaders: null, // same view of the rewrite; only set for a real one
     decision: null,
+    ...(plan.markdown && {
+      markdown: {
+        requested: true,
+        served: false,
+        fallbackReason: null, // why Markdown is not served; finish() fills it in when nothing was rewritten
+        htmlBytesAfter: null,
+        htmlBytesSaved: null,
+        htmlPercentSaved: null,
+        bytesAfter: null,
+        bytesSaved: null,
+        percentSaved: null,
+      },
+    }),
     assertions: [],
     findings: [],
     actions: null,
@@ -466,15 +487,60 @@ function finish(report, verdict) {
   report.verdict = verdict;
   report.exitCode = EXIT_CODES[verdict];
   report.nextAction = nextActionFor(report);
+  if (report.markdown && !report.markdown.served) {
+    report.markdown.fallbackReason ??= report.error?.code ?? report.decision?.reason ?? null;
+  }
   return report;
 }
 
-/** Run the check described by `plan`. Returns { report, transformedHtml }. */
+/**
+ * Fill in report.markdown for a real rewrite and return the compact HTML, which
+ * is the served page itself unless that is Markdown.
+ */
+function compareMarkdown(report, { served, output, originalBytes, plan }) {
+  const { decision } = report;
+  let compactHtml = output;
+  let htmlBytesAfter = decision.bytesAfter;
+  if (served) {
+    // Core keeps a leading BOM, so count bytes with it.
+    const html = new TextDecoder("utf-8", { ignoreBOM: true }).decode(originalBytes);
+    compactHtml = inspectHtml(html, { maxBytes: plan.maxBytes }).html ?? html;
+    htmlBytesAfter = Buffer.byteLength(compactHtml, "utf8");
+    compactHtml = compactHtml.replace(/^\ufeff/, "");
+  }
+  let fallbackReason = null;
+  if (!served) {
+    const { markdown, reason } = inspectMarkdown(compactHtml, { url: plan.url.href, maxBytes: plan.maxBytes });
+    if (markdown === null) fallbackReason = reason;
+    else fallbackReason = Buffer.byteLength(markdown, "utf8") >= htmlBytesAfter ? "not_smaller" : "not_served";
+  }
+  const html = withSavings({ bytesBefore: decision.bytesBefore, bytesAfter: htmlBytesAfter });
+  Object.assign(report.markdown, {
+    served,
+    fallbackReason,
+    htmlBytesAfter,
+    htmlBytesSaved: html.bytesSaved,
+    htmlPercentSaved: html.percentSaved,
+    bytesAfter: served ? decision.bytesAfter : null,
+    bytesSaved: served ? decision.bytesSaved : null,
+    percentSaved: served ? decision.percentSaved : null,
+  });
+  return compactHtml;
+}
+
+/**
+ * Run the check described by `plan`. Returns { report, transformedOutput }: the
+ * rewritten page, which is compact HTML, or Markdown under --markdown.
+ */
 export async function check(plan, io = {}) {
   const report = baseReport(plan);
   const pathname = plan.url.pathname;
   const paths = [pathname];
-  const request = new Request(plan.url.href, { method: "GET", headers: { "user-agent": plan.userAgent } });
+  const request = new Request(plan.url.href, {
+    method: "GET",
+    // Read by core only: fetchTarget() still sends just the User-Agent.
+    headers: { "user-agent": plan.userAgent, ...(plan.markdown && { accept: "text/markdown" }) },
+  });
 
   let response;
   let originalBytes = null;
@@ -516,7 +582,7 @@ export async function check(plan, io = {}) {
       if (err.responseHeaders !== undefined) report.responseHeaders = err.responseHeaders;
     }
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: input error", plan.url.href);
-    return { report: finish(report, "error"), transformedHtml: null };
+    return { report: finish(report, "error"), transformedOutput: null };
   }
   report.status = response.status;
   report.responseHeaders = responseHeaders ?? extractSafeHeaders(response.headers);
@@ -528,19 +594,23 @@ export async function check(plan, io = {}) {
   };
   let result;
   try {
-    result = await core.optimize(request, response, paths, { maxBytes: plan.maxBytes, onDecision });
+    result = await core.optimize(request, response, paths, {
+      maxBytes: plan.maxBytes,
+      ...(plan.markdown && { markdown: true }),
+      onDecision,
+    });
   } catch {
     result = response;
   }
   const rewritten = result !== response;
   if (!rewritten) release(); // never read an ineligible body
 
-  let transformedHtml = null;
+  let transformedOutput = null;
   let bytesAfter = null;
   if (rewritten) {
     const out = new Uint8Array(await result.arrayBuffer());
     bytesAfter = out.byteLength;
-    transformedHtml = new TextDecoder("utf-8").decode(out);
+    transformedOutput = new TextDecoder("utf-8").decode(out);
   }
   const bytesBefore = originalBytes ? originalBytes.byteLength : null;
 
@@ -562,6 +632,11 @@ export async function check(plan, io = {}) {
       : { outcome: "bypass", reason: "no_decision", bytesBefore, bytesAfter: null, source: "cli" };
   }
   report.decision = withSavings(decision);
+  const markdownServed =
+    plan.markdown &&
+    rewritten &&
+    (coreDecision?.format === "markdown" || Boolean(result.headers.get("content-type")?.toLowerCase().startsWith("text/markdown")));
+  if (plan.markdown) report.decision.format = null; // set below, once the rewrite is known to be real
 
   // Anything but a real, strictly smaller rewrite is a bypass, never a pass.
   const smaller =
@@ -571,12 +646,12 @@ export async function check(plan, io = {}) {
     report.decision.bytesAfter < report.decision.bytesBefore;
   if (decision.outcome !== "optimized" || !rewritten) {
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: no rewrite", plan.url.href);
-    return { report: finish(report, "bypass"), transformedHtml: null };
+    return { report: finish(report, "bypass"), transformedOutput: null };
   }
   if (!smaller) {
     report.decision.reason = "not_smaller";
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: rewrite not smaller", plan.url.href);
-    return { report: finish(report, "bypass"), transformedHtml: null };
+    return { report: finish(report, "bypass"), transformedOutput: null };
   }
 
   if (!originalBytes) {
@@ -584,15 +659,22 @@ export async function check(plan, io = {}) {
     // buffered. Nothing can be compared, so report an error instead of throwing.
     report.error = { code: "missing_original_body", message: "original response body was not buffered" };
     report.assertions = unevaluatedAssertions(plan.assertions, "not evaluated: input error", plan.url.href);
-    return { report: finish(report, "error"), transformedHtml: null };
+    return { report: finish(report, "error"), transformedOutput: null };
   }
   const originalHtml = new TextDecoder("utf-8").decode(originalBytes);
   let analysis;
   try {
-    analysis = analyzeHtml({ originalHtml, transformedHtml, assertions: plan.assertions, baseUrl: plan.url.href });
+    let transformedHtml = transformedOutput;
+    if (plan.markdown) {
+      report.decision.format = markdownServed ? "markdown" : "html";
+      transformedHtml = compareMarkdown(report, { served: markdownServed, output: transformedOutput, originalBytes, plan });
+    }
+    const input = { assertions: plan.assertions, baseUrl: plan.url.href };
+    analysis = analyzeHtml({ originalHtml, transformedHtml, ...input });
+    if (plan.markdown) analysis = withMarkdown(analysis, report, markdownServed ? transformedOutput : null, input);
   } catch {
     report.error = { code: "analysis_error", message: "analysis failed" };
-    return { report: finish(report, "error"), transformedHtml };
+    return { report: finish(report, "error"), transformedOutput };
   }
   report.optimizedHeaders = extractSafeHeaders(result.headers);
   report.assertions = Array.isArray(analysis?.assertions) ? analysis.assertions : [];
@@ -607,7 +689,35 @@ export async function check(plan, io = {}) {
   if (report.assertions.some(a => a.ok === false)) verdict = "blocked";
   if (report.findings.some(f => f.severity === "block")) verdict = "blocked";
   if (verdict === "pass" && report.findings.some(f => f.severity === "review")) verdict = "review";
-  return { report: finish(report, verdict), transformedHtml };
+  return { report: finish(report, verdict), transformedOutput };
+}
+
+/**
+ * Apply --markdown to an analyzeHtml() result. `markdown` is the served
+ * Markdown, or null when the reader gets compact HTML after all.
+ */
+function withMarkdown(analysis, report, markdown, input) {
+  const findings = [...analysis.findings];
+  if (markdown === null) {
+    findings.push({
+      code: "markdown_fallback_to_html",
+      severity: "review",
+      message: `Markdown conversion fell back to compact HTML (${report.markdown.fallbackReason}).`,
+    });
+    return { ...analysis, findings };
+  }
+  if (analysis.actions.forms.length > 0) {
+    findings.push({
+      code: "markdown_omits_forms",
+      severity: "info",
+      message: "Markdown has no forms, so form and tool checks describe the compact HTML only.",
+    });
+  }
+  // The HTML results for text, links and the canonical URL are replaced, so the
+  // verdict is derived again from what is left.
+  const structural = analysis.assertions.filter(a => a.kind === "expect-form" || a.kind === "expect-tool");
+  const assertions = [...analyzeMarkdownAssertions({ markdown, ...input }), ...structural];
+  return { ...analysis, status: "pass", findings, assertions };
 }
 
 function internalErrorReport() {
@@ -685,13 +795,13 @@ export async function runCheck(argv, io = {}) {
     else stderr.write("marque check: internal error\n");
     return EXIT_CODES.error;
   }
-  const { report, transformedHtml } = checked;
+  const { report, transformedOutput } = checked;
   // Preview bytes only for a real, smaller rewrite that was analyzed. A bypassed,
-  // private, ineligible or errored response never prints or writes HTML.
+  // private, ineligible or errored response never prints or writes a page.
   const previewable =
     report.verdict !== "bypass" &&
     report.verdict !== "error" &&
-    transformedHtml !== null &&
+    transformedOutput !== null &&
     report.decision?.outcome === "optimized";
 
   if (plan.previewOut) {
@@ -699,7 +809,7 @@ export async function runCheck(argv, io = {}) {
       report.preview = "not written: no eligible rewrite (bypass, error or unchanged)";
     } else {
       try {
-        await writeFile(plan.previewOut, transformedHtml, { flag: plan.force ? "w" : "wx", encoding: "utf8" });
+        await writeFile(plan.previewOut, transformedOutput, { flag: plan.force ? "w" : "wx", encoding: "utf8" });
         report.preview = `written to ${plan.previewOut}`;
       } catch (err) {
         report.preview = "not written";
@@ -717,7 +827,7 @@ export async function runCheck(argv, io = {}) {
     const printable = previewable && report.verdict !== "error";
     if (!printable) report.preview = report.preview ?? "not printed: no eligible rewrite (bypass, error or unchanged)";
     stderr.write(formatHuman(report, { verbose: plan.verbose }));
-    if (printable) stdout.write(transformedHtml);
+    if (printable) stdout.write(transformedOutput);
   } else if (plan.json) {
     stdout.write(formatJson(report));
   } else {
@@ -726,11 +836,15 @@ export async function runCheck(argv, io = {}) {
   return report.exitCode;
 }
 
-/** `marque` entry: `report` is loaded only when asked for; all else is `check`. */
+/** `marque` entry: `report` and `measure` are loaded only when asked for; all else is `check`. */
 export async function runCli(argv, io = {}) {
   if (argv[0] === "report") {
     const { runReport } = await import("./report.mjs");
     return runReport(argv.slice(1), io);
+  }
+  if (argv[0] === "measure") {
+    const { runMeasure } = await import("./measure.mjs");
+    return runMeasure(argv.slice(1), io);
   }
   return runCheck(argv, io);
 }

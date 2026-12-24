@@ -7,7 +7,8 @@ cache and staging behavior separately. It never rewrites HTML itself, never publ
 never writes to Git, and needs nothing beyond Node 22+.
 
 The same binary also has [`marque report`](#marque-report), which summarizes
-the analytics events a deployed adapter records.
+the analytics events a deployed adapter records, and
+[`marque measure`](#marque-measure), which measures what a live page serves.
 
 ```sh
 marque check <http(s)-url> [options]
@@ -68,6 +69,7 @@ every assertion holds and nothing needs review.
 | `--user-agent <ua>` | Reader User-Agent. Default `Claude-User/1.0` |
 | `--timeout-ms <ms>` | URL fetch timeout, `100..60000`, default `10000` |
 | `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (1 MiB) |
+| `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
 | `--expect-text <text>` | Text that must survive the rewrite. Matches any substring of the visible text after the rewrite, with whitespace normalized |
 | `--forbid-text <text>` | Text that must not appear after the rewrite. Matches any substring of the visible text, with whitespace normalized. Best for unambiguous retired copy, because a short value can match inside another number or phrase |
 | `--expect-link <href>` | Link that must survive |
@@ -77,8 +79,8 @@ every assertion holds and nothing needs review.
 | `--verified-equivalent <name>` | You confirmed by hand that a plain HTML equivalent of this tool works. It is never assumed |
 | `--json` | Machine-readable report on stdout |
 | `--verbose` | Adds the recorded safe headers, removed script and stylesheet labels, exact assertion reasons, and each finding with its code. Doesn't change `--json` or the exit code |
-| `--preview` | Rewritten HTML on stdout with the summary on stderr. Only for an eligible, smaller rewrite (see [Preview safety](#preview-safety)). Can't be combined with `--json` |
-| `--preview-out <path>` | Writes the rewritten HTML to a new file. Refuses to overwrite unless you pass `--force`, writes nothing on bypass or error, and never opens a browser |
+| `--preview` | Rewritten page on stdout with the summary on stderr. Only for an eligible, smaller rewrite (see [Preview safety](#preview-safety)). Can't be combined with `--json` |
+| `--preview-out <path>` | Writes the rewritten page to a new file. Refuses to overwrite unless you pass `--force`, writes nothing on bypass or error, and never opens a browser |
 | `--force` | Lets `--preview-out` replace an existing file |
 
 `--public`, `--header`, `--status` and `--url` are rejected in URL mode. A
@@ -100,11 +102,54 @@ marque check --file ./pricing.html --public \
 A passing simulation means the fixture is fine. Run the same check against the
 live URL before you enroll the path.
 
+## Markdown
+
+```sh
+marque check https://www.example.com/pricing --markdown --expect-text "Pro plan"
+marque check --file ./pricing.html --public --markdown --preview-out ./pricing.md
+```
+
+With `--markdown`, the check asks core for the page as a reader sending
+`Accept: text/markdown` would, with core's `markdown` option on. The conversion
+runs locally: URL mode still sends the same single `GET` with only a
+`User-Agent`. It doesn't show that your adapter has the `markdown` option on. To
+see what a live page serves, use [`marque measure`](#marque-measure).
+
+- **Sizes.** The report shows the Markdown and the compact HTML, each compared
+  with the original page.
+- **Text, links and canonical.** `--expect-text`, `--forbid-text`,
+  `--expect-link` and `--expect-canonical` check the Markdown itself. Text
+  matches what a reader sees, without Markdown syntax, link destinations or the
+  `Source:` and `Canonical:` lines at the top. A title taken from `<title>`
+  counts as text.
+- **Forms and tools.** The Markdown keeps visible `<label>` text and the copy
+  around a form. It leaves out form controls with their entered values and
+  options, buttons, and hidden elements. `--expect-form` and `--expect-tool`
+  still check the compact HTML, so a pass doesn't mean the Markdown offers that
+  action. The info finding `markdown_omits_forms` says when the page has a form.
+- **Findings.** The usual findings, such as revealed CSS-hidden text and counter
+  placeholders, come from the compact HTML, which the Markdown is made from.
+- **Fallback.** Core serves Markdown only when the page converts safely and the
+  result is smaller than the compact HTML. Otherwise the reader gets compact
+  HTML, the assertions check that HTML, and `markdown_fallback_to_html` makes
+  the result `review` (exit 2), never `pass`.
+
+`--preview` and `--preview-out` output whatever the reader would get: the
+Markdown, or the compact HTML after a fallback.
+
+`--json` adds `decision.format` (`markdown`, `html`, or `null` without a rewrite)
+and a `markdown` object: `requested`, `served`, `fallbackReason`,
+`htmlBytesAfter`, `htmlBytesSaved`, `htmlPercentSaved`, `bytesAfter`,
+`bytesSaved` and `percentSaved`. The last three are `null` unless Markdown is
+served. `fallbackReason` is a code such as `not_smaller`, `too_deep` or
+`ambiguous_price_superscript`, or the bypass or error reason when nothing was rewritten.
+Without `--markdown`, neither field appears.
+
 ## Privacy
 
 The human summary and `--json` report never include:
 
-- the raw HTML body or excerpts of it
+- the raw HTML or Markdown body, or excerpts of it
 - the full URL. Only the target type (`url` or `file`) and the pathname appear,
   with no origin, query or credentials
 - request headers, or the values of sensitive headers (`Cookie`,
@@ -120,7 +165,7 @@ normalized, and anything unrecognized shows as `other` or `malformed`. The
 same view of the local simulated rewrite is included too.
 
 Every printed string has control characters and ANSI escapes stripped.
-Rewritten HTML appears only when you ask for it with `--preview` or
+The rewritten page appears only when you ask for it with `--preview` or
 `--preview-out`.
 
 ## Report fields
@@ -296,11 +341,27 @@ records your own manual check and is never inferred.
 - `--preview` and `--preview-out` output bytes only for a real, strictly
   smaller rewrite that was analyzed (`pass`, `review` or `blocked`). On
   `bypass`, which includes private, `Set-Cookie`, non-200, non-HTML and
-  not-smaller responses, or on `error`, no HTML is printed or written.
+  not-smaller responses, or on `error`, no page is printed or written.
 - `--preview-out` never overwrites an existing file unless you pass `--force`.
   It checks before doing any work and creates the file exclusively (`wx`).
-- Nothing is opened in a browser, rendered or executed. The HTML is written
+- Nothing is opened in a browser, rendered or executed. The page is written
   as text and nothing more.
+
+## marque measure
+
+Requests one live URL as a browser and as an AI reader, then compares
+transferred bytes and time to first byte (TTFB).
+
+```sh
+marque measure <url> [--rounds N] [--json]
+```
+
+**It sends 3 real requests per round: the original page, compact HTML and
+Markdown. They may count in your analytics.** `--rounds` defaults to `1`, with a
+maximum of `5`.
+
+For options, exit codes, header checks and privacy, see
+[`cli/MEASURE.md`](MEASURE.md).
 
 ## marque report
 

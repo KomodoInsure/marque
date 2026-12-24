@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 
 import { createAnalyticsCollector, isInternalSubrequest, parseEventLine } from "../../analytics/index.mjs";
 import * as core from "../../core/index.mjs";
@@ -20,7 +21,7 @@ import {
   DEFAULT_MIDDLEWARE_PATH, EDGE_BUNDLE_LIMIT_BYTES, MIDDLEWARE_MISSING_HEADERS, OVERLAY_STATE_VERSION, VERCEL_MAX_ROUTES,
   buildNativeStaticOutput, findOutputStaticSource, main, overlayBuildOutput, stateFileForOutput,
 } from "./overlay.mjs";
-import { PACKAGE_ROOT, PRIVATE_NAMES, assertPortableBundle, createFunctionBundle } from "./prebuilt-bundle.mjs";
+import { PACKAGE_ROOT, PRIVATE_NAMES, assertPortableBundle, createFunctionBundle, optimizeEnrolledHtml } from "./prebuilt-bundle.mjs";
 import { MIDDLEWARE_NEXT_HEADER, createPrebuiltMiddleware } from "./prebuilt-runtime.mjs";
 import { buildStaticOutput } from "./prebuilt.mjs";
 import { READER_UA_VALUE, marqueHeaders } from "./rewrites.mjs";
@@ -378,6 +379,24 @@ const assertContinues = (response) => {
   assert.equal(response.body, null);
 };
 
+const SITE_ORIGIN = "https://example.com";
+const EVERYTHING = { analytics: true, analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true, profile: true, markdown: true, metrics: true, siteOrigin: SITE_ORIGIN };
+/** [options, the error] that every builder refuses, with Marque on or off. */
+const BAD_EXTRAS = [
+  ...["markdown", "metrics"].flatMap((name) => ["true", 1, 0, null, {}].map((value) => [{ [name]: value }, new RegExp(`^TypeError: marque: ${name} must be true or false$`)])),
+  ...["", "example.com", "ftp://example.com", "https://example.com/docs", "https://example.com/?a=1", "https://user:hunter2@example.com", "https://site.invalid", 42, {}]
+    .map((siteOrigin) => [{ siteOrigin }, /^TypeError: marque: siteOrigin must be the site's exact http or https origin(?!.*hunter2)/]),
+].flatMap(([options, pattern]) => [[options, pattern], [{ ...options, enabled: false }, pattern]]);
+/** What a reader that prefers Markdown sends, and one that does not. */
+const ACCEPTS = { html: { accept: "text/html, text/markdown;q=0.5" }, markdown: { accept: "text/markdown, text/html;q=0.5" } };
+const BOTH_ORDERS = [["html", "markdown"], ["markdown", "html"]];
+/** So short a page, at so long a URL, that its Markdown would be larger than its HTML. Its robots rule needs a header in Markdown. */
+const HTML_ONLY = `/${"long-".repeat(40)}name/`;
+const HTML_ONLY_FILE = `${HTML_ONLY.slice(1)}index.html`;
+const HTML_ONLY_PAGE = `<!DOCTYPE html><html lang="en"><head><title>Short</title><meta name="robots" content="noindex"><style>.card{display:grid;gap:1rem;padding:2rem}</style></head>
+<body class="card"><main><h1>Short</h1><p>One plain sentence is all there is on this page.</p></main><script src="/a.js"></script></body></html>`;
+const formatOf = ({ headers }) => /^text\/(\w+); charset=utf-8$/.exec(headers["content-type"])?.[1];
+
 const internal404 = (name = DEFAULT_MIDDLEWARE_PATH) => ({ src: `^/${name}(?:/.*)?$`, status: 404 });
 const readerRoute = (enrolledPath, src, name = DEFAULT_MIDDLEWARE_PATH) => ({
   src, caseSensitive: true, methods: ["GET"],
@@ -438,7 +457,7 @@ describe("vercel overlay: adding Marque to a full Vercel build", () => {
       outputDir: base.on.out, stateFile: base.on.stateFile, enabled: true, changed: true, staleState: false,
       middlewarePath: DEFAULT_MIDDLEWARE_PATH, paths: ["/coverage/"],
       analytics: false, analyticsHttp: false, analyticsEnv: "production", previewOidcSelfAccess: false, profile: false,
-      routesBefore: 14, routesAfter: 16, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
+      markdown: false, metrics: false, siteOrigin: null, routesBefore: 14, routesAfter: 16, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
       enrolledSummary: [{
         path: "/coverage/", source: "coverage/index.html", rawBytes: Buffer.byteLength(COVERAGE), compactBytes: Buffer.byteLength(COVERAGE_COMPACT),
         responseHeaders: SECURITY_LOWER,
@@ -811,7 +830,7 @@ async function withFs(fail, fn) {
 
 describe("vercel overlay: running it again", () => {
   test("the same run again changes nothing and writes nothing", async () => {
-    for (const options of [{}, { analytics: true, analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true, profile: true, middlewarePath: "other" }]) {
+    for (const options of [{}, { analytics: true, analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true, profile: true, middlewarePath: "other" }, EVERYTHING]) {
       const site = cloneSite(base.site);
       const first = await overlay(site, options);
       const previous = capture(site.dir, { stats: true });
@@ -827,7 +846,8 @@ describe("vercel overlay: running it again", () => {
     await overlay(site);
     for (const options of [
       { paths: ["/", "/glossary/aggregate-limit/"] }, { analytics: true }, { analytics: true, analyticsEnv: "test" }, { analyticsHttp: true }, { profile: true },
-      { analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true }, { middlewarePath: "other_name" }, { middlewarePath: "third", paths: ["/"] }, {},
+      { analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true }, { middlewarePath: "other_name" }, { middlewarePath: "third", paths: ["/"] },
+      { markdown: true }, { markdown: true, siteOrigin: SITE_ORIGIN }, { metrics: true }, { metrics: true, analytics: true }, EVERYTHING, {},
     ]) {
       const before = readConfig(site).routes.length;
       const result = await overlay(site, options);
@@ -868,7 +888,7 @@ describe("vercel overlay: running it again", () => {
       assert.deepEqual(result, {
         outputDir: site.out, stateFile: site.stateFile, enabled: false, changed: true, staleState: false, middlewarePath, paths: [],
         analytics: false, analyticsHttp: false, analyticsEnv: "production", previewOidcSelfAccess: false, profile: false,
-        routesBefore: 17, routesAfter: 14, funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
+        markdown: false, metrics: false, siteOrigin: null, routesBefore: 17, routesAfter: 14, funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
       });
       assert.deepEqual(readFileSync(site.configFile), readFileSync(base.site.configFile));
       assert.deepEqual(capture(site.dir), previous);
@@ -1180,6 +1200,7 @@ describe("vercel overlay: refusals change nothing", () => {
       ...["true", 1, null].map((previewOidcSelfAccess) => [{ previewOidcSelfAccess, analyticsHttp: true, analyticsEnv: "test" }, /previewOidcSelfAccess must be true or false/]),
       ...[{}, { analyticsHttp: true }, { analyticsHttp: true, analyticsEnv: "production" }, { analyticsEnv: "test" }, { analytics: true, analyticsEnv: "test" }, { analyticsHttp: "yes", analyticsEnv: "test" }]
         .map((options) => [{ previewOidcSelfAccess: true, ...options }, /previewOidcSelfAccess needs analyticsHttp and analyticsEnv "test"/]),
+      ...BAD_EXTRAS,
       [{ paths: [] }, /at least one enrolled path/], [{ paths: undefined }, /at least one enrolled path/], [{ paths: "/coverage/" }, /must be an array/],
       [{ paths: ["/coverage/", "/coverage/"] }, /must be unique/],
       ...["/docs/*", "/:slug", "/(a|b)/", "/a?b=1", "/a/../b", "/a%20b", "/a b"].map((bad) => [{ paths: ["/coverage/", bad] }, /exact literal path/]),
@@ -1656,6 +1677,21 @@ async function onDeployment(settings, respond, fn) {
 const diagnosticsOf = ({ errors }) => errors.map((line) => JSON.parse(line));
 const failure = (reason, status = null) => ({ marque: "analytics_http_error", reason, status });
 
+/** Run `fn`, and count the size estimates made while it runs. The function's own size takes a gzip too, without a level. */
+async function countEstimates(fn) {
+  const { brotliCompressSync, gzipSync } = zlib;
+  const counts = { br: 0, gzip: 0 };
+  zlib.brotliCompressSync = (...args) => { counts.br++; return brotliCompressSync(...args); };
+  zlib.gzipSync = (...args) => { if (args.length > 1) counts.gzip++; return gzipSync(...args); };
+  syncBuiltinESMExports();
+  try {
+    return { result: await fn(), counts };
+  } finally {
+    Object.assign(zlib, { brotliCompressSync, gzipSync });
+    syncBuiltinESMExports();
+  }
+}
+
 /** The runtime's own encodes of enrolled HTML while `fn` runs. */
 async function observeEncoding(fn) {
   const encoded = [];
@@ -2004,6 +2040,307 @@ describe("vercel overlay: --preview-oidc-self-access", () => {
   });
 });
 
+// ---------------------------------------------------------------- Markdown, metrics and conditional requests
+
+describe("vercel overlay: --markdown and --metrics", () => {
+  const expectedPage = async (options) => (await optimizeEnrolledHtml(Buffer.from(COVERAGE), "/coverage/", "coverage/index.html", options)).page;
+
+  test("every combination passes its own bundle check, and serves what it was asked for", async () => {
+    for (const markdown of [false, true]) {
+      for (const metrics of [false, true]) {
+        for (const profile of [false, true]) {
+          for (const analytics of [{}, { analytics: true }, { analyticsHttp: true }, { analyticsHttp: true, previewOidcSelfAccess: true }]) {
+            const options = { ...analytics, analyticsEnv: "test", markdown, metrics, profile };
+            const label = JSON.stringify(options);
+            const site = cloneSite(base.site);
+            const summary = await overlay(site, options);
+            const isMeasured = metrics && Boolean(analytics.analytics || analytics.analyticsHttp);
+            assert.deepEqual([summary.markdown, summary.metrics, summary.siteOrigin], [markdown, isMeasured, null], label);
+            assert.equal("compressed" in summary.enrolledSummary[0], isMeasured, label);
+            const files = bundleOf(site);
+            assert.equal(files.get("pages.js").includes('"compressed":'), isMeasured, label);
+            assert.doesNotThrow(() => assertPortableBundle(files, options), label);
+            assert.deepEqual([files.has("core/negotiation.js"), files.has("core/markdown.js")], [markdown, false], label);
+            assert.equal(files.get("index.js").includes("process.env.VERCEL_REGION"), profile || isMeasured, label);
+            assert.equal(/Server-Timing|X-Marque-Region/i.test(files.get("index.js")), profile, label);
+
+            const router = await createV3Router(site, API);
+            await onDeployment({}, acknowledge(), async () => {
+              for (const format of ["html", "markdown"]) {
+                const response = await ask(router, "/coverage/", { headers: ACCEPTS[format] });
+                assert.deepEqual([formatOf(response), response.headers.vary, "server-timing" in response.headers],
+                  [markdown ? format : "html", markdown ? "User-Agent, Accept" : "User-Agent", profile], label);
+              }
+            });
+          }
+        }
+      }
+    }
+  });
+
+  test("each event says which format was served, where, and its estimated sizes", async () => {
+    const site = cloneSite(base.site);
+    const { enrolledSummary } = await overlay(site, { analytics: true, markdown: true, metrics: true, siteOrigin: `${SITE_ORIGIN}/` });
+    const expected = await expectedPage({ markdown: true, metrics: true, siteOrigin: SITE_ORIGIN });
+    assert.deepEqual(enrolledSummary, [{
+      path: "/coverage/", source: "coverage/index.html", rawBytes: Buffer.byteLength(COVERAGE), compactBytes: Buffer.byteLength(COVERAGE_COMPACT),
+      markdownBytes: Buffer.byteLength(expected.markdown), compressed: expected.compressed, responseHeaders: SECURITY_LOWER,
+    }]);
+    const router = await createV3Router(site, API);
+    for (const [region, reported] of [["sfo1", "sfo1"], [undefined, null], ["not a region", null]]) {
+      const { lines } = await onDeployment({ VERCEL_REGION: region }, acknowledge(), async () => {
+        for (const format of ["html", "markdown"]) {
+          const { status, headers, text } = await ask(router, "/coverage/", { headers: { ...ACCEPTS[format], "accept-encoding": "gzip, br" } });
+          assert.deepEqual([status, text], [200, expected[format]]);
+          assert.deepEqual(headers, {
+            "content-type": `text/${format}; charset=utf-8`, "cache-control": "private, no-store", vary: "User-Agent, Accept", ...SECURITY_LOWER,
+            ...(format === "markdown" && { link: `<${SITE_ORIGIN}/coverage/>; rel="canonical"` }),
+          });
+        }
+        assertOriginal(await ask(router, "/coverage/", { ua: BROWSER_UA, headers: ACCEPTS.markdown }));
+      });
+      assert.deepEqual(lines.map((line) => parseEventLine(line)).map(({ htmlBytesAfter, metrics: { processingUs, ...metrics } }) => {
+        assert.ok(processingUs === null || (Number.isSafeInteger(processingUs) && processingUs >= 1), String(processingUs));
+        return [htmlBytesAfter, metrics];
+      }), ["html", "markdown"].map((format) => [Buffer.byteLength(expected[format]), {
+        schema: "marque.metrics.v1", format, region: reported, compression: "br", compressedBytesBefore: expected.compressed.raw.br, compressedBytesAfter: expected.compressed[format].br,
+      }]));
+    }
+  });
+
+  test("a build reads neither the region nor the collector's settings, and writes no trace of them", async () => {
+    const plain = cloneSite(base.site);
+    await overlay(plain, EVERYTHING);
+    const target = cloneSite(base.site);
+    await onDeployment({ ...PREVIEW, MARQUE_ANALYTICS_TOKEN: "build-canary", VERCEL_REGION: "bcn1" }, acknowledge(), () => overlay(target, EVERYTHING));
+    assert.deepEqual(capture(target.dir), capture(plain.dir));
+    for (const text of bundleOf(target).values()) assert.doesNotMatch(text, /build-canary|bcn1/);
+  });
+
+  test("metrics without analytics are off: no size is estimated, and the output is the one without metrics", async () => {
+    for (const markdown of [false, true]) {
+      for (const profile of [false, true]) {
+        const options = { markdown, profile };
+        const site = cloneSite(base.site);
+        const plain = await overlay(site, options);
+        const previous = capture(site.dir, { stats: true });
+        const { result, counts } = await countEstimates(() => overlay(site, { ...options, metrics: true }));
+        assert.deepEqual(counts, { br: 0, gzip: 0 });
+        assert.deepEqual(result, { ...plain, changed: false, routesBefore: plain.routesAfter }, "metrics: false, and no compressed sizes");
+        assert.deepEqual(capture(site.dir, { stats: true }), previous, "already up to date");
+        for (const analytics of [{ analytics: true }, { analyticsHttp: true }]) {
+          const counted = await countEstimates(() => overlay(cloneSite(base.site), { ...options, ...analytics, metrics: true }));
+          assert.deepEqual([counted.counts, counted.result.metrics], [{ br: markdown ? 3 : 2, gzip: markdown ? 3 : 2 }, true]);
+        }
+      }
+    }
+  });
+
+  test("createFunctionBundle writes the pages' size estimates only when an event will carry them", async () => {
+    const entry = await expectedPage({ markdown: true, metrics: true });
+    const { compressed, ...lean } = entry;
+    assert.deepEqual(Object.keys(compressed), ["raw", "html", "markdown"]);
+    for (const [options, written] of [
+      [{ metrics: true }, lean], [{ metrics: true, profile: true }, lean], [{ analytics: true }, lean], [{ analyticsHttp: true }, lean],
+      [{ metrics: true, analytics: true }, entry], [{ metrics: true, analyticsHttp: true }, entry],
+    ]) {
+      const { files } = createFunctionBundle({ pages: { "/coverage/": entry }, responseHeaders: {}, middlewarePath: "x", analyticsEnv: "test", markdown: true, ...options });
+      const dir = writeTree(freshDir("bundle"), Object.fromEntries(files));
+      assert.deepEqual((await import(pathToFileURL(path.join(dir, "pages.js")).href)).PAGES, { "/coverage/": written }, JSON.stringify(options));
+      assert.doesNotThrow(() => assertPortableBundle(files, { markdown: true, ...options }));
+    }
+    assert.ok(entry.compressed, "the entry that was passed in is not changed");
+  });
+
+  test("createFunctionBundle takes booleans only, and never carries the converter", () => {
+    const options = { pages: {}, responseHeaders: {}, middlewarePath: "x", analyticsEnv: "test" };
+    for (const name of ["markdown", "metrics"]) {
+      for (const value of ["true", 1, 0, null, {}]) assert.throws(() => createFunctionBundle({ ...options, [name]: value }), { name: "TypeError", message: `marque: ${name} must be true or false` });
+    }
+    const { files } = createFunctionBundle({ ...options, markdown: true, metrics: true, analyticsHttp: true });
+    assert.deepEqual([...files.keys()].filter((rel) => rel.startsWith("core/")).sort(), ["core/negotiation.js", "core/policy.js", "core/reader.js"]);
+    assert.throws(() => assertPortableBundle(files, { analyticsHttp: true, metrics: true }), /core\/negotiation\.js must not be in/);
+    assert.throws(() => assertPortableBundle(files, { analyticsHttp: true, markdown: true }), /index\.js uses process\./);
+    assert.throws(() => assertPortableBundle(new Map([...files, ["core/markdown.js", ""]]), { analyticsHttp: true, markdown: true, metrics: true }), /core\/markdown\.js must not be in/);
+  });
+});
+
+describe("vercel overlay: conditional requests get the static file", () => {
+  const DATE = "Tue, 01 Dec 2026 09:00:00 GMT";
+  const CONDITIONS = [
+    { "if-match": '"v1"' }, { "if-match": "*" }, { "if-none-match": '"v1"' }, { "if-none-match": "*" }, { "if-modified-since": DATE }, { "if-unmodified-since": DATE },
+  ];
+  const isCompactIn = (markdown, format) => (markdown && format === "markdown" ? "markdown" : "html");
+
+  for (const markdown of [false, true]) {
+    test(`markdown ${markdown}: for either format, in either order, before and after the page is prepared`, async () => {
+      const site = cloneSite(base.site);
+      await overlay(site, { analytics: true, markdown });
+      for (const order of BOTH_ORDERS) {
+        const router = await createV3Router(site, API); // a new function, with nothing prepared yet
+        await observeEncoding(async (encoded) => {
+          const conditional = async () => {
+            const { lines } = await onDeployment({}, acknowledge(), async () => {
+              for (const condition of CONDITIONS) {
+                for (const format of order) {
+                  const headers = { ...ACCEPTS[format], ...condition };
+                  const reader = await ask(router, "/coverage/", { headers });
+                  assertOriginal(reader);
+                  assert.deepEqual({ ...reader, calls: 0 }, await ask(router, "/coverage/", { headers, ua: BROWSER_UA }), JSON.stringify(headers));
+                  assert.equal(reader.calls, 1);
+                }
+              }
+            });
+            assert.deepEqual(lines.map((line) => parseEventLine(line)).map(({ result, reason, htmlBytesAfter }) => [result, reason, htmlBytesAfter]),
+              Array(2 * CONDITIONS.length).fill(["original", "request_bypass", null]));
+          };
+          await conditional();
+          assert.deepEqual(encoded, [], "and nothing is prepared for one");
+          const { lines } = await onDeployment({}, acknowledge(), async () => {
+            for (const format of order) assert.equal(formatOf(await ask(router, "/coverage/", { headers: ACCEPTS[format] })), isCompactIn(markdown, format));
+          });
+          assert.deepEqual(lines.map((line) => parseEventLine(line).result), ["compact", "compact"]);
+          await conditional();
+        });
+      }
+    });
+  }
+
+  test("with a Cookie, the event still says that the request was unsafe", async () => {
+    const site = cloneSite(base.site);
+    await overlay(site, { analytics: true, markdown: true });
+    const router = await createV3Router(site, API);
+    const handle = await importFunction(site);
+    for (const format of ["html", "markdown"]) {
+      const headers = { ...ACCEPTS[format], cookie: "a=b", "if-none-match": "*" };
+      const { lines } = await onDeployment({}, acknowledge(), async (context) => {
+        const routed = await ask(router, "/coverage/", { headers });
+        assertOriginal(routed);
+        assert.equal(routed.calls, 0, "the route keeps it away from the function");
+        assertContinues(await handle(request("/coverage/", { headers }), context));
+      });
+      assert.deepEqual(lines.map((line) => parseEventLine(line)).map(({ result, reason }) => [result, reason]), [["original", "unsafe_request_header"]]);
+    }
+  });
+});
+
+describe("vercel overlay: a site header that could replace one the Markdown needs", () => {
+  const PAGE = "static/coverage/index.html";
+  const NOINDEX = { [PAGE]: COVERAGE.replace("<title>", '<meta name="robots" content="noindex"><title>') };
+  const PRELOAD = "</_astro/site.css>; rel=preload; as=style";
+  const CANONICAL = `<${SITE_ORIGIN}/coverage/>; rel="canonical"`;
+  const rule = (headers, src = "^/coverage/$") => ({ src, headers, continue: true });
+  /** The same rules before the filesystem, and in the hit phase. */
+  const inBothPhases = (...rules) => [[...rules, FILESYSTEM], [FILESYSTEM, { handle: "hit" }, ...rules]];
+  const markdownOf = async (site) => {
+    const response = await ask(await createV3Router(site), "/coverage/", { headers: ACCEPTS.markdown });
+    assert.equal(formatOf(response), "markdown");
+    return response.headers;
+  };
+
+  test("is refused, nothing changes, and the value the message asks for is accepted", async () => {
+    for (const [files, name, own, needed, siteOrigin] of [
+      [NOINDEX, "X-Robots-Tag", "all", "noindex"], [NOINDEX, "x-robots-tag", "nofollow", "nofollow, noindex"],
+      [{}, "Link", PRELOAD, `${PRELOAD}, ${CANONICAL}`, SITE_ORIGIN],
+    ]) {
+      const label = name.toLowerCase() === "link" ? "Link" : "X-Robots-Tag";
+      const message = `marque: /coverage/: the site's own ${label} header, ${JSON.stringify(own)}, may replace the one its Markdown version needs, ${JSON.stringify(needed)}, and lose what the page's <head> says. Set exactly that value for this path, or build without Markdown`;
+      for (const routes of inBothPhases(rule({ [name]: own }))) {
+        const site = smallSite({ routes }, files);
+        await refuses(site, { markdown: true, siteOrigin }, (error) => error.constructor === Error && error.message === message, `${name}: ${own}`);
+        await overlay(site, { siteOrigin }); // the compact HTML still says it in its <head>
+        await refuses(site, { markdown: true, siteOrigin }, (error) => error.message === message, "over an earlier run too");
+      }
+      for (const routes of inBothPhases(rule({ [name]: needed }))) {
+        const site = smallSite({ routes }, files);
+        await overlay(site, { markdown: true, siteOrigin });
+        assert.equal((await markdownOf(site))[name.toLowerCase()], needed);
+      }
+    }
+  });
+
+  test("is accepted when it loses nothing", async () => {
+    for (const [files, rules, expected, siteOrigin] of [
+      [{}, [rule({ "X-Robots-Tag": "noindex" })], ["noindex", undefined]], [NOINDEX, [rule({ "X-Robots-Tag": "noindex" })], ["noindex", undefined]],
+      [{}, [rule({ Link: PRELOAD })], [undefined, PRELOAD]], [{}, [rule({ Link: `${PRELOAD}, ${CANONICAL}` })], [undefined, `${PRELOAD}, ${CANONICAL}`], SITE_ORIGIN],
+      [NOINDEX, [], ["noindex", CANONICAL], SITE_ORIGIN], [NOINDEX, [rule({ "X-Robots-Tag": "all", Link: PRELOAD }, "^/other/")], ["noindex", CANONICAL], SITE_ORIGIN],
+      [NOINDEX, [rule({ "X-Robots-Tag": "all" }), rule({ "X-Robots-Tag": "noindex" })], ["noindex", undefined]],
+    ]) {
+      for (const routes of inBothPhases(...rules)) {
+        const site = smallSite({ routes }, files);
+        await overlay(site, { markdown: true, siteOrigin });
+        const { "x-robots-tag": robots, link } = await markdownOf(site);
+        assert.deepEqual([robots, link], expected, JSON.stringify(routes));
+      }
+    }
+  });
+
+  test("tags quoted in a double-escaped script are not the page's own", async () => {
+    const quoted = '<script><!--<script>inner</script><link rel="canonical" href="https://demo.example/doc"><meta name="robots" content="noindex, nofollow">--></script>';
+    for (const [real, expected] of [
+      ["", [undefined, CANONICAL]],
+      ['<link rel="canonical" href="/sale"><meta name="robots" content="nosnippet">', ["nosnippet", `<${SITE_ORIGIN}/sale>; rel="canonical"`]],
+    ]) {
+      const site = smallSite({}, { [PAGE]: COVERAGE.replace("<title>", () => `${quoted}${real}<title>`) });
+      await overlay(site, { markdown: true, siteOrigin: SITE_ORIGIN });
+      const { "x-robots-tag": robots, link } = await markdownOf(site);
+      assert.deepEqual([robots, link], expected);
+    }
+  });
+
+  test("X-Content-Type-Options may only be nosniff with Markdown", async () => {
+    for (const routes of inBothPhases(rule({ "X-Content-Type-Options": "foo" }))) {
+      const site = smallSite({ routes });
+      await refuses(site, { markdown: true }, /matches enrolled path \/coverage\/: x-content-type-options must be nosniff for Markdown responses/);
+      await overlay(site);
+    }
+    const site = smallSite({ routes: [rule({ "X-Content-Type-Options": "NoSniff" }), FILESYSTEM] });
+    await overlay(site, { markdown: true });
+    assert.equal((await markdownOf(site))["x-content-type-options"], "NoSniff");
+  });
+
+  test("matters only on a page that has a Markdown version", async () => {
+    const files = { ...NOINDEX, [`static/${HTML_ONLY_FILE}`]: HTML_ONLY_PAGE };
+    const at = { ...ACCEPTS.markdown };
+    for (const [name, value, refusal] of [
+      ["X-Robots-Tag", "all", /^Error: marque: \/coverage\/: the site's own X-Robots-Tag header, "all", may replace /],
+      ["Link", PRELOAD, /^Error: marque: \/coverage\/: the site's own Link header, /],
+      ["X-Content-Type-Options", "foo", /^Error: marque: the config\.json route "[^"]+" matches enrolled path \/coverage\/: x-content-type-options must be nosniff for Markdown responses$/],
+    ]) {
+      const own = { [name.toLowerCase()]: value };
+      for (const [paths, src] of [[[HTML_ONLY], "^/(.*)$"], [[HTML_ONLY, "/coverage/"], `^${HTML_ONLY}$`], [["/coverage/", HTML_ONLY], `^${HTML_ONLY}$`]]) {
+        for (const routes of inBothPhases(rule({ [name]: value }, src))) {
+          const site = smallSite({ routes }, files);
+          const { enrolledSummary } = await overlay(site, { markdown: true, siteOrigin: SITE_ORIGIN, paths });
+          const entry = enrolledSummary.find((page) => page.path === HTML_ONLY);
+          assert.deepEqual([entry.markdownBytes, entry.responseHeaders], [null, own]);
+          const { MARKDOWN_HEADERS } = await import(pathToFileURL(path.join(site.out, FUNC, "pages.js")).href);
+          assert.deepEqual(Object.keys(MARKDOWN_HEADERS), paths.filter((p) => p === "/coverage/"), "headers for a Markdown version that exists, and no other");
+
+          const expected = { "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept", ...own };
+          for (const response of [await ask(await createV3Router(site), HTML_ONLY, { headers: at }), await read(await (await importFunction(site))(request(HTML_ONLY, { headers: at })))]) {
+            assert.deepEqual([response.status, response.headers, response.text], [200, expected, core.optimizeHtml(HTML_ONLY_PAGE)], name);
+          }
+          if (paths.includes("/coverage/")) {
+            const { "x-robots-tag": robots, link, "x-content-type-options": sniffing } = await markdownOf(site);
+            assert.deepEqual([robots, link, sniffing], ["noindex", CANONICAL, "nosniff"]);
+          }
+        }
+      }
+      // The same rule on a page that has one is refused as before, wherever that page is in the list.
+      for (const paths of [["/coverage/"], [HTML_ONLY, "/coverage/"], ["/coverage/", HTML_ONLY]]) {
+        for (const src of ["^/(.*)$", "^/coverage/$"]) {
+          for (const routes of inBothPhases(rule({ [name]: value }, src))) {
+            const site = smallSite({ routes }, files);
+            await refuses(site, { markdown: true, siteOrigin: SITE_ORIGIN, paths }, refusal, `${name}: ${paths} ${src}`);
+            await overlay(site, { siteOrigin: SITE_ORIGIN, paths });
+          }
+        }
+      }
+    }
+  });
+});
+
 // ---------------------------------------------------------------- a whole output for a prebuilt static site
 
 describe("vercel overlay: buildNativeStaticOutput", () => {
@@ -2077,7 +2414,7 @@ describe("vercel overlay: buildNativeStaticOutput", () => {
     assert.deepEqual(rest, {
       outputDir: site.out, markerFile: site.markerFile, emitted: true, cleaned: false, changed: true, enabled: true,
       middlewarePath: DEFAULT_MIDDLEWARE_PATH, paths: ["/coverage/"], analytics: false, analyticsHttp: false, analyticsEnv: "production",
-      previewOidcSelfAccess: false, profile: false, overrideCount: 6, routesCount: 4, crons: CRONS, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
+      previewOidcSelfAccess: false, profile: false, markdown: false, metrics: false, siteOrigin: null, overrideCount: 6, routesCount: 4, crons: CRONS, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
       enrolledSummary: [{
         path: "/coverage/", source: "coverage/index.html", rawBytes: Buffer.byteLength(COVERAGE), compactBytes: Buffer.byteLength(COVERAGE_COMPACT), responseHeaders: SECURITY_LOWER,
       }],
@@ -2098,6 +2435,7 @@ describe("vercel overlay: buildNativeStaticOutput", () => {
   test("serving: the function is the one overlayBuildOutput() builds, with every option", async () => {
     for (const options of [
       {}, { analytics: true }, { analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true, profile: true }, { paths: ["/", "/glossary/aggregate-limit/"], middlewarePath: "custom" },
+      { markdown: true }, { metrics: true, analytics: true }, { ...EVERYTHING, paths: ["/", "/glossary/aggregate-limit/"] },
     ]) {
       const site = await built(options);
       const routes = [...ASSET_ROUTES, ...HEADER_RULES.map((rule) => ({ ...rule, continue: true })), FILESYSTEM];
@@ -2106,6 +2444,76 @@ describe("vercel overlay: buildNativeStaticOutput", () => {
       const func = `functions/${options.middlewarePath ?? DEFAULT_MIDDLEWARE_PATH}.func`;
       assert.deepEqual(bundleOf(site, func), bundleOf(same, func), JSON.stringify(options));
     }
+  });
+
+  test("serving: Markdown carries the header rules, and what its page's <head> says", async () => {
+    const NOINDEX = { "coverage/index.html": COVERAGE.replace("<title>", '<meta name="robots" content="noindex"><title>') };
+    const site = nativeSite({ files: NOINDEX });
+    const summary = await native(site, { markdown: true, siteOrigin: `${SITE_ORIGIN}/` });
+    assert.deepEqual([summary.markdown, summary.metrics, summary.siteOrigin], [true, false, SITE_ORIGIN]);
+    const router = await createV3Router(site);
+    const response = await ask(router, "/coverage/", { headers: ACCEPTS.markdown });
+    assert.deepEqual(response.headers, {
+      "content-type": "text/markdown; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept", ...SECURITY_LOWER,
+      "x-robots-tag": "noindex", link: `<${SITE_ORIGIN}/coverage/>; rel="canonical"`,
+    });
+    for (const accept of Object.values(ACCEPTS)) assertOriginal(await ask(router, "/coverage/", { headers: { ...accept, "if-none-match": "*" } }), NOINDEX["coverage/index.html"]);
+
+    // Vercel adds the header rules to its own routes, where they may replace the function's headers.
+    for (const [name, extra] of [["headerRules", {}], ["assetRoutes", { continue: true }]]) {
+      for (const [header, own] of [["X-Robots-Tag", "all"], ["Link", "</a.css>; rel=preload"]]) {
+        const rules = { [name]: [{ src: "^/(.*)$", headers: { [header]: own }, ...extra }] };
+        await refusesNative(site, { ...rules, markdown: true, siteOrigin: SITE_ORIGIN }, new RegExp(`^Error: marque: /coverage/: the site's own ${header} header, .* may replace the one its Markdown version needs`), `${name} ${header}`, STAGED);
+      }
+      const sniffed = { [name]: [{ src: "^/(.*)$", headers: { "X-Content-Type-Options": "foo" }, ...extra }] };
+      await refusesNative(site, { ...sniffed, markdown: true }, /x-content-type-options must be nosniff for Markdown responses/, name, STAGED);
+      await native(site, sniffed);
+      await native(site, { markdown: true, siteOrigin: SITE_ORIGIN });
+    }
+  });
+
+  test("serving: a header rule that Markdown cannot carry is fine on a page that is only ever HTML", async () => {
+    const files = { [HTML_ONLY_FILE]: HTML_ONLY_PAGE };
+    const extras = { markdown: true, siteOrigin: SITE_ORIGIN, headerRules: [], assetRoutes: [] };
+    const own = { "X-Robots-Tag": "all", Link: "</a.css>; rel=preload", "X-Content-Type-Options": "foo" };
+    const ownLower = Object.fromEntries(Object.entries(own).map(([name, value]) => [name.toLowerCase(), value]));
+    for (const [name, extra] of [["headerRules", {}], ["assetRoutes", { continue: true }]]) {
+      const site = nativeSite({ files });
+      const ruleOn = (src, headers = own) => ({ [name]: [{ src, headers, ...extra }] });
+      const { enrolledSummary } = await native(site, { ...extras, ...ruleOn(`^${HTML_ONLY}$`), paths: ["/coverage/", HTML_ONLY] });
+      assert.deepEqual(enrolledSummary.map(({ markdownBytes }) => markdownBytes === null), [false, true]);
+      const router = await createV3Router(site);
+      const response = await ask(router, HTML_ONLY, { headers: ACCEPTS.markdown });
+      assert.deepEqual(response.headers, { "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept", ...ownLower });
+      assert.equal(response.text, core.optimizeHtml(HTML_ONLY_PAGE));
+      assert.equal(formatOf(await ask(router, "/coverage/", { headers: ACCEPTS.markdown })), "markdown");
+      for (const header of ["Link", "X-Content-Type-Options"]) {
+        await refusesNative(site, { ...extras, ...ruleOn("^/(.*)$", { [header]: own[header] }), paths: [HTML_ONLY, "/coverage/"] }, /^Error: marque: .*\/coverage\/: .*Markdown/, `${name} ${header}`, STAGED);
+      }
+    }
+  });
+
+  test("metrics without analytics are off: no size is estimated, the output is the one without metrics, and the report says why", async () => {
+    for (const markdown of [false, true]) {
+      const [plain, site] = [nativeSite(), nativeSite()];
+      const expected = await native(plain, { markdown });
+      const { result, counts } = await countEstimates(() => native(site, { markdown, metrics: true }));
+      assert.deepEqual(counts, { br: 0, gzip: 0 });
+      assert.deepEqual({ ...result, outputDir: null, markerFile: null }, { ...expected, outputDir: null, markerFile: null });
+      assert.deepEqual([result.metrics, "compressed" in result.enrolledSummary[0]], [false, false]);
+      assert.deepEqual(capture(site.dir), capture(plain.dir));
+      for (const analytics of [{ analytics: true }, { analyticsHttp: true }]) {
+        const counted = await countEstimates(() => native(site, { markdown, metrics: true, ...analytics }));
+        assert.deepEqual([counted.counts, counted.result.metrics], [{ br: markdown ? 3 : 2, gzip: markdown ? 3 : 2 }, true]);
+        assert.match(bundleOf(site).get("pages.js"), /"compressed":/);
+      }
+    }
+    const report = async (options) => (await onDeployment({}, acknowledge(), () => native(nativeSite(), { quiet: false, ...options }))).lines.join("\n");
+    const ignored = await report({ metrics: true });
+    assert.match(ignored, /^ {2}metrics {7}no effect: analytics is off, and only its events carry them$/m);
+    assert.doesNotMatch(ignored, /compressed/);
+    assert.match(await report({ metrics: true, analytics: true }), /^ {2}metrics {7}on, in analytics events only$/m);
+    for (const options of [{}, { analytics: true }, { ...CRON_ONLY, metrics: true }, { ...OFF, metrics: true }]) assert.doesNotMatch(await report(options), /metrics/);
   });
 
   test("a folder without .vercel gets one", async () => {
@@ -2238,6 +2646,7 @@ describe("vercel overlay: buildNativeStaticOutput", () => {
     const cases = [
       ...["siteDir", "staticDir"].flatMap((name) => ["", ".", "dist", "./dist", undefined, null, 1].map((dir) => [{ [name]: dir }, new RegExp(`${name} must be an absolute path`)])),
       ...["enabled", "analytics", "analyticsHttp", "previewOidcSelfAccess", "profile", "quiet"].map((name) => [{ [name]: 1 }, new RegExp(`${name} must be true or false`)]),
+      ...BAD_EXTRAS,
       [{ analyticsEnv: "staging" }, /analyticsEnv must be one of/], [{ middlewarePath: "a/b" }, /middlewarePath must be one plain path segment/],
       [{ previewOidcSelfAccess: true, analyticsHttp: true }, /previewOidcSelfAccess needs/],
       [{ paths: [] }, /at least one enrolled path/], [{ paths: ["/a/*"] }, /exact literal path/], [{ paths: ["/coverage/", "/coverage/"] }, /must be unique/],
@@ -2755,6 +3164,11 @@ describe("vercel overlay: command line", () => {
       [["--paths", "/coverage/", "--analytics-http", ...env, "--preview-oidc-self-access"], { analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true }],
       [["--paths", "/coverage/", "--profile"], { profile: true }],
       [["--paths", "/coverage/", "--middleware-path", "custom"], { middlewarePath: "custom" }],
+      [["--paths", "/coverage/", "--markdown"], { markdown: true }],
+      [["--paths", "/coverage/", "--markdown", "--site-origin", SITE_ORIGIN], { markdown: true, siteOrigin: SITE_ORIGIN }],
+      [["--paths", "/coverage/", "--metrics"], {}],
+      [["--paths", "/coverage/", "--metrics", "--analytics-json"], { metrics: true, analytics: true }],
+      [["--paths", "/coverage/", "--analytics-json", "--analytics-http", ...env, "--preview-oidc-self-access", "--profile", "--markdown", "--metrics", "--site-origin", SITE_ORIGIN], EVERYTHING],
     ]) {
       const expected = cloneSite(base.site);
       await overlay(expected, options);
@@ -2793,7 +3207,21 @@ describe("vercel overlay: command line", () => {
   test("plain output mentions nothing that is off", async () => {
     const { stdout } = await run("--output-dir", cloneSite(base.site).out, "--paths", "/coverage/");
     assert.match(stdout, /^ {2}analytics {5}off$/m);
-    assert.doesNotMatch(stdout, /self-access|profile/);
+    assert.doesNotMatch(stdout, /self-access|profile|markdown|metrics|compressed|origin/i);
+  });
+
+  test("the output says what --markdown and --metrics do, and when --metrics does nothing", async () => {
+    const report = async (...args) => (await run("--output-dir", cloneSite(base.site).out, "--paths", "/coverage/", ...args)).stdout;
+    const full = await report("--markdown", "--metrics", "--analytics-json", "--site-origin", SITE_ORIGIN);
+    for (const pattern of [
+      /^ {2}enrolled {6}\/coverage\/ .* bytes of HTML for readers, \d+ as Markdown$/m, /^ {2}markdown {6}on, .* Site origin https:\/\/example\.com$/m, /^ {2}metrics {7}on, in analytics events only$/m,
+      /^ {2}compressed {4}\/coverage\/ {2}HTML: br \d+ -> \d+, gzip \d+ -> \d+ bytes, estimated by this build$/m, /^ {2}compressed {4}\/coverage\/ {2}Markdown: br /m,
+    ]) assert.match(full, pattern);
+    assert.match(await report("--markdown"), /Site origin not given$/m);
+    const ignored = await report("--metrics");
+    assert.match(ignored, /^ {2}metrics {7}no effect: analytics is off/m);
+    assert.doesNotMatch(ignored, /compressed/);
+    assert.match((await run("--help")).stdout, /Without --analytics-json or --analytics-http this has no\s+effect/);
   });
 
   test("exit code 2 with the usage for bad arguments, and nothing is written", async () => {
@@ -2804,6 +3232,7 @@ describe("vercel overlay: command line", () => {
       [[], /--output-dir is required/], [["--off"], /--output-dir is required/], [["--output-dir", "", "--off"], /--output-dir is required/],
       [out, /--paths or --paths-file is required unless --off is given/], [[...out, "--paths", ""], /--paths or --paths-file is required/],
       [[...out, "--paths", "/coverage/", "--paths-file", "x.json"], /give --paths or --paths-file, not both/],
+      ...["--markdown=yes", "--metrics=yes", "--site-origin"].map((flag) => [[...out, "--paths", "/coverage/", flag], new RegExp(flag.replace("=yes", ""))]),
       [[...out, "--nope"], /--nope/], [[...out, "--off=yes"], /--off/], [[...out, "--paths"], /--paths/], [[...out, "/coverage/"], /\/coverage\//],
       ...["--analytics-url", "--analytics-token"].map((flag) => [[...out, "--paths", "/coverage/", flag, "secret-value"], new RegExp(flag)]),
     ]) {
@@ -2830,6 +3259,7 @@ describe("vercel overlay: command line", () => {
       [["--paths", "/coverage/", "--analytics-env", "staging"], /analyticsEnv must be one of/],
       [["--paths", "/coverage/", "--middleware-path", "a/b"], /middlewarePath must be one plain path segment/],
       [["--paths", "/coverage/", "--preview-oidc-self-access"], /previewOidcSelfAccess needs/],
+      ...["example.com", `${SITE_ORIGIN}/docs`, "https://user:hunter2@example.com"].map((origin) => [["--paths", "/coverage/", "--site-origin", origin], /^marque: siteOrigin must be the site's exact http or https origin(?!.*hunter2)/]),
       ...["text", "absent"].map((name) => [["--paths-file", path.join(files, `${name}.json`)], /^marque: --paths-file is not a readable JSON file$/]),
       ...["object", "mixed", "string"].map((name) => [["--paths-file", path.join(files, `${name}.json`)], /^marque: --paths-file must hold a JSON array of strings$/]),
       [["--paths-file", path.join(files, "empty.json")], /^marque: name at least one enrolled path/],
@@ -2849,7 +3279,8 @@ describe("vercel overlay: command line", () => {
       const result = await run(flag);
       assert.deepEqual([result.status, result.stderr], [0, ""]);
       for (const name of [
-        "output-dir", "paths", "paths-file", "off", "analytics-json", "analytics-http", "analytics-env", "preview-oidc-self-access", "profile", "middleware-path", "quiet", "help",
+        "output-dir", "paths", "paths-file", "off", "analytics-json", "analytics-http", "analytics-env", "preview-oidc-self-access", "profile",
+        "markdown", "metrics", "site-origin", "middleware-path", "quiet", "help",
       ]) assert.match(result.stdout, new RegExp(`^ {2}--${name}\\b`, "m"), name);
     }
     const child = cli("--help");

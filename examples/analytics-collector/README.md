@@ -124,6 +124,12 @@ Only a response with the matching key is an ACK. `createHttpSink` retries `408` 
 `GET /healthz` needs no token and returns `{"ok":true}`. It shows that the process
 answers, not that the disk is healthy. Every other path is a `404`.
 
+An event may carry the optional `metrics` object of `marque.metrics.v1`: format,
+processing time, region and compressed sizes. The collector checks it and stores it
+with the event, next to events without it. It is part of what a key stands for: the
+same key with other `metrics` is a `409`, while another order of the JSON keys is still
+a duplicate.
+
 ## Storage and recovery
 
 | File | Contents |
@@ -144,6 +150,16 @@ confirmed. At startup the collector checks both files in full:
 
 Do not edit, move or truncate these files while the collector runs. Reading them
 is safe.
+
+### Turning metrics on
+
+An older collector refuses events with `metrics` as `400 invalid_event`, which
+senders do not retry. So **upgrade the collector first**, and only then the sites that
+send `metrics`.
+
+An older collector also cannot start on files that hold such events: it stops with
+`corrupt_journal` and changes nothing. To roll back, first turn `metrics` off at the
+sites, then archive the files as described in [Limits](#limits).
 
 ## Custom store
 

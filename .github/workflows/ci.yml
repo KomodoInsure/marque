@@ -75,13 +75,13 @@ jobs:
           if grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"; then
             echo "tarball contains unexpected adapter files"; exit 1
           fi
-          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/README.md package/cli/check.mjs package/cli/README.md; do
+          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/http.mjs package/analytics/queue.mjs package/analytics/redis.mjs package/analytics/aws.mjs package/analytics/postgres.mjs package/analytics/ingress.mjs package/analytics/posthog.mjs package/analytics/README.md package/analytics/QUEUE.md package/analytics/POSTHOG.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/report.mjs package/cli/transport.mjs; do
+          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/http.mjs package/analytics/queue.mjs package/analytics/redis.mjs package/analytics/aws.mjs package/analytics/postgres.mjs package/analytics/ingress.mjs package/analytics/posthog.mjs package/analytics/README.md package/analytics/QUEUE.md package/analytics/POSTHOG.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/measure.mjs package/cli/report.mjs package/cli/transport.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           if grep -E '^package/(\.github|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
@@ -118,10 +118,13 @@ jobs:
             for f in $hidden; do mv "node_modules/marque/$f.hidden" "node_modules/marque/$f"; done
           }
           core='
-            const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "isReader", "optimize", "optimizeHtml", "shouldOptimize"];
+            const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "htmlToMarkdown", "isReader", "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize"];
             check(JSON.stringify(Object.keys(m).sort()) === JSON.stringify(expected), "exports " + Object.keys(m));
-            const out = m.optimizeHtml("<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p></main></body></html>");
+            const out = m.optimizeHtml("<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p><a href=/contact>Contact sales</a></main></body></html>");
             check(!out.includes("<script") && !out.includes("<style") && out.includes("$15 per seat"), "optimizeHtml did not strip page weight: " + out);
+            check(m.prefersMarkdown("text/markdown") === true && m.prefersMarkdown("text/html") === false, "prefersMarkdown misread Accept");
+            const md = m.htmlToMarkdown(out, { url: "https://site.example/pricing" });
+            check(md?.includes("$15 per seat per month") && md.includes("https://site.example/contact"), "htmlToMarkdown lost a fact or a link: " + md);
           '
           smoke marque "cli cache analytics adapters" "$core"
           smoke marque/core "cli cache analytics adapters" "$core"
@@ -182,9 +185,11 @@ jobs:
 
           test "$(head -n 1 node_modules/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
           test "$(head -n 1 node_modules/marque/cli/report.mjs)" = '#!/usr/bin/env node' || { echo "cli/report.mjs lost its shebang"; exit 1; }
+          test "$(head -n 1 node_modules/marque/cli/measure.mjs)" = '#!/usr/bin/env node' || { echo "cli/measure.mjs lost its shebang"; exit 1; }
           test -x node_modules/.bin/marque
           ./node_modules/.bin/marque --help | grep -q 'marque check'
           ./node_modules/.bin/marque report --help | grep -q 'marque report'
+          ./node_modules/.bin/marque measure --help | grep -q 'marque measure'
           printf '%s\n' "$event" | ./node_modules/.bin/marque report --json > report.json
           node -e '
             const { input, totals } = JSON.parse(require("fs").readFileSync("report.json", "utf8"));
@@ -239,6 +244,7 @@ jobs:
             }
           '
           ./node_modules/.bin/marque report --help | grep -q 'marque report'
+          ./node_modules/.bin/marque measure --help | grep -q 'marque measure'
           cp "$RUNNER_TEMP/consumer/fixture.html" .
           ./node_modules/.bin/marque check --file fixture.html --public --expect-text '$15 per seat per month'
 

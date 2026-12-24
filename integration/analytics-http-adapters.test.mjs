@@ -16,6 +16,7 @@ import { createHandleRequest as createStatic } from "../adapters/static/index.mj
 import { createHandleRequest as createVercelHandler, createMiddleware, MIDDLEWARE_NEXT_HEADER } from "../adapters/vercel/index.mjs";
 import * as http from "../analytics/http.mjs";
 import * as analyticsIndex from "../analytics/index.mjs";
+import { createNodeIngressHandler } from "../analytics/ingress.mjs";
 import { INTERNAL_SUBREQUEST_HEADERS, READER_FAMILIES, validateEvent } from "../analytics/schema.mjs";
 import { aggregateStream } from "../cli/report.mjs";
 import { optimize } from "../core/index.mjs";
@@ -55,8 +56,8 @@ const web = handle => async ({ headers, search = "" }) => {
 };
 
 /** Every adapter entrypoint. Each sends one /pricing visit and resolves to the complete response. */
-async function buildAdapters(analytics, waitUntil = () => {}) {
-  const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics };
+async function buildAdapters(analytics, waitUntil = () => {}, extra = {}) {
+  const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin, analytics, ...extra };
   const context = new PlatformContext(waitUntil);
   const worker = createWorker(options);
   const middleware = createMiddleware({
@@ -69,6 +70,7 @@ async function buildAdapters(analytics, waitUntil = () => {}) {
     paths: ENROLLED_PATHS,
     fetch: (url, init) => fetchOrigin(new Request(url, init)),
     analytics,
+    ...extra,
   });
   return {
     cloudflare: web(request => worker.fetch(request, {}, context)),
@@ -374,6 +376,62 @@ test("retries reuse the Idempotency-Key, so each visit is stored once", TIMEOUT,
     assert.equal((await collector.report()).totals.requests, visits, kind);
   }
   await assertNoRejections();
+});
+
+test("base and extended events from the adapters reach the ingress's store whole, through a lost commit and a lost ACK", TIMEOUT, async t => {
+  guardFetch(t);
+  const assertNoRejections = watchRejections(t);
+  const lines = new Map(); // Idempotency-Key to canonical line
+  const commits = [];
+  const logs = [];
+  const store = {
+    async commit(key, line, event) {
+      commits.push([key, line, JSON.stringify(event)]);
+      const attempt = commits.filter(([other]) => other === key).length;
+      if (attempt === 1) return { status: "failed", reason: "db_unavailable" };
+      const isNew = !lines.has(key);
+      if (isNew) lines.set(key, line);
+      if (attempt === 2) throw new Error(`connection lost ${TOKEN}`); // stored, but not confirmed
+      return { status: isNew ? "created" : lines.get(key) === line ? "duplicate" : "conflict" };
+    },
+  };
+  const ingress = createNodeIngressHandler({
+    store, token: TOKEN, allowedEnvironments: ["production"], allowedAdapters: ["cloudflare", "vercel", "aws", "static"], allowedPages: ENROLLED_PATHS,
+    onLog: entry => { logs.push(entry); },
+  });
+  const { url } = await listen(t, ingress);
+  const { sink, results } = loopbackSink(url);
+  const received = [];
+  const onEvent = event => { received.push(JSON.stringify(event)); };
+  const off = await buildAdapters({ sink, onEvent });
+  const on = await buildAdapters({ sink, onEvent }, undefined, { metrics: true });
+  for (const name of NAMES) {
+    for (const adapters of [off, on]) {
+      await visitUnchanged(adapters, name, visitor(READER_UA));
+      await visitUnchanged(adapters, name, visitor(READER_UA, {}, "?plan=viewer-query-c4f8")); // a bypass
+    }
+  }
+  await until(() => results.length === received.length);
+  await assertNoRejections();
+
+  assert.equal(received.length, 4 * NAMES.length);
+  assert.deepEqual(results.map(outcome), received.map(() => ["ack", 200, 3]));
+  assert.deepEqual([...lines.values()].sort(), [...received].sort(), "stored exactly as the adapters recorded them");
+  for (const [key, line, event] of commits) assert.deepEqual([line, event], [lines.get(key), lines.get(key)], "every attempt has the same bytes");
+
+  const events = [...lines.values()].map(line => JSON.parse(line));
+  for (const event of events) assert.deepEqual(validateEvent(event), { ok: true });
+  for (const adapter of ["cloudflare", "aws", "static"]) {
+    const mine = events.filter(event => event.adapter === adapter);
+    assert.deepEqual([mine.length, mine.filter(event => event.metrics).length], [4, 2], adapter);
+    const served = mine.find(event => event.metrics && event.result === "compact");
+    assert.equal(served.metrics.format, "html", adapter);
+    assert.ok(Number.isSafeInteger(served.metrics.processingUs), adapter);
+  }
+  const { input } = await aggregateStream([[...lines.values()].map(line => `${line}\n`).join("")]);
+  assert.deepEqual([input.validEvents, input.invalidLines], [received.length, 0]);
+  for (const secret of [TOKEN, "viewer-query-c4f8", "/pricing"]) assert.ok(!JSON.stringify([logs, results]).includes(secret), secret);
+  assert.ok(![...lines.values()].join("").includes("viewer-query-c4f8"));
 });
 
 // --- Failures ----------------------------------------------------------------------

@@ -1,14 +1,14 @@
 # Releasing Marque
 
-Marque `0.1.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
+Marque `0.2.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
 `package.json` stays `"private": true`: nothing is published to the public npm
 registry. Operators get local artifacts and run them offline.
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.1.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery example, contributing guide, host icons, CI |
-| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.1.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque report` or `marque/vercel/overlay` in its build script |
-| The same files, packed by npm | `npm pack` | `marque-0.1.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.2.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery example, contributing guide, host icons, CI |
+| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.2.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque report` or `marque/vercel/overlay` in its build script |
+| The same files, packed by npm | `npm pack` | `marque-0.2.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
 All are built from the working tree with no network access, no dependencies and no
 credentials. `release/dist/` and `*.tgz` are git-ignored.
@@ -19,12 +19,15 @@ credentials. `release/dist/` and `*.tgz` are git-ignored.
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run release:source            # fails closed, writing nothing, if any curated file is missing
-npm run release:package           # release/dist/marque-0.1.0.tgz, fails closed the same way
-npm pack                          # optional: marque-0.1.0.tgz in the current directory, packed by npm
+npm run release:package           # release/dist/marque-0.2.0.tgz, fails closed the same way
+npm pack                          # optional: marque-0.2.0.tgz in the current directory, packed by npm
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`,
-`report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `transport.mjs`, `README.md`),
+`report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`, `README.md`,
+`MEASURE.md`),
+the Markdown converter (`core/markdown.mjs`), the `Accept` negotiation module (`core/negotiation.mjs`) and
+their tests (`core/markdown.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`),
 the portable cache and its guide (`cache/index.mjs`, `policy.mjs`, `memory.mjs`, `front.mjs`, `redis.mjs`,
 `README.md`) with its store conformance suite and tests (`conformance.mjs`, `cache.test.mjs`,
 `redis.test.mjs`, and the opt-in live suite `redis-live.mjs`),
@@ -36,7 +39,7 @@ the analytics modules and guides (`analytics/index.mjs`, `schema.mjs`,
 tests (`analytics/posthog-dashboard.mjs`, `posthog-dashboard.test.mjs`), the SQS
 consumer and its tests (`adapters/aws/consumer.mjs`, `consumer.test.mjs`), `adapters/cloudflare/verify.mjs`, the Vercel cache, prebuilt, overlay and
 pilot verification files (`adapters/vercel/CACHE.md`, `cache.mjs`, `cache.test.mjs`, `contracts.mjs`,
-`middleware.mjs`, `rewrites.mjs`, `overlay.mjs`, `overlay.test.mjs`, `prebuilt.mjs`, `prebuilt-bundle.mjs`,
+`markdown-metrics.test.mjs`, `middleware.mjs`, `rewrites.mjs`, `overlay.mjs`, `overlay.test.mjs`, `prebuilt.mjs`, `prebuilt-bundle.mjs`,
 `prebuilt-runtime.mjs`, `prebuilt.test.mjs`, `verify-pilot.mjs`,
 `verify-pilot.test.mjs`), the self-hosted event collector
 (`examples/analytics-collector/collector.mjs`, `README.md`), the Redis/Valkey queue tools
@@ -49,7 +52,9 @@ adapter, `integration/analytics-http-adapters.test.mjs`, the collector,
 `integration/analytics-collector.test.mjs`, the Redis/Valkey queue,
 `integration/analytics-queue.test.mjs` and the opt-in live `integration/analytics-queue-redis.live.mjs`,
 the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and PostHog,
-`integration/analytics-overlay-postgres-posthog.test.mjs`, and the import boundaries,
+`integration/analytics-overlay-postgres-posthog.test.mjs`, the measuring tool,
+`integration/measure.test.mjs`, `marque check --markdown`,
+`integration/check-markdown.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
 (`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md` and the
 eight `assets/hosts/` files (seven icons and their `README.md`). If any is missing the
@@ -81,7 +86,7 @@ without writing anything. `--out <dir>` writes somewhere else, with these limits
 
 Both scripts write their own POSIX USTAR/PAX stream (sorted paths under
 `marque-source-<version>/` or `package/`, mtime `2026-01-01T00:00:00Z`, uid/gid 0, empty owner
-names, mode `0755` for `cli/check.mjs`, `cli/report.mjs`,
+names, mode `0755` for `cli/check.mjs`, `cli/report.mjs`, `cli/measure.mjs`,
 `adapters/cloudflare/verify.mjs`, `adapters/static/access-log.mjs`,
 `adapters/static/build.mjs`, `examples/analytics-collector/collector.mjs`,
 `examples/analytics-queue/ingress.mjs`, `examples/analytics-queue/worker.mjs`,
@@ -101,11 +106,11 @@ What that guarantees:
 
 ```sh
 cd release/dist
-shasum -a 256 -c marque-source-0.1.0.tar.gz.sha256 marque-0.1.0.tgz.sha256     # macOS
-sha256sum -c marque-source-0.1.0.tar.gz.sha256 marque-0.1.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-source-0.2.0.tar.gz.sha256 marque-0.2.0.tgz.sha256     # macOS
+sha256sum -c marque-source-0.2.0.tar.gz.sha256 marque-0.2.0.tgz.sha256         # Linux
 
-mkdir -p /tmp/marque-check && tar -xzf marque-source-0.1.0.tar.gz -C /tmp/marque-check
-cd /tmp/marque-check/marque-source-0.1.0
+mkdir -p /tmp/marque-check && tar -xzf marque-source-0.2.0.tar.gz -C /tmp/marque-check
+cd /tmp/marque-check/marque-source-0.2.0
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run demo
@@ -134,7 +139,7 @@ and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package.
 
 ```sh
 mkdir site && cd site && npm init -y
-npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.1.0.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.2.0.tgz
 node -e 'import("marque").then((m) => console.log(Object.keys(m)))'
 node -e 'import("marque/cache").then((m) => console.log(typeof m.createCompactHtmlCache))'     # function
 node -e 'import("marque/cache/redis").then((m) => console.log(typeof m.createRedisCacheStore))' # function
@@ -149,6 +154,7 @@ node -e 'import("marque/vercel/overlay").then((m) => console.log(typeof m.overla
 npx marque --help
 npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review, 3 bypass
 npx marque report events.jsonl               # summarize marque.response.v1 events
+npx marque measure --help                    # options for measuring a live URL
 ```
 
 The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICENSE`, `core/*.mjs`,
@@ -156,12 +162,12 @@ The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICEN
 `analytics/*.mjs` (`index`, `schema`, `sinks`, `http`, `queue`, `redis`, `aws`, `postgres`, `ingress`,
 `posthog`), `analytics/README.md`,
 `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/*.mjs`,
-`cli/README.md`, the five Vercel overlay files (`adapters/vercel/overlay.mjs`,
+`cli/README.md`, `cli/MEASURE.md`, the five Vercel overlay files (`adapters/vercel/overlay.mjs`,
 `adapters/vercel/prebuilt-bundle.mjs`, `adapters/vercel/prebuilt-runtime.mjs`, `adapters/vercel/rewrites.mjs`,
 `adapters/vercel/contracts.mjs`), and the host icons and their credits, listed by exact name in
 `package.json` (`assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
 `cloudflare.svg`, `nextjs.svg`, `nginx.svg`, `nodejs.svg`, `vercel.svg`): no tests, store conformance or live-service harnesses, other adapter files, examples, integration suite or release
-tooling. The only `bin` is `marque`. `import "marque"` and `import "marque/core"` load the Web-API-only core
+tooling. The only `bin` is `marque`; `cli/measure.mjs` is packed as an executable but is not a second `bin`. `import "marque"` and `import "marque/core"` load the Web-API-only core
 and never import `cache/`, `analytics/` or `cli/`. `import "marque/cache"` loads the
 optional compact-page cache and never imports `cache/redis.mjs`, `analytics/` or `cli/`.
 `import "marque/cache/redis"` loads the Redis and Valkey store, which uses the client you pass in.
@@ -189,13 +195,13 @@ the source archive.
 ## Vendor and pin the package in a separate site repository
 
 A private site repository can carry the exact package file and install it with no registry.
-Copy `marque-0.1.0.tgz` and `marque-0.1.0.tgz.sha256` from `release/dist/` into its `vendor/`
+Copy `marque-0.2.0.tgz` and `marque-0.2.0.tgz.sha256` from `release/dist/` into its `vendor/`
 directory and verify them there:
 
 ```sh
 cd vendor
-shasum -a 256 -c marque-0.1.0.tgz.sha256     # macOS
-sha256sum -c marque-0.1.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-0.2.0.tgz.sha256     # macOS
+sha256sum -c marque-0.2.0.tgz.sha256         # Linux
 cd ..
 ```
 
@@ -204,7 +210,7 @@ Pin the file by path in the site's `package.json`:
 ```json
 {
   "dependencies": {
-    "marque": "file:./vendor/marque-0.1.0.tgz"
+    "marque": "file:./vendor/marque-0.2.0.tgz"
   }
 }
 ```
@@ -235,7 +241,7 @@ The pinned package has everything `marque/vercel/overlay` needs, so a Vercel sit
 
 Marque is licensed under `AGPL-3.0-only`. The package includes the full text in `LICENSE` and the host
 icon credits in `assets/hosts/README.md`. The matching source is
-`marque-source-0.1.0.tar.gz` with its `.sha256`, built from the same tree by
+`marque-source-0.2.0.tar.gz` with its `.sha256`, built from the same tree by
 `npm run release:source`. Keep it with the package it matches.
 
 ## What the source archive contains

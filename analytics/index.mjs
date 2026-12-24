@@ -7,6 +7,7 @@ import { requestEligibility } from "../core/policy.mjs";
 import {
   buildPageTable,
   createEvent,
+  EVENT_METRICS_KEYS,
   INTERNAL_SUBREQUEST_HEADERS,
   isReasonForResult,
   normalizeAdapter,
@@ -28,6 +29,8 @@ export * from "./sinks.mjs";
 // Core counted these bytes before it knew the body was decodable UTF-8 HTML, or
 // stopped part-way, so they are not a decoded HTML size.
 const NON_HTML_FALLBACK_REASONS = new Set(["binary_body", "stream_error", "too_large", "invalid_utf8", "unsupported_charset"]);
+
+const METRICS_FIELDS = EVENT_METRICS_KEYS.filter(key => key !== "schema");
 
 const byteCount = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
 
@@ -109,6 +112,18 @@ function guarded(run) {
   }
 }
 
+/** A property, or undefined when reading it throws: a bad metric must not lose the event. */
+function readQuietly(source, key) {
+  try {
+    return source?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** The metrics fields an adapter set. createEvent() checks them and adds `metrics` only if there is one. */
+const metricsFrom = meta => Object.fromEntries(METRICS_FIELDS.map(key => [key, readQuietly(meta, key)]));
+
 /**
  * Create a collector once per deployment, then call startRequest() per request.
  *
@@ -160,6 +175,7 @@ export function createAnalyticsCollector(options) {
     };
 
     const describeResponse = (response, meta) => {
+      const metrics = metricsFrom(meta);
       const status = guarded(() => response.status);
       const type = guarded(() => response.type);
       // Response.error() has status 0 and type "error": nothing was delivered.
@@ -167,14 +183,14 @@ export function createAnalyticsCollector(options) {
         !response || typeof response !== "object" || type === "error" ||
         !Number.isInteger(status) || status < 100 || status > 599
       ) {
-        return { result: "error", reason: "invalid_response" };
+        return { result: "error", reason: "invalid_response", ...metrics };
       }
       if (status >= 400) {
         // A bypass reason such as "query_string" says why Marque stood aside, not
         // why the origin failed.
         const statusReason = status >= 500 ? "upstream_5xx" : "upstream_4xx";
         const reason = isReasonForResult(meta.reason, "error") ? meta.reason : statusReason;
-        return { result: "error", reason };
+        return { result: "error", reason, ...metrics };
       }
 
       const measuredByAdapter = meta.htmlBytesBefore !== undefined || meta.htmlBytesAfter !== undefined;
@@ -184,8 +200,9 @@ export function createAnalyticsCollector(options) {
       };
       const compact = meta.rewritten === true || (meta.rewritten !== false && coreDecision?.outcome === "optimized");
       // An adapter can discard a finished rewrite and serve the original. Core's
-      // "optimized" decision, and its byte saving, then describe nothing served.
+      // "optimized" decision, its byte saving and its format then describe nothing served.
       const decision = !compact && coreDecision?.outcome === "optimized" ? null : coreDecision;
+      if (metrics.format === undefined) metrics.format = decision?.format;
       const coreBytes = {
         htmlBytesBefore: byteCount(decision?.bytesBefore),
         htmlBytesAfter: byteCount(decision?.bytesAfter),
@@ -193,17 +210,17 @@ export function createAnalyticsCollector(options) {
 
       if (compact) {
         const reason = normalizeReason(meta.reason ?? decision?.reason ?? "optimized", "compact");
-        return { result: "compact", reason, ...(measuredByAdapter ? adapterBytes : coreBytes) };
+        return { result: "compact", reason, ...(measuredByAdapter ? adapterBytes : coreBytes), ...metrics };
       }
 
       const reason = normalizeReason(
         meta.reason ?? decision?.reason ?? (status !== 200 ? "status_not_200" : "not_optimized"),
         "original",
       );
-      if (measuredByAdapter) return { result: "original", reason, ...adapterBytes };
+      if (measuredByAdapter) return { result: "original", reason, ...adapterBytes, ...metrics };
       const measuredByCore =
         coreBytes.htmlBytesBefore !== null && coreBytes.htmlBytesAfter !== null && !NON_HTML_FALLBACK_REASONS.has(reason);
-      return { result: "original", reason, ...(measuredByCore ? coreBytes : {}) };
+      return { result: "original", reason, ...(measuredByCore ? coreBytes : {}), ...metrics };
     };
 
     // Closures, not methods: adapters can pass observeDecision straight to
@@ -219,18 +236,31 @@ export function createAnalyticsCollector(options) {
         guarded(() => {
           if (snapshot === null || typeof snapshot !== "object") return;
           const { outcome, reason, bytesBefore, bytesAfter } = snapshot;
-          coreDecision = { outcome, reason, bytesBefore, bytesAfter };
+          coreDecision = { outcome, reason, bytesBefore, bytesAfter, format: readQuietly(snapshot, "format") };
         });
       },
       /**
        * Record the response actually served. `meta` may set `rewritten`, `reason`,
        * `htmlBytesBefore` and `htmlBytesAfter` where the adapter knows better than
-       * the observed core decision. On a 4xx/5xx only an error reason is used.
+       * the observed core decision. Both counts are decoded UTF-8 bytes:
+       * `htmlBytesBefore` of the original HTML, `htmlBytesAfter` of the
+       * representation served, HTML or Markdown.
+       *
+       * It may also set `format`, `processingUs`, `region`, `compression`,
+       * `compressedBytesBefore` and `compressedBytesAfter`. Any of them, or a
+       * format on the core decision, adds `metrics` to the event. `region` must
+       * come from the host's runtime metadata, never from a header.
+       *
+       * On a 4xx/5xx or unusable response only an error reason, `processingUs`
+       * and `region` are used.
        */
       recordResponse(response, meta) {
         return emitOnce(() => describeResponse(response, meta ?? {}));
       },
-      /** Record a response served without calling optimize(), with core's reason for the bypass. */
+      /**
+       * Record a response served without calling optimize(), with core's reason
+       * for the bypass. `meta` may set the same metrics fields as recordResponse().
+       */
       recordBypassResponse(response, request, enrolledPaths, meta) {
         return emitOnce(() => {
           let reason = meta?.reason;
@@ -239,14 +269,15 @@ export function createAnalyticsCollector(options) {
             const check = requestEligibility(request, paths);
             reason = check.ok ? (meta?.fallbackReason ?? "request_bypass") : check.reason;
           }
-          return describeResponse(response, { rewritten: false, reason });
+          return describeResponse(response, { rewritten: false, reason, ...metricsFrom(meta) });
         });
       },
-      /** Record that no response could be served. */
+      /** Record that no response could be served. `meta` may set `reason`, `processingUs` and `region`. */
       recordError(error, meta) {
         return emitOnce(() => ({
           result: "error",
           reason: meta?.reason ? normalizeReason(meta.reason, "error") : classifyErrorReason(error),
+          ...metricsFrom(meta),
         }));
       },
     };

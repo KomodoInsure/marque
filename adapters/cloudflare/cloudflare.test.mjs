@@ -1,8 +1,9 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 
@@ -14,7 +15,7 @@ import {
 import { USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { ENROLLED_PATHS, fetchOrigin } from "../../integration/site/origin.mjs";
 import worker, {
-  DEFAULT_PATHS, createHandleRequest, createWorker, normalizePaths,
+  DEFAULT_PATHS, assertSiteOrigin, createHandleRequest, createWorker, normalizePaths, parseSiteOrigin,
 } from "./index.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -478,11 +479,13 @@ describe("cloudflare: Workers runtime portability", () => {
 
   test("the Worker's whole import graph uses Web APIs only", () => {
     const root = join(here, "..", "..");
-    assert.deepEqual(graph.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")).sort(), [
+    const files = graph.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")).sort();
+    assert.deepEqual(files, [
       "adapters/cloudflare/index.mjs",
       "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-      "core/html.mjs", "core/index.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+      "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
     ]);
+    assert.equal(files.length, 11);
     for (const file of graph) {
       const source = readFileSync(file, "utf8");
       assert.doesNotMatch(source, /\bimport\s*\(/, `${file} uses dynamic import()`);
@@ -775,15 +778,27 @@ describe("cloudflare: optional onDecision hook", () => {
     const withoutOptions = optimizeCalls.filter((args) => args.length === 3);
     assert.equal(withOptions.length, 1, "exactly one optimize call passes a 4th argument");
     assert.equal(withoutOptions.length, 1, "a plain 3-argument optimize call remains");
-    assert.match(withOptions[0][3], /^\{\s*onDecision\s*:\s*observer\s*\}$/);
-    assert.match(code, /observer\s*\?\s*optimize\(request,\s*originResponse,\s*enrolled,\s*\{\s*onDecision:\s*observer\s*\}\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
+    assert.equal(withOptions[0][3], "options");
+    assert.match(code, /observer\s*\|\|\s*markdown\s*\?\s*optimize\(coreRequest,\s*originResponse,\s*enrolled,\s*options\)\s*:\s*optimize\(request,\s*originResponse,\s*enrolled\)/);
+    // Core sees another URL only for Markdown, and then only one on the configured origin.
+    assert.match(code, /const\s+coreRequest\s*=\s*markdown\s*\?\s*publicRequest\(request,\s*siteOrigin\)\s*:\s*request;/);
+    assert.equal(code.split("pathname").length - 1, 1, "the path is read once, to build that URL");
+    assert.ok(code.includes("return new Request(siteOrigin + url.pathname + url.search, { method: request.method, headers: request.headers });"));
+    // Those options are only ever the isolated observer, an explicit markdown: true and, when timed, a hook that reads the clock.
+    assert.match(code, /const\s+options\s*=\s*\{\s*\.\.\.\(observer\s*\?\s*\{\s*onDecision:\s*observer\s*\}\s*:\s*\{\}\),\s*\.\.\.\(markdown\s*\?\s*\{\s*markdown:\s*true\s*\}\s*:\s*\{\}\),\s*\.\.\.\(isTimed\s*\?\s*\{\s*onProcessingStart:\s*\(\)\s*=>\s*\{\s*startedAt\s*=\s*monotonicNow\(\);\s*\}\s*\}\s*:\s*\{\}\),?\s*\};/);
+    assert.match(code, /const\s+isTimed\s*=\s*metrics\s*&&\s*tracker\s*!==\s*null;/);
+    assert.doesNotMatch(code, /\boptions(?:\.\w+|\[[^\]]*\])\s*=[^=]/, "and never changed afterwards");
     assert.doesNotMatch(code, /optimize\([^)]*\bonDecision\s*[,)]/, "raw onDecision never passed to core");
     // The observer is only ever the isolated one, the tracker's own, or both in that order.
-    const observer = code.match(/const\s+observer\s*=([\s\S]*?);\n\s*let\s+result;/);
+    const observeDecision = code.match(/const\s+observeDecision\s*=([\s\S]*?);\n\s*const\s+observer\b/);
+    assert.ok(observeDecision, "the tracker's own observer present");
+    assert.match(observeDecision[1], /^\s*tracker\s*\?[\s\S]*tracker\.observeDecision\(markdown\s*\|\|\s*metrics\s*\?\s*snapshot\s*:\s*withoutFormat\(snapshot\)\);\s*\}\s*:\s*undefined$/);
+    assert.doesNotMatch(observeDecision[1], /\b(?:onDecision|safeOnDecision)\b/, "user code is never part of it");
+    const observer = code.match(/const\s+observer\s*=([\s\S]*?);\n\s*const\s+options\b/);
     assert.ok(observer, "composed observer present");
     assert.match(observer[1], /safeOnDecision\s*&&\s*tracker\s*\?/);
-    assert.match(observer[1], /tracker\.observeDecision\(snapshot\);\s*safeOnDecision\(snapshot\);/);
-    assert.match(observer[1], /safeOnDecision\s*\?\?\s*tracker\?\.observeDecision/);
+    assert.match(observer[1], /\bobserveDecision\(snapshot\);\s*safeOnDecision\(snapshot\);/);
+    assert.match(observer[1], /safeOnDecision\s*\?\?\s*observeDecision/);
     assert.doesNotMatch(observer[1], /\bonDecision\b/, "raw onDecision never composed");
 
     // Only core and analytics are imported, and requests analytics does not track keep the plain path.
@@ -792,7 +807,7 @@ describe("cloudflare: optional onDecision hook", () => {
 
     // No Node built-ins, diagnostic routes or headers.
     assert.doesNotMatch(source, /["']node:/);
-    for (const marker of ["headers.append", "new Response", "new Headers", "x-marque", "/__marque", ".well-known", "pathname", "console."]) {
+    for (const marker of ["headers.append", "new Response", "new Headers", "x-marque", "/__marque", ".well-known", "console."]) {
       assert.ok(!code.includes(marker), `index.mjs must not contain ${marker}`);
     }
 
@@ -812,6 +827,13 @@ describe("cloudflare: optional onDecision hook", () => {
     assert.ok(byEnvKeys.length >= 2, "byEnv is read and written");
     for (const key of byEnvKeys) assert.equal(key, "override", "byEnv keyed only by override");
     assert.doesNotMatch(code, /byEnv\.[a-z]+\([^)]*readerNoTransform/);
+
+    // The two serving options: exact strings from env, and nothing about them from the request.
+    assert.match(code, /value\s*===\s*"true"\s*\|\|\s*\(value\s*!==\s*"false"\s*&&\s*fallback\)/);
+    for (const name of ["MARKDOWN", "METRICS"]) {
+      assert.match(code, new RegExp(`envFlag\\(env\\?\\.MARQUE_${name}, ${name.toLowerCase()} === true\\)`));
+    }
+    assert.doesNotMatch(code, /cf-ray|cf-ipcountry|request\.cf|colo|forwarded|\baccept\b/i);
   });
 });
 
@@ -2220,5 +2242,502 @@ describe("cloudflare: opt-in response analytics", () => {
       const [, line] = /```json\n(.*)\n```/.exec(section);
       assert.ok(analytics.parseEventLine(line));
     });
+  });
+});
+
+// 5. Opt-in Markdown and metrics. Core decides who gets Markdown and makes it. The Worker
+// below is this adapter on a core whose optimize() keeps to that contract, whatever the
+// core of this checkout supports, and on this checkout's real analytics.
+describe("cloudflare: opt-in markdown and metrics", () => {
+  const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+  const WANTS_MARKDOWN = { accept: "text/markdown" };
+  const SITE_ORIGIN = "https://kestrel.example";
+  const UNMEASURED = { region: null, compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+  const reader = (headers = {}, path = "/pricing") => makeRequest({ path, ua: READER_UA, headers });
+  const snapshot = async (response) => ({ status: response.status, headers: [...response.headers], body: await response.text() });
+
+  const CORE = `
+    import * as real from "./real-index.mjs";
+    export * from "./real-index.mjs";
+    export const calls = [];
+    export const hooks = { during: null, omitFormat: false, claim: null, untyped: false, always: false, hookless: false };
+    const respond = (body, headers) => {
+      const response = new Response(body, { headers });
+      if (hooks.untyped) response.headers.delete("content-type");
+      return response;
+    };
+    export async function optimize(...args) {
+      const [request, response, paths, { onProcessingStart, ...options } = {}] = args;
+      calls.push(args);
+      // hookless: an older core that never calls onProcessingStart.
+      if (!hooks.hookless) onProcessingStart?.();
+      hooks.during?.();
+      const { markdown, onDecision } = options;
+      if (markdown !== true) {
+        // always: a core that names the format even when Markdown was not asked for.
+        const named = hooks.always && onDecision && ((snapshot) => onDecision({ ...snapshot, format: "html" }));
+        return named ? real.optimize(request, response, paths, { ...options, onDecision: named }) : real.optimize(request, response, paths, options);
+      }
+      const observe = onDecision && ((snapshot) => onDecision({ ...snapshot, format: snapshot.outcome === "optimized" ? hooks.claim ?? "html" : null }));
+      const html = response.clone();
+      const compact = await real.optimize(request, response, paths, observe && request.headers.get("accept") !== "text/markdown" ? { onDecision: observe } : {});
+      if (compact === response) return response;
+      const headers = new Headers(compact.headers);
+      headers.set("vary", headers.get("vary") + ", Accept");
+      if (request.headers.get("accept") !== "text/markdown") return respond(compact.body, headers);
+      headers.set("content-type", "text/markdown; charset=utf-8");
+      const body = "# Pricing\\n\\nTeam: $49/seat/mo\\n";
+      const bytesBefore = (await html.arrayBuffer()).byteLength;
+      onDecision?.({ outcome: "optimized", reason: "optimized", bytesBefore, bytesAfter: body.length, ...(hooks.omitFormat ? {} : { format: hooks.claim ?? "markdown" }) });
+      return respond(body, headers);
+    }`;
+
+  async function loadWorker(t) {
+    const dir = mkdtempSync(join(tmpdir(), "marque-cloudflare-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const name of ["core", "analytics", "adapters/cloudflare"]) {
+      mkdirSync(join(dir, name), { recursive: true });
+      const from = join(here, "..", "..", name);
+      for (const file of readdirSync(from)) if (/^[\w-]+\.mjs$/.test(file)) copyFileSync(join(from, file), join(dir, name, file));
+    }
+    renameSync(join(dir, "core/index.mjs"), join(dir, "core/real-index.mjs"));
+    writeFileSync(join(dir, "core/index.mjs"), CORE);
+    const load = (file) => import(pathToFileURL(join(dir, file)).href);
+    const { calls, hooks } = await load("core/index.mjs");
+    return { ...await load("adapters/cloudflare/index.mjs"), calls, hooks };
+  }
+
+  /** The last event of one request, checked against the schema, with its metrics apart. */
+  async function eventOf(send) {
+    const events = [];
+    const response = await send((event) => { events.push(event); });
+    assert.equal(events.length, 1);
+    assert.deepEqual(analytics.validateEvent(events[0]), { ok: true });
+    const { metrics, ...event } = events[0];
+    if (metrics) assert.equal(metrics.schema, "marque.metrics.v1");
+    const { schema, ...measured } = metrics ?? {};
+    return { response, event, metrics: metrics && measured };
+  }
+
+  test("off by default: core gets the same arguments as ever, and events have no metrics", async (t) => {
+    const { createWorker: create, createHandleRequest: createHandler, calls } = await loadWorker(t);
+    const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin };
+    for (const off of [{}, { markdown: false, metrics: false }, { markdown: "true", metrics: 1 }, { markdown: null, metrics: null }]) {
+      for (const env of [undefined, null, {}, { MARQUE_MARKDOWN: "1", MARQUE_METRICS: "TRUE" }, { MARQUE_MARKDOWN: true, MARQUE_METRICS: "" }]) {
+        calls.length = 0;
+        const response = await create({ ...options, ...off }).fetch(reader(WANTS_MARKDOWN), env);
+        assert.equal(calls[0].length, 3, "a plain 3-argument call");
+        assert.match(response.headers.get("content-type"), /^text\/html/);
+      }
+      const { event, metrics } = await eventOf((analytics) => createHandler({ ...options, ...off, analytics })(reader(WANTS_MARKDOWN)));
+      assert.deepEqual([event.result, metrics], ["compact", undefined]);
+      assert.deepEqual(Object.keys(calls.at(-1)[3]), ["onDecision"]);
+    }
+  });
+
+  test("markdown: readers that prefer it get core's Markdown, others compact HTML, browsers the origin object", async (t) => {
+    const { createWorker: create, createHandleRequest: createHandler, calls } = await loadWorker(t);
+    const { upstream, returned } = recordingUpstream();
+    const w = create({ paths: ENROLLED_PATHS, upstream, markdown: true, siteOrigin: SITE_ORIGIN });
+    const markdown = await w.fetch(reader(WANTS_MARKDOWN), {});
+    assert.deepEqual(calls[0][3], { markdown: true }, "without analytics no observer is added");
+    assert.equal(markdown.headers.get("content-type"), MARKDOWN_TYPE);
+    assert.equal(markdown.headers.get("cache-control"), "private, no-store");
+    assert.equal(markdown.headers.get("vary"), "Accept-Encoding, User-Agent, Accept");
+    assert.match(await markdown.text(), /^# Pricing/);
+
+    const html = await w.fetch(reader({ accept: "text/html" }), {});
+    assert.equal(html.headers.get("vary"), "Accept-Encoding, User-Agent, Accept");
+    await assertOptimized(html, "/pricing");
+    for (const request of [makeRequest({ path: "/pricing", ua: BROWSER_UA, headers: WANTS_MARKDOWN }), reader({ ...WANTS_MARKDOWN, cookie: "a=b" })]) {
+      assert.equal(await w.fetch(request, {}), returned.at(-1));
+    }
+    const viaHandler = await createHandler({ paths: ENROLLED_PATHS, upstream, markdown: true, siteOrigin: SITE_ORIGIN })(reader(WANTS_MARKDOWN));
+    assert.equal(viaHandler.headers.get("content-type"), MARKDOWN_TYPE);
+    const noTransform = await w.fetch(reader(WANTS_MARKDOWN), { MARQUE_READER_NO_TRANSFORM: "true" });
+    assert.equal(noTransform.headers.get("cache-control"), "private, no-store, no-transform");
+  });
+
+  test("env.MARQUE_MARKDOWN and env.MARQUE_METRICS turn each option on, or off whatever the code says", async (t) => {
+    const { createWorker: create } = await loadWorker(t);
+    for (const inCode of [false, true]) {
+      for (const [value, want] of [["true", true], ["false", false], [undefined, inCode], ["", inCode], ["TRUE", inCode], ["0", inCode], [true, inCode], [false, inCode]]) {
+        for (const paths of [undefined, "/pricing"]) {
+          const send = (options, env) => eventOf((analytics) => create({ paths: ENROLLED_PATHS, upstream: fetchOrigin, siteOrigin: SITE_ORIGIN, analytics, ...options })
+            .fetch(reader(WANTS_MARKDOWN), { MARQUE_PATHS: paths, ...env }));
+          const label = `${inCode} ${String(value)}`;
+          const markdown = await send({ markdown: inCode }, { MARQUE_MARKDOWN: value });
+          assert.equal(markdown.response.headers.get("content-type") === MARKDOWN_TYPE, want, label);
+          assert.equal(markdown.metrics?.format, want ? "markdown" : undefined, label);
+          const metrics = await send({ metrics: inCode }, { MARQUE_METRICS: value });
+          assert.equal(metrics.metrics !== undefined, want, label);
+          assert.match(metrics.response.headers.get("content-type"), /^text\/html/);
+        }
+      }
+    }
+  });
+
+  test("one Worker: concurrent requests with different env never share a setting", async (t) => {
+    const { createWorker: create } = await loadWorker(t);
+    const w = create({ paths: ENROLLED_PATHS, upstream: fetchOrigin, siteOrigin: SITE_ORIGIN });
+    const types = await Promise.all(Array.from({ length: 20 }, async (_, i) =>
+      (await w.fetch(reader(WANTS_MARKDOWN), i % 2 ? { MARQUE_MARKDOWN: "true" } : {})).headers.get("content-type")));
+    types.forEach((type, i) => assert.equal(type === MARKDOWN_TYPE, i % 2 === 1, String(i)));
+  });
+
+  test("events name the format served: markdown, html, or null for an original and an error", async (t) => {
+    const { createHandleRequest: createHandler } = await loadWorker(t);
+    const privately = async (request) => {
+      const response = await fetchOrigin(request);
+      return new Response(response.body, { headers: { ...Object.fromEntries(response.headers), "cache-control": "private" } });
+    };
+    const failing = async () => { throw new Error("origin down"); };
+    for (const metricsOn of [false, true]) {
+      const send = (headers, upstream = fetchOrigin) => eventOf((analytics) =>
+        createHandler({ paths: ENROLLED_PATHS, upstream, markdown: true, siteOrigin: SITE_ORIGIN, metrics: metricsOn, analytics })(reader(headers)));
+      const markdown = await send(WANTS_MARKDOWN);
+      assert.deepEqual([markdown.event.result, markdown.metrics.format], ["compact", "markdown"]);
+      assert.equal(markdown.event.htmlBytesAfter, Buffer.byteLength(await markdown.response.text()));
+      const html = await send({ accept: "text/html" });
+      assert.deepEqual([html.event.result, html.metrics.format], ["compact", "html"]);
+      const original = await send(WANTS_MARKDOWN, privately);
+      assert.deepEqual([original.event.result, original.metrics.format], ["original", null]);
+      // Never optimized, so there is nothing to say unless metrics are asked for.
+      const bypassed = await send({ ...WANTS_MARKDOWN, cookie: "a=b" });
+      assert.deepEqual([bypassed.event.result, bypassed.metrics], ["original", metricsOn ? { format: null, processingUs: null, ...UNMEASURED } : undefined]);
+
+      const events = [];
+      const handler = createHandler({ paths: ENROLLED_PATHS, upstream: failing, markdown: true, siteOrigin: SITE_ORIGIN, metrics: metricsOn, analytics: (event) => { events.push(event); } });
+      await assert.rejects(handler(reader(WANTS_MARKDOWN)), /origin down/);
+      assert.deepEqual(events.map((event) => [event.reason, event.metrics?.processingUs]), [["upstream_error", metricsOn ? null : undefined]]);
+    }
+  });
+
+  test("the format comes from the response's own type when core does not name it, and an observer cannot change it", async (t) => {
+    const { createHandleRequest: createHandler, hooks } = await loadWorker(t);
+    for (const omitFormat of [false, true]) {
+      hooks.omitFormat = omitFormat;
+      const onDecision = (snapshot) => { snapshot.format = "html"; };
+      const { metrics } = await eventOf((analytics) =>
+        createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, analytics, onDecision })(reader(WANTS_MARKDOWN)));
+      assert.equal(metrics.format, "markdown");
+    }
+  });
+
+  test("a core that names the wrong format cannot mislabel a response: its own type wins, and core is asked only without one", async (t) => {
+    const { createHandleRequest: createHandler, hooks } = await loadWorker(t);
+    for (const claim of ["markdown", "html"]) {
+      for (const [headers, served] of [[{ accept: "text/html" }, "html"], [WANTS_MARKDOWN, "markdown"]]) {
+        for (const untyped of [false, true]) {
+          Object.assign(hooks, { claim, untyped });
+          const { response, metrics } = await eventOf((analytics) =>
+            createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, analytics })(reader(headers)));
+          assert.equal(response.headers.has("content-type"), !untyped);
+          assert.equal(metrics.format, untyped ? claim : served, `${claim} ${served} ${untyped}`);
+        }
+      }
+    }
+  });
+
+  test("an event has exactly the ten base keys with both options off, and exactly `metrics` on top with either on", async (t) => {
+    const { createHandleRequest: createHandler } = await loadWorker(t);
+    for (const [options, keys] of [
+      [{}, analytics.EVENT_KEYS], [{ markdown: false, metrics: false }, analytics.EVENT_KEYS],
+      [{ markdown: true }, analytics.EVENT_EXTENDED_KEYS], [{ metrics: true }, analytics.EVENT_EXTENDED_KEYS],
+      [{ markdown: true, metrics: true }, analytics.EVENT_EXTENDED_KEYS],
+    ]) {
+      for (const headers of [{ accept: "text/html" }, WANTS_MARKDOWN]) {
+        const events = [];
+        await createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin, siteOrigin: SITE_ORIGIN, analytics: (event) => { events.push(event); }, ...options })(reader(headers));
+        assert.equal(events.length, 1);
+        assert.deepEqual(Object.keys(events[0]), [...keys], JSON.stringify(options));
+        assert.equal(keys.length, options.markdown || options.metrics ? 11 : 10);
+        assert.equal(events[0].metrics?.schema, keys.length === 11 ? "marque.metrics.v1" : undefined);
+        assert.deepEqual(analytics.validateEvent(events[0]), { ok: true });
+      }
+    }
+  });
+
+  test("a core that always names the format adds no metrics with both options off, and an observer still gets its snapshot", async (t) => {
+    const { createWorker: create, createHandleRequest: createHandler, hooks } = await loadWorker(t);
+    hooks.always = true;
+    const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin };
+    for (const off of [{}, { markdown: false, metrics: false }]) {
+      for (const observed of [false, true]) {
+        const [events, seen] = [[], []];
+        const all = {
+          ...options, ...off, analytics: (event) => { events.push(event); }, ...(observed ? { onDecision: (snapshot) => { seen.push(snapshot); } } : {}),
+        };
+        for (const send of [createHandler(all), (request) => create(all).fetch(request, {})]) {
+          await send(reader());
+          const event = events.at(-1);
+          assert.deepEqual(Object.keys(event), [...analytics.EVENT_KEYS]);
+          assert.deepEqual([event.result, event.reason], ["compact", "optimized"]);
+          assert.ok(event.htmlBytesAfter > 0 && event.htmlBytesAfter < event.htmlBytesBefore, "core's sizes are kept");
+          assert.deepEqual(analytics.validateEvent(event), { ok: true });
+        }
+        assert.equal(events.length, 2);
+        assert.deepEqual(seen.map(({ format, bytesAfter }) => [format, bytesAfter]), observed ? events.map((event) => ["html", event.htmlBytesAfter]) : []);
+      }
+    }
+    const { metrics } = await eventOf((analytics) => createHandler({ ...options, metrics: true, analytics })(reader()));
+    assert.equal(metrics.format, "html", "control: it is there when asked for");
+  });
+
+  test("processingUs is the time of core's work alone, without the origin or analytics", async (t) => {
+    const { createHandleRequest: createHandler, hooks } = await loadWorker(t);
+    let now = 1000;
+    t.mock.method(globalThis.performance, "now", () => now);
+    const upstream = async (request) => { now += 60_000; return fetchOrigin(request); };
+    for (const [ms, us] of [[3.5, 3500], [0.0001, 1], [12.3456, 12_346]]) {
+      hooks.during = () => { now += ms; };
+      const { metrics } = await eventOf((analytics) => createHandler({
+        paths: ENROLLED_PATHS, upstream, metrics: true, analytics: (event) => { now += 5000; analytics(event); },
+      })(reader()));
+      assert.deepEqual(metrics, { format: "html", processingUs: us, ...UNMEASURED });
+    }
+    hooks.during = () => { now += 2; throw new Error("core failed"); };
+    const { event, metrics } = await eventOf((analytics) => createHandler({ paths: ENROLLED_PATHS, upstream, metrics: true, analytics })(reader()));
+    assert.deepEqual([event.result, event.reason, metrics], ["original", "runtime_error", { format: null, processingUs: 2000, ...UNMEASURED }]);
+  });
+
+  test("real core: a page that streams in slowly is not counted as processing", async () => {
+    for (const accept of ["text/html", "text/markdown"]) {
+      const bytes = new Uint8Array(await (await fetchOrigin(reader())).arrayBuffer());
+      const chunks = [bytes.slice(0, 200), bytes.slice(200)];
+      const upstream = async () => new Response(new ReadableStream({
+        async pull(controller) {
+          await new Promise((done) => { setTimeout(done, 80); });
+          if (chunks.length) controller.enqueue(chunks.shift()); else controller.close();
+        },
+      }), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+      const started = performance.now();
+      const { event, metrics } = await eventOf((analytics) =>
+        createHandleRequest({ paths: ENROLLED_PATHS, upstream, markdown: true, siteOrigin: SITE_ORIGIN, metrics: true, analytics })(reader({ accept })));
+      assert.ok(performance.now() - started >= 150, "control: the page did stream slowly");
+      assert.deepEqual([event.result, metrics.format], ["compact", accept.slice(5)]);
+      assert.ok(Number.isSafeInteger(metrics.processingUs) && metrics.processingUs > 0 && metrics.processingUs < 50_000, String(metrics.processingUs));
+    }
+  });
+
+  test("processingUs is null, never a guess, when core does not say it started", async (t) => {
+    const { createHandleRequest: createHandler, hooks } = await loadWorker(t);
+    let now = 1000;
+    let reads = 0;
+    t.mock.method(globalThis.performance, "now", () => { reads++; return now; });
+    const unknown = async (reason, upstream = fetchOrigin) => {
+      const { event, metrics } = await eventOf((analytics) => createHandler({ paths: ENROLLED_PATHS, upstream, metrics: true, analytics })(reader()));
+      assert.deepEqual([event.reason, metrics.processingUs], [reason, null]);
+    };
+    hooks.hookless = true;
+    hooks.during = () => { now += 5; };
+    await unknown("optimized");
+    hooks.during = () => { now += 5; throw new Error("core failed"); };
+    await unknown("runtime_error");
+    assert.equal(reads, 0, "no start, so no clock is read");
+    // Real core: there was nothing to work on.
+    const empty = async () => new Response("", { headers: { "content-type": "text/html", "cache-control": "public" } });
+    const { event, metrics } = await eventOf((analytics) => createHandleRequest({ paths: ENROLLED_PATHS, upstream: empty, metrics: true, analytics })(reader()));
+    assert.deepEqual([event.reason, metrics.processingUs, reads], ["empty_body", null, 0]);
+  });
+
+  test("a clock that stands still, runs back, lies, throws or is missing gives null, never zero", async (t) => {
+    const send = () => eventOf((analytics) => createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, metrics: true, analytics })(reader()));
+    const real = globalThis.performance;
+    t.after(() => { Object.defineProperty(globalThis, "performance", { value: real, configurable: true, writable: true }); });
+    const { metrics: { processingUs } } = await send();
+    assert.ok(Number.isSafeInteger(processingUs) && processingUs > 0, String(processingUs));
+    let ticks = 100;
+    for (const fake of [
+      { now: () => 5 }, { now: () => ticks-- }, { now: () => NaN }, { now: () => "x" }, { now: () => { throw new Error("no clock"); } }, { now: 5 }, {}, undefined, null,
+    ]) {
+      Object.defineProperty(globalThis, "performance", { value: fake, configurable: true, writable: true });
+      const { response, metrics } = await send();
+      assert.deepEqual(metrics, { format: "html", processingUs: null, ...UNMEASURED });
+      await assertOptimized(response, "/pricing");
+    }
+  });
+
+  test("region stays null and no header value is recorded, whatever the request claims", async () => {
+    const headers = { "cf-ray": "8f0a1b2c3d4e5f60-IAD", "cf-ipcountry": "DE", "x-forwarded-for": "203.0.113.9", "x-vercel-id": "iad1::abc", "x-amz-cf-pop": "FRA56-P1" };
+    const events = [];
+    const w = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN, metrics: true, analytics: (event) => { events.push(event); } });
+    const request = reader(headers);
+    Object.defineProperty(request, "cf", { value: { colo: "IAD", country: "DE" } });
+    await w.fetch(request, {});
+    assert.equal(events.length, 1);
+    const { schema, processingUs, format, ...rest } = events[0].metrics;
+    assert.deepEqual(rest, UNMEASURED);
+    assert.doesNotMatch(JSON.stringify(events), /iad|"DE"|203\.0|FRA56/i);
+  });
+
+  test("metrics never change a response, and without analytics nothing is measured", async (t) => {
+    let reads = 0;
+    const now = globalThis.performance.now.bind(globalThis.performance);
+    const mock = t.mock.method(globalThis.performance, "now", () => { reads++; return now(); });
+    const options = { paths: ENROLLED_PATHS, upstream: fetchOrigin, siteOrigin: SITE_ORIGIN };
+    const requests = [() => reader(), () => reader(WANTS_MARKDOWN), () => reader({}, "/guides/migration"), () => makeRequest({ path: "/pricing", ua: BROWSER_UA })];
+    for (const markdown of [false, true]) {
+      for (const makeRequestAgain of requests) {
+        const want = await snapshot(await createHandleRequest({ ...options, markdown })(makeRequestAgain()));
+        reads = 0;
+        assert.deepEqual(await snapshot(await createHandleRequest({ ...options, markdown, metrics: true })(makeRequestAgain())), want);
+        assert.deepEqual(await snapshot(await createWorker({ ...options, markdown }).fetch(makeRequestAgain(), { MARQUE_METRICS: "true" })), want);
+        assert.equal(reads, 0, "no destination, so no clock is read");
+        assert.deepEqual(await snapshot(await createHandleRequest({ ...options, markdown, metrics: true, analytics: () => {} })(makeRequestAgain())), want);
+      }
+    }
+    mock.mock.restore();
+  });
+
+  test("with this checkout's core, output equals core.optimize() with the same option", async () => {
+    for (const headers of [{}, WANTS_MARKDOWN, { accept: "text/html, text/markdown;q=0.5" }]) {
+      const want = await snapshot(await core.optimize(reader(headers), await fetchOrigin(reader(headers)), ENROLLED_PATHS, { markdown: true }));
+      assert.deepEqual(await snapshot(await createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, siteOrigin: SITE_ORIGIN })(reader(headers))), want);
+    }
+  });
+
+  const INVALID_ORIGINS = [
+    "", " ", "kestrel.example", "//kestrel.example", "ftp://kestrel.example", "file:///x", "https://kestrel.example/sub", "https://kestrel.example//",
+    "https://user:pw@kestrel.example", "https://kestrel.example?a=1", "https://kestrel.example#x", "https://kestrel.example?", " https://kestrel.example",
+    "https://kestrel.example ", "https://kestrel.example\n", "https://KESTREL.example", "https://kestrel.example:443", "https://marque.invalid", "https://marque.invalid.",
+    "https://invalid", 1, true, false, {}, ["https://kestrel.example"],
+  ];
+  test("siteOrigin: an exact http or https origin, required in code by createHandleRequest", () => {
+    for (const [value, want] of [
+      ["https://kestrel.example", "https://kestrel.example"], ["https://kestrel.example/", "https://kestrel.example"],
+      ["http://127.0.0.1:8787", "http://127.0.0.1:8787"], ["https://notinvalid.example", "https://notinvalid.example"],
+    ]) {
+      assert.equal(parseSiteOrigin(value), want);
+      assert.equal(assertSiteOrigin(value), want);
+    }
+    for (const none of [undefined, null]) {
+      assert.equal(parseSiteOrigin(none), null);
+      assert.equal(assertSiteOrigin(none), null);
+      assert.throws(() => createHandleRequest({ markdown: true, siteOrigin: none }), { name: "TypeError", message: "siteOrigin is required when markdown is true" });
+      for (const markdown of [false, undefined, "true", 1]) assert.equal(typeof createHandleRequest({ markdown, siteOrigin: none }), "function");
+      assert.equal(typeof createWorker({ markdown: true, siteOrigin: none }).fetch, "function", "env can still name it");
+    }
+    assert.throws(() => createHandleRequest({ markdown: true }), TypeError);
+    for (const bad of INVALID_ORIGINS) {
+      assert.equal(parseSiteOrigin(bad), null, String(bad));
+      assert.throws(() => assertSiteOrigin(bad), TypeError, String(bad));
+      for (const create of [createHandleRequest, createWorker]) {
+        for (const markdown of [false, true]) {
+          assert.throws(() => create({ markdown, siteOrigin: bad }), (error) => error instanceof TypeError && !error.message.includes("pw"), String(bad));
+        }
+      }
+    }
+  });
+
+  /** Kestrel, except that a page may not name its canonical URL, so the source line shows the URL core was given. */
+  const editedOrigin = (edit) => async (request) => {
+    const { pathname, search } = new URL(request.url);
+    const response = await fetchOrigin(new Request(`https://kestrel.example${pathname}${search}`, { headers: request.headers }));
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    return new Response(edit(await response.text()), { status: response.status, headers });
+  };
+  const withoutCanonical = (html) => html.replace(/<link rel="canonical"[^>]*>/, "");
+  const from = (url, headers) => new Request(url, { headers: { "user-agent": READER_UA, ...headers } });
+  const UNTRUSTED = ["https://evil.example/pricing", "http://127.0.0.1:8787/pricing", "https://marque.someone.workers.dev/pricing", "http://kestrel.example/pricing"];
+
+  test("real core: Markdown names siteOrigin whatever host was asked for, and upstream still gets the original request", async () => {
+    const spoofed = { ...WANTS_MARKDOWN, "x-forwarded-host": "evil.example", forwarded: "host=evil.example" };
+    for (const [edit, provenance] of [[(html) => html, "Canonical: https://kestrel.example/pricing"], [withoutCanonical, "Source: https://kestrel.example/pricing"]]) {
+      const { upstream, calls } = recordingUpstream(editedOrigin(edit));
+      const options = { paths: ENROLLED_PATHS, upstream, markdown: true };
+      const handlers = {
+        createHandleRequest: createHandleRequest({ ...options, siteOrigin: SITE_ORIGIN }),
+        "createWorker, code": (request) => createWorker({ ...options, siteOrigin: `${SITE_ORIGIN}/` }).fetch(request, {}),
+        "createWorker, env": (request) => createWorker(options).fetch(request, { MARQUE_SITE_ORIGIN: SITE_ORIGIN }),
+        "createWorker, env over code": (request) => createWorker({ ...options, siteOrigin: "https://old.example" }).fetch(request, { MARQUE_SITE_ORIGIN: SITE_ORIGIN }),
+      };
+      for (const [name, handle] of Object.entries(handlers)) {
+        for (const url of [`${SITE_ORIGIN}/pricing`, ...UNTRUSTED]) {
+          const request = from(url, spoofed);
+          const response = await handle(request);
+          assert.equal(calls.at(-1), request, `${name} ${url}: the same Request object`);
+          assert.equal(response.headers.get("content-type"), MARKDOWN_TYPE);
+          const text = await response.text();
+          assert.ok(text.startsWith(`${provenance}\n\n# Kestrel pricing`), `${name} ${url}: ${text}`);
+          assert.ok(text.includes("[migration guide](https://kestrel.example/guides/migration)"), `${name} ${url}`);
+          assert.doesNotMatch(text + JSON.stringify([...response.headers]), /evil\.example|127\.0\.0\.1|workers\.dev|old\.example|http:\/\/kestrel/, `${name} ${url}`);
+        }
+      }
+    }
+  });
+
+  test("real core: without a usable site origin a Worker keeps serving compact HTML, never Markdown with the request's host", async () => {
+    const upstream = editedOrigin(withoutCanonical);
+    const options = { paths: ENROLLED_PATHS, upstream };
+    const want = await snapshot(await createWorker(options).fetch(from(UNTRUSTED[0], WANTS_MARKDOWN), {}));
+    assert.match(new Headers(want.headers).get("content-type"), /^text\/html/);
+    const cases = [
+      ...[undefined, null, ""].map((value) => [{}, value]), // nothing set anywhere
+      ...INVALID_ORIGINS.filter((bad) => bad !== "").flatMap((bad) => [[{}, bad], [{ siteOrigin: SITE_ORIGIN }, bad]]), // a bad override is not skipped
+    ];
+    for (const [code, value] of cases) {
+      for (const [inCode, env] of [[{}, { MARQUE_MARKDOWN: "true" }], [{ markdown: true }, {}]]) {
+        const events = [];
+        const w = createWorker({ ...options, ...code, ...inCode, analytics: (event) => { events.push(event); } });
+        for (const url of UNTRUSTED) {
+          const response = await w.fetch(from(url, WANTS_MARKDOWN), { MARQUE_SITE_ORIGIN: value, ...env });
+          assert.deepEqual(await snapshot(response), want, `${String(value)} ${url}`);
+        }
+        assert.deepEqual(events.map((event) => [event.result, "metrics" in event]), UNTRUSTED.map(() => ["compact", false]));
+      }
+    }
+    for (const value of [undefined, null, ""]) {
+      const response = await createWorker({ ...options, siteOrigin: SITE_ORIGIN }).fetch(from(UNTRUSTED[0], WANTS_MARKDOWN), { MARQUE_MARKDOWN: "true", MARQUE_SITE_ORIGIN: value });
+      assert.equal(response.headers.get("content-type"), MARKDOWN_TYPE, "unset keeps the option set in code");
+    }
+  });
+
+  test("real core: compact HTML fallback, Vary, robots and metrics", async () => {
+    const NOINDEX = (html) => html.replace("<title>", '<meta name="robots" content="noindex"><title>');
+    // Cents or a footnote? Core does not guess.
+    const UNCONVERTIBLE = (html) => html.replace("$19/seat/mo", "$19<sup>99</sup>");
+    for (const [accept, edit, format] of [
+      ["text/markdown", (html) => html, "markdown"], ["text/markdown", NOINDEX, "markdown"], ["text/html", NOINDEX, "html"],
+      ["text/html, text/markdown;q=0.5", (html) => html, "html"], ["*/*", (html) => html, "html"], ["text/markdown", UNCONVERTIBLE, "html"],
+    ]) {
+      const upstream = editedOrigin(edit);
+      const { response, event, metrics } = await eventOf((analytics) =>
+        createHandleRequest({ paths: ENROLLED_PATHS, upstream, markdown: true, siteOrigin: SITE_ORIGIN, metrics: true, analytics })(from(UNTRUSTED[0], { accept })));
+      const body = await response.text();
+      assert.match(response.headers.get("content-type"), format === "markdown" ? /^text\/markdown; charset=utf-8$/ : /^text\/html/, accept);
+      for (const name of ["User-Agent", "Accept"]) assert.ok(response.headers.get("vary").split(", ").includes(name), response.headers.get("vary"));
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal(response.headers.get("x-robots-tag"), format === "markdown" && edit === NOINDEX ? "noindex" : null);
+      if (format === "html") assert.equal(body, core.optimizeHtml(await (await upstream(from(UNTRUSTED[0]))).text()));
+      assert.deepEqual([event.result, event.htmlBytesAfter, metrics.format], ["compact", Buffer.byteLength(body), format]);
+      const { processingUs, ...rest } = metrics;
+      assert.ok(Number.isSafeInteger(processingUs) && processingUs > 0, String(processingUs));
+      assert.deepEqual(rest, { format, ...UNMEASURED });
+    }
+  });
+
+  test("real core: what the page said in its head becomes headers on Markdown only", async () => {
+    const site = "https://aster.example";
+    const html = `<!doctype html><html><head><title>Pricing</title><link rel="canonical" href="${site}/pricing"><meta name="robots" content="noindex, noai, max-snippet:0">` +
+      `<style>${"p { color: navy } ".repeat(40)}</style></head><body><main><h1>Pricing</h1><p>${"Starter is $19 per seat. ".repeat(20)}</p></main></body></html>`;
+    const upstream = async () => new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60", "x-robots-tag": "googlebot: noarchive" } });
+    const headersFor = async (accept) => {
+      const { headers } = await createHandleRequest({ paths: ENROLLED_PATHS, upstream, markdown: true, siteOrigin: site })(from(`${site}/pricing`, { accept }));
+      return ["content-type", "x-robots-tag", "x-content-type-options", "link"].map((name) => headers.get(name));
+    };
+    assert.deepEqual(await headersFor("text/markdown"), [
+      MARKDOWN_TYPE, "noindex, noai, max-snippet:0, googlebot: noarchive", "nosniff", `<${site}/pricing>; rel="canonical"`,
+    ]);
+    assert.deepEqual(await headersFor("text/html"), ["text/html; charset=utf-8", "googlebot: noarchive", null, null]);
+  });
+
+  test("wrangler.toml lists these settings only as commented options", () => {
+    const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+    for (const [name, value] of [["MARQUE_MARKDOWN", "true"], ["MARQUE_SITE_ORIGIN", SITE_ORIGIN], ["MARQUE_METRICS", "true"]]) {
+      assert.match(toml, new RegExp(`^# ${name} = "${value}"$`, "m"));
+      assert.ok(!toml.replace(/#.*$/gm, "").includes(name));
+    }
   });
 });

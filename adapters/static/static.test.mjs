@@ -12,16 +12,18 @@ import { describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { parseEventLine, validateEvent } from "../../analytics/index.mjs";
+import { EVENT_EXTENDED_KEYS, parseEventLine, validateEvent } from "../../analytics/index.mjs";
 import { aggregateStream } from "../../cli/report.mjs";
 import * as core from "../../core/index.mjs";
+import { inspectHtml } from "../../core/html.mjs";
 import { READER_PATTERN_FLAGS, READER_PATTERN_SOURCE, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import { makeRequest, registerAcceptanceSuite } from "../../integration/acceptance/harness.mjs";
 import { ENROLLED_PAGES, NON_READER_USER_AGENTS, STALE_HEADERS, USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
 import { MIGRATION_HTML, PRICING_HTML, APP_HTML } from "../../integration/site/pages.mjs";
 import {
-  CONDITIONAL_HEADERS, buildVariants, createDirHandler, createHandleRequest, generateStaticDir, selectVariant,
+  CONDITIONAL_HEADERS, buildVariants, createDirHandler, createHandleRequest, generateStaticDir, isSiteOrigin, markdownVariantPath,
+  selectVariant, variantPath, variantResponse,
 } from "./index.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -63,9 +65,9 @@ async function withTmp(fn) {
   }
 }
 
-async function cli(dist, paths) {
+async function cli(dist, paths, flags = []) {
   try {
-    const { stdout, stderr } = await run(process.execPath, [BUILD, "--dist", dist, "--paths", paths.join(",")]);
+    const { stdout, stderr } = await run(process.execPath, [BUILD, "--dist", dist, "--paths", paths.join(","), ...flags]);
     return { code: 0, stdout, stderr };
   } catch (error) {
     return { code: error.code, stdout: error.stdout, stderr: error.stderr };
@@ -104,11 +106,13 @@ async function listFiles(dir) {
   return out.sort();
 }
 
-function assertVariantHeaders(response) {
+function assertVariantHeaders(response, { type = "text/html", vary = "Accept-Encoding, User-Agent", robots = "noindex" } = {}) {
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.equal(response.headers.get("content-type"), `${type}; charset=utf-8`);
   assert.equal(response.headers.get("cache-control"), "private, no-store");
-  assert.equal(response.headers.get("vary"), "Accept-Encoding, User-Agent");
+  assert.equal(response.headers.get("vary"), vary);
+  assert.equal(response.headers.get("x-robots-tag"), robots);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
   for (const name of [...STALE_HEADERS, "vercel-cdn-cache-control", "set-cookie"]) {
     assert.equal(response.headers.has(name), false, `stale header ${name}`);
   }
@@ -1238,5 +1242,961 @@ describe("static: opt-in response analytics", () => {
     assert.deepEqual({ ...reasons.original }, { unsafe_request_header: 1, variant_unavailable: 1 });
     assert.deepEqual({ ...reasons.error }, { upstream_4xx: 1 });
     assert.deepEqual(report.byPage.map((p) => [p.page, p.requests]), [["/pricing", 3], ["/guides/migration", 2]]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Opt-in Markdown variants and serving metrics
+
+describe("static: opt-in Markdown and metrics", () => {
+  const MD_ACCEPT = { accept: "text/markdown" };
+  const NEGOTIATED = "Accept-Encoding, User-Agent, Accept";
+  // Core owns both contracts and tests them. These stand-ins only follow their shape,
+  // so the adapter's own behavior is tested whatever core's output looks like.
+  const prefersMarkdown = (accept) => accept === MD_ACCEPT.accept;
+  const MARK = "<!-- test markdown -->";
+  const htmlToMarkdown = (html, { url } = {}) => `${MARK}\n# ${/<title>([^<]*)/.exec(html)[1]}\n${url ?? "no url"}\n`;
+  const assertMarkdown = async (res, label) => {
+    assertVariantHeaders(res, { type: "text/markdown", vary: NEGOTIATED });
+    const text = await res.text();
+    assert.ok(text.startsWith(MARK), label);
+    return text;
+  };
+  const assertCompactHtml = async (res, p = "/pricing") => {
+    assertVariantHeaders(res, { vary: NEGOTIATED });
+    assertVariantFacts(await res.text(), p);
+  };
+  const md = (dist, p = "/pricing") => path.join(dist, "_marque", ...p.slice(1).split("/"), "index.md");
+
+  async function withDist(fn) {
+    await withTmp(async (tmp) => {
+      const dist = path.join(tmp, "dist");
+      await put(path.join(dist, "pricing", "index.html"), PRICING_HTML);
+      await put(path.join(dist, "guides", "migration.html"), MIGRATION_HTML);
+      await fn(dist);
+    });
+  }
+
+  /** Both request handlers over the same pages, built with `options`. */
+  async function withHandlers(options, fn) {
+    await withDist(async (dist) => {
+      await generateStaticDir({ distDir: dist, paths: ENROLLED_PATHS, htmlToMarkdown, ...options });
+      const all = { paths: ENROLLED_PATHS, prefersMarkdown, htmlToMarkdown, ...options };
+      await fn([
+        ["createDirHandler", (more) => createDirHandler({ distDir: dist, ...all, ...more })],
+        ["createHandleRequest", (more) => createHandleRequest({ upstream: fetchOrigin, origin: ORIGIN_URL, ...all, ...more })],
+      ], dist);
+    });
+  }
+
+  test("paths and headers of each variant", () => {
+    assert.equal(markdownVariantPath("/"), "/_marque/index.md");
+    assert.equal(markdownVariantPath("/guides/migration"), "/_marque/guides/migration/index.md");
+    assert.equal(markdownVariantPath("/pricing", "out"), "/out/pricing/index.md");
+    assertVariantHeaders(variantResponse("x"));
+    assertVariantHeaders(variantResponse("x", "GET", { format: "html" }));
+    assertVariantHeaders(variantResponse("x", "GET", { markdown: true }), { vary: NEGOTIATED });
+    assertVariantHeaders(variantResponse("x", "GET", { markdown: true, format: "html" }), { vary: NEGOTIATED });
+    assertVariantHeaders(variantResponse("x", "GET", { format: "markdown" }), { type: "text/markdown", vary: NEGOTIATED });
+    assert.equal(variantResponse("x", "HEAD", { format: "markdown" }).body, null);
+  });
+
+  test("selectVariant: Markdown only when it is on, preferred and the request is eligible", () => {
+    const on = { markdown: true, prefersMarkdown };
+    const pick = (headers, options, p = "/pricing", ua = READER_UA) => selectVariant(req(p, ua, headers), ENROLLED_PATHS, options);
+    assert.equal(pick(MD_ACCEPT, on), markdownVariantPath("/pricing"));
+    assert.equal(pick({}, on), variantPath("/pricing"));
+    assert.equal(pick({ accept: "text/html" }, on), variantPath("/pricing"));
+    for (const off of [undefined, null, {}, { prefersMarkdown }, { ...on, markdown: false }, { ...on, markdown: "true" }]) {
+      assert.equal(pick(MD_ACCEPT, off), variantPath("/pricing"), JSON.stringify(off));
+    }
+    // Accept widens nothing: each bypass still means the original page.
+    assert.equal(pick(MD_ACCEPT, on, "/pricing?a=1"), null);
+    assert.equal(pick(MD_ACCEPT, on, "/pricing", BROWSER_UA), null);
+    for (const [name, value] of Object.entries(BYPASS_HEADERS)) assert.equal(pick({ ...MD_ACCEPT, [name]: value }, on), null, name);
+    // Anything but a clear yes is HTML.
+    for (const unsure of [() => "yes", () => 1, async () => true, () => { throw new Error("prefers"); }, "text/markdown"]) {
+      assert.equal(pick(MD_ACCEPT, { markdown: true, prefersMarkdown: unsure }), variantPath("/pricing"));
+    }
+    let seen;
+    pick({}, { markdown: true, prefersMarkdown: (accept) => { seen = accept; } });
+    assert.equal(seen, null, "a missing Accept header is null");
+  });
+
+  // By default core reads Accept, by the rules of RFC 9110, and converts the pages.
+  const ASKS_FOR_MARKDOWN = ["text/markdown", "text/markdown;q=1, text/html;q=0.5", "text/markdown, */*;q=0.1", "TEXT/Markdown; charset=utf-8"];
+  const TAKES_HTML = [
+    undefined, "text/html", "text/html, text/markdown", "text/markdown, text/html", "text/html, text/markdown;q=0.5", "*/*", "text/*", "text/markdown;q=0",
+    "text/markdown;q=2", "text/markdown;;", 'text/markdown, "', "text/markdown text/html", `text/markdown;x=${"x".repeat(5000)}`, // malformed or oversized
+  ];
+  const accepting = (accept) => (accept === undefined ? {} : { accept });
+
+  test("core's own Accept rules pick the variant without an override", () => {
+    const pick = (accept) => selectVariant(req("/pricing", READER_UA, accepting(accept)), ENROLLED_PATHS, { markdown: true });
+    for (const accept of ASKS_FOR_MARKDOWN) assert.equal(pick(accept), markdownVariantPath("/pricing"), accept);
+    for (const accept of TAKES_HTML) assert.equal(pick(accept), variantPath("/pricing"), accept);
+  });
+
+  test("both handlers serve core's Markdown by core's Accept rules without an override, and their events are valid", async () => {
+    await withHandlers({ markdown: true, siteOrigin: ORIGIN_URL, prefersMarkdown: undefined, htmlToMarkdown: undefined }, async (handlers) => {
+      for (const [name, make] of handlers) {
+        const events = [];
+        const handle = await make({ metrics: true, analytics: (event) => { events.push(event); } });
+        for (const p of ENROLLED_PATHS) {
+          for (const [accepts, format] of [[ASKS_FOR_MARKDOWN, "markdown"], [TAKES_HTML, "html"]]) {
+            for (const accept of accepts) {
+              const label = `${name} ${p} ${accept}`;
+              const res = await handle(req(p, READER_UA, accepting(accept)));
+              if (format === "markdown") {
+                assertVariantHeaders(res, { type: "text/markdown", vary: NEGOTIATED });
+                const text = await res.text();
+                assert.match(text, /^# \S/m, label);
+                assert.ok(text.includes(ORIGIN_URL + p), `${label}: names its source`);
+                assert.doesNotMatch(text, /<(?:script|style|html|div)\b/i, label);
+                for (const fact of p === "/pricing" ? ["$49", OLD_LIMIT] : []) assert.ok(text.includes(fact), `${label}: ${fact}`);
+              } else {
+                await assertCompactHtml(res, p);
+              }
+              const [event, ...more] = events.splice(0);
+              assert.equal(more.length, 0, label);
+              assert.deepEqual(validateEvent(event), { ok: true }, label);
+              assert.deepEqual(Object.keys(event), [...EVENT_EXTENDED_KEYS], label);
+              assert.deepEqual([event.adapter, event.result, event.metrics.schema, event.metrics.format], ["static", "compact", "marque.metrics.v1", format], label);
+            }
+          }
+        }
+      }
+    });
+  });
+
+  test("the build writes index.md beside index.html, and prunes it when removed, failed, not converted or turned off", async () => {
+    await withDist(async (dist) => {
+      const build = (options) => generateStaticDir({ distDir: dist, paths: ENROLLED_PATHS, markdown: true, htmlToMarkdown, ...options });
+      const files = () => listFiles(path.join(dist, "_marque"));
+      // Both Kestrel pages name a canonical URL, which Markdown can only say in a header.
+      const variantFiles = (p) => [`${p}/index.html`, `${p}/index.md`, `${p}/index.md.json`];
+      const BOTH = [...variantFiles("guides/migration"), ...variantFiles("pricing")];
+
+      const first = await build({ siteOrigin: "https://kestrel.example/" });
+      assert.deepEqual([first.errors, first.markdownSkipped, first.generated], [[], [], ENROLLED_PATHS]);
+      assert.deepEqual(await files(), BOTH);
+      assert.deepEqual(first.markdownFiles, { "/pricing": md(dist), "/guides/migration": md(dist, "/guides/migration") });
+      assert.match(await readFile(md(dist), "utf8"), /\nhttps:\/\/kestrel\.example\/pricing\n$/, "the page URL, for links");
+      const html = await readFile(first.files["/pricing"], "utf8");
+
+      await build();
+      assert.match(await readFile(md(dist), "utf8"), /\nno url\n$/, "no site origin: no invented URL");
+
+      // Not converted: compact HTML stays, stale Markdown goes, and it is not a build error.
+      for (const convert of [() => null, () => "", () => " \n", () => undefined, () => 7, () => { throw new Error("nope"); }, async () => { throw new Error("nope"); }, "not a function"]) {
+        await build();
+        assert.deepEqual(await files(), BOTH);
+        const r = await build({ htmlToMarkdown: (page, options) => (options.url, page.includes("Migrat") ? htmlToMarkdown(page) : convert(page)) });
+        assert.deepEqual([r.errors, r.pruned, r.generated], [[], [], ENROLLED_PATHS]);
+        assert.deepEqual(r.markdownSkipped.map((e) => e.path), ["/pricing"]);
+        assert.deepEqual(await files(), BOTH.filter((f) => !f.startsWith("pricing/index.md")));
+        assert.equal(await readFile(first.files["/pricing"], "utf8"), html, "same compact HTML");
+      }
+
+      // Removed from --paths: both files go.
+      await build();
+      const removed = await build({ paths: ["/pricing"] });
+      assert.deepEqual(removed.pruned, ["/guides/migration"]);
+      assert.deepEqual(await files(), variantFiles("pricing"));
+
+      // Source failed: both go.
+      await put(path.join(dist, "pricing", "index.html"), "<p>unterminated <script>");
+      assert.deepEqual((await build({ paths: ["/pricing"] })).errors.map((e) => e.path), ["/pricing"]);
+      assert.deepEqual(await files(), []);
+      await put(path.join(dist, "pricing", "index.html"), PRICING_HTML);
+
+      // Turned off: only HTML is left, and nothing calls the converter.
+      await build();
+      const off = await build({ markdown: false, htmlToMarkdown: () => assert.fail("converter called") });
+      assert.deepEqual([off.errors, off.pruned, off.markdownFiles], [[], [], {}]);
+      assert.deepEqual(await files(), BOTH.filter((f) => f.endsWith(".html")));
+
+      const before = await files();
+      await assert.rejects(build({ siteOrigin: "kestrel.example" }), /^TypeError: generateStaticDir: siteOrigin must be an exact http\(s\) origin/);
+      assert.deepEqual(await files(), before);
+    });
+  });
+
+  test("buildVariants: Markdown hooks, and a failed Markdown write or listing is an error that keeps the HTML", async () => {
+    const html = new Map();
+    const text = new Map([["/pricing", "old"], ["/gone", "old"]]);
+    const build = (options) => buildVariants({
+      paths: ["/pricing"],
+      read: async () => PRICING_HTML,
+      write: (p, body) => html.set(p, body),
+      markdown: true,
+      htmlToMarkdown,
+      writeMarkdown: (p, body) => text.set(p, body),
+      removeMarkdown: (p) => text.delete(p),
+      listExistingMarkdown: () => [...text.keys()],
+      ...options,
+    });
+    const built = await build();
+    assert.deepEqual(built.errors, []);
+    assert.deepEqual([...text], [...built.markdownVariants]);
+    assert.deepEqual([...text.keys()], ["/pricing"], "the un-enrolled page is pruned");
+
+    const failed = await build({ writeMarkdown: () => { throw new Error("disk full"); } });
+    assert.match(failed.errors[0].reason, /could not write Markdown variant: disk full/);
+    assert.deepEqual([[...failed.variants.keys()], failed.markdownVariants.size, text.size], [["/pricing"], 0, 0]);
+    assert.ok(html.has("/pricing"));
+
+    const unlisted = await build({ listExistingMarkdown: () => { throw new Error("denied"); } });
+    assert.deepEqual(unlisted.errors, [{ path: "*", reason: "could not list existing Markdown variants: denied" }]);
+
+    await build();
+    await build({ write: () => { throw new Error("disk full"); } });
+    assert.equal(text.size, 0, "no Markdown without its HTML");
+  });
+
+  test("CLI: --markdown and --site-origin, and a build without them removes stale .md files", async () => {
+    await withDist(async (dist) => {
+      const files = () => listFiles(path.join(dist, "_marque"));
+      const HTML = ["guides/migration/index.html", "pricing/index.html"];
+
+      const on = await cli(dist, ENROLLED_PATHS, ["--markdown", "--site-origin", "https://kestrel.example"]);
+      assert.equal(on.code, 0, on.stderr);
+      assert.match(await readFile(md(dist), "utf8"), /^Canonical: https:\/\/kestrel\.example\/pricing\n[^]*\[migration guide\]\(https:\/\/kestrel\.example\/guides\/migration\)/);
+      assert.match(on.stdout, /2 generated, 0 pruned, 0 errors/);
+      const MARKDOWN = ["guides/migration", "pricing"].flatMap((p) => [`${p}/index.md`, `${p}/index.md.json`]);
+      assert.deepEqual(await files(), [...HTML, ...MARKDOWN].sort());
+      assert.match(on.stdout, /markdown\s+\/pricing/);
+      assert.equal(on.stderr, "");
+
+      const stale = () => Promise.all([md(dist), md(dist, "/gone")].flatMap((file) => [put(file, "stale"), put(`${file}.json`, "stale")]));
+      await stale();
+      const off = await cli(dist, ENROLLED_PATHS);
+      assert.equal(off.code, 0, off.stderr);
+      assert.match(off.stdout, /2 generated, 0 pruned, 0 errors/);
+      assert.deepEqual(await files(), HTML, "turned off");
+
+      await stale();
+      await put(path.join(dist, "pricing", "index.html"), "<p>unterminated <script>");
+      const failed = await cli(dist, ["/pricing"], ["--markdown"]);
+      assert.equal(failed.code, 1);
+      assert.deepEqual(await files(), [], "failed and removed pages lose their Markdown too");
+
+      for (const flags of [
+        ["--site-origin"], ["--site-origin", "kestrel.example"], ["--site-origin=file:///x"], ["--site-origin=https://kestrel.example/?a=1"],
+        ["--site-origin=https://kestrel.example/sub"], ["--site-origin=https://marque.invalid"], ["--origin", "https://kestrel.example"], ["--markdown=yes"],
+      ]) {
+        const bad = await cli(dist, ENROLLED_PATHS, flags);
+        assert.equal(bad.code, 2, flags.join(" "));
+        assert.match(bad.stderr, /usage: .*\[--markdown\] \[--site-origin /);
+      }
+    });
+  });
+
+  test("mixed readers of one URL each get their format, and everyone else the original", async () => {
+    await withHandlers({ markdown: true, siteOrigin: ORIGIN_URL }, async (handlers) => {
+      for (const [name, make] of handlers) {
+        const handle = await make();
+        for (let round = 0; round < 2; round++) {
+          for (const p of ENROLLED_PATHS) {
+            const text = await assertMarkdown(await handle(req(p, READER_UA, MD_ACCEPT)), `${name} ${p}`);
+            assert.ok(text.includes(`\n${ORIGIN_URL}${p}\n`), `${name} ${p}: converted with its own URL`);
+            await assertCompactHtml(await handle(req(p, READER_UA)), p);
+            await assertCompactHtml(await handle(req(p, READER_UA, { accept: "text/html" })), p);
+          }
+          for (const request of [
+            req("/pricing", BROWSER_UA, MD_ACCEPT), req("/pricing", READER_UA, { ...MD_ACCEPT, cookie: "a=b" }),
+            req("/pricing?a=1", READER_UA, MD_ACCEPT), req("/pricing", READER_UA, { ...MD_ACCEPT, "if-none-match": "*" }),
+          ]) {
+            const res = await handle(request);
+            assert.equal(res.headers.get("cache-control"), "public, max-age=300", name);
+            assert.equal(await res.text(), PRICING_HTML, name);
+          }
+        }
+      }
+    });
+  });
+
+  test("isSiteOrigin: an exact http or https origin and nothing else, refused everywhere even with Markdown off", async () => {
+    for (const good of ["https://kestrel.example", "https://kestrel.example/", "http://kestrel.example", "http://127.0.0.1:8080", "https://notinvalid.example"]) {
+      assert.equal(isSiteOrigin(good), true, good);
+    }
+    const bad = [
+      "", "kestrel.example", "//kestrel.example", "ftp://kestrel.example", "file:///x", "https://kestrel.example/sub", "https://kestrel.example//",
+      "https://user:pw@kestrel.example", "https://kestrel.example?a=1", "https://kestrel.example#x", "https://kestrel.example?", " https://kestrel.example",
+      "https://kestrel.example ", "https://kestrel.example\n", "https://KESTREL.example", "https://marque.invalid", "https://marque.invalid.", "https://invalid",
+      1, true, {}, ["https://kestrel.example"], new URL("https://kestrel.example"),
+    ];
+    for (const value of [...bad, undefined, null]) assert.equal(isSiteOrigin(value), false, String(value));
+    await withDist(async (dist) => {
+      const never = async () => assert.fail("nothing is read before the options are checked");
+      for (const siteOrigin of bad) {
+        for (const markdown of [false, true]) {
+          for (const [name, build] of Object.entries({
+            buildVariants: () => buildVariants({ paths: ["/pricing"], read: never, markdown, siteOrigin }),
+            generateStaticDir: () => generateStaticDir({ distDir: dist, paths: ["/pricing"], markdown, siteOrigin }),
+            createHandleRequest: () => createHandleRequest({ paths: ["/pricing"], upstream: never, markdown, siteOrigin }),
+          })) {
+            await assert.rejects(build(), {
+              name: "TypeError", message: `${name}: siteOrigin must be an exact http(s) origin without a path, query, fragment or credentials`,
+            }, `${name} ${String(siteOrigin)}`);
+          }
+        }
+      }
+      assert.deepEqual(await listFiles(path.join(dist, "_marque")), []);
+    });
+  });
+
+  test("createHandleRequest fetches from `origin` and never names it, or its placeholder, in Markdown", async () => {
+    const PRIVATE = "https://origin.private.example";
+    const withoutCanonical = (html) => html.replace(/<link rel="canonical"[^>]*>/, "");
+    for (const [edit, origin, siteOrigin, provenance, link] of [
+      [withoutCanonical, PRIVATE, undefined, null, "/guides/migration"],
+      [withoutCanonical, undefined, undefined, null, "/guides/migration"], // the placeholder
+      [withoutCanonical, PRIVATE, null, null, "/guides/migration"],
+      [(html) => html, PRIVATE, undefined, "Canonical: https://kestrel.example/pricing", "/guides/migration"],
+      [withoutCanonical, PRIVATE, "https://kestrel.example", "Source: https://kestrel.example/pricing", "https://kestrel.example/guides/migration"],
+      [withoutCanonical, `${PRIVATE}/`, "https://kestrel.example/", "Source: https://kestrel.example/pricing", "https://kestrel.example/guides/migration"],
+      [(html) => html, PRIVATE, "https://kestrel.example", "Canonical: https://kestrel.example/pricing", "https://kestrel.example/guides/migration"],
+    ]) {
+      const fetched = [];
+      const upstream = async (request) => {
+        fetched.push(request.url);
+        const response = await fetchOrigin(new Request(ORIGIN_URL + new URL(request.url).pathname, request));
+        const headers = new Headers(response.headers);
+        headers.delete("content-length");
+        return new Response(edit(await response.text()), { status: response.status, headers });
+      };
+      const handle = await createHandleRequest({ paths: ["/pricing"], upstream, origin, siteOrigin, markdown: true });
+      assert.deepEqual([handle.errors, handle.markdownSkipped], [[], []]);
+      assert.deepEqual(fetched, [origin === undefined ? "https://marque.invalid/pricing" : `${PRIVATE}/pricing`]);
+      const res = await handle(req("/pricing", READER_UA, MD_ACCEPT));
+      assertVariantHeaders(res, { type: "text/markdown", vary: NEGOTIATED });
+      const text = await res.text();
+      assert.ok(text.startsWith(provenance === null ? "# Kestrel pricing" : `${provenance}\n\n# Kestrel pricing`), text);
+      assert.ok(text.includes(`[migration guide](${link})`), text);
+      assert.doesNotMatch(text, /private\.example|marque\.invalid/);
+      assert.doesNotMatch(text, provenance?.startsWith("Source") ? /^Canonical:/m : /^Source:/m);
+      assert.equal(fetched.length, 1, "served from the build");
+    }
+  });
+
+  test("Markdown that is not smaller than the compact HTML in UTF-8 bytes is skipped, and the HTML is served", async () => {
+    await withDist(async (dist) => {
+      const compact = core.optimizeHtml(PRICING_HTML);
+      const bytes = Buffer.byteLength(compact);
+      for (const [markdown, isKept] of [
+        ["x".repeat(bytes - 1), true], ["x".repeat(bytes), false], ["x".repeat(bytes + 1), false],
+        ["\u20ac".repeat(Math.ceil(bytes / 3)), false], // fewer characters, but not fewer bytes
+      ]) {
+        const options = { paths: ["/pricing"], markdown: true, prefersMarkdown, htmlToMarkdown: () => markdown };
+        await put(md(dist), "stale");
+        const built = await generateStaticDir({ distDir: dist, ...options });
+        const prebuilt = await createHandleRequest({ upstream: fetchOrigin, origin: ORIGIN_URL, ...options });
+        const skipped = isKept ? [] : [{ path: "/pricing", reason: "the Markdown is not smaller than the compact HTML" }];
+        assert.deepEqual([built.errors, built.markdownSkipped, prebuilt.errors, prebuilt.markdownSkipped], [[], skipped, [], skipped]);
+        assert.equal(existsSync(md(dist)), isKept, "no stale file either");
+        for (const handle of [createDirHandler({ distDir: dist, ...options }), prebuilt]) {
+          const res = await handle(req("/pricing", READER_UA, MD_ACCEPT));
+          assertVariantHeaders(res, { type: isKept ? "text/markdown" : "text/html", vary: NEGOTIATED });
+          assert.equal(await res.text(), isKept ? markdown : compact);
+        }
+      }
+    });
+  });
+
+  // What a page's <head> says about robots and its canonical URL, which Markdown can only say in headers.
+  const CANONICAL = "https://kestrel.example/pricing";
+  const canonicalTag = (href) => `<link rel="canonical" href="${href}">`;
+  const robotsMeta = (content) => `<meta name="robots" content="${content}">`;
+  const STRICT = "noarchive, noai, max-snippet:0, unavailable_after: 2026-12-31";
+  const pageWith = (head, body = "<p>Team costs $49 per month for ten seats.</p>".repeat(5)) =>
+    `<!doctype html><html lang="en"><head><title>Pricing</title><style>p{color:red}</style>${head}</head><body><h1>Pricing</h1>${body}</body></html>`;
+
+  /** One page built and served both ways, by core's own converter unless `options` has another. */
+  async function withPage(html, options, fn) {
+    await withTmp(async (tmp) => {
+      const dist = path.join(tmp, "dist");
+      await put(path.join(dist, "pricing", "index.html"), html);
+      const all = { paths: ["/pricing"], markdown: true, ...options };
+      const built = await generateStaticDir({ distDir: dist, ...all });
+      const upstream = async () => new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" } });
+      const prebuilt = await createHandleRequest({ upstream, ...all });
+      assert.deepEqual([built.errors, prebuilt.errors], [[], []]);
+      await fn({ dist, built, prebuilt, files: () => listFiles(path.join(dist, "_marque")), handlers: [["createDirHandler", createDirHandler({ distDir: dist, ...all })], ["createHandleRequest", prebuilt]] });
+    });
+  }
+
+  test("a page's robots rules and canonical URL become headers of its Markdown in both handlers", async () => {
+    const link = `<${CANONICAL}>; rel="canonical"`;
+    for (const [head, robots, wantLink] of [
+      [robotsMeta(STRICT) + canonicalTag(CANONICAL), `noindex, ${STRICT}`, link],
+      [robotsMeta("noindex, noimageai") + robotsMeta("max-image-preview:none"), "noindex, noimageai, max-image-preview:none", null],
+      [robotsMeta("index, follow") + canonicalTag(CANONICAL), "noindex", link],
+      [canonicalTag(CANONICAL) + canonicalTag(CANONICAL), "noindex", link],
+      [canonicalTag(CANONICAL) + canonicalTag("https://kestrel.example/plans"), "noindex", null], // which one?
+      [robotsMeta("noai") + canonicalTag(CANONICAL) + canonicalTag("https://kestrel.example/plans"), "noindex, noai", null],
+      ["", "noindex", null],
+    ]) {
+      // A custom converter cannot lose them: core reads the <head> whoever wrote the text.
+      for (const convert of [undefined, htmlToMarkdown]) {
+        await withPage(pageWith(head), { htmlToMarkdown: convert }, async ({ dist, built, prebuilt, files, handlers }) => {
+          assert.deepEqual([built.markdownSkipped, prebuilt.markdownSkipped], [[], []]);
+          const want = { ...(robots === "noindex" ? {} : { "x-robots-tag": robots }), ...(wantLink === null ? {} : { link: wantLink }) };
+          const hasHeaders = Object.keys(want).length > 0;
+          assert.deepEqual(await files(), ["pricing/index.html", "pricing/index.md", ...(hasHeaders ? ["pricing/index.md.json"] : [])], head);
+          if (hasHeaders) assert.deepEqual(JSON.parse(await readFile(`${md(dist)}.json`, "utf8")), want);
+          for (const [name, handle] of handlers) {
+            const res = await handle(req("/pricing", READER_UA, MD_ACCEPT));
+            assertVariantHeaders(res, { type: "text/markdown", vary: NEGOTIATED, robots });
+            assert.equal(res.headers.get("link"), wantLink, `${name} ${head}`);
+            const html = await handle(req("/pricing", READER_UA));
+            assertVariantHeaders(html, { vary: NEGOTIATED });
+            assert.equal(html.headers.get("link"), null, "compact HTML says it in its own <head>");
+            assert.ok((await html.text()).includes(head), name);
+          }
+        });
+      }
+    }
+  });
+
+  test("a relative canonical URL needs a site origin", async () => {
+    for (const [siteOrigin, link] of [[undefined, null], ["https://kestrel.example", `<${CANONICAL}>; rel="canonical"`]]) {
+      await withPage(pageWith(canonicalTag("/pricing")), { siteOrigin }, async ({ handlers }) => {
+        for (const [name, handle] of handlers) assert.equal((await handle(req("/pricing", READER_UA, MD_ACCEPT))).headers.get("link"), link, name);
+      });
+    }
+  });
+
+  test("a page whose <head> core cannot read gets no Markdown from a custom converter either", async () => {
+    const deep = pageWith(robotsMeta("noai"), "<div>".repeat(3000) + "Team costs $49 per month." + "</div>".repeat(3000));
+    await withPage(deep, { htmlToMarkdown }, async ({ built, prebuilt, files, handlers }) => {
+      const skipped = [{ path: "/pricing", reason: "this page's robots rules could not be read" }];
+      assert.deepEqual([built.markdownSkipped, prebuilt.markdownSkipped], [skipped, skipped]);
+      assert.deepEqual(await files(), ["pricing/index.html"]);
+      for (const [, handle] of handlers) assertVariantHeaders(await handle(req("/pricing", READER_UA, MD_ACCEPT)), { vary: NEGOTIATED });
+    });
+  });
+
+  test("an index.md.json that is corrupt or not what the build writes means compact HTML, never unrestricted Markdown", async () => {
+    await withPage(pageWith(robotsMeta(STRICT)), {}, async ({ dist, handlers: [[, handle]] }) => {
+      const file = `${md(dist)}.json`;
+      const get = () => handle(req("/pricing", READER_UA, MD_ACCEPT));
+      for (const text of [
+        "", "{", "null", "[]", "7", '"noai"', "{}", '{"link":""}', '{"link":7}', '{"link":null}', '{"X-Robots-Tag":"noindex, noai"}',
+        '{"x-robots-tag":"noindex, noai","set-cookie":"a=b"}', '{"__proto__":{"link":"x"}}',
+        ...["a\nb", "a\rb", "a\u0000b", "a\u20acb", " "].flatMap((bad) => [`{"x-robots-tag":"${bad}"}`, `{"link":"${bad}"}`]),
+      ]) {
+        await put(file, text);
+        const res = await get();
+        assertVariantHeaders(res, { vary: NEGOTIATED });
+        assert.equal(res.headers.get("link"), null);
+        assert.ok((await res.text()).includes(robotsMeta(STRICT)), text);
+      }
+      // A usable file never makes the variant indexable.
+      for (const [value, robots] of [["noai", "noai, noindex"], ["index, noai", "noai, noindex"], ["googlebot: noai", "noindex, googlebot: noai"]]) {
+        await put(file, JSON.stringify({ "x-robots-tag": value }));
+        assertVariantHeaders(await get(), { type: "text/markdown", vary: NEGOTIATED, robots });
+      }
+      await rm(file);
+      assertVariantHeaders(await get(), { type: "text/markdown", vary: NEGOTIATED });
+      await mkdir(file); // there, but not readable
+      assertVariantHeaders(await get(), { vary: NEGOTIATED });
+    });
+  });
+
+  test("variantResponse: page headers go on Markdown only, and only the two it knows", () => {
+    const headers = { "x-robots-tag": "noindex, noai", link: `<${CANONICAL}>; rel="canonical"`, "cache-control": "public", "x-other": "1" };
+    const res = variantResponse("x", "GET", { format: "markdown", headers });
+    assertVariantHeaders(res, { type: "text/markdown", vary: NEGOTIATED, robots: "noindex, noai" });
+    assert.deepEqual([res.headers.get("link"), res.headers.get("x-other")], [headers.link, null]);
+    for (const none of [undefined, null, {}, { "x-robots-tag": "", link: undefined }]) {
+      const plain = variantResponse("x", "GET", { format: "markdown", headers: none });
+      assert.deepEqual([...plain.headers], [...variantResponse("x", "GET", { format: "markdown" }).headers]);
+    }
+    const html = variantResponse("x", "GET", { markdown: true, format: "html", headers });
+    assertVariantHeaders(html, { vary: NEGOTIATED });
+    assert.equal(html.headers.get("link"), null);
+  });
+
+  test("the build prunes index.md.json with its Markdown, and when the page has nothing left to say", async () => {
+    await withTmp(async (tmp) => {
+      const dist = path.join(tmp, "dist");
+      const source = path.join(dist, "pricing", "index.html");
+      const restricted = pageWith(robotsMeta("noai"));
+      const HTML = "pricing/index.html";
+      const ALL = [HTML, "pricing/index.md", "pricing/index.md.json"];
+      const files = () => listFiles(path.join(dist, "_marque"));
+      const build = (options) => generateStaticDir({ distDir: dist, paths: ["/pricing"], markdown: true, ...options });
+      for (const [html, options, want] of [
+        [pageWith(""), {}, ALL.slice(0, 2)],
+        [restricted, { markdown: false }, [HTML]],
+        [restricted, { htmlToMarkdown: () => null }, [HTML]],
+        ["<p>unterminated <script>", {}, []],
+        [restricted, { paths: [] }, []],
+      ]) {
+        await put(source, restricted);
+        assert.deepEqual((await build()).errors, []);
+        assert.deepEqual(await files(), ALL);
+        await put(`${md(dist, "/gone")}.json`, "{}"); // left alone by an interrupted build
+        await put(source, html);
+        const { pruned } = await build(options);
+        assert.deepEqual(await files(), want);
+        assert.deepEqual(pruned, options.paths ? ["/pricing"] : [], "only pages are listed as pruned");
+      }
+    });
+  });
+
+  test("buildVariants: Markdown is never stored without its headers", async () => {
+    const store = new Map();
+    const calls = [];
+    const hook = (name, fn) => (p, value) => { calls.push(`${name} ${p}`); return fn(p, value); };
+    const build = (options) => buildVariants({
+      paths: ["/pricing"],
+      read: async () => pageWith(robotsMeta("noai")),
+      markdown: true,
+      writeMarkdown: hook("write", (p, text) => store.set(p, text)),
+      removeMarkdown: hook("remove", (p) => store.delete(p)),
+      listExistingMarkdown: () => [...store.keys()].filter((p) => !p.endsWith("#headers")),
+      writeMarkdownHeaders: hook("write headers", (p, headers) => store.set(`${p}#headers`, headers)),
+      removeMarkdownHeaders: hook("remove headers", (p) => store.delete(`${p}#headers`)),
+      listExistingMarkdownHeaders: () => [...store.keys()].filter((p) => p.endsWith("#headers")).map((p) => p.replace("#headers", "")),
+      ...options,
+    });
+    const steps = () => calls.splice(0);
+    const fail = () => { throw new Error("disk full"); };
+
+    const built = await build();
+    assert.deepEqual([...built.markdownHeaders], [["/pricing", { "x-robots-tag": "noindex, noai" }]]);
+    assert.deepEqual(store.get("/pricing#headers"), { "x-robots-tag": "noindex, noai" });
+    assert.deepEqual(steps(), ["write headers /pricing", "write /pricing"]);
+
+    await build({ read: async () => pageWith("") });
+    assert.deepEqual(steps(), ["write /pricing", "remove headers /pricing"]);
+
+    for (const broken of [{ writeMarkdownHeaders: fail }, { writeMarkdown: fail }]) {
+      const failed = await build(broken);
+      assert.deepEqual(failed.errors, [{ path: "/pricing", reason: "could not write Markdown variant: disk full" }]);
+      assert.deepEqual([failed.markdownVariants.size, failed.markdownHeaders.size, store.size], [0, 0, 0]);
+    }
+    await build();
+
+    steps();
+    const kept = await build({ markdown: false, removeMarkdown: fail });
+    assert.ok(kept.errors.every((e) => e.reason === "could not remove stale Markdown variant: disk full") && kept.errors.length > 0);
+    assert.deepEqual([...store.keys()].sort(), ["/pricing", "/pricing#headers"], "Markdown that stays keeps its headers");
+    assert.deepEqual(steps(), []);
+
+    const off = await build({ markdown: false });
+    assert.deepEqual([off.errors, off.markdownHeaders.size, store.size], [[], 0, 0]);
+    assert.deepEqual(steps(), ["remove /pricing", "remove headers /pricing"]);
+  });
+
+  test("core's Markdown that is larger than the page, as a page full of short links, is skipped", async () => {
+    const html = pageWith("", `<p>${"<a href=/x>y</a> ".repeat(60)}</p>`);
+    await withPage(html, { siteOrigin: "https://kestrel.example" }, async ({ built, prebuilt, files, handlers }) => {
+      const markdown = core.htmlToMarkdown(core.optimizeHtml(html), { url: CANONICAL });
+      assert.ok(Buffer.byteLength(markdown) > Buffer.byteLength(html), "it converts, but grows");
+      const skipped = [{ path: "/pricing", reason: "the Markdown is not smaller than the compact HTML" }];
+      assert.deepEqual([built.markdownSkipped, prebuilt.markdownSkipped], [skipped, skipped]);
+      assert.deepEqual(await files(), ["pricing/index.html"]);
+      for (const [, handle] of handlers) {
+        const res = await handle(req("/pricing", READER_UA, MD_ACCEPT));
+        assertVariantHeaders(res, { vary: NEGOTIATED });
+        assert.equal(await res.text(), core.optimizeHtml(html));
+      }
+    });
+  });
+
+  describe("a clean page, with nothing to remove", () => {
+    const SITE = "https://prices.example";
+    const FACTS = "Basic costs $10 and Team costs $49 per month, with support included. ".repeat(2).trim();
+    const TINY = `<div><main><h1>Options</h1><p>${FACTS}</p></main></div>`; // its tags weigh about as much as a source line
+    const CLEAN = `<div class="page"><main id="content"><h1>Options</h1><p>${FACTS}</p></main></div>`;
+    const HEADED = `<!doctype html><html lang="en"><head><title>Options</title>${robotsMeta("noai")}${canonicalTag(`${SITE}/options`)}</head><body>${CLEAN}</body></html>`;
+    const LINKS = `<div><main><h1>Options</h1><p>${"<a href=/x>y</a> ".repeat(60)}</p></main></div>`; // longer with absolute links
+    const DEEP = `${"<div>".repeat(3000)}Team costs $49 per month for ten seats.${"</div>".repeat(3000)}`; // beyond the converter
+    const PUBLIC = { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=120" };
+    const respond = (body, { status = 200, ...headers } = {}) => new Response(body, { status, headers: { ...PUBLIC, ...headers } });
+    const NOT_OPTIMIZED = "core could not optimize this page (unsupported or nothing to remove)";
+    const NOT_ELIGIBLE = "source response is not eligible (needs public text/html without Set-Cookie) or could not be optimized";
+    const SOURCES = [["string", (html) => html, NOT_OPTIMIZED], ["Response", (html) => respond(html), NOT_ELIGIBLE]];
+    const opts = { paths: ["/options"], markdown: true, siteOrigin: SITE };
+
+    /** buildVariants over in-memory stores that hold an earlier build of every kind of file. */
+    async function buildOver(source, options) {
+      const stores = { html: new Map([["/options", "old"]]), text: new Map([["/options", "old"]]), headers: new Map([["/options", "old"]]) };
+      const hooks = (store) => [(p, value) => store.set(p, value), (p) => store.delete(p), () => [...store.keys()]];
+      const [write, remove, listExisting] = hooks(stores.html);
+      const [writeMarkdown, removeMarkdown, listExistingMarkdown] = hooks(stores.text);
+      const [writeMarkdownHeaders, removeMarkdownHeaders, listExistingMarkdownHeaders] = hooks(stores.headers);
+      const result = await buildVariants({
+        read: async () => source, write, remove, listExisting, writeMarkdown, removeMarkdown, listExistingMarkdown,
+        writeMarkdownHeaders, removeMarkdownHeaders, listExistingMarkdownHeaders, ...opts, ...options,
+      });
+      return { result, stores };
+    }
+
+    function assertNothingBuilt({ result, stores }, reason, label) {
+      assert.deepEqual(result.errors, [{ path: "/options", reason }], label);
+      assert.deepEqual([result.generated, result.pruned, result.markdownSkipped], [[], [], []], label);
+      assert.deepEqual([result.variants, result.markdownVariants, result.markdownHeaders].map((m) => m.size), [0, 0, 0], label);
+      assert.deepEqual(Object.values(stores).map((m) => m.size), [0, 0, 0], `${label}: earlier files are gone`);
+    }
+
+    test("the fixtures are clean pages", () => {
+      for (const html of [TINY, CLEAN, HEADED, LINKS, DEEP]) assert.equal(inspectHtml(html).reason, "no_change");
+    });
+
+    test("buildVariants makes Markdown only, from a string or a Response, and removes earlier compact HTML", async () => {
+      for (const [kind, from] of SOURCES) {
+        for (const [html, headers] of [
+          [CLEAN, null],
+          [HEADED, { "x-robots-tag": "noindex, noai", link: `<${SITE}/options>; rel="canonical"` }],
+        ]) {
+          const { result, stores } = await buildOver(from(html));
+          assert.deepEqual([result.errors, result.markdownSkipped, result.generated, result.pruned], [[], [], [], []], kind);
+          assert.deepEqual([result.variants.size, stores.html.size], [0, 0], `${kind}: no HTML variant`);
+          const markdown = result.markdownVariants.get("/options");
+          assert.equal(markdown, core.htmlToMarkdown(html, { url: `${SITE}/options` }));
+          assert.ok(Buffer.byteLength(markdown) < Buffer.byteLength(html));
+          assert.deepEqual([...stores.text], [["/options", markdown]]);
+          assert.deepEqual([...stores.headers], headers ? [["/options", headers]] : []);
+        }
+      }
+    });
+
+    test("without markdown: true it is still an error", async () => {
+      for (const [kind, from, reason] of SOURCES) {
+        for (const markdown of [undefined, false, "true", 1]) {
+          assertNothingBuilt(await buildOver(from(CLEAN), { markdown }), reason, `${kind} ${markdown}`);
+        }
+      }
+    });
+
+    test("without smaller Markdown it is an error, and nothing is written", async () => {
+      for (const [kind, from] of SOURCES) {
+        for (const [html, options, reason] of [
+          [LINKS, {}, "the Markdown is not smaller than the compact HTML"],
+          [CLEAN, { htmlToMarkdown: () => "x".repeat(Buffer.byteLength(CLEAN)) }, "the Markdown is not smaller than the compact HTML"],
+          [DEEP, {}, "this page could not be converted to Markdown"],
+          [CLEAN, { htmlToMarkdown: () => null }, "this page could not be converted to Markdown"],
+          [CLEAN, { writeMarkdown: () => { throw new Error("disk full"); } }, "could not write Markdown variant: disk full"],
+        ]) {
+          assertNothingBuilt(await buildOver(from(html), options), reason, `${kind} ${reason}`);
+        }
+      }
+    });
+
+    test("earlier compact HTML that cannot be removed is an error, whether or not there is Markdown", async () => {
+      const remove = () => { throw new Error("denied"); };
+      const stuck = (await buildOver(CLEAN, { remove })).result;
+      assert.ok(stuck.errors.length > 0 && stuck.errors.every((e) => e.reason === "could not remove stale variant: denied"));
+      assert.deepEqual([...stuck.markdownVariants.keys()], ["/options"]);
+      const neither = (await buildOver(CLEAN, { remove, htmlToMarkdown: () => null })).result;
+      assert.ok(neither.errors.some((e) => e.reason === "this page could not be converted to Markdown"));
+      assert.deepEqual(neither.markdownSkipped, []);
+    });
+
+    test("a page core refuses never gets Markdown, not even from a custom converter", async () => {
+      const convert = { htmlToMarkdown: () => assert.fail("converter called") };
+      const refused = {
+        html_shell: "<div id=\"root\"></div>",
+        streamed_suspense: `${CLEAN}<template id="B:0"></template><div hidden id="S:0"><p>Late price $99</p></div><script>$RC("B:0","S:0")</script>`,
+        malformed_html: `${CLEAN}<p>unterminated <script>`,
+        nul_byte: `${CLEAN}\u0000`,
+        too_large: CLEAN + "x".repeat(core.DEFAULT_MAX_BYTES),
+      };
+      for (const [reason, html] of Object.entries(refused)) {
+        assert.equal(inspectHtml(html).reason, reason);
+        for (const [kind, from, message] of SOURCES) assertNothingBuilt(await buildOver(from(html), convert), message, `${kind} ${reason}`);
+      }
+      assertNothingBuilt(await buildOver("", convert), "source page is empty", "empty string");
+      for (const [label, response, message = NOT_ELIGIBLE] of [
+        ["private", respond(CLEAN, { "cache-control": "private" })],
+        ["no-store", respond(CLEAN, { "cache-control": "no-store" })],
+        ["Set-Cookie", respond(CLEAN, { "set-cookie": "session=1" })],
+        ["text/plain", respond(CLEAN, { "content-type": "text/plain" })],
+        ["other charset", respond(CLEAN, { "content-type": "text/html; charset=iso-8859-1" })],
+        ["meta charset", respond(`<meta charset="windows-1252">${CLEAN}`, { "content-type": "text/html" })],
+        ["invalid UTF-8", respond(new Uint8Array([...Buffer.from(CLEAN), 0xff]))],
+        ["empty", respond("")],
+        ["404", respond(CLEAN, { status: 404 }), "source responded 404, not 200"],
+      ]) {
+        assertNothingBuilt(await buildOver(response, convert), message, label);
+      }
+    });
+
+    /** Markdown for readers that prefer it, and the untouched original for every other request. */
+    async function assertServed(handle, html, cacheControl, { robots, link } = {}, label = "") {
+      const markdown = await handle(req("/options", READER_UA, MD_ACCEPT));
+      assertVariantHeaders(markdown, { type: "text/markdown", vary: NEGOTIATED, robots });
+      assert.equal(markdown.headers.get("link"), link ?? null, label);
+      assert.equal(await markdown.text(), core.htmlToMarkdown(html, { url: `${SITE}/options` }), label);
+      for (const [p, ua, headers] of [
+        ["/options", READER_UA, {}],
+        ["/options", READER_UA, { accept: "text/html" }],
+        ["/options", BROWSER_UA, {}],
+        ["/options", BROWSER_UA, MD_ACCEPT],
+        ["/options?a=1", READER_UA, MD_ACCEPT],
+        ["/options", READER_UA, { ...MD_ACCEPT, cookie: "a=b" }],
+        ["/options", READER_UA, { ...MD_ACCEPT, "if-none-match": "*" }],
+      ]) {
+        const res = await handle(req(p, ua, headers));
+        const at = `${label} ${p} ${ua} ${JSON.stringify(headers)}`;
+        assert.equal(res.status, 200, at);
+        assert.equal(res.headers.get("content-type"), PUBLIC["content-type"], at);
+        assert.equal(res.headers.get("cache-control"), cacheControl, at);
+        for (const name of ["vary", "x-robots-tag", "link"]) assert.equal(res.headers.get(name), null, at);
+        assert.equal(await res.text(), html, at);
+      }
+    }
+
+    test("both handlers serve its Markdown, and the original to everyone else", async () => {
+      for (const [html, head] of [[CLEAN, {}], [HEADED, { robots: "noindex, noai", link: `<${SITE}/options>; rel="canonical"` }]]) {
+        const prebuilt = await createHandleRequest({ upstream: async () => respond(html), ...opts });
+        assert.deepEqual([prebuilt.errors, prebuilt.markdownSkipped, prebuilt.variants.size], [[], [], 0]);
+        await assertServed(prebuilt, html, PUBLIC["cache-control"], head, "createHandleRequest");
+
+        await withTmp(async (dist) => {
+          await put(path.join(dist, "options.html"), html);
+          const built = await generateStaticDir({ distDir: dist, ...opts });
+          assert.deepEqual([built.errors, built.markdownSkipped, built.generated, built.files], [[], [], [], {}]);
+          assert.deepEqual(built.markdownFiles, { "/options": md(dist, "/options") });
+          assert.deepEqual(await listFiles(path.join(dist, "_marque")), ["options/index.md", ...(head.link ? ["options/index.md.json"] : [])]);
+          await assertServed(createDirHandler({ distDir: dist, ...opts }), html, "public, max-age=300", head, "createDirHandler");
+        });
+      }
+    });
+
+    test("the source line counts: a tiny page gets Markdown only while that is still smaller", async () => {
+      for (const [p, siteOrigin, isBuilt] of [["/options", null, true], ["/", SITE, true], ["/options", SITE, false]]) {
+        const label = `${p} ${siteOrigin}`;
+        const markdown = core.htmlToMarkdown(TINY, siteOrigin ? { url: siteOrigin + p } : {});
+        assert.equal(Buffer.byteLength(markdown) < Buffer.byteLength(TINY), isBuilt, label);
+        const options = { ...opts, paths: [p], siteOrigin };
+        const prebuilt = await createHandleRequest({ upstream: async () => respond(TINY), ...options });
+        await withTmp(async (dist) => {
+          await put(path.join(dist, ...p.slice(1).split("/"), "index.html"), TINY);
+          const built = await generateStaticDir({ distDir: dist, ...options });
+          const errors = isBuilt ? [] : [{ path: p, reason: "the Markdown is not smaller than the compact HTML" }];
+          assert.deepEqual([built.errors, prebuilt.errors, built.files, prebuilt.variants.size], [errors, errors, {}, 0], label);
+          assert.deepEqual(await listFiles(path.join(dist, "_marque")), isBuilt ? [markdownVariantPath(p).slice("/_marque/".length)] : [], label);
+          for (const handle of [prebuilt, createDirHandler({ distDir: dist, ...options })]) {
+            const res = await handle(req(p, READER_UA, MD_ACCEPT));
+            assert.equal(res.headers.get("content-type"), `text/${isBuilt ? "markdown" : "html"}; charset=utf-8`, label);
+            assert.equal(await res.text(), isBuilt ? markdown : TINY, label);
+            assert.equal(await (await handle(req(p, READER_UA))).text(), TINY, label);
+          }
+        });
+      }
+    });
+
+    test("createHandleRequest serves the original of a clean page without Markdown", async () => {
+      for (const [body, options, headers] of [[CLEAN, { markdown: false }], [LINKS, {}], [CLEAN, {}, { "cache-control": "private" }], [CLEAN, {}, { "set-cookie": "a=b" }]]) {
+        const handle = await createHandleRequest({ upstream: async () => respond(body, headers), ...opts, ...options });
+        assert.deepEqual([handle.errors.length, handle.variants.size, handle.markdownVariants.size], [1, 0, 0]);
+        const res = await handle(req("/options", READER_UA, MD_ACCEPT));
+        assert.equal(res.headers.get("cache-control"), headers?.["cache-control"] ?? PUBLIC["cache-control"]);
+        assert.equal(await res.text(), body);
+      }
+    });
+
+    test("CLI: builds index.md alone, drops it without --markdown, and exits 1 when there is nothing to write", async () => {
+      await withTmp(async (dist) => {
+        const source = path.join(dist, "options", "index.html");
+        const files = () => listFiles(path.join(dist, "_marque"));
+        const flags = ["--markdown", "--site-origin", SITE];
+        const MARKDOWN = ["options/index.md", "options/index.md.json"];
+
+        // A page that used to have something to remove loses its compact HTML.
+        await put(source, HEADED.replace("</head>", "<style>p{color:red}</style></head>"));
+        assert.equal((await cli(dist, ["/options"], flags)).code, 0);
+        assert.deepEqual(await files(), ["options/index.html", ...MARKDOWN]);
+
+        await put(source, HEADED);
+        const on = await cli(dist, ["/options"], flags);
+        assert.deepEqual([on.code, on.stderr], [0, ""]);
+        assert.match(on.stdout, /markdown\s+\/options\n/);
+        assert.doesNotMatch(on.stdout, /generated \/options/);
+        assert.deepEqual(await files(), MARKDOWN);
+
+        const off = await cli(dist, ["/options"]);
+        assert.equal(off.code, 1);
+        assert.match(off.stderr, /error\s+\/options: core could not optimize this page/);
+        assert.deepEqual(await files(), [], "turned off");
+
+        assert.equal((await cli(dist, ["/options"], flags)).code, 0);
+        await put(source, LINKS);
+        const larger = await cli(dist, ["/options"], flags);
+        assert.equal(larger.code, 1);
+        assert.match(larger.stderr, /^marque: error\s+\/options: the Markdown is not smaller than the compact HTML\n$/);
+        assert.deepEqual(await files(), []);
+        assert.equal(await readFile(source, "utf8"), LINKS, "the original is never touched");
+      });
+    });
+  });
+
+  test("no Markdown for a page: compact HTML with the same Vary, then the original", async () => {
+    await withHandlers({ markdown: true, htmlToMarkdown: () => null }, async (handlers) => {
+      for (const [, make] of handlers) await assertCompactHtml(await (await make())(req("/pricing", READER_UA, MD_ACCEPT)));
+    });
+    await withHandlers({ markdown: true }, async ([[, makeDir], [, makePrebuilt]], dist) => {
+      const handle = await makeDir();
+      await assertMarkdown(await handle(req("/pricing", READER_UA, MD_ACCEPT)));
+      await rm(md(dist));
+      await assertCompactHtml(await handle(req("/pricing", READER_UA, MD_ACCEPT)));
+      await mkdir(md(dist));
+      await assertCompactHtml(await handle(req("/pricing", READER_UA, MD_ACCEPT)));
+      await rm(path.join(dist, "_marque"), { recursive: true });
+      assert.equal(await (await handle(req("/pricing", READER_UA, MD_ACCEPT))).text(), PRICING_HTML);
+
+      const prebuilt = await makePrebuilt();
+      prebuilt.markdownVariants.delete("/pricing");
+      await assertCompactHtml(await prebuilt(req("/pricing", READER_UA, MD_ACCEPT)));
+      prebuilt.variants.delete("/pricing");
+      assert.equal(await (await prebuilt(req("/pricing", READER_UA, MD_ACCEPT))).text(), PRICING_HTML);
+    });
+  });
+
+  test("an unreadable .md file falls back to compact HTML", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+    await withHandlers({ markdown: true }, async ([[, makeDir]], dist) => {
+      await chmod(md(dist), 0o000);
+      await assertCompactHtml(await (await makeDir())(req("/pricing", READER_UA, MD_ACCEPT)));
+    });
+  });
+
+  test("off by default: Accept changes nothing, even with .md files on disk", async () => {
+    await withHandlers({ markdown: true }, async (handlers) => {
+      for (const [name, make] of handlers) {
+        const handle = await make({ markdown: undefined });
+        const [plain, asked] = [await handle(req("/pricing", READER_UA)), await handle(req("/pricing", READER_UA, MD_ACCEPT))];
+        assertVariantHeaders(asked);
+        assert.deepEqual([...asked.headers], [...plain.headers], name);
+        assert.equal(await asked.text(), await plain.text(), name);
+      }
+    });
+  });
+
+  test("direct requests for a .md variant or its headers file are 404 in any case", async () => {
+    await withHandlers({ markdown: true }, async (handlers) => {
+      for (const [name, make] of handlers) {
+        const handle = await make();
+        const files = ["/_marque/pricing/index.md", "/_MARQUE/pricing/index.md", "/_marque/index.md", "//_marque/pricing/index.md"];
+        for (const p of files.flatMap((file) => [file, `${file}.json`, `${file}.JSON`])) {
+          for (const ua of [READER_UA, BROWSER_UA]) {
+            const res = await handle(req(p, ua, MD_ACCEPT));
+            assert.equal(res.status, 404, `${name} ${p}`);
+            const text = await res.text();
+            assert.ok(!text.includes(MARK) && !text.includes("canonical"), `${name} ${p}`);
+          }
+        }
+      }
+    });
+  });
+
+  const METRICS = {
+    schema: "marque.metrics.v1", format: null, processingUs: null, region: null,
+    compression: null, compressedBytesBefore: null, compressedBytesAfter: null,
+  };
+
+  test("metrics: format and a positive processing time for variants, nothing measured for originals", async () => {
+    await withHandlers({ markdown: true }, async (handlers) => {
+      for (const [name, make] of handlers) {
+        const events = [];
+        const handle = await make({ metrics: true, analytics: (e) => { events.push(e); } });
+        const last = async (request) => {
+          await handle(request);
+          assert.equal(events.length, 1, name);
+          const [event] = events.splice(0);
+          assert.deepEqual(validateEvent(event), { ok: true }, name);
+          assert.deepEqual([event.htmlBytesBefore, event.htmlBytesAfter], [null, null], name);
+          return event;
+        };
+        // Headers a CDN might add must not become the region.
+        const geo = { "cf-ray": "8f0-DFW", "x-vercel-id": "iad1::x", "x-amz-cf-pop": "IAD89" };
+        for (const [accept, format] of [[MD_ACCEPT, "markdown"], [{}, "html"]]) {
+          const { result, reason, metrics } = await last(req("/pricing", READER_UA, { ...accept, ...geo }));
+          assert.deepEqual([result, reason], ["compact", "prebuilt"], name);
+          assert.ok(Number.isSafeInteger(metrics.processingUs) && metrics.processingUs >= 1, `${name}: ${metrics.processingUs}`);
+          assert.deepEqual({ ...metrics, processingUs: null }, { ...METRICS, format }, name);
+        }
+        const bypass = await last(req("/pricing", READER_UA, { ...MD_ACCEPT, cookie: "a=b" }));
+        assert.deepEqual([bypass.result, bypass.reason, bypass.metrics], ["original", "unsafe_request_header", METRICS], name);
+      }
+
+      // A missing variant, a missing page and a failing upstream.
+      const events = [];
+      const options = { metrics: true, analytics: (e) => { events.push(e); } };
+      const prebuilt = await handlers[1][1](options);
+      prebuilt.variants.clear();
+      prebuilt.markdownVariants.clear();
+      await prebuilt(req("/pricing", READER_UA, MD_ACCEPT));
+      let down = false;
+      const failing = await handlers[1][1]({ ...options, upstream: async (r) => { if (down) throw new Error("down"); return fetchOrigin(r); } });
+      down = true;
+      await assert.rejects(failing(req("/pricing?a=1", READER_UA)));
+      assert.deepEqual(events.map((e) => [e.result, e.reason, e.metrics]), [
+        ["original", "variant_unavailable", METRICS], ["error", "upstream_error", METRICS],
+      ]);
+    });
+  });
+
+  test("processing time rounds to whole microseconds, and a clock that did not move is null, not 0", async (t) => {
+    await withHandlers({ metrics: true }, async (handlers) => {
+      for (const [name, make] of handlers) {
+        const events = [];
+        const handle = await make({ analytics: (e) => { events.push(e); } });
+        let now;
+        let step;
+        const clock = t.mock.method(process.hrtime, "bigint", () => (now += step));
+        try {
+          for (const [ns, us] of [[1n, 1], [499n, 1], [500n, 1], [1499n, 1], [1500n, 2], [2_000_000n, 2000], [0n, null], [-5n, null]]) {
+            [now, step] = [10n ** 9n, ns];
+            await handle(req("/pricing", READER_UA));
+            assert.equal(events.pop().metrics.processingUs, us, `${name} ${ns}ns`);
+          }
+        } finally {
+          clock.mock.restore();
+        }
+      }
+    });
+  });
+
+  test("Markdown without metrics records only the format; metrics off or without analytics never reads the clock", async (t) => {
+    await withHandlers({ markdown: true }, async (handlers) => {
+      for (const [name, make] of handlers) {
+        const events = [];
+        const analytics = (e) => { events.push(e); };
+        const snapshot = async (handle) => {
+          const out = [];
+          for (const headers of [MD_ACCEPT, {}, { cookie: "a=b" }]) {
+            const res = await handle(req("/pricing", READER_UA, headers));
+            out.push([res.status, [...res.headers], await res.text()]);
+          }
+          return out;
+        };
+        const plain = await make();
+        const quiet = await make({ metrics: true });
+        const formatOnly = await make({ analytics });
+        const measured = await make({ analytics, metrics: true });
+        const clock = t.mock.method(process.hrtime, "bigint");
+        const want = await snapshot(plain);
+        assert.deepEqual(await snapshot(quiet), want, `${name}: metrics without analytics`);
+        assert.deepEqual(events, []);
+        assert.deepEqual(await snapshot(formatOnly), want, `${name}: analytics on`);
+        assert.equal(clock.mock.callCount(), 0, name);
+        clock.mock.restore();
+        assert.deepEqual(events.splice(0).map((e) => e.metrics), [{ ...METRICS, format: "markdown" }, { ...METRICS, format: "html" }, undefined], name);
+        assert.deepEqual(await snapshot(measured), want, `${name}: metrics on`);
+      }
+    });
+  });
+
+  test("README and snippets: nginx and Caddy serve compact HTML only", async () => {
+    for (const snippet of [nginx, caddy]) assert.doesNotMatch(snippet, /markdown|index\.md|http_accept\b|header(?:_regexp)? Accept\b/i);
+    const readme = await readFile(path.join(HERE, "README.md"), "utf8");
+    assert.match(readme, /--markdown/);
+    assert.match(readme, /metrics: true/);
+    assert.match(readme, /`nginx\.conf` and `Caddyfile` serve compact HTML only/);
   });
 });

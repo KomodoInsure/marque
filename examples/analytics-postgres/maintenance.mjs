@@ -66,7 +66,25 @@ export async function pruneOldDelivered(queue, { olderThanDays = 90, includeDead
 const RECENT_PRODUCTION = `FROM "marque_analytics"."events"
 WHERE environment = 'production' AND event_ts >= now() - interval '30 days'`;
 
-/** Read-only reports on the last 30 days of production, for the reader role. */
+/** One field of an event's optional `metrics`, as text. NULL when it is null, or when the event has none. */
+const metric = name => `(canonical_event::jsonb->'metrics'->>'${name}')`;
+
+/**
+ * The order statistic at 0-based index min(n - 1, floor(p * n)), as ClickHouse's quantileExact takes it.
+ * PostgreSQL counts array elements from 1. percentile_disc would take the lower median of an even count.
+ */
+const processingQuantile = p =>
+  `(array_agg(processing_us ORDER BY processing_us))[LEAST(count(*), floor(${p} * count(*))::bigint + 1)]`;
+
+const COMPRESSED_BYTES = `sum(compressed_before) AS estimated_bytes_before,
+  sum(compressed_after) AS estimated_bytes_after,
+  sum(compressed_before - compressed_after) AS estimated_bytes_saved`;
+
+/**
+ * Read-only reports on the last 30 days of production, for the reader role. Those on `metrics` read
+ * them from the stored event, so they need no column of their own. An event without a metric is left
+ * out or counted apart, never taken as 0.
+ */
 export const REPORT_SQL = Object.freeze({
   "Compact share by page. Errors are counted apart": `SELECT page,
   count(*) FILTER (WHERE result = 'compact') AS compact,
@@ -77,7 +95,9 @@ export const REPORT_SQL = Object.freeze({
 ${RECENT_PRODUCTION}
 GROUP BY page ORDER BY count(*) DESC, page;`,
 
-  "Decoded HTML bytes saved, where both sizes were measured": `SELECT page, count(*) AS measured,
+  "Decoded bytes saved, where both sizes were measured": `-- html_bytes_before is the original HTML. html_bytes_after is what was served, HTML or Markdown.
+-- Both are decoded UTF-8 bytes, not bytes on the wire.
+SELECT page, count(*) AS measured,
   sum(html_bytes_before) AS bytes_before,
   sum(html_bytes_after) AS bytes_after,
   sum(html_bytes_before - html_bytes_after) AS bytes_saved
@@ -93,6 +113,56 @@ GROUP BY reader, result ORDER BY visits DESC, reader, result;`,
 ${RECENT_PRODUCTION}
   AND result <> 'compact'
 GROUP BY result, reason ORDER BY visits DESC, reason LIMIT 20;`,
+
+  "Processing latency by adapter, result, format and region, where it was measured": `-- p50 and p95 are exact order statistics: the measured value at index floor(p * n), counted from 0. That is
+-- the upper median when n is even, the same as ClickHouse's quantileExact in PostHog and as marque report.
+-- Never interpolated. Events without a time are left out.
+-- zero_us_samples were measured as 0, below the resolution of the clock on the host. If there are
+-- many, the percentiles can be too low. What the time covers depends on the adapter: do not compare adapters.
+SELECT adapter, result, format, region,
+  count(*) AS measured_requests,
+  count(*) FILTER (WHERE processing_us = 0) AS zero_us_samples,
+  ${processingQuantile(0.5)} AS p50_processing_us,
+  ${processingQuantile(0.95)} AS p95_processing_us,
+  round(${processingQuantile(0.5)}::numeric / 1000.0, 2) AS p50_processing_ms,
+  round(${processingQuantile(0.95)}::numeric / 1000.0, 2) AS p95_processing_ms
+FROM (SELECT adapter, result,
+  ${metric("format")} AS format,
+  ${metric("region")} AS region,
+  ${metric("processingUs")}::bigint AS processing_us
+${RECENT_PRODUCTION}
+  AND ${metric("processingUs")} IS NOT NULL
+) AS measured
+GROUP BY adapter, result, format, region ORDER BY measured_requests DESC, adapter, result, format, region;`,
+
+  "Estimated same-codec compressed bytes saved, by encoding and format": `-- A model, not bytes on the wire: both sizes were computed at build time with the same codec, for the
+-- original HTML and for the version served. The host may compress differently, or not at all.
+SELECT compression, format, count(*) AS estimated_requests,
+  ${COMPRESSED_BYTES},
+  round(sum(compressed_before - compressed_after) / NULLIF(sum(compressed_before), 0), 4) AS estimated_saved_share
+FROM (SELECT
+  ${metric("compression")} AS compression,
+  ${metric("format")} AS format,
+  ${metric("compressedBytesBefore")}::bigint AS compressed_before,
+  ${metric("compressedBytesAfter")}::bigint AS compressed_after
+${RECENT_PRODUCTION}
+  AND result = 'compact' AND ${metric("compression")} IS NOT NULL
+) AS estimated
+GROUP BY compression, format ORDER BY estimated_bytes_saved DESC, compression, format;`,
+
+  "Estimated same-codec compressed bytes saved, by page, with the compact visits that have no estimate": `-- The same model. The sums cover estimated_requests only, and are NULL for a page that has none.
+SELECT page,
+  count(compression) AS estimated_requests,
+  count(*) - count(compression) AS unestimated_requests,
+  ${COMPRESSED_BYTES}
+FROM (SELECT page,
+  ${metric("compression")} AS compression,
+  ${metric("compressedBytesBefore")}::bigint AS compressed_before,
+  ${metric("compressedBytesAfter")}::bigint AS compressed_after
+${RECENT_PRODUCTION}
+  AND result = 'compact'
+) AS compact
+GROUP BY page ORDER BY estimated_bytes_saved DESC NULLS LAST, page;`,
 });
 
 // --- Command line ----------------------------------------------------------------

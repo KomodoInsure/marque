@@ -17,6 +17,13 @@ function markIsolated(sink) {
   return sink;
 }
 
+/** A copy that shares no object with the event, whose only nested one is `metrics`. */
+function copyEvent(event) {
+  const copy = { ...event };
+  if (copy.metrics !== null && typeof copy.metrics === "object") copy.metrics = { ...copy.metrics };
+  return copy;
+}
+
 /** A promise that fulfils once `ret` settles either way, or undefined if `ret` is not thenable. */
 function settle(ret) {
   // Promise.resolve() keeps a native promise as it is and adopts other
@@ -61,7 +68,7 @@ export function dispatchToSink(sink, event, waitUntil) {
  */
 export function createCallbackSink(fn) {
   if (typeof fn !== "function") return null;
-  return markIsolated((event, options) => isolate(() => fn({ ...event }), options?.waitUntil));
+  return markIsolated((event, options) => isolate(() => fn(copyEvent(event)), options?.waitUntil));
 }
 
 /**
@@ -106,7 +113,7 @@ export function createCompositeSink(sinks) {
   return markIsolated((event, options) =>
     isolate(() => {
       const pending = active
-        .map(sink => isolate(() => sink(ISOLATED.has(sink) ? event : { ...event })))
+        .map(sink => isolate(() => sink(ISOLATED.has(sink) ? event : copyEvent(event))))
         .filter(Boolean);
       return pending.length > 0 ? Promise.allSettled(pending) : undefined;
     }, options?.waitUntil));

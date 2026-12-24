@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import {
   LOOP_HEADER, LOOP_HEADER_VALUE, VIEWER_CREDENTIALS_SIGNAL_HEADER, ORIGIN_FETCH_USER_AGENT,
   ORIGIN_REQUEST_HEADER_ALLOWLIST, ORIGIN_REQUEST_FIXED_HEADERS, UNSAFE_REQUEST_HEADERS,
-  VARIANT_HEADER, READER_VARIANT,
+  VARIANT_HEADER, READER_VARIANT, CONDITIONAL_REQUEST_HEADERS,
 } from "./handler.mjs";
 
 /** Framework/RSC request headers, as literals (core's UNSAFE_REQUEST_HEADERS must contain them). */
@@ -409,15 +409,20 @@ export function assertValidLambdaUrlV2Response(res) {
   return res;
 }
 
-/** Throws unless a recorded outbound fetch respects the fixed-origin and allowlist rules. */
-export function assertCleanOriginFetch(call, { expectedUrl } = {}) {
+/**
+ * Throws unless a recorded outbound fetch respects the fixed-origin and allowlist rules.
+ * `allowConditional` is for pass-through requests only: an optimized one never sends validators.
+ */
+export function assertCleanOriginFetch(call, { expectedUrl, allowConditional = false } = {}) {
   if (expectedUrl !== undefined) assert.equal(call.url, expectedUrl, "origin fetch URL must be fixed origin + rawPath");
   assert.equal(call.redirect, "manual", "origin fetch must use redirect: manual");
   assert.ok(["GET", "HEAD"].includes(call.method), "origin fetch must be GET or HEAD");
   assert.equal(call.hasBody, false, "origin fetch must not carry a body");
   assert.equal(call.headers[LOOP_HEADER], LOOP_HEADER_VALUE, "origin fetch must carry the loop guard");
   assert.equal(call.headers["user-agent"], ORIGIN_FETCH_USER_AGENT, "origin fetch must use the fixed user-agent");
-  const allowed = new Set([...ORIGIN_REQUEST_HEADER_ALLOWLIST, ...Object.keys(ORIGIN_REQUEST_FIXED_HEADERS)]);
+  const allowed = new Set([
+    ...ORIGIN_REQUEST_HEADER_ALLOWLIST, ...Object.keys(ORIGIN_REQUEST_FIXED_HEADERS), ...(allowConditional ? CONDITIONAL_REQUEST_HEADERS : []),
+  ]);
   for (const k of Object.keys(call.headers)) assert.ok(allowed.has(k), `origin fetch forwarded a non-allowlisted header: ${k}`);
   for (const k of NEVER_FORWARDED_REQUEST_HEADERS) assert.ok(!(k in call.headers), `origin fetch forwarded ${k}`);
   return call;

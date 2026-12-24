@@ -1,6 +1,6 @@
 # Marque
 
-Marque is a self-hosted tool that gives AI assistants a smaller HTML version of your public pages. Browsers and crawlers get the original at the same URL.
+Marque is a self-hosted tool that gives AI assistants a smaller HTML version of your public pages, or Markdown if you turn it on. Browsers and crawlers get the original at the same URL.
 
 A buyer asks an assistant, "How much is Pro for a team of ten?" Your `/pricing` page has the answer, "$49 per month for up to ten seats," along with scripts and styles that only a browser needs. Marque removes those, so the assistant reads the same facts in a smaller page.
 
@@ -32,6 +32,23 @@ Choose one integration for each page. They all use the same optimizer.
 | [<img src="assets/hosts/nginx.svg" alt="" width="24" height="24"> nginx](adapters/static/README.md)<br>[<img src="assets/hosts/caddy.svg" alt="" width="24" height="24"> Caddy](adapters/static/README.md)<br>[<img src="assets/hosts/nodejs.svg" alt="" width="24" height="24"> Node.js](adapters/static/README.md) | Your server picks from static pages prebuilt at deploy time. |
 | [Custom Web handler](core/README.md) | Your code calls `optimize()`. |
 
+## Optional Markdown
+
+Markdown is off by default. With `markdown: true`, an assistant whose `Accept` header prefers `text/markdown` gets the page as `text/markdown; charset=utf-8`. An assistant that doesn't ask for Markdown still gets compact HTML, and so does any page that can't be converted cleanly or wouldn't get smaller. Browsers and crawlers still get the original.
+
+| Host | How to turn it on |
+| --- | --- |
+| [Cloudflare Workers](adapters/cloudflare/README.md) | `MARQUE_MARKDOWN = "true"` and `MARQUE_SITE_ORIGIN = "https://example.com"` |
+| [AWS](adapters/aws/README.md#opt-in-markdown) | Stack parameters `Markdown=true` and `PublicSiteOrigin=https://example.com` |
+| [Node.js](adapters/static/README.md#opt-in-markdown) | Build with `--markdown`, then pass `markdown: true` to `createDirHandler`. Add `--site-origin https://example.com` to the build for absolute links |
+| [Vercel static sites](adapters/vercel/README.md) | `--markdown` on `prebuilt.mjs` or `overlay.mjs`, plus `--site-origin https://example.com` for absolute links |
+| [Vercel Route Handler or custom middleware](adapters/vercel/README.md) | `markdown: true` on `createHandler` or `createMiddleware`, plus `siteOrigin` for absolute links |
+| [Custom Web handler](core/README.md) | `markdown: true` in the `optimize()` options. Links use the URL of the `Request` you pass, so build it from your public origin |
+
+Replace `https://example.com` with your site's public origin. Marque uses it for the links and the `Source:` line in Markdown, and the adapters never take either from your private backend's address or the request's `Host` header. Cloudflare and AWS need it to serve Markdown. On Node.js and Vercel it's optional: without it, relative links stay relative and there's no `Source:` line.
+
+nginx and Caddy serve compact HTML only. [Routing by host](integration/ADAPTER_ROUTES.md#markdown-markdown-true) has the exact headers and fallbacks.
+
 ## Optional compact-page cache
 
 Caching is off by default. Choose what fits your traffic:
@@ -40,9 +57,11 @@ Caching is off by default. Choose what fits your traffic:
 - **Memory in each instance:** useful when assistants return to the same dynamic pages. On Vercel, set `createHandler({ cache: true })`. In a custom handler, use `createCompactHtmlCache()` from `marque/cache`. It's the same cache.
 - **Shared across instances:** use `createRedisCacheStore` from `marque/cache/redis` with your own Redis 6.2+ or Valkey client, or write a store for another database. Pass it to `createHandler({ cache: { store } })` on Vercel or `createCompactHtmlCache({ store })` elsewhere. Add `frontCache: true` to keep local copies that are checked against the shared store before each use. If the store fails, Marque goes back to your origin.
 
+The cache only holds compact HTML. On Vercel, `createHandler` skips the cache automatically for Markdown requests. In a custom handler that serves Markdown, pass `markdown: true` to `createCompactHtmlCache()` too so Markdown requests skip it and neither format is ever served in place of the other.
+
 The [cache guide](cache/README.md) covers setup, purging, and memory limits.
 
-Compact responses always send `Cache-Control: private, no-store` and include `User-Agent` in `Vary`. Browser caching doesn't change.
+Compact responses always send `Cache-Control: private, no-store` and include `User-Agent` in `Vary`. With Markdown on, `Vary` includes `Accept` too. Browser caching doesn't change.
 
 ## Optional reporting
 
@@ -59,7 +78,34 @@ Reporting is off by default. Turn it on to count compact, original, and error re
 
 A queue protects an event once the queue has confirmed it. Until then, an event can still be lost. Give a Redis or Valkey queue its own server that never evicts, separate from any cache.
 
-Try `npm run demo:analytics` offline, then see the [analytics guide](analytics/README.md).
+**Serving metrics.** `metrics: true`, also off by default, adds a `marque.metrics.v1` object to each event with the format served, Marque's processing time, and the region and compressed sizes where the host knows them. Anything it can't measure is `null`. nginx and Caddy logs don't have it.
+
+`htmlBytesAfter` is the decoded UTF-8 size of what was actually served. That can be Markdown despite the field's name, so check `metrics.format` (`html` or `markdown`). `marque report` shows the formats separately and never calls Markdown HTML.
+
+Try `npm run demo:analytics` offline, then see the [analytics guide](analytics/README.md). To see what a deployed page really transfers, [measure it](cli/MEASURE.md).
+
+## Measure a live URL
+
+Once a page is live, compare what a browser and an assistant download:
+
+```sh
+marque measure <http(s)-url> [--rounds <1..5>] [--json]
+
+# from a checkout
+node cli/check.mjs measure https://example.com/pricing/
+```
+
+Replace the example URL with a public page on your own site, with no query string. Add `--rounds 3` for steadier timings.
+
+Each round makes 3 separate `GET`s: one as a browser, then 2 synthetic reader probes, one with `Accept: text/html` and one with `Accept: text/markdown`. They're read-only, send no cookies or authorization, and don't follow redirects. The probes use an assistant's `User-Agent`, so your own reporting counts them as visits.
+
+The report shows the body bytes actually transferred, still compressed, along with decoded bytes and the latency your machine saw. Nothing is estimated. The [measure guide](cli/MEASURE.md) explains every result.
+
+Keep these differences in mind when you compare numbers:
+
+- **Decoded bytes aren't transfer bytes.** `marque check`, `htmlBytesBefore`, and `htmlBytesAfter` count decoded bytes. Compressed sizes worked out at build time are estimates. Real transfer size depends on your CDN's or origin's `br` or `gzip`, framing, and headers. A smaller page can even transfer more bytes if it loses compression. Only `marque measure` sees the compressed body on the wire.
+- **TTFB covers the whole trip.** Every request in `marque measure` opens a new connection, so TTFB includes DNS, TCP, TLS, the network round trip, edge and origin work, and any cold start. The browser request goes first in each round and is the likeliest to pay for a cold start, so use several rounds.
+- **`processingUs` covers only Marque's step.** It leaves out the wait for your origin, downloading its page, and delivery to the reader. On Cloudflare and AWS the clock starts once the whole page has arrived. It's elapsed time, not CPU time. Cloudflare Workers freeze the clock while code runs, so there it's `null`, meaning unknown, and never `0`.
 
 ## Limits
 
@@ -71,6 +117,6 @@ Try `npm run demo:analytics` offline, then see the [analytics guide](analytics/R
 
 ## Learn more
 
-See the [CLI](cli/README.md), [core API](core/README.md), [routing by host](integration/ADAPTER_ROUTES.md), [cache and Redis store](cache/README.md), [caching on Vercel](adapters/vercel/CACHE.md), [analytics](analytics/README.md), [durable queue](analytics/QUEUE.md), [PostHog reporting](analytics/POSTHOG.md), [queue ingress and worker](examples/analytics-queue/README.md), and [release guide](release/README.md). [Contributing](CONTRIBUTING.md) explains why serving, caching, and analytics stay separate.
+See the [CLI](cli/README.md), [live measurement](cli/MEASURE.md), [core API](core/README.md), [routing by host](integration/ADAPTER_ROUTES.md), [cache and Redis store](cache/README.md), [caching on Vercel](adapters/vercel/CACHE.md), [analytics](analytics/README.md), [durable queue](analytics/QUEUE.md), [PostHog reporting](analytics/POSTHOG.md), [queue ingress and worker](examples/analytics-queue/README.md), and [release guide](release/README.md). [Contributing](CONTRIBUTING.md) explains why serving, caching, and analytics stay separate.
 
 Licensed under [AGPL-3.0-only](LICENSE). See [icon credits](assets/hosts/README.md).

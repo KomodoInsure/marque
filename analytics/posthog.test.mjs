@@ -38,6 +38,16 @@ const event = (overrides = {}) => ({
   reader: "Claude-User", result: "compact", reason: "optimized", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
 });
 
+/** An event with the optional `metrics` extension. */
+const extended = (metrics = {}, overrides = {}) => event({
+  ...overrides,
+  metrics: {
+    schema: "marque.metrics.v1", format: "html", processingUs: 1234, region: "us-east-1",
+    compression: "br", compressedBytesBefore: 1800, compressedBytesAfter: 700, ...metrics,
+  },
+});
+const UNCOMPRESSED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+
 const tick = () => new Promise(resolve => setTimeout(resolve, 5));
 const boom = () => { throw new Error("boom"); };
 const never = () => new Promise(() => {});
@@ -284,6 +294,117 @@ test("saved bytes are signed, and unmeasured ones are left out", async () => {
   assert.deepEqual([original.marque_is_compact, original.marque_is_original, original.marque_is_error], [false, true, false]);
 });
 
+/** The properties `metrics` adds, after checking that all the others are those of the same event without it. */
+async function addedProperties(metrics, overrides) {
+  const full = await toPostHogEvent(extended(metrics, overrides), mapOptions());
+  const base = await toPostHogEvent(event(overrides), mapOptions());
+  const names = Object.keys(base.properties);
+  assert.deepEqual(Object.keys(full.properties).slice(0, names.length), names);
+  assert.deepEqual({ ...full, properties: Object.fromEntries(names.map(name => [name, full.properties[name]])) }, base);
+  return Object.fromEntries(Object.entries(full.properties).slice(names.length));
+}
+
+test("an event without metrics gets none of their properties", async () => {
+  for (const overrides of [{}, { htmlBytesBefore: null }, { result: "error", reason: "upstream_5xx", htmlBytesBefore: null, htmlBytesAfter: null }]) {
+    const { properties } = await toPostHogEvent(event(overrides), mapOptions());
+    assert.deepEqual(Object.keys(properties).filter(name => /metrics|format|processing|region|compress/.test(name)), []);
+  }
+});
+
+test("metrics add flat properties and change no other", async () => {
+  const paired = {
+    marque_compressed_bytes_estimated: true, marque_compression: "br",
+    marque_compressed_bytes_before: 1800, marque_compressed_bytes_after: 700, marque_compressed_bytes_saved: 1100,
+  };
+  for (const format of ["html", "markdown"]) {
+    assert.deepEqual(await addedProperties({ format }), {
+      marque_metrics_schema: "marque.metrics.v1", marque_format: format, marque_processing_measured: true, marque_processing_us: 1234,
+      marque_region: "us-east-1", ...paired,
+    });
+  }
+  const { properties, distinct_id: distinctId } = await toPostHogEvent(extended({ format: "markdown" }), mapOptions());
+  assert.equal(properties.$process_person_profile, false);
+  assert.equal(distinctId, "marque:v1:example.com:production:Claude-User");
+  // Decoded sizes keep their names whatever was served.
+  assert.deepEqual([properties.marque_html_bytes_before, properties.marque_html_bytes_after, properties.marque_html_bytes_saved], [6412, 2345, 4067]);
+});
+
+test("a measured 0 is sent, and a missing measurement is left out, never 0", async () => {
+  const zero = await addedProperties({ processingUs: 0 });
+  assert.deepEqual([zero.marque_processing_measured, zero.marque_processing_us], [true, 0]);
+  const missing = await addedProperties({ processingUs: null });
+  assert.equal(missing.marque_processing_measured, false);
+  assert.ok(!("marque_processing_us" in missing));
+  assert.ok(!("marque_region" in await addedProperties({ region: null })));
+  assert.ok(!("marque_format" in await addedProperties({ format: null })));
+  assert.deepEqual(await addedProperties({ format: null, processingUs: null, region: null, ...UNCOMPRESSED }), {
+    marque_metrics_schema: "marque.metrics.v1", marque_processing_measured: false, marque_compressed_bytes_estimated: false,
+  });
+});
+
+test("compressed estimates come as a set, with signed savings", async () => {
+  for (const [compression, before, after, saved] of [["br", 1800, 700, 1100], ["gzip", 90, 120, -30], ["gzip", 0, 0, 0]]) {
+    const added = await addedProperties({ compression, compressedBytesBefore: before, compressedBytesAfter: after });
+    assert.deepEqual(
+      ["estimated", "before", "after", "saved"].map(name => added[`marque_compressed_bytes_${name}`]).concat(added.marque_compression),
+      [true, before, after, saved, compression],
+    );
+  }
+  const none = await addedProperties(UNCOMPRESSED);
+  assert.deepEqual(Object.keys(none).filter(name => name.includes("compress")), ["marque_compressed_bytes_estimated"]);
+  assert.equal(none.marque_compressed_bytes_estimated, false);
+  // Half a pair is not an event.
+  assert.equal(await toPostHogEvent(extended({ compressedBytesAfter: null }), mapOptions()), null);
+});
+
+test("bypasses and errors carry a time and region without a format or sizes", async () => {
+  const unsized = { htmlBytesBefore: null, htmlBytesAfter: null };
+  for (const overrides of [
+    { result: "original", reason: "query_string", ...unsized },
+    { result: "error", reason: "upstream_timeout", ...unsized },
+  ]) {
+    assert.deepEqual(await addedProperties({ format: null, processingUs: 87, ...UNCOMPRESSED }, overrides), {
+      marque_metrics_schema: "marque.metrics.v1", marque_processing_measured: true, marque_processing_us: 87, marque_region: "us-east-1",
+      marque_compressed_bytes_estimated: false,
+    });
+  }
+});
+
+test("invalid or hostile metrics map to null, and none of their text gets out", async () => {
+  const canary = "s3cr3t-canary";
+  const hostile = extended();
+  Object.defineProperty(hostile.metrics, "region", { get: () => { throw new Error(canary); }, enumerable: true });
+  let reads = 0;
+  const shifting = extended();
+  // Valid while it is checked, then something else.
+  Object.defineProperty(shifting.metrics, "region", { get: () => (reads++ < 1 ? "us-east-1" : `https://x/?${canary}`), enumerable: true });
+  const throwing = Object.defineProperty(event(), "metrics", { get: boom, enumerable: true });
+  for (const bad of [
+    hostile, shifting, throwing, extended({ extra: canary }), extended({ schema: canary }), extended({ format: canary }), extended({ region: `https://${canary}` }),
+    extended({ processingUs: -1 }), extended({ processingUs: 1.5 }), extended({ processingUs: "1" }), extended({ compression: canary }), event({ metrics: null }),
+    extended({ format: "markdown" }, { result: "original", reason: "no_change" }),
+  ]) {
+    assert.equal(await toPostHogEvent(bad, mapOptions()), null);
+    const { sink, calls, results } = setup();
+    const diagnostic = await sink(bad, { idempotencyKey: KEY });
+    assert.deepEqual([diagnostic.reason, action(diagnostic), calls.length], ["invalid_event", "dead_letter", 0]);
+    assert.ok(!inspect([diagnostic, results]).includes("canary"));
+  }
+});
+
+test("the sink sends metrics as they were at the call, and nothing else", async () => {
+  const { sink, calls } = setup();
+  const live = extended({ format: "markdown" });
+  const expected = await toPostHogEvent(extended({ format: "markdown" }), mapOptions());
+  const sending = sink(live, { idempotencyKey: KEY });
+  Object.assign(live.metrics, { region: "changed", processingUs: 9 });
+  assert.equal((await sending).ok, true);
+  const { api_key: apiKey, ...sent } = calls[0].body;
+  assert.equal(apiKey, TOKEN);
+  assert.deepEqual(sent, expected);
+  assert.ok(!JSON.stringify(sent).includes(TOKEN));
+});
+
 test("a test run ID tags test events and is refused on production ones", async () => {
   const staged = event({ environment: "test" });
   const tagged = await toPostHogEvent(staged, mapOptions({ testRunId: "run-1" }));
@@ -398,6 +519,7 @@ test("POSTHOG.md documents every event and property", { skip: !existsSync(DOCS) 
   const gauges = { outboxPending: 1, outboxDeadLetter: 1, outboxOldestAgeSeconds: 1, runDurationMs: 1, lastErrorReason: "timeout" };
   for (const sent of [
     await toPostHogEvent(event({ environment: "test" }), { ...options, siteId: SITE }),
+    await toPostHogEvent(extended({}, { environment: "test" }), { ...options, siteId: SITE }),
     await toPostHogWorkerHealthEvent(createWorkerHealthSnapshot(idle({ environment: "test", ...gauges })), options),
   ]) {
     for (const name of [sent.event, ...Object.keys(sent.properties)]) assert.ok(new RegExp(`\`${name.replace("$", "\\$")}\\b`).test(docs), name);
@@ -1085,6 +1207,19 @@ test("a queue worker redelivers with one UUID until PostHog confirms", async () 
   assert.deepEqual(queue.nacked, [["retry", "server_error"], ["defer", "auth_failed"], ["defer", "quota_limited"], ["defer", "unconfirmed_ack"]]);
   assert.deepEqual([queue.acked, queue.waiting, queue.dead], [["m1"], [], []]);
   assert.deepEqual(calls.map(({ body }) => body.uuid), Array(5).fill(idempotencyKey));
+});
+
+test("a queue worker redelivers metrics unchanged, under the same UUID", async () => {
+  const queue = memoryQueue();
+  const sample = extended({ format: "markdown", processingUs: 0, compression: "gzip", compressedBytesBefore: 90, compressedBytesAfter: 120 });
+  const { idempotencyKey } = await createQueueSink({ queue })(sample);
+  const { sink, calls } = setup([fail(503), boom, ok], { maxRetries: 0 });
+  const worker = createQueueWorker({ queue, sink, waitTimeMs: 0 });
+  for (let run = 0; run < 3; run++) await worker.drainOnce();
+  assert.deepEqual([queue.acked, queue.waiting, queue.dead], [["m1"], [], []]);
+  const expected = { api_key: TOKEN, ...await toPostHogEvent(sample, mapOptions({ idempotencyKey })) };
+  assert.equal(expected.properties.marque_compressed_bytes_saved, -30);
+  assert.deepEqual(calls.map(({ body }) => body), Array(3).fill(expected));
 });
 
 test("a queue worker dead-letters bad events and defers misrouted ones", async () => {

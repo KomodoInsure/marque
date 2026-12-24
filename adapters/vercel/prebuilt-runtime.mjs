@@ -1,13 +1,17 @@
 // The Edge runtime for prebuilt.mjs builds: answers eligible readers with compact HTML that was
-// optimized and verified at build time. It never parses or optimizes HTML, so core's optimizer is not
-// part of the function, and it encodes each page once, on that page's first compact response.
+// optimized and verified at build time, or with its Markdown version when a build has one and the request
+// prefers it. It never parses or optimizes HTML, so core's optimizer is not part of the function. A page's
+// HTML is encoded and checked once, on its first compact response in either format, and its Markdown once,
+// on its first Markdown response.
 //
 // Standard Web APIs only. It imports core's policy, which decides eligibility on every request, and the
 // adapter's shared contracts.
-// Analytics is passed in, so a build without it carries no analytics code. Anything ineligible, and
-// any failure, continues to the site's own static file.
+// Analytics, content negotiation, the clock and the region are passed in, so a build without them carries
+// none of that code. Anything ineligible, and any failure, continues to the site's own static file.
 import { CDN_CACHE_HEADERS, shouldOptimize } from "../../core/policy.mjs";
-import { CACHE_STATUS_HEADERS, assertExactPath } from "./contracts.mjs";
+import {
+  CACHE_STATUS_HEADERS, assertExactPath, computeProcessingUs, mergeVaryHeader, normalizeRegion, selectCompression,
+} from "./contracts.mjs";
 
 /** A middleware response carrying this header with "1" continues to the next route. */
 export const MIDDLEWARE_NEXT_HEADER = "x-middleware-next";
@@ -83,6 +87,15 @@ export function hasCfAccessHeader(request) {
   return false;
 }
 
+/** Request headers that ask about one exact version of a page (lowercase). */
+export const CONDITIONAL_REQUEST_HEADERS = Object.freeze(["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"]);
+
+/**
+ * A conditional request, even one with an empty value. A prebuilt page has no ETag or Last-Modified to
+ * compare, so only the site's own static file can answer it properly: with 304, 412 or the whole page.
+ */
+export const hasConditionalHeader = (request) => CONDITIONAL_REQUEST_HEADERS.some((name) => request.headers.has(name));
+
 /** Continue to the next route: the site's own static file. */
 export const nextResponse = () => new Response(null, { status: 200, headers: { [MIDDLEWARE_NEXT_HEADER]: "1" } });
 
@@ -94,12 +107,48 @@ export const notFoundResponse = () => new Response("Not found", {
 
 const encoder = new TextEncoder();
 const isPositiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+const isByteCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * An entry's Markdown, checked apart from its HTML: a damaged one is never served, and the compact HTML
+ * still is. It has to be smaller than both versions of the HTML, or it would be no use to a reader.
+ */
+function checkMarkdown(entry, { bytesBefore, bytesAfter }) {
+  try {
+    const { markdown, markdownBytesAfter } = entry;
+    if (markdown === undefined) return { markdownState: "absent" };
+    if (typeof markdown !== "string" || markdown === "" || markdown.includes("\0")) return { markdownState: "invalid" };
+    if (!isPositiveInteger(markdownBytesAfter) || markdownBytesAfter >= bytesAfter || markdownBytesAfter >= bytesBefore) {
+      return { markdownState: "invalid" };
+    }
+    return { markdownState: "pending", markdown, markdownBytesAfter };
+  } catch {
+    return { markdownState: "invalid" };
+  }
+}
+
+const checkSizes = (sizes) =>
+  (isPlainObject(sizes) && isByteCount(sizes.br) && isByteCount(sizes.gzip) ? { br: sizes.br, gzip: sizes.gzip } : null);
+
+/** An entry's estimated compressed sizes by version, or null. They are only ever reported, so a damaged one is left out. */
+function checkCompressed(entry) {
+  try {
+    const { raw, html, markdown } = entry.compressed;
+    const sizes = { raw: checkSizes(raw), html: checkSizes(html), markdown: checkSizes(markdown) };
+    return sizes.raw && sizes.html ? sizes : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * One page entry, checked but not encoded: a page nobody asks for costs no encoding at cold start.
- * Never throws: a damaged entry must not stop the function from loading.
- * @param {() => unknown} readEntry returns `{ html, bytesBefore, bytesAfter }`
- * @returns {{ state: "pending", html: string, bytesBefore: number, bytesAfter: number } | { state: "missing" } | { state: "invalid" }}
+ * Never throws: a damaged entry must not stop the function from loading. `state` is about the HTML, and
+ * `markdownState` ("absent", "pending" or "invalid") about the Markdown.
+ * @param {() => unknown} readEntry returns `{ html, bytesBefore, bytesAfter }`, and with it optionally
+ *   `{ markdown, markdownBytesAfter }` and `{ compressed: { raw, html, markdown } }`, each `{ br, gzip }`
+ * @returns {{ state: "pending", html: string, bytesBefore: number, bytesAfter: number, markdownState: string, compressed: object | null }
+ *   | { state: "missing" } | { state: "invalid" }}
  */
 function checkPage(readEntry) {
   try {
@@ -109,27 +158,45 @@ function checkPage(readEntry) {
     const { html, bytesBefore, bytesAfter } = entry;
     if (typeof html !== "string" || html === "" || html.includes("\0")) return { state: "invalid" };
     if (!isPositiveInteger(bytesBefore) || !isPositiveInteger(bytesAfter)) return { state: "invalid" };
-    return { state: "pending", html, bytesBefore, bytesAfter };
+    return {
+      state: "pending", html, bytesBefore, bytesAfter,
+      ...checkMarkdown(entry, { bytesBefore, bytesAfter }),
+      compressed: checkCompressed(entry),
+    };
   } catch {
     return { state: "invalid" };
   }
 }
 
-/** A pending page as UTF-8 bytes, or invalid unless it is exactly its stated size. */
-function encodePage({ html, bytesBefore, bytesAfter }) {
+/**
+ * A pending page with its HTML as UTF-8 bytes. If they are not exactly its stated size the whole entry is
+ * invalid, its Markdown too: that was made from the HTML.
+ */
+function encodeHtml({ html, ...entry }) {
   const bytes = encoder.encode(html);
-  return bytes.byteLength === bytesAfter ? { state: "ready", bytes, bytesBefore, bytesAfter } : { state: "invalid" };
+  return bytes.byteLength === entry.bytesAfter ? { ...entry, state: "ready", bytes } : { state: "invalid" };
+}
+
+/** The same for the pending Markdown of a page whose HTML is ready. The state of its HTML does not change. */
+function encodeMarkdown({ markdown, ...entry }) {
+  const markdownBytes = encoder.encode(markdown);
+  return markdownBytes.byteLength === entry.markdownBytesAfter
+    ? { ...entry, markdownState: "ready", markdownBytes }
+    : { ...entry, markdownState: "invalid" };
 }
 
 /**
  * One page entry, checked and encoded in one step. prebuilt.mjs runs this on every page before it
  * writes a build, so the function's own first-request encoding fails only on a file changed since.
- * @param {() => unknown} readEntry returns `{ html, bytesBefore, bytesAfter }`
- * @returns {{ state: "ready", bytes: Uint8Array, bytesBefore: number, bytesAfter: number } | { state: "missing" } | { state: "invalid" }}
+ * @param {() => unknown} readEntry as checkPage() takes it
+ * @returns {{ state: "ready", bytes: Uint8Array, bytesBefore: number, bytesAfter: number, markdownState: "absent" | "ready" | "invalid",
+ *   markdownBytes?: Uint8Array, markdownBytesAfter?: number, compressed: object | null } | { state: "missing" } | { state: "invalid" }}
  */
 export function compilePage(readEntry) {
   const entry = checkPage(readEntry);
-  return entry.state === "pending" ? encodePage(entry) : entry;
+  if (entry.state !== "pending") return entry;
+  const page = encodeHtml(entry);
+  return page.markdownState === "pending" ? encodeMarkdown(page) : page;
 }
 
 /** The `analytics` option as collector options, or null when off. */
@@ -147,7 +214,8 @@ function analyticsOptions(analytics, createCollector) {
  * @param {string[]} options.paths exact enrolled paths, such as "/pricing/"
  * @param {Record<string, object> | Map<string, object>} options.pages each path's
  *   `{ html, bytesBefore, bytesAfter }`: compact HTML, and the original and compact sizes in UTF-8
- *   bytes. A missing or damaged page serves the static file
+ *   bytes. A missing or damaged page serves the static file. With `markdown` a page may also have
+ *   `{ markdown, markdownBytesAfter }`, and with `metrics` `compressed`, the estimated compressed sizes
  * @param {Record<string, string> | Map<string, string> | ((path: string) => Record<string, string> | Map<string, string> | null | undefined)} [options.responseHeaders]
  *   the site's own headers (CSP, robots, ...) for compact responses
  * @param {string} [options.internalPath] the function's own path, which always answers 404
@@ -160,18 +228,32 @@ function analyticsOptions(analytics, createCollector) {
  * @param {(request: Request) => boolean} [options.isInternalSubrequest] the analytics module's own
  *   check. Without it, Marque's two loop-guard headers are checked here and core rejects the rest
  * @param {(promise: Promise<unknown>) => void} [options.waitUntil] defaults to the platform's context.waitUntil
+ * @param {boolean} [options.markdown] off by default: answer a reader whose Accept header prefers Markdown
+ *   with a page's Markdown version, if it has one, and send `Accept` in `Vary` with every version
+ * @param {(accept: string | null) => boolean} [options.prefersMarkdown] core's own check; required with `markdown`
+ * @param {Record<string, string> | Map<string, string> | ((path: string) => Record<string, string> | Map<string, string> | null | undefined)} [options.markdownHeaders]
+ *   the site's own headers for Markdown responses. Defaults to `responseHeaders`. Whatever either says,
+ *   Markdown is sent with `X-Content-Type-Options: nosniff`
+ * @param {boolean} [options.metrics] off by default: events also say how long the function took, where it
+ *   ran, and the page's estimated compressed sizes. No response changes
+ * @param {() => number | undefined} [options.nowMs] a monotonic clock in milliseconds, for `metrics`
+ * @param {() => string | undefined} [options.readRegion] the region the function runs in, for `metrics`
  * @returns {(request: Request, context?: { waitUntil?: Function }) => Promise<Response>}
  * @throws {TypeError} on invalid options
  */
 export function createPrebuiltMiddleware({
   paths, pages, responseHeaders, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, analytics, analyticsForRequest, createCollector,
-  isInternalSubrequest, waitUntil,
+  isInternalSubrequest, waitUntil, markdown = false, prefersMarkdown, markdownHeaders, metrics = false, nowMs, readRegion,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createPrebuiltMiddleware needs a non-empty array of exact paths");
   for (const path of paths) assertExactPath(path);
   const enrolled = Object.freeze([...paths]);
   if (new Set(enrolled).size !== enrolled.length) throw new TypeError("marque: enrolled paths must be unique");
   if (!(pages instanceof Map) && !isPlainObject(pages)) throw new TypeError("marque: pages must be a plain object or a Map");
+  for (const [name, value] of Object.entries({ markdown, metrics })) {
+    if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
+  }
+  if (markdown && typeof prefersMarkdown !== "function") throw new TypeError("marque: markdown needs a prefersMarkdown function");
 
   assertExactPath(internalPath);
   if (internalPath.endsWith("/")) throw new TypeError("marque: internalPath must name the function, without a trailing slash");
@@ -194,45 +276,117 @@ export function createPrebuiltMiddleware({
     : ({ headers }) => headers.has("x-marque-bypass") || headers.has("x-marque-origin-fetch");
 
   // Everything a compact response needs, checked here once. Only a page's bytes come later.
+  const vary = mergeVaryHeader("User-Agent", markdown ? ["Accept"] : []);
+  const siteHeaders = (source, path) => (typeof source === "function" ? source(path) : source);
   const headerTuples = new Map(enrolled.map((path) => [path, Object.freeze([
     ["content-type", "text/html; charset=utf-8"],
     ["cache-control", "private, no-store"],
-    ["vary", "User-Agent"],
-    ...checkResponseHeaders(typeof responseHeaders === "function" ? responseHeaders(path) : responseHeaders),
+    ["vary", vary],
+    ...checkResponseHeaders(siteHeaders(responseHeaders, path)),
   ])]));
+  const markdownTuples = new Map(!markdown ? [] : enrolled.map((path) => {
+    // A path may have no Markdown and so no headers for it. Any other X-Content-Type-Options is for its HTML only.
+    const own = checkResponseHeaders(siteHeaders(markdownHeaders, path) ?? siteHeaders(responseHeaders, path))
+      .filter(([name]) => name !== "x-content-type-options");
+    return [path, Object.freeze([
+      ["content-type", "text/markdown; charset=utf-8"],
+      ["cache-control", "private, no-store"],
+      ["vary", vary],
+      ["x-content-type-options", "nosniff"],
+      ...own,
+    ])];
+  }));
   const compiledPages = new Map(enrolled.map((path) => [path, checkPage(() => (pages instanceof Map ? pages.get(path) : pages[path]))]));
 
-  function respond(request, pathname, tracker) {
+  /** What `read` returns, or undefined: a clock, region or negotiation that fails never costs a reader the page. */
+  const attempt = (read) => {
+    try {
+      return read();
+    } catch {
+      return undefined;
+    }
+  };
+  const readClock = () => (metrics && typeof nowMs === "function" ? attempt(nowMs) : undefined);
+  const servingRegion = () => (typeof readRegion === "function" ? normalizeRegion(attempt(readRegion)) : null);
+  const wantsMarkdown = (request) => markdown && attempt(() => prefersMarkdown(request.headers.get("accept"))) === true;
+
+  /** The estimated sizes, before and after, in the coding the request prefers. Nothing without both. */
+  function compressionOf(request, { compressed }, format) {
+    const codec = metrics && compressed?.[format] ? selectCompression(request.headers.get("accept-encoding")) : null;
+    if (codec === null) return {};
+    return { compression: codec, compressedBytesBefore: compressed.raw[codec], compressedBytesAfter: compressed[format][codec] };
+  }
+
+  /**
+   * The event fields that `markdown` and `metrics` add, and none without them: the event is then exactly
+   * what it always was. Called last, so the time covers everything up to the event itself.
+   */
+  function extendedMeta(startedMs, format, compression = {}) {
+    if (!metrics) return markdown ? { format } : {};
+    return {
+      format,
+      processingUs: computeProcessingUs(startedMs, readClock()),
+      region: servingRegion(),
+      compression: null,
+      compressedBytesBefore: null,
+      compressedBytesAfter: null,
+      ...compression,
+    };
+  }
+
+  function respond(request, pathname, tracker, startedMs) {
     if (request.method !== "GET") return nextResponse();
+    // Whenever this continues, what answers is not seen here, so the event's format is null: unknown.
     if (!shouldOptimize(request, enrolled) || hasCfAccessHeader(request)) {
       // Core names the reason. The fallback covers `cf-access-*` headers core does not list.
-      tracker?.recordBypassResponse(new Response(null), request, enrolled, { fallbackReason: "unsafe_request_header" });
+      tracker?.recordBypassResponse(new Response(null), request, enrolled, {
+        fallbackReason: "unsafe_request_header", ...extendedMeta(startedMs, null),
+      });
+      return nextResponse();
+    }
+    // Before the choice of a format: neither version of the page has a validator to compare.
+    if (hasConditionalHeader(request)) {
+      tracker?.recordBypassResponse(new Response(null), request, enrolled, {
+        fallbackReason: "request_bypass", ...extendedMeta(startedMs, null),
+      });
       return nextResponse();
     }
 
     let entry = compiledPages.get(pathname);
-    if (entry.state === "pending") {
-      entry = encodePage(entry);
+    const keep = (encoded) => {
+      entry = encoded;
       compiledPages.set(pathname, entry); // the bytes, or the failure, for every later request
-    }
+    };
+    // Response copies the bytes, so no caller can change the prepared page.
+    const serve = (format, bytes, bytesAfter, headers) => {
+      const response = new Response(bytes, { status: 200, headers: new Headers(headers) });
+      tracker?.recordResponse(response, {
+        rewritten: true,
+        reason: "prebuilt",
+        htmlBytesBefore: entry.bytesBefore,
+        htmlBytesAfter: bytesAfter,
+        ...extendedMeta(startedMs, format, compressionOf(request, entry, format)),
+      });
+      return response;
+    };
+
+    // The HTML is checked first for either format: Markdown made from a damaged page is never served.
+    if (entry.state === "pending") keep(encodeHtml(entry));
     if (entry.state === "missing") {
-      tracker?.recordResponse(new Response(null), { rewritten: false, reason: "variant_unavailable" });
+      tracker?.recordResponse(new Response(null), { rewritten: false, reason: "variant_unavailable", ...extendedMeta(startedMs, null) });
       return nextResponse();
     }
     if (entry.state !== "ready") {
-      tracker?.recordError(new TypeError("invalid prebuilt page"), { reason: "adapter_error" });
+      tracker?.recordError(new TypeError("invalid prebuilt page"), { reason: "adapter_error", ...extendedMeta(startedMs, null) });
       return nextResponse();
     }
 
-    // Response copies the bytes, so no caller can change the prepared page.
-    const response = new Response(entry.bytes, { status: 200, headers: new Headers(headerTuples.get(pathname)) });
-    tracker?.recordResponse(response, {
-      rewritten: true,
-      reason: "prebuilt",
-      htmlBytesBefore: entry.bytesBefore,
-      htmlBytesAfter: entry.bytesAfter,
-    });
-    return response;
+    if (wantsMarkdown(request)) {
+      if (entry.markdownState === "pending") keep(encodeMarkdown(entry));
+      if (entry.markdownState === "ready") return serve("markdown", entry.markdownBytes, entry.markdownBytesAfter, markdownTuples.get(pathname));
+      // No Markdown for this page, or a damaged one: the compact HTML answers.
+    }
+    return serve("html", entry.bytes, entry.bytesAfter, headerTuples.get(pathname));
   }
 
   return async function middleware(request, context) {
@@ -245,6 +399,7 @@ export function createPrebuiltMiddleware({
     if (isInternalPath(pathname)) return notFoundResponse();
     if (!compiledPages.has(pathname)) return nextResponse();
 
+    const startedMs = isPerRequest || sharedCollector ? readClock() : undefined; // only events carry the time
     let tracker = null; // stays null for anything not counted: analytics off, non-GET, non-reader
     try {
       if (isInternal(request)) return nextResponse();
@@ -253,11 +408,11 @@ export function createPrebuiltMiddleware({
         path: pathname,
         waitUntil: waitUntil ?? (typeof context?.waitUntil === "function" ? (promise) => context.waitUntil(promise) : undefined),
       });
-      return respond(request, pathname, tracker);
+      return respond(request, pathname, tracker, startedMs);
     } catch (error) {
       // Marque failed, not the site: record it and let the static file answer.
       try {
-        tracker?.recordError(error, { reason: "adapter_error" });
+        tracker?.recordError(error, { reason: "adapter_error", ...extendedMeta(startedMs, null) });
       } catch {
         // A failing collector must not turn a page into an error.
       }

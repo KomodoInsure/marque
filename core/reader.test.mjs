@@ -141,6 +141,6 @@ test("the reader pattern and the core public exports are unchanged", () => {
   assert.equal(READER_PATTERN_FLAGS, "i");
   assert.deepEqual(Object.keys(core).sort(), [
     "DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS",
-    "isReader", "optimize", "optimizeHtml", "shouldOptimize",
+    "htmlToMarkdown", "isReader", "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize",
   ]);
 });

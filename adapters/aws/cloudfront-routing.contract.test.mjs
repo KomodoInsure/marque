@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   MAX_CLOUDFRONT_FUNCTION_BYTES,
   MAX_PUBLIC_PATH_LENGTH,
+  CONDITIONAL_REQUEST_HEADERS,
   loadCoreRoutingPolicy,
   generateCloudFrontViewerRequestCode,
   compileCloudFrontViewerRequest,
@@ -71,7 +72,7 @@ const CODE = generateCloudFrontViewerRequestCode();
 const CODE_BYTES = Buffer.byteLength(CODE, "utf8");
 const ROUTER = compileCloudFrontViewerRequest(CODE);
 const POLICY = loadCoreRoutingPolicy();
-const BYPASS_HEADERS = [...new Set([...POLICY.unsafeRequestHeaders, LOOP_HEADER])];
+const BYPASS_HEADERS = [...new Set([...POLICY.unsafeRequestHeaders, ...CONDITIONAL_REQUEST_HEADERS, LOOP_HEADER])];
 
 // Independent regression expectation (deliberately literal, not imported).
 const EXPECTED_FRAMEWORK_HEADERS = ["rsc", "next-router-state-tree", "next-router-prefetch",
@@ -639,8 +640,28 @@ describe("viewer credentials and core UNSAFE_REQUEST_HEADERS bypass Lambda BEFOR
     assertOrigin(readerRequest({ cookieHeader: "" }), "headers.cookie empty");
   });
 
-  test("every core UNSAFE_REQUEST_HEADERS entry and the loop guard bypass", () => {
+  test("every core UNSAFE_REQUEST_HEADERS entry, conditional header and the loop guard bypass", () => {
     for (const name of BYPASS_HEADERS) assertOrigin(readerRequest({ headers: { [name]: "x" } }), name);
+  });
+
+  test("conditional reader requests go to the site with the validator intact, and never select the Lambda", async () => {
+    // Deliberately literal, not imported.
+    const conditional = {
+      "If-Match": '"v1"', "If-None-Match": 'W/"v1", "v2"',
+      "If-Modified-Since": "Sat, 19 Dec 2026 12:00:00 GMT", "If-Unmodified-Since": "Sat, 19 Dec 2026 12:00:00 GMT",
+    };
+    assert.deepEqual([...CONDITIONAL_REQUEST_HEADERS].sort(), Object.keys(conditional).map(n => n.toLowerCase()).sort());
+    for (const [name, value] of Object.entries(conditional)) {
+      for (const accept of ["text/html", "text/markdown"]) {
+        for (const v of [value, "", "*"]) assertOrigin(readerRequest({ headers: { Accept: accept, [name]: v } }), `${name}: ${v}`);
+        const { simulator, siteHandler, lambdaHandler } = createScenario();
+        const out = await simulator.request(readerRequest({ headers: { Accept: accept, [name]: value } }));
+        assert.equal(out.servedBy, DEFAULT_SITE_ORIGIN_ID, name);
+        assert.equal(lambdaHandler.calls.length, 0, name);
+        assert.equal(siteHandler.calls[0].headers[name.toLowerCase()].value, value);
+      }
+    }
+    assertReader(readerRequest(), "control: without a validator the reader is routed");
   });
 
   test("eligible reader: OAC SigV4 on the wire; Lambda user code sees no authorization, only requestContext.authorizer.iam", async () => {
@@ -849,7 +870,7 @@ describe("eligibility: exact public paths and request shape", () => {
     assert.ok(CODE_BYTES < MAX_CLOUDFRONT_FUNCTION_BYTES / 2, `${CODE_BYTES} bytes`);
   });
 
-  test("bypass list in generated code is exactly core UNSAFE_REQUEST_HEADERS + loop guard, deduplicated", () => {
+  test("bypass list in generated code is exactly core UNSAFE_REQUEST_HEADERS + conditional headers + loop guard, deduplicated", () => {
     assert.equal(new Set(BYPASS_HEADERS).size, BYPASS_HEADERS.length);
     assert.ok(CODE.includes(`var H=${JSON.stringify(BYPASS_HEADERS)};`));
     for (const h of core.UNSAFE_REQUEST_HEADERS) assert.ok(BYPASS_HEADERS.includes(h), h);

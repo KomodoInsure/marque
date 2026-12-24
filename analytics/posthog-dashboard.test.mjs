@@ -23,6 +23,7 @@ const EXAMPLE = fileURLToPath(new URL("../examples/analytics-posthog/", import.m
 const SCRIPT = path.join(EXAMPLE, "provision-dashboard.mjs");
 const SITE = "site.example";
 const PROJECT = "4242";
+const PANEL_COUNT = 12;
 const TAGS = ["marque:managed", "marque:dashboard:reader-delivery:v1", `marque:site:${SITE}`, "marque:env:production"];
 const build = (options = {}) => buildPostHogDashboardBlueprint({ siteId: SITE, ...options });
 const panelOf = (blueprint, key) => blueprint.panels.find(panel => panel.key === key);
@@ -113,23 +114,31 @@ test("invalid options throw a fixed message that never quotes them", () => {
   assert.equal(build({ title: "x".repeat(120) }).dashboard.name.length, 120);
 });
 
-test("seven panels, each pinned to one site and environment", () => {
+test("twelve panels, each pinned to one site and environment", () => {
   const expected = {
     reader_requests_over_time: ["Reader Requests Over Time", "ActionsLineGraph"],
     top_pages: ["Top Enrolled Pages", "ActionsTable"],
     compact_rate_over_time: ["Compact Share Over Time", "ActionsLineGraph"],
     original_reasons: ["Original Responses & Reasons", "ActionsTable"],
-    bytes_saved: ["Decoded HTML Bytes Saved", "ActionsBar"],
+    bytes_saved: ["Decoded Representation Bytes Saved", "ActionsBar"],
     serving_errors: ["Reader Serving Errors by Reason", "ActionsTable"],
     delivery_health: ["Outbox Worker Health & Delivery Issues", "ActionsTable"],
+    serving_latency_over_time: ["Processing Time Over Time", "ActionsLineGraph"],
+    serving_latency_by_scope: ["Processing Time by Adapter, Result, Format & Region", "ActionsTable"],
+    telemetry_coverage_by_version: ["Telemetry Coverage by Event Version", "ActionsTable"],
+    estimated_compressed_savings_totals: ["Estimated Compressed Savings by Encoding", "ActionsTable"],
+    estimated_compressed_savings_by_page: ["Estimated Compressed Savings by Page", "ActionsTable"],
   };
+  assert.equal(Object.keys(expected).length, PANEL_COUNT);
   assert.deepEqual(POSTHOG_DASHBOARD_PANEL_KEYS, Object.keys(expected));
   for (const environment of ["production", "test"]) {
     const { panels, dashboard: { tags } } = build({ environment, days: 30 });
     assert.deepEqual(panels.map(({ key }) => key), POSTHOG_DASHBOARD_PANEL_KEYS);
-    for (const { key, name, description, tags: panelTags, query, standaloneSql } of panels) {
+    for (const { key, name, legacyNames, description, tags: panelTags, query, standaloneSql } of panels) {
       const [title, display] = expected[key];
       assert.equal(name, `Marque [${SITE}/${environment}] ${title}`);
+      // Only a renamed panel names what it was called.
+      assert.deepEqual(legacyNames, key === "bytes_saved" ? [`Marque [${SITE}/${environment}] Decoded HTML Bytes Saved`] : undefined);
       assert.ok(description.length > 0 && description.length <= 400, `${key}: PostHog allows 400 characters`);
       assert.deepEqual(panelTags, [...tags, `marque:panel:${key}`]);
       assert.deepEqual(Object.keys(query), ["kind", "source", "display", "chartSettings"]);
@@ -143,6 +152,7 @@ test("seven panels, each pinned to one site and environment", () => {
       assert.equal(sql.split("{filters}").length, 2, `${key} has {filters} once`);
       assert.equal(sql.match(/\bFROM\b/g).length, 1);
       assert.doesNotMatch(sql, /\bOR\b/, "nothing can widen the scope");
+      assert.doesNotMatch(sql, /quantileExact(?:If|Low|High|Inclusive|Exclusive)/, "HogQL has only quantileExact");
       assert.match(sql, /\nLIMIT \d+$/, "HogQL would otherwise stop at 100 rows");
       assert.equal(standaloneSql, sql.replace("{filters}", "timestamp >= now() - INTERVAL 30 DAY"));
 
@@ -184,7 +194,7 @@ test("each panel measures what it says", () => {
     }
   }
   assert.ok(sql("bytes_saved").includes("coalesce(toString(properties.marque_bytes_measured), 'false') != 'true') AS unmeasured_delivered"));
-  assert.match(panelOf(blueprint, "bytes_saved").description, /decoded UTF-8 HTML bytes.*not compressed.*unmeasured_delivered and never guessed/);
+  assert.match(panelOf(blueprint, "bytes_saved").description, /decoded UTF-8 bytes.*original HTML.*HTML or Markdown.*not compressed.*unmeasured_delivered and never guessed/);
 
   assert.ok(sql("original_reasons").includes("AND properties.marque_result = 'original'"));
   assert.ok(sql("serving_errors").includes("AND properties.marque_result = 'error'"));
@@ -216,11 +226,130 @@ test("an outbox gauge a heartbeat left out stays unknown: never 0, never an olde
   assert.match(description, /An empty gauge is unknown, not 0/);
 });
 
+const LATENCY_US = "toInt64OrNull(toString(properties.marque_processing_us))";
+const LATENCY_MEASURED = "coalesce(toString(properties.marque_processing_measured), 'false') = 'true'";
+const LATENCY_USABLE = `${LATENCY_MEASURED} AND ${LATENCY_US} IS NOT NULL AND ${LATENCY_US} >= 0`;
+const columnsOf = sql => sql.slice("SELECT\n".length, sql.indexOf("\nFROM events")).split("\n").map(line => line.trim().replace(/,$/, ""));
+
+test("latency panels see only measured times, so a missing one is never 0", () => {
+  const blueprint = build();
+  const withQuantiles = blueprint.panels.filter(({ standaloneSql }) => standaloneSql.includes("quantile"));
+  assert.deepEqual(withQuantiles.map(({ key }) => key), ["serving_latency_over_time", "serving_latency_by_scope"]);
+  for (const { key, description, query, standaloneSql } of withQuantiles) {
+    for (const sql of [query.source.query, standaloneSql]) {
+      const where = sql.slice(sql.indexOf("WHERE "), sql.indexOf("\nGROUP BY"));
+      assert.ok(where.includes(`\n  AND ${LATENCY_MEASURED}\n  AND ${LATENCY_US} IS NOT NULL\n  AND ${LATENCY_US} >= 0\n`), key);
+      const columns = columnsOf(sql);
+      for (const [level, name] of [["0.5", "p50"], ["0.95", "p95"]]) {
+        assert.ok(columns.includes(`round(quantileExact(${level})(${LATENCY_US}) / 1000.0, 2) AS ${name}_processing_ms`), key);
+        assert.ok(columns.includes(`quantileExact(${level})(${LATENCY_US}) AS ${name}_processing_us`), key);
+      }
+      assert.ok(columns.includes("count() AS measured_requests"));
+      assert.ok(columns.includes(`countIf(${LATENCY_US} = 0) AS zero_us_samples`));
+      assert.doesNotMatch(sql, /OrZero/, "nothing can turn a missing time into 0");
+    }
+    assert.match(description, /quantileExact.*upper median.*even.*zero_us_samples/s);
+    assert.match(description, /measured events only/);
+    assert.match(description, /Cloudflare's clock only advances on I\/O/);
+  }
+  const daily = panelOf(blueprint, "serving_latency_over_time");
+  assert.deepEqual(daily.query.chartSettings, { xAxis: { column: "day" }, yAxis: [{ column: "p50_processing_ms" }, { column: "p95_processing_ms" }] });
+  assert.match(daily.description, /never 0\. Excludes TTFB and analytics delivery/);
+  const scoped = panelOf(blueprint, "serving_latency_by_scope").standaloneSql;
+  assert.ok(scoped.includes("\nGROUP BY adapter, scope, format, region\n"), "adapters with different clocks are never mixed");
+  assert.ok(scoped.includes("AS format,") && scoped.includes("coalesce(nullIf(toString(properties.marque_region), ''), '(unreported)') AS region"));
+});
+
+test("the coverage panel sees old and new events and counts what is missing", () => {
+  const { description, standaloneSql: sql } = panelOf(build(), "telemetry_coverage_by_version");
+  const delivered = "properties.marque_result IN ('compact', 'original')";
+  const estimated = "coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true'";
+  assert.equal(sql.slice(sql.indexOf("WHERE "), sql.indexOf("\nGROUP BY")), [
+    "WHERE event = 'marque_reader_response'", `properties.marque_site = '${SITE}'`, "properties.marque_environment = 'production'", "timestamp >= now() - INTERVAL 14 DAY",
+  ].join("\n  AND "), "nothing filters out legacy or unmeasured events");
+  assert.deepEqual(columnsOf(sql), [
+    "if(coalesce(toString(properties.marque_metrics_schema), '') = 'marque.metrics.v1', 'v1+metrics', 'base_v1') AS event_version",
+    "properties.marque_adapter AS adapter",
+    "properties.marque_result AS scope",
+    "coalesce(nullIf(toString(properties.marque_format), ''), '(unreported)') AS format",
+    "coalesce(nullIf(toString(properties.marque_region), ''), '(unreported)') AS region",
+    "count() AS requests",
+    `countIf(${LATENCY_USABLE}) AS latency_measured`,
+    `count() - countIf(${LATENCY_USABLE}) AS latency_unmeasured`,
+    `countIf(${delivered} AND ${estimated}) AS compressed_estimated`,
+    `countIf(${delivered}) - countIf(${delivered} AND ${estimated}) AS compressed_unestimated`,
+  ]);
+  assert.match(description, /base_v1.*v1\+metrics.*never treated as 0/);
+});
+
+test("measured and unmeasured requests always add up, whatever an event claims", () => {
+  // The unmeasured ones are the rest, so an event with the flag but no usable time is in exactly one of the two.
+  for (const key of ["top_pages", "telemetry_coverage_by_version"]) {
+    const { query, standaloneSql } = panelOf(build(), key);
+    for (const sql of [query.source.query, standaloneSql]) {
+      const columns = columnsOf(sql);
+      assert.ok(columns.includes("count() AS requests"), key);
+      assert.deepEqual(columns.filter(column => / AS latency_/.test(column)), [
+        `countIf(${LATENCY_USABLE}) AS latency_measured`, `count() - countIf(${LATENCY_USABLE}) AS latency_unmeasured`,
+      ], key);
+    }
+  }
+});
+
+test("the label for a missing value cannot be a real one", () => {
+  for (const { key, standaloneSql } of build().panels) {
+    for (const [, label] of standaloneSql.matchAll(/coalesce\(nullIf\([^']*''\), '([^']*)'\)/g)) assert.match(label, /^\((?:unreported|unestimated)\)$/, key);
+    assert.doesNotMatch(standaloneSql, /'(?:unreported|unestimated)'/, key);
+  }
+});
+
+test("compressed savings are estimates, kept apart by codec and format", () => {
+  const blueprint = build();
+  const estimated = "coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true'";
+  const [totals, byPage] = ["totals", "by_page"].map(name => panelOf(blueprint, `estimated_compressed_savings_${name}`));
+  for (const { description, standaloneSql } of [totals, byPage]) {
+    assert.match(description, /Modeled savings.*br or gzip.*HTML or Markdown.*build time with the same codec, NOT bytes observed on the wire/);
+    assert.match(standaloneSql, /\nGROUP BY (?:page, )?encoding, format\n/);
+    for (const name of ["before", "after", "saved"]) assert.ok(standaloneSql.includes(` AS est_compressed_bytes_${name}`));
+  }
+  assert.ok(totals.standaloneSql.includes("\n  AND properties.marque_result IN ('compact', 'original')\n"));
+  assert.ok(totals.standaloneSql.includes("coalesce(nullIf(toString(properties.marque_compression), ''), '(unestimated)') AS encoding"));
+  for (const column of ["delivered_responses", "estimated_responses", "unestimated_responses"]) assert.ok(totals.standaloneSql.includes(` AS ${column}`), column);
+  for (const line of columnsOf(totals.standaloneSql).filter(text => /marque_compressed_bytes_(?:before|after|saved)/.test(text))) {
+    assert.equal(line.split("sumIf(").length, line.split(estimated).length, "every byte sum is limited to estimated responses");
+    assert.doesNotMatch(line, /\bsum\(/);
+  }
+  assert.ok(byPage.standaloneSql.includes(`\n  AND ${estimated}\n  AND properties.marque_compression IN ('br', 'gzip')\n`));
+});
+
+test("no panel calls Markdown HTML, or decoded bytes wire bytes", () => {
+  const blueprint = build();
+  for (const { key, name, description } of blueprint.panels) {
+    if (/bytes|savings/i.test(name)) {
+      assert.doesNotMatch(name, /HTML/, key);
+      assert.match(description, /HTML or Markdown/, key);
+    }
+  }
+  const pages = panelOf(blueprint, "top_pages");
+  assert.match(pages.description, /decoded UTF-8 bytes, original HTML minus the HTML or Markdown served, not wire bytes/);
+  for (const format of ["html", "markdown"]) {
+    assert.ok(pages.standaloneSql.includes(`countIf(properties.marque_result = 'compact' AND properties.marque_format = '${format}') AS compact_${format}`));
+  }
+  // New columns come after the ones people already use.
+  assert.deepEqual(columnsOf(pages.standaloneSql).map(column => column.split(" AS ").at(-1)), [
+    "page", "requests", "delivered", "compact", "original", "errors", "compact_rate_pct", "bytes_saved",
+    "compact_html", "compact_markdown", "latency_measured", "latency_unmeasured",
+  ]);
+});
+
 test("queries read only properties that ./posthog.mjs sends, and nothing personal", async () => {
   const idempotencyKey = "5b0c4c52-6a0e-4c0e-9c61-0d8f7f1f2a11";
   const response = await toPostHogEvent({
     schema: "marque.response.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "custom", page: "/pricing",
     reader: "Claude-User", result: "compact", reason: "optimized", htmlBytesBefore: 9, htmlBytesAfter: 4,
+    metrics: {
+      schema: "marque.metrics.v1", format: "markdown", processingUs: 0, region: "us-east-1", compression: "br", compressedBytesBefore: 5, compressedBytesAfter: 2,
+    },
   }, { siteId: SITE, idempotencyKey });
   const heartbeat = await toPostHogWorkerHealthEvent(createWorkerHealthSnapshot({
     site: SITE, status: "ok", outboxPending: 1, outboxDeadLetter: 1, outboxOldestAgeSeconds: 1, lastErrorReason: "auth_failed",
@@ -239,7 +368,7 @@ test("the SQL document holds every standalone query", () => {
   assert.equal(renderStandaloneQueriesSql(build()), text);
   assert.ok(text.endsWith(";\n"));
   assert.ok(!text.includes("{filters}"));
-  assert.equal(text.match(/;\n/g).length, 7);
+  assert.equal(text.match(/;\n/g).length, PANEL_COUNT);
   for (const { key, standaloneSql } of blueprint.panels) assert.ok(text.includes(`-- ${key}\n`) && text.includes(`${standaloneSql};\n`), key);
 });
 
@@ -300,11 +429,11 @@ const SCHEMAS = {
 const WRITES = /^(dashboard-(create|update)|insight-(create|create-from-query|update)|add-insight-to-dashboard)$/;
 
 /** Checks every input against its schema, so a field in the wrong place fails the test. */
-function createFakeHog({ generation = "current", status = {}, pageSize = 3, checkQuery = () => null, tamper = body => body } = {}) {
+function createFakeHog({ generation = "current", status = {}, pageSize = 3, checkQuery = () => null, tamper = body => body, firstId = 100 } = {}) {
   const schemas = structuredClone(SCHEMAS[generation]);
   const state = { dashboards: [], insights: [], tiles: [] };
   const log = { calls: [], writes: [], inputs: [], checks: [] };
-  let nextId = 100;
+  let nextId = firstId;
 
   const isValid = (schema, input) => {
     const known = schema.properties ? Object.keys(schema.properties) : schema.fields;
@@ -347,7 +476,7 @@ function createFakeHog({ generation = "current", status = {}, pageSize = 3, chec
       case "insights-get-all": return print(list(state.insights, input));
       case "dashboard-get": {
         const key = input.id ?? input.dashboardId;
-        const tiles = state.tiles.filter(tile => tile.dashboard === key);
+        const tiles = state.tiles.filter(tile => tile.dashboard === key && tile.insight !== undefined);
         return print({ id: key, tiles: [{ id: 1, text: { body: "a note" } }, ...tiles.map(({ insight }) => (generation === "flat" ? { insight_id: insight } : { insight: { id: insight } }))] });
       }
       case "add-insight-to-dashboard": {
@@ -456,6 +585,7 @@ test("--help prints the usage and exits 0", async () => {
   for (const flag of ["--site", "--environment", "--title", "--days", "--project-id", "--host", "--hog-bin", "--plan", "--dry-run", "--apply", "--emit-template", "--emit-sql"]) {
     assert.ok(PROVISION_HELP.includes(flag), flag);
   }
+  assert.ok(PROVISION_HELP.includes(`with ${PANEL_COUNT} insights`));
 });
 
 test("the plan is the default, offline and deterministic", async () => {
@@ -501,8 +631,8 @@ for (const generation of Object.keys(SCHEMAS)) {
     assert.deepEqual(fake.state, { dashboards: [], insights: [], tiles: [] });
     assert.ok(fake.log.calls.filter(({ args }) => args.includes("call")).every(({ args }) => args.includes("--dry-run")));
     const hasAttachTool = generation !== "current";
-    assert.equal(json.inputsChecked, 2 + 7 + 7 + (hasAttachTool ? 1 : 0));
-    assert.deepEqual([json.projectVerified, json.queriesChecked, json.writes], [true, 7, 0]);
+    assert.equal(json.inputsChecked, 2 + 2 * PANEL_COUNT + (hasAttachTool ? 1 : 0));
+    assert.deepEqual([json.projectVerified, json.queriesChecked, json.writes], [true, PANEL_COUNT, 0]);
     // Each schema is read once.
     const schemaCalls = fake.log.calls.filter(({ args }) => args.includes("schema")).map(({ args }) => args.at(-1));
     assert.equal(new Set(schemaCalls).size, schemaCalls.length);
@@ -556,9 +686,9 @@ for (const generation of Object.keys(SCHEMAS)) {
     assert.deepEqual(fake.state, snapshot, "a second run changes nothing");
     assert.equal(second.json.dashboard.action, "updated");
     assert.deepEqual(second.json.insights.map(({ id: insightId, action, attached }) => [insightId, action, attached]), insights.map(insight => [insight.id, "updated", "already"]));
-    assert.equal(second.json.writes, 8);
+    assert.equal(second.json.writes, 1 + PANEL_COUNT);
     assert.deepEqual([...new Set(fake.log.writes.map(({ tool }) => tool))], ["dashboard-update", "insight-update"]);
-    assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [2, 9, 7]);
+    assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [2, 2 + PANEL_COUNT, PANEL_COUNT]);
     assert.deepEqual([fake.state.dashboards[0], ...fake.state.insights.slice(0, 2)], [...unrelated.dashboards, ...unrelated.insights]);
     assert.ok(fake.log.calls.every(({ args }) => !args.some(word => /delete/.test(word))));
   });
@@ -584,10 +714,154 @@ test("--apply repairs what drifted and keeps your own tags and dashboards", asyn
   assert.equal(board.description, blueprint.dashboard.description);
   assert.deepEqual(edited.query, blueprint.panels[0].query);
   assert.ok(edited.tags.includes("favorite"));
-  assert.deepEqual(json.insights.map(({ attached }) => attached), ["already", "added", "already", "already", "already", "already", "already"]);
+  assert.deepEqual(json.insights.map(({ attached }) => attached), ["already", "added", ...Array(PANEL_COUNT - 2).fill("already")]);
   for (const insight of [edited, removed]) {
     assert.deepEqual(fake.state.tiles.filter(tile => tile.insight === insight.id).map(tile => tile.dashboard).sort(), [77, board.id].sort());
   }
+});
+
+// ---------------------------------------------------------------------------
+// Upgrading the seven-panel dashboard of earlier versions
+
+const OLD_PANEL_KEYS = POSTHOG_DASHBOARD_PANEL_KEYS.slice(0, 7);
+const OLD_BYTES_SAVED = "Marque [site.example/production] Decoded HTML Bytes Saved";
+const NEW_BYTES_SAVED = "Marque [site.example/production] Decoded Representation Bytes Saved";
+
+/** The dashboard as an earlier version left it, with what its owner added and arranged since. */
+function seedOldDashboard(fake) {
+  const blueprint = build();
+  const layoutOf = index => ({ sm: { x: index % 2 * 6, y: index * 5, w: 6, h: 5 + index } });
+  fake.state.dashboards.push({
+    id: 50, name: blueprint.dashboard.name, description: "old", tags: ["team:growth", ...TAGS], filters: { date_from: "-7d" }, pinned: true,
+  });
+  OLD_PANEL_KEYS.forEach((key, index) => {
+    const { name, tags } = panelOf(blueprint, key);
+    fake.state.insights.push({
+      id: 101 + index, short_id: `shrt${101 + index}`, name: key === "bytes_saved" ? OLD_BYTES_SAVED : name, description: "old",
+      query: { kind: "old" }, tags: [...tags, `mine:${index}`], favorited: index === 4,
+    });
+    fake.state.tiles.push({ id: 700 + index, dashboard: 50, insight: 101 + index, layouts: layoutOf(index), color: "blue" });
+  });
+  fake.state.insights.push({ id: 200, short_id: "shrt200", name: "Signups from assistants", tags: ["mine"], query: { kind: "mine" } });
+  // One of Marque's insights is on a dashboard of the owner's too.
+  fake.state.tiles.push(
+    { id: 800, dashboard: 50, insight: 200, layouts: layoutOf(9) },
+    { id: 801, dashboard: 50, text: { body: "Read me first" }, layouts: layoutOf(10) },
+    { id: 802, dashboard: 77, insight: 105, layouts: layoutOf(11) },
+  );
+}
+
+for (const generation of Object.keys(SCHEMAS)) {
+  test(`--apply upgrades a seven-panel dashboard in place (${generation} schemas)`, async () => {
+    const fake = createFakeHog({ generation, firstId: 900 });
+    seedOldDashboard(fake);
+    const before = structuredClone(fake.state);
+    const blueprint = build();
+    const added = POSTHOG_DASHBOARD_PANEL_KEYS.slice(7);
+
+    const first = await run(APPLY, fake);
+    assert.equal(first.exitCode, 0, first.stderr);
+    assert.deepEqual([first.json.dashboard.id, first.json.dashboard.action], [50, "updated"]);
+    assert.deepEqual(first.json.insights, [
+      ...OLD_PANEL_KEYS.map((key, index) => ({ key, id: 101 + index, action: "updated", attached: "already" })),
+      ...added.map((key, index) => ({ key, id: 900 + index, action: "created", attached: "added" })),
+    ]);
+
+    // The same objects: every ID, short ID, favorite and tag of the owner's is still there.
+    assert.equal(fake.state.dashboards.length, 1);
+    const [board] = fake.state.dashboards;
+    assert.deepEqual([board.id, board.pinned, board.tags], [50, true, ["team:growth", ...TAGS]]);
+    assert.deepEqual([board.description, board.filters], [blueprint.dashboard.description, blueprint.dashboard.filters]);
+    assert.equal(fake.state.insights.length, before.insights.length + added.length);
+    OLD_PANEL_KEYS.forEach((key, index) => {
+      const { name, query } = panelOf(blueprint, key);
+      const { description, ...row } = fake.state.insights[index];
+      const { description: old, ...was } = before.insights[index];
+      assert.deepEqual(row, { ...was, name, query }, key);
+      // One hog generation cannot change a description.
+      assert.equal(description, generation === "nested" ? old : panelOf(blueprint, key).description);
+    });
+    assert.deepEqual(fake.state.insights[7], before.insights[7], "an insight of the owner's is untouched");
+
+    // Renamed, not made again.
+    const renamed = fake.state.insights.filter(({ tags }) => tags.includes("marque:panel:bytes_saved"));
+    assert.deepEqual(renamed.map(({ id: insightId, short_id: shortId, name }) => [insightId, shortId, name]), [[105, "shrt105", NEW_BYTES_SAVED]]);
+    assert.ok(!fake.state.insights.some(({ name }) => name === OLD_BYTES_SAVED));
+    assert.equal(new Set(fake.state.insights.map(({ name }) => name)).size, fake.state.insights.length);
+
+    // Tiles, their layouts and the notes between them stay, and new tiles only come after them.
+    assert.deepEqual(fake.state.tiles.slice(0, before.tiles.length), before.tiles);
+    assert.deepEqual(fake.state.tiles.slice(before.tiles.length), added.map((key, index) => ({ dashboard: 50, insight: 900 + index })));
+
+    const fieldsOf = ({ input }) => Object.keys({ ...input, ...input.data });
+    const assertHandsOff = () => {
+      for (const write of fake.log.writes) {
+        if (write.tool === "dashboard-update") assert.ok(!fieldsOf(write).includes("tiles"));
+        if (write.tool === "insight-update") assert.ok(!fieldsOf(write).includes("dashboards"));
+      }
+      assert.ok(fake.log.calls.every(({ args }) => !args.some(word => /delete/.test(word))));
+    };
+    assertHandsOff();
+    assert.equal(fake.log.writes.filter(({ tool }) => tool === "dashboard-create").length, 0);
+    assert.equal(fake.log.writes.filter(({ tool }) => tool === "insight-update").length, 7);
+    assert.equal(fake.log.writes.filter(({ tool }) => /^insight-create/.test(tool)).length, 5);
+
+    const snapshot = structuredClone(fake.state);
+    fake.log.writes.length = 0;
+    const second = await run(APPLY, fake);
+    assert.equal(second.exitCode, 0, second.stderr);
+    assert.deepEqual(fake.state, snapshot, "a second run changes nothing");
+    assert.deepEqual(second.json.insights, first.json.insights.map(insight => ({ ...insight, action: "updated", attached: "already" })));
+    assert.deepEqual([...new Set(fake.log.writes.map(({ tool }) => tool))], ["dashboard-update", "insight-update"]);
+    assertHandsOff();
+  });
+
+  test(`an upgrade that cannot rename safely is refused before any write (${generation} schemas)`, async () => {
+    const { tags } = panelOf(build(), "bytes_saved");
+    for (const [code, row] of [
+      ["unmanaged_insight_conflict", { name: NEW_BYTES_SAVED, tags: [] }],
+      ["unmanaged_insight_conflict", { name: NEW_BYTES_SAVED }],
+      ["unmanaged_insight_conflict", { name: NEW_BYTES_SAVED, tags: TAGS }],
+      ["ambiguous_insight_match", { name: NEW_BYTES_SAVED, tags }],
+      ["ambiguous_insight_match", { name: OLD_BYTES_SAVED, tags }],
+    ]) {
+      const fake = createFakeHog({ generation, firstId: 900 });
+      seedOldDashboard(fake);
+      fake.state.insights.push({ id: 300, ...row });
+      const before = structuredClone(fake.state);
+      const result = await run(APPLY, fake);
+      assertRefused(result, fake, code);
+      assert.match(result.stderr, /the bytes_saved insight/);
+      assert.deepEqual(fake.state, before);
+    }
+  });
+}
+
+test("a copy, or an insight of yours with the old name, is not taken for the renamed one", async () => {
+  const fake = createFakeHog({ firstId: 900 });
+  seedOldDashboard(fake);
+  const { tags } = panelOf(build(), "bytes_saved");
+  const yours = [
+    { id: 301, name: `${OLD_BYTES_SAVED} copy`, tags },
+    { id: 302, name: `${NEW_BYTES_SAVED} (copy)`, tags },
+    { id: 303, name: OLD_BYTES_SAVED, tags: ["mine"] },
+    { id: 304, name: "Marque [site.example/test] Decoded HTML Bytes Saved", tags: tags.map(tag => tag.replace("production", "test")) },
+  ];
+  fake.state.insights.push(...structuredClone(yours));
+  const { exitCode, json, stderr } = await run(APPLY, fake);
+  assert.equal(exitCode, 0, stderr);
+  assert.equal(json.insights.find(({ key }) => key === "bytes_saved").id, 105);
+  assert.deepEqual(fake.state.insights.filter(({ id: insightId }) => insightId > 300 && insightId < 900), yours);
+});
+
+test("a renamed insight that was taken off the dashboard keeps its ID and its other dashboards", async () => {
+  const fake = createFakeHog({ firstId: 900 });
+  seedOldDashboard(fake);
+  fake.state.tiles = fake.state.tiles.filter(tile => !(tile.insight === 105 && tile.dashboard === 50));
+  const { exitCode, json, stderr } = await run(APPLY, fake);
+  assert.equal(exitCode, 0, stderr);
+  assert.deepEqual(json.insights.find(({ key }) => key === "bytes_saved"), { key: "bytes_saved", id: 105, action: "updated", attached: "added" });
+  assert.deepEqual(fake.state.tiles.filter(tile => tile.insight === 105).map(tile => tile.dashboard), [77, 50]);
 });
 
 test("sites and environments get their own dashboards in one project", async () => {
@@ -597,7 +871,7 @@ test("sites and environments get their own dashboards in one project", async () 
     assert.equal(exitCode, 0);
     assert.equal(json.dashboard.action, "created");
   }
-  assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [3, 21, 21]);
+  assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [3, 3 * PANEL_COUNT, 3 * PANEL_COUNT]);
 });
 
 test("--host reaches every hog call", async () => {
@@ -648,6 +922,29 @@ test("--apply stops at a refused query before any write", async () => {
   }
 });
 
+test("a managed object that already has its name is updated, and yours with the same name is left alone", async () => {
+  for (const generation of Object.keys(SCHEMAS)) {
+    const fake = createFakeHog({ generation, firstId: 900 });
+    const first = await run(APPLY, fake);
+    assert.equal(first.exitCode, 0, first.stderr);
+    const { dashboard: { name: boardName }, panels } = build();
+    // Before and after the managed ones, without tags and with only some of them.
+    const yourBoards = [{ id: 1, name: boardName, tags: [] }, { id: 2, name: boardName, tags: TAGS.slice(0, 3) }];
+    const yourInsights = panels.flatMap(({ name }, index) => [{ id: 100 + index, name, tags: [] }, { id: 200 + index, name, tags: TAGS }]);
+    fake.state.dashboards.unshift(structuredClone(yourBoards[0]));
+    fake.state.dashboards.push(structuredClone(yourBoards[1]));
+    fake.state.insights.unshift(...structuredClone(yourInsights.slice(0, PANEL_COUNT)));
+    fake.state.insights.push(...structuredClone(yourInsights.slice(PANEL_COUNT)));
+    const before = structuredClone(fake.state);
+
+    const second = await run(APPLY, fake);
+    assert.equal(second.exitCode, 0, second.stderr);
+    assert.deepEqual([second.json.dashboard.id, second.json.dashboard.action], [first.json.dashboard.id, "updated"]);
+    assert.deepEqual(second.json.insights, first.json.insights.map(insight => ({ ...insight, action: "updated", attached: "already" })));
+    assert.deepEqual(fake.state, before, "nothing was created, and yours did not change");
+  }
+});
+
 test("name collisions and duplicates are refused with no write", async () => {
   const { dashboard: board, panels: [panel] } = build();
   const managedBoard = { name: board.name, tags: board.tags };
@@ -661,6 +958,8 @@ test("name collisions and duplicates are refused with no write", async () => {
     ["unmanaged_insight_conflict", { insights: [{ name: panel.name, tags: [] }] }],
     ["unmanaged_insight_conflict", { insights: [{ name: panel.name, tags: board.tags }] }],
     ["ambiguous_insight_match", { insights: [managedInsight, managedInsight] }],
+    ["ambiguous_dashboard_match", { dashboards: [managedBoard, managedBoard, { name: board.name, tags: [] }] }],
+    ["ambiguous_insight_match", { insights: [managedInsight, managedInsight, { name: panel.name, tags: [] }] }],
   ];
   for (const generation of Object.keys(SCHEMAS)) {
     for (const [code, { dashboards = [], insights = [] }] of cases) {
@@ -739,8 +1038,8 @@ test("a run that fails halfway says so, and the next one finishes it", async () 
 
   const { exitCode, json } = await run(APPLY, fake);
   assert.equal(exitCode, 0);
-  assert.deepEqual(json.insights.map(({ action }) => action), ["updated", "updated", "created", "created", "created", "created", "created"]);
-  assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, 7, 7]);
+  assert.deepEqual(json.insights.map(({ action }) => action), ["updated", "updated", ...Array(PANEL_COUNT - 2).fill("created")]);
+  assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, PANEL_COUNT, PANEL_COUNT]);
 });
 
 test("writes that did not take effect are reported", async () => {
@@ -753,7 +1052,7 @@ test("writes that did not take effect are reported", async () => {
   const detached = createFakeHog({ tamper: (body, tool) => (tool === "dashboard-get" ? { ...body, tiles: body.tiles.slice(0, -1) } : body) });
   const second = await run(APPLY, detached);
   assert.equal(second.exitCode, 4);
-  assert.match(second.stderr, /attach_unverified: the dashboard does not show: delivery_health/);
+  assert.match(second.stderr, /attach_unverified: the dashboard does not show: estimated_compressed_savings_by_page/);
 });
 
 test("provisionDashboard checks its own mode and project", async () => {
@@ -808,7 +1107,7 @@ for (const generation of Object.keys(SCHEMAS)) {
     assert.equal(second.exitCode, 0, second.stderr);
     assert.ok(second.json.insights.every(({ action, attached }) => action === "updated" && attached === "already"));
     assert.deepEqual(fake.state, snapshot);
-    assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, 7, 7]);
+    assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, PANEL_COUNT, PANEL_COUNT]);
     assert.deepEqual([...new Set(fake.log.writes.map(({ tool }) => tool))], ["dashboard-update", "insight-update"]);
   });
 }
@@ -834,10 +1133,10 @@ test("a live run that stopped early is resumed: what exists is updated, only the
     assert.equal(exitCode, 0, stderr);
     assert.deepEqual([json.dashboard.id, json.dashboard.action], [50, "updated"]);
     assert.deepEqual(json.insights.map(({ action, attached }) => `${action} ${attached}`), [
-      ...Array(existing).fill("updated already"), ...Array(7 - existing).fill("created added"),
+      ...Array(existing).fill("updated already"), ...Array(PANEL_COUNT - existing).fill("created added"),
     ]);
     assert.deepEqual(fake.log.writes.map(({ tool }) => tool), [
-      "dashboard-update", ...Array(existing).fill("insight-update"), ...Array(7 - existing).fill("insight-create"),
+      "dashboard-update", ...Array(existing).fill("insight-update"), ...Array(PANEL_COUNT - existing).fill("insight-create"),
     ]);
     for (const { input } of fake.log.writes.filter(({ tool }) => tool === "insight-update")) {
       assert.equal(input.id, 60);
@@ -845,7 +1144,7 @@ test("a live run that stopped early is resumed: what exists is updated, only the
     }
     assert.deepEqual(fake.state.insights.map(({ name, query }) => ({ name, query })), blueprint.panels.map(({ name, query }) => ({ name, query })));
     assert.deepEqual(fake.state.dashboards[0].filters, blueprint.dashboard.filters);
-    assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, 7, 7]);
+    assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, PANEL_COUNT, PANEL_COUNT]);
     assert.ok(fake.state.tiles.every(({ dashboard: board }) => board === 50));
   }
 });
@@ -917,7 +1216,7 @@ const NO_ID = {
   "an unusable ID": body => ({ ...body, id: "abc" }),
   "two references": () => ({ content: BAD_ENVELOPES["two references"] }),
 };
-const CREATES = [["dashboard", "dashboard-create", "dashboards-get-all", 1], ["insight", "insight-create", "insights-list", 7]];
+const CREATES = [["dashboard", "dashboard-create", "dashboards-get-all", 1], ["insight", "insight-create", "insights-list", PANEL_COUNT]];
 
 test("a create that returns no ID is looked up by name and tags, not repeated", async () => {
   for (const [, tool, list, expected] of CREATES) {
@@ -930,7 +1229,7 @@ test("a create that returns no ID is looked up by name and tags, not repeated", 
       assert.equal(countLists(fake, list), 1 + expected, `${tool}, ${label}: one lookup per create`);
       assert.equal(json.dashboard.id, fake.state.dashboards[0].id);
       assert.deepEqual(json.insights.map(({ id: insightId }) => insightId), fake.state.insights.map(insight => insight.id));
-      assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, 7, 7]);
+      assert.deepEqual([fake.state.dashboards.length, fake.state.insights.length, fake.state.tiles.length], [1, PANEL_COUNT, PANEL_COUNT]);
 
       const snapshot = structuredClone(fake.state);
       assert.equal((await run(APPLY, fake)).exitCode, 0);

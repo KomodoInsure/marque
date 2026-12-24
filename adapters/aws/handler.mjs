@@ -95,7 +95,15 @@ export const VIEWER_CREDENTIAL_HEADERS = Object.freeze([
 export const NON_CREDENTIAL_BYPASS_HEADERS = Object.freeze([...new Set(UNSAFE_REQUEST_HEADERS)]
   .filter((h) => !VIEWER_CREDENTIAL_HEADERS.includes(h)));
 
-/** The ONLY viewer headers copied onto the outbound origin fetch. */
+/**
+ * Conditional requests are never optimized: a rewrite has no validators, so only the origin can
+ * answer 304 or 412. Layer 1 keeps them away from the Lambda; same list as cloudfront-viewer-request.mjs.
+ */
+export const CONDITIONAL_REQUEST_HEADERS = Object.freeze([
+  "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
+]);
+
+/** The ONLY viewer headers copied onto every outbound origin fetch. */
 export const ORIGIN_REQUEST_HEADER_ALLOWLIST = Object.freeze(["accept", "accept-language"]);
 
 /** Headers the adapter itself sets on every outbound origin fetch. */
@@ -157,6 +165,35 @@ function isValidPublicPath(p) {
   return !p.split("/").some((seg) => seg === "." || seg === "..");
 }
 
+/**
+ * The site's public origin, checked. Null means it was not given. Markdown names the page and
+ * resolves its links with it, so it must be the operator's own setting: never the backend origin,
+ * a request header or requestContext.domainName.
+ */
+function normalizeSiteOrigin(value, functionUrlDomain) {
+  if (value === null) return null;
+  let url = null;
+  try {
+    if (typeof value === "string") url = new URL(value);
+  } catch { /* not a URL: refused below */ }
+  // The exact match leaves no room for credentials, a path, a query, a fragment, spaces or control
+  // characters. The value is not repeated in the message, because it may hold a password.
+  if (!url || url.protocol !== "https:" || (value !== url.origin && value !== `${url.origin}/`)) {
+    throw new TypeError("siteOrigin must be an exact https origin such as https://www.example.com, with no path, query, fragment or credentials");
+  }
+  if (/(?:^|\.)invalid\.?$/i.test(url.hostname)) throw new TypeError("siteOrigin host rejected: reserved .invalid name");
+  const reason = forbiddenOriginHostReason(url.hostname);
+  if (reason) throw new TypeError(`siteOrigin host rejected: ${reason}`);
+  const withoutDot = (host) => host.toLowerCase().replace(/\.$/, "");
+  if (typeof functionUrlDomain === "string" && functionUrlDomain && withoutDot(functionUrlDomain) === withoutDot(url.hostname)) {
+    throw new TypeError("siteOrigin host rejected: equals the Function URL domain");
+  }
+  return url.origin;
+}
+
+/** The Lambda runtime's own region, or null. Never a header: those say where a viewer or an edge is. */
+const runtimeRegion = (env) => (analyticsModule.isValidRegion(env.AWS_REGION) ? env.AWS_REGION : null);
+
 /** Config-time validation. Throws TypeError on any unsafe configuration. */
 export function validateLambdaUrlConfig({
   originBaseUrl,
@@ -165,6 +202,10 @@ export function validateLambdaUrlConfig({
   maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
   requireServiceAuth = true,
   functionUrlDomain,
+  siteOrigin = null,
+  markdown = false,
+  metrics = false,
+  region = null,
 } = {}) {
   if (typeof originBaseUrl !== "string" || originBaseUrl === "") throw new TypeError("originBaseUrl is required");
   let base;
@@ -186,7 +227,15 @@ export function validateLambdaUrlConfig({
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0 || maxResponseBytes > MAX_RESPONSE_BYTES_LIMIT) {
     throw new TypeError(`maxResponseBytes must be an integer in 1..${MAX_RESPONSE_BYTES_LIMIT}`);
   }
-  if (typeof requireServiceAuth !== "boolean") throw new TypeError("requireServiceAuth must be a boolean");
+  for (const [name, value] of Object.entries({ requireServiceAuth, markdown, metrics })) {
+    if (typeof value !== "boolean") throw new TypeError(`${name} must be a boolean`);
+  }
+  const publicOrigin = normalizeSiteOrigin(siteOrigin, functionUrlDomain);
+  if (markdown && publicOrigin === null) throw new TypeError("siteOrigin is required when markdown is true");
+  // The schema's own rule: an event would silently drop any other region.
+  if (region !== null && !analyticsModule.isValidRegion(region)) {
+    throw new TypeError('region must be a lowercase region code such as "us-east-1", or null');
+  }
   return Object.freeze({
     origin: base.origin,
     originHostname: base.hostname.toLowerCase(),
@@ -196,6 +245,10 @@ export function validateLambdaUrlConfig({
     timeoutMs,
     maxResponseBytes,
     requireServiceAuth,
+    siteOrigin: publicOrigin,
+    markdown,
+    metrics,
+    region,
   });
 }
 
@@ -214,6 +267,13 @@ function parseIntegerEnv(name, value) {
  *   MARQUE_MAX_RESPONSE_BYTES    integer bytes (default 4194304)
  *   MARQUE_REQUIRE_SERVICE_AUTH  "true" (default) | "false"
  *   MARQUE_FUNCTION_URL_DOMAIN   optional, extra self-loop guard
+ *   MARQUE_MARKDOWN              exactly "true" lets core answer readers that prefer it with Markdown.
+ *                                Needs MARQUE_SITE_ORIGIN
+ *   MARQUE_SITE_ORIGIN           https://www.example, the site's public origin, for the source and links in
+ *                                Markdown. Unset or empty is null; any other invalid value is refused
+ *   MARQUE_METRICS               exactly "true" adds the format, processing time and region to analytics
+ *                                events. It does nothing without analytics
+ *   AWS_REGION                   set by the Lambda runtime; the region in those metrics
  * Optional response analytics, off by default. Invalid values never affect serving:
  *   MARQUE_ANALYTICS_JSON          exactly "true" writes one JSON line per event to stdout
  *   MARQUE_ANALYTICS_ENABLED       exactly "false" turns those lines off again
@@ -247,6 +307,10 @@ export function configFromEnv(env = process.env) {
     originBaseUrl: env.MARQUE_ORIGIN_BASE_URL,
     paths,
     requireServiceAuth: rawAuth !== "false",
+    siteOrigin: env.MARQUE_SITE_ORIGIN === undefined || env.MARQUE_SITE_ORIGIN === "" ? null : env.MARQUE_SITE_ORIGIN,
+    markdown: env.MARQUE_MARKDOWN === "true",
+    metrics: env.MARQUE_METRICS === "true",
+    region: runtimeRegion(env),
   };
   const timeoutMs = parseIntegerEnv("MARQUE_ORIGIN_TIMEOUT_MS", env.MARQUE_ORIGIN_TIMEOUT_MS);
   if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
@@ -341,11 +405,36 @@ const FAILURE_EVENT_REASONS = Object.freeze({
   "response-too-large": "too_large",
 });
 
+/** Whole microseconds since `startedAt`, or null when the clock shows no time passed: unknown, never zero. */
+function elapsedMicroseconds(startedAt) {
+  const elapsedNs = process.hrtime.bigint() - startedAt;
+  if (elapsedNs <= 0n) return null;
+  return Number(elapsedNs >= 500n ? (elapsedNs + 500n) / 1000n : 1n);
+}
+
+/** What a rewritten response is: its own type says so, and core's decision only when it has none. */
+const formatOf = (response, decidedFormat) => {
+  const type = response.headers.get("content-type");
+  const isMarkdown = type ? /^text\/markdown(?:\s*;|$)/i.test(type) : decidedFormat === "markdown";
+  return isMarkdown ? "markdown" : "html";
+};
+
+/** Core's decision without its format, which alone would add `metrics` to an event nobody asked it for. */
+const withoutFormat = (snapshot) => {
+  const { outcome, reason, bytesBefore, bytesAfter } = snapshot ?? {};
+  return { outcome, reason, bytesBefore, bytesAfter };
+};
+
 /** Record the request's single event from what serveFromOrigin() says it served, and return it (or null). */
-function recordOutcome(tracker, { failure, bypassed, response, rewritten, reason }, coreRequest, cfg) {
-  if (failure) return tracker.recordError(null, { reason: FAILURE_EVENT_REASONS[failure] });
-  if (bypassed) return tracker.recordBypassResponse(response, coreRequest, cfg.paths, { fallbackReason: "request_bypass" });
-  return tracker.recordResponse(response, { rewritten, reason });
+function recordOutcome(
+  tracker, { failure, bypassed, response, rewritten, reason, format = null, processingUs = null }, coreRequest, cfg,
+) {
+  const metrics = cfg.metrics
+    ? { format, processingUs, region: cfg.region, compression: null, compressedBytesBefore: null, compressedBytesAfter: null }
+    : {};
+  if (failure) return tracker.recordError(null, { reason: FAILURE_EVENT_REASONS[failure], ...metrics });
+  if (bypassed) return tracker.recordBypassResponse(response, coreRequest, cfg.paths, { fallbackReason: "request_bypass", ...metrics });
+  return tracker.recordResponse(response, { rewritten, reason, ...(cfg.markdown ? { format } : {}), ...metrics });
 }
 
 // ---------------------------------------------------------------------------
@@ -672,13 +761,19 @@ function buildCoreRequest(event, headers, cfg, auth, method) {
   if (Array.isArray(event.cookies) && event.cookies.length) {
     h.set("cookie", [h.get("cookie"), ...event.cookies].filter(Boolean).join("; "));
   }
-  // Viewer-facing path (no origin prefix) so core's exact-path match sees rawPath.
-  return new Request(cfg.origin + event.rawPath + querySuffix(event.rawQueryString), { method, headers: h });
+  // Viewer-facing path (no origin prefix) so core's exact-path match sees rawPath. Core writes this
+  // URL into Markdown, which is why Markdown requires siteOrigin. The outbound fetch never uses it.
+  return new Request((cfg.siteOrigin ?? cfg.origin) + event.rawPath + querySuffix(event.rawQueryString), { method, headers: h });
 }
 
-function buildOriginHeaders(headers) {
+/**
+ * `passThrough` also sends the viewer's conditional headers. Never when optimizing: core needs the
+ * whole page, not a 304.
+ */
+function buildOriginHeaders(headers, { passThrough = false } = {}) {
   const out = new Headers();
-  for (const name of ORIGIN_REQUEST_HEADER_ALLOWLIST) {
+  const copied = passThrough ? [...ORIGIN_REQUEST_HEADER_ALLOWLIST, ...CONDITIONAL_REQUEST_HEADERS] : ORIGIN_REQUEST_HEADER_ALLOWLIST;
+  for (const name of copied) {
     if (headers[name] !== undefined) try { out.set(name, headers[name]); } catch { /* drop */ }
   }
   for (const [k, v] of Object.entries(ORIGIN_REQUEST_FIXED_HEADERS)) out.set(k, v);
@@ -801,7 +896,7 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
   const auth = classifyLambdaUrlAuth(event);
   if (cfg.requireServiceAuth && !auth.serviceAuth) return failSafe("service-auth-required", method);
 
-  // 5. Eligibility: adapter gates first (credentials, bypass headers), then real core.
+  // 5. Eligibility: adapter gates first (credentials, bypass and conditional headers), then real core.
   const coreRequest = buildCoreRequest(event, headers, cfg, auth, method);
   // Responses that can land in CloudFront's `reader` partition are never shared-cacheable.
   const privatePartition = cfg.requireServiceAuth || headers[VARIANT_HEADER] === READER_VARIANT;
@@ -809,6 +904,7 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
   try {
     eligible = method === "GET" && !event.rawQueryString && auth.credentialReasons.length === 0 &&
       !NON_CREDENTIAL_BYPASS_HEADERS.some((n) => n in headers) &&
+      !CONDITIONAL_REQUEST_HEADERS.some((n) => n in headers) &&
       !hasUnsafeRequestCacheControl(headers["cache-control"]) &&
       // Behind OAC, Layer 1's viewer-request router must have vetted the request (its origin
       // request policy strips cookies, range and framework headers before Lambda sees them).
@@ -826,7 +922,7 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
   // and never core's onDecision, is where the request's one analytics event is recorded.
   const tracker = collector ? collector.startRequest(coreRequest, { path: event.rawPath }) : null;
   const { envelope, outcome } = await serveFromOrigin({
-    originUrl, originHeaders: buildOriginHeaders(headers), method, coreRequest, eligible, privatePartition, tracker,
+    originUrl, originHeaders: buildOriginHeaders(headers, { passThrough: !eligible }), method, coreRequest, eligible, privatePartition, tracker,
   }, cfg, core, fetchImpl);
   const recorded = tracker ? recordOutcome(tracker, outcome, coreRequest, cfg) : null;
   // Lambda freezes once the response is returned, so a durable event is queued first. This is the
@@ -853,6 +949,7 @@ async function serveFromOrigin(
     envelope: await toLambdaResponse(response, method, cfg, signal, { rewritten: outcome.rewritten === true, privatePartition }),
     outcome: { response, ...outcome },
   });
+  let processingUs = null; // of core's work on the page; null until it has run
   try {
     let origin;
     try {
@@ -882,8 +979,19 @@ async function serveFromOrigin(
 
       const original = origin.clone();
       const options = { maxBytes: optimizeMaxBytes };
+      if (cfg.markdown) options.markdown = true;
+      let decidedFormat = null;
       // Only remembered: core can still decide after a timeout has already answered 504.
-      if (tracker) options.onDecision = tracker.observeDecision;
+      if (tracker) {
+        options.onDecision = (snapshot) => {
+          decidedFormat = snapshot?.format;
+          tracker.observeDecision(cfg.markdown || cfg.metrics ? snapshot : withoutFormat(snapshot));
+        };
+      }
+      // Core calls this once it has read the whole body, so the download is not timed. A core
+      // that never calls it leaves the time unknown.
+      let startedAt = null;
+      if (cfg.metrics && tracker) options.onProcessingStart = () => { startedAt = process.hrtime.bigint(); };
       let result = null;
       let reason;
       try {
@@ -892,16 +1000,18 @@ async function serveFromOrigin(
         if (signal.aborted) throw error;
         reason = "runtime_error"; // core failure: fall back to the original
       }
+      if (startedAt !== null) processingUs = elapsedMicroseconds(startedAt);
       if (isRewrittenResponse(result)) {
         cancelQuietly(original);
-        return await serve(result, { rewritten: true });
+        return await serve(result, { rewritten: true, format: formatOf(result, decidedFormat), processingUs });
       }
       if (result && result !== origin) cancelQuietly(result);
       cancelQuietly(origin);
-      return await serve(original, { rewritten: false, reason });
+      return await serve(original, { rewritten: false, reason, processingUs });
     } catch (error) {
       cancelQuietly(origin);
-      return upstreamFailure(error, signal, method);
+      const { envelope, outcome } = upstreamFailure(error, signal, method);
+      return { envelope, outcome: { ...outcome, processingUs } };
     }
   } finally {
     clearTimeout(timer);
@@ -911,7 +1021,9 @@ async function serveFromOrigin(
 /**
  * Production factory. Validates configuration once.
  * deps: { originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?,
- *         functionUrlDomain?, core? (default: real core), fetch? (default: globalThis.fetch),
+ *         functionUrlDomain?, siteOrigin? (public https origin; required with markdown),
+ *         markdown? (default false), metrics? (default false),
+ *         region? (for metrics; default: the runtime's AWS_REGION), core? (default: real core), fetch? (default: globalThis.fetch),
  *         analytics? (default: off; a function receiving each event, or
  *         createAnalyticsCollector() options), writeLine? (JSON line writer, default: stdout),
  *         durableAnalytics? (default: off) }
@@ -928,7 +1040,10 @@ async function serveFromOrigin(
  * @returns {(event: object, context?: object) => Promise<object>}
  */
 export function createHandler(deps = {}) {
-  const cfg = validateLambdaUrlConfig(deps);
+  const validated = validateLambdaUrlConfig(deps);
+  const cfg = validated.metrics && deps.region === undefined
+    ? Object.freeze({ ...validated, region: runtimeRegion(process.env) })
+    : validated;
   const core = deps.core ?? defaultCore;
   for (const fn of ["shouldOptimize", "optimize"]) {
     if (typeof core[fn] !== "function") throw new TypeError(`core.${fn} must be a function`);
@@ -947,7 +1062,7 @@ const ENV_KEYS = [
   "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
   "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_ANALYTICS_SQS_QUEUE_URL", "MARQUE_ANALYTICS_SNS_TOPIC_ARN",
   "MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS", "MARQUE_ANALYTICS_AWS_REGION", "MARQUE_ANALYTICS_AWS_ENDPOINT",
-  "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP",
+  "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
 ];
 let cached = { key: null, handler: null, error: null };
 

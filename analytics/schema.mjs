@@ -1,7 +1,8 @@
 // The marque.response.v1 event contract: closed enums, validation and the
 // Cloudflare Workers Analytics Engine mapping. Pure functions on standard Web
-// APIs. Every string an event can carry is a constant from this file or a page
-// ID the site owner configured; request, response and error text never is.
+// APIs. Every string an event can carry is a constant from this file, a page ID
+// the site owner configured or a region code from the host's own runtime
+// metadata; request, response and error text never is.
 import { READER_FAMILIES } from "../core/reader.mjs";
 
 export { READER_FAMILIES };
@@ -20,6 +21,32 @@ export const EVENT_KEYS = Object.freeze([
   "htmlBytesBefore",
   "htmlBytesAfter",
 ]);
+
+/**
+ * The optional, closed `metrics` extension. An event has either exactly
+ * EVENT_KEYS or exactly EVENT_EXTENDED_KEYS. Inside `metrics`, null means not
+ * measured; it is never written as 0.
+ */
+export const EVENT_METRICS_SCHEMA = "marque.metrics.v1";
+
+export const EVENT_METRICS_KEYS = Object.freeze([
+  "schema",
+  "format",
+  "processingUs",
+  "region",
+  "compression",
+  "compressedBytesBefore",
+  "compressedBytesAfter",
+]);
+
+export const EVENT_EXTENDED_KEYS = Object.freeze([...EVENT_KEYS, "metrics"]);
+
+/** The representation served. */
+export const EVENT_FORMATS = Object.freeze(["html", "markdown"]);
+export const EVENT_COMPRESSIONS = Object.freeze(["br", "gzip"]);
+
+/** One hour. A sum over a million events stays a safe integer. */
+export const MAX_PROCESSING_US = 3_600_000_000;
 
 export const EVENT_ENVIRONMENTS = Object.freeze(["production", "test"]);
 export const EVENT_ADAPTERS = Object.freeze(["cloudflare", "vercel", "aws", "static", "custom"]);
@@ -145,6 +172,14 @@ const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 // offset-less date-time would be read in the host's local zone.
 const ISO_INPUT = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
 
+// 2 to 32 lowercase ASCII letters, digits and single inner hyphens, letter first.
+const REGION = /^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){1,31}$/;
+// ASCII only before lowercasing: toLowerCase() maps some other letters, such as
+// the Kelvin sign, onto ASCII ones.
+const REGION_INPUT = /^[ \t]*([A-Za-z0-9-]{2,32})[ \t]*$/;
+/** What createEvent() reads for `metrics`, flat on its input or nested. */
+const METRICS_FIELDS = EVENT_METRICS_KEYS.filter(key => key !== "schema");
+
 const hasUnsafeSegments = value => value.includes("//") || value.split("/").some(s => s === "." || s === "..");
 const isByteCount = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -197,6 +232,36 @@ export function buildPageTable(paths, pageAliases) {
     table.set(route, isSafePageAlias(alias) ? alias : route);
   }
   return table;
+}
+
+/**
+ * A region code such as "us-east-1" or "europe-west4". This checks the
+ * shape only: pass the host's own runtime metadata, never a request or response
+ * header.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidRegion(value) {
+  return typeof value === "string" && REGION.test(value);
+}
+
+/**
+ * The region code without surrounding spaces or tabs, in lowercase.
+ * @param {unknown} value
+ * @returns {string | null} null when it is not a region code
+ */
+export function normalizeRegion(value) {
+  const region = typeof value === "string" ? REGION_INPUT.exec(value)?.[1].toLowerCase() : undefined;
+  return isValidRegion(region) ? region : null;
+}
+
+/**
+ * Whole microseconds from 0 to MAX_PROCESSING_US.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidProcessingUs(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= MAX_PROCESSING_US;
 }
 
 /**
@@ -262,10 +327,53 @@ function isTimestamp(value) {
   return !Number.isNaN(date.getTime()) && `${date.toISOString().slice(0, 19)}Z` === value;
 }
 
+/** Whether an event with this result can carry this format. A served original is never Markdown. */
+const isFormatForResult = (format, result) =>
+  result === "compact" ? EVENT_FORMATS.includes(format) : result === "original" && format === "html";
+
+/** A property, or undefined when reading it throws: a bad metric must not lose the event. */
+function readQuietly(source, key) {
+  try {
+    return source?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** The `metrics` object `input` asks for, or null when it sets none. Unusable values become null. */
+function createMetrics(input, result) {
+  const nested = readQuietly(input, "metrics");
+  const flat = METRICS_FIELDS.map(key => readQuietly(input, key));
+  if (nested == null && flat.every(value => value === undefined)) return null;
+  const [format, processingUs, region, compression, before, after] = METRICS_FIELDS.map((key, i) =>
+    flat[i] === undefined && typeof nested === "object" ? readQuietly(nested, key) : flat[i]);
+  // Compressed sizes mean nothing without each other and their codec.
+  const compressed =
+    result !== "error" && EVENT_COMPRESSIONS.includes(compression) && isByteCount(before) && isByteCount(after);
+  return {
+    schema: EVENT_METRICS_SCHEMA,
+    format: isFormatForResult(format, result) ? format : null,
+    processingUs: isValidProcessingUs(processingUs) ? processingUs : null,
+    region: normalizeRegion(region),
+    compression: compressed ? compression : null,
+    compressedBytesBefore: compressed ? before : null,
+    compressedBytesAfter: compressed ? after : null,
+  };
+}
+
 /**
  * Build a plain event in EVENT_KEYS order. `page` must already be a trusted
  * page ID: this checks its shape, not that the site owner configured it.
- * Byte counts are decoded HTML UTF-8 bytes, not bytes on the wire.
+ *
+ * Both byte counts are decoded UTF-8 bytes, not bytes on the wire.
+ * htmlBytesBefore is the original HTML. htmlBytesAfter is the representation
+ * served, which is Markdown rather than HTML when metrics.format says so.
+ *
+ * The event gains `metrics`, in EVENT_METRICS_KEYS order, only when the input
+ * sets `metrics` or one of its fields (`format`, `processingUs`, `region`,
+ * `compression`, `compressedBytesBefore`, `compressedBytesAfter`) directly. A
+ * direct field wins over the same one in `metrics`. `metrics: null` is the same
+ * as leaving it out, while a direct field set to null still counts as set.
  * @param {object} input
  * @returns {object | null} null when reader, result or page is not valid
  */
@@ -275,6 +383,7 @@ export function createEvent(input) {
   if (!READER_FAMILIES.includes(reader) || !EVENT_RESULTS.includes(result)) return null;
   if (!isSafeRoutePath(page) && !isSafePageAlias(page)) return null;
   const bytes = value => (result !== "error" && isByteCount(value) ? value : null);
+  const metrics = createMetrics(input, result);
   return {
     schema: EVENT_SCHEMA,
     ts: formatTimestamp(ts),
@@ -286,10 +395,37 @@ export function createEvent(input) {
     reason: normalizeReason(reason, result),
     htmlBytesBefore: bytes(htmlBytesBefore),
     htmlBytesAfter: bytes(htmlBytesAfter),
+    ...(metrics && { metrics }),
   };
 }
 
 const invalid = reason => ({ ok: false, reason });
+
+const isPlainObject = value =>
+  value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+
+/** Whether `value` has exactly these own keys, all enumerable, in any order. */
+const hasExactKeys = (value, keys) =>
+  Reflect.ownKeys(value).length === keys.length && keys.every(k => Object.prototype.propertyIsEnumerable.call(value, k));
+
+/** The fixed code for what is wrong with an event's `metrics`, or null. */
+function metricsProblem(metrics, result) {
+  if (!isPlainObject(metrics)) return "invalid_metrics";
+  if (!hasExactKeys(metrics, EVENT_METRICS_KEYS)) return "invalid_metrics_keys";
+  const { schema, format, processingUs, region, compression, compressedBytesBefore: before, compressedBytesAfter: after } = metrics;
+  if (schema !== EVENT_METRICS_SCHEMA) return "invalid_metrics_schema";
+  if (format !== null && !isFormatForResult(format, result)) return "invalid_format";
+  if (processingUs !== null && !isValidProcessingUs(processingUs)) return "invalid_processing_us";
+  if (region !== null && !isValidRegion(region)) return "invalid_region";
+  const delivered = result !== "error";
+  if (compression !== null && !(delivered && EVENT_COMPRESSIONS.includes(compression))) return "invalid_compression";
+  if (before !== null && !(delivered && isByteCount(before))) return "invalid_compressed_bytes_before";
+  if (after !== null && !(delivered && isByteCount(after))) return "invalid_compressed_bytes_after";
+  // All three or none.
+  if (compression === null) return before === null && after === null ? null : "invalid_compression";
+  if (before === null) return "invalid_compressed_bytes_before";
+  return after === null ? "invalid_compressed_bytes_after" : null;
+}
 
 /**
  * Strict contract check. Never throws; the reason is a fixed code that never
@@ -299,13 +435,9 @@ const invalid = reason => ({ ok: false, reason });
  */
 export function validateEvent(value) {
   try {
-    if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) {
-      return invalid("not_plain_object");
-    }
-    const keys = Reflect.ownKeys(value);
-    if (keys.length !== EVENT_KEYS.length || !EVENT_KEYS.every(k => Object.prototype.propertyIsEnumerable.call(value, k))) {
-      return invalid("invalid_keys");
-    }
+    if (!isPlainObject(value)) return invalid("not_plain_object");
+    const extended = hasExactKeys(value, EVENT_EXTENDED_KEYS);
+    if (!extended && !hasExactKeys(value, EVENT_KEYS)) return invalid("invalid_keys");
     if (value.schema !== EVENT_SCHEMA) return invalid("invalid_schema");
     if (!isTimestamp(value.ts)) return invalid("invalid_ts");
     if (!EVENT_ENVIRONMENTS.includes(value.environment)) return invalid("invalid_environment");
@@ -317,19 +449,42 @@ export function validateEvent(value) {
     for (const [key, code] of [["htmlBytesBefore", "invalid_html_bytes_before"], ["htmlBytesAfter", "invalid_html_bytes_after"]]) {
       if (value[key] !== null && (value.result === "error" || !isByteCount(value[key]))) return invalid(code);
     }
-    return { ok: true };
+    const problem = extended ? metricsProblem(value.metrics, value.result) : null;
+    return problem === null ? { ok: true } : invalid(problem);
   } catch {
     return invalid("not_plain_object");
   }
 }
 
+const pickInOrder = (source, keys) => Object.fromEntries(keys.map(key => [key, source[key]]));
+
 /**
- * One JSON line without a trailing newline, or null for an invalid event.
+ * A fresh plain copy in EVENT_KEYS order, with any `metrics` copied in
+ * EVENT_METRICS_KEYS order. The copy is what was checked, whatever a getter on
+ * the original returns next.
+ * @param {unknown} event
+ * @returns {object | null} null for an invalid event
+ */
+export function canonicalizeEvent(event) {
+  if (!validateEvent(event).ok) return null;
+  try {
+    const copy = pickInOrder(event, EVENT_KEYS);
+    if (Object.hasOwn(event, "metrics")) copy.metrics = pickInOrder(event.metrics, EVENT_METRICS_KEYS);
+    return validateEvent(copy).ok ? copy : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One JSON line in canonical key order without a trailing newline, or null for
+ * an invalid event.
  * @param {unknown} event
  * @returns {string | null}
  */
 export function serializeEvent(event) {
-  return validateEvent(event).ok ? JSON.stringify(event) : null;
+  const canonical = canonicalizeEvent(event);
+  return canonical === null ? null : JSON.stringify(canonical);
 }
 
 /**
@@ -379,8 +534,9 @@ export const ANALYTICS_ENGINE_DOUBLES = Object.freeze([
  * The data point for one event. Analytics Engine samples, so queries weight
  * every double: SUM(_sample_interval * double1). Byte doubles are 0 unless both
  * counts were measured; htmlBytesMeasured counts the events where they were.
+ * An event's `metrics` are checked but have no column here.
  * htmlBytesSaved (double8) is signed: before - after when both counts were
- * measured, negative if the HTML grew, and 0 when unmeasured. Its weighted sum
+ * measured, negative if the page grew, and 0 when unmeasured. Its weighted sum
  * therefore equals SUM(_sample_interval * double6) - SUM(_sample_interval * double7)
  * and the net savings cli/report.mjs prints.
  * @param {unknown} event

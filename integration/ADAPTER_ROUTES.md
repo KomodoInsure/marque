@@ -1,6 +1,6 @@
 # Adapter routes and cache safety
 
-Marque ships four adapters serving compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on infrastructure you already run (static web servers, Vercel, Cloudflare, or CloudFront, plus an optional standalone CloudFront test stack) without a WAF. Every adapter wraps [`core/index.mjs`](../core/index.mjs) with zero database or external npm dependencies. Only `aws` deploys new compute resources (one on-demand regional Lambda behind CloudFront, plus a consumer Lambda if you turn on durable analytics).
+Marque ships four adapters serving compact HTML, or [Markdown if you opt in](#markdown-markdown-true), to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on infrastructure you already run (static web servers, Vercel, Cloudflare, or CloudFront, plus an optional standalone CloudFront test stack) without a WAF. Every adapter wraps [`core/index.mjs`](../core/index.mjs) with zero database or external npm dependencies. Only `aws` deploys new compute resources (one on-demand regional Lambda behind CloudFront, plus a consumer Lambda if you turn on durable analytics).
 
 | Adapter | Best fit | Runtime HTML work | Core calls | Guide |
 | --- | --- | --- | --- | --- |
@@ -33,8 +33,29 @@ Platform routing rules mirror the exact path list.
 
 1. **Browsers and crawlers stay untouched.** Any request outside the three reader product tokens (including ordinary browsers, hosted interactive browsers such as Anthropic's `Claude-Agent`, search and indexing crawlers such as `OAI-SearchBot`, `Claude-SearchBot`, and `PerplexityBot`, and model training crawlers such as `GPTBot` and `ClaudeBot`) receives your origin's bytes and headers with no added `Vary` or altered `Cache-Control`. Note that the AWS adapter disables CloudFront edge caching on enrolled paths via `Managed-CachingDisabled` (see section 4).
 2. **Ambiguous requests fail toward the original.** Query strings, non-`GET` methods (`HEAD`, `POST`), credentials (`Cookie`, `Authorization`, `Proxy-Authorization`, `Cf-Access-*`), `Poppy-Session`, preview/draft/bypass headers, `Range`/`If-Range`, Next.js/RSC framework headers (`FRAMEWORK_REQUEST_HEADERS`), `Cache-Control: no-transform`, malformed `Cache-Control`, non-`200`, non-HTML (`text/x-component`), non-`public`, `Set-Cookie`, and `Signature` all return the original response unchanged. A bare trailing `?` counts as an empty query string.
-3. **Shared caches store only the browser version.** Rewritten responses send `Cache-Control: private, no-store` and append `User-Agent` to `Vary`, stripping every header in `STALE_HEADERS`. Adapters never rely on `Vary: User-Agent` alone because CDNs including Cloudflare ignore it.
+3. **Shared caches store only the browser version.** Rewritten responses send `Cache-Control: private, no-store` and append `User-Agent` to `Vary` (and `Accept` when Markdown is on), stripping every header in `STALE_HEADERS`. Adapters never rely on `Vary: User-Agent` alone because CDNs including Cloudflare ignore it.
 4. **User-Agent is an unverified format hint.** Any client can send `Claude-User` or `ChatGPT-User`, so keep access control at your site and enroll public pages only (see [`core/README.md`](../core/README.md#user-agents)).
+
+## Markdown (`markdown: true`)
+
+Off by default on every adapter. When it is on, a request that already qualifies for compact HTML gets Markdown instead if its `Accept` header prefers `text/markdown`. [`core/negotiation.mjs`](../core/negotiation.mjs) makes that decision for every adapter. A missing, malformed, or wildcard-only `Accept`, or a tie with `text/html`, means HTML.
+
+| Adapter | How to turn it on | Notes |
+| --- | --- | --- |
+| `cloudflare` | `MARQUE_MARKDOWN = "true"` and `MARQUE_SITE_ORIGIN = "https://example.com"`, or `markdown: true` and `siteOrigin` in code | Converted per request. With no site origin, or an invalid `MARQUE_SITE_ORIGIN`, the Worker serves compact HTML. `createHandleRequest` throws a `TypeError` instead, and so does an invalid `siteOrigin` option anywhere |
+| `aws` | `Markdown=true` and `PublicSiteOrigin=https://example.com` stack parameters (`MARQUE_MARKDOWN` and `MARQUE_SITE_ORIGIN` on the Lambda), or `markdown: true` and `siteOrigin` in code | Converted per request. The stack and the Lambda configuration are rejected if Markdown is on without a site origin. The CloudFront Function does not change, because `Managed-AllViewerExceptHostHeader` already forwards `Accept` to the Lambda |
+| `static`, Node | Build with `--markdown`, plus `--site-origin` for absolute links, then `markdown: true` on `createDirHandler`. `createHandleRequest` takes `markdown: true` and `siteOrigin` | The build writes `index.md` beside a compact `index.html` only where the Markdown is smaller, plus `index.md.json` when the page's robots rules or canonical URL need [headers](#markdown-markdown-true) |
+| `static`, nginx and Caddy | Not available | `nginx.conf` and `Caddyfile` always serve compact HTML. Their maps and matchers cannot parse `Accept` correctly, so do not add a rule for it |
+| `vercel`, static site | `--markdown` on `prebuilt.mjs` or `overlay.mjs`, plus `--site-origin` for absolute links | Converted at build time, and kept only where it is smaller than the compact HTML |
+| `vercel`, Route Handler or custom middleware | `markdown: true` on `createHandler` or `createMiddleware`, plus `siteOrigin` for absolute links | Converted per request, and served only when it is smaller than both the original and the compact HTML. `createHandler` never caches Markdown, so each Markdown answer loads the page again |
+
+The same rules hold wherever it is on.
+
+- **Site origin.** Links and the `Source:` line use only the public origin you configure (`https://example.com`, with no path or query). They never use a private backend origin, such as `SiteOriginDomain` on `aws`, or the request's `Host` header. `cloudflare` and `aws` require it, and `aws` accepts only `https`. On `static` and `vercel` it is optional: without it, relative links stay relative and there is no `Source:` line. In a custom handler, `core.optimize` uses the URL of the `Request` you pass, so build that from your public origin.
+- **Headers.** Markdown is sent as `Content-Type: text/markdown; charset=utf-8` with `Cache-Control: private, no-store`. `Vary` includes both `User-Agent` and `Accept` on every rewritten response, HTML as well as Markdown.
+- **Fallback.** A page that cannot be converted safely, or whose Markdown is not smaller than both the original and the compact HTML, is served as compact HTML. If that is not possible either, the reader gets the original.
+- **Indexing.** Turning Markdown on does not change what search engines may index, and crawlers still get the original. Markdown has no `<head>`, so its response headers say what the page's `<head>` did. `core.optimize` (for `cloudflare`, `aws`, and custom handlers), `vercel`, and `static` on Node all do this. Restrictive `<meta name="robots">` directives, such as `noindex`, `noai`, `noimageai`, `max-snippet:*`, and `unavailable_after:*`, go in `X-Robots-Tag`. The page's canonical URL goes in `Link: <...>; rel="canonical"`, unless the page names several different ones. `core.optimize` and `vercel` add these to any `X-Robots-Tag` and `Link` your site already sends. `static` always sends `X-Robots-Tag: noindex` on both formats and adds the page's directives to it on Markdown.
+- **Compact-page cache.** `marque/cache` holds HTML only. Created with `markdown: true`, it is bypassed by requests that prefer Markdown, and the pages it replays have `Accept` in `Vary`, including pages stored before you turned the option on. See [the cache guide](../cache/README.md#with-markdown).
 
 ## Test harnesses
 
@@ -76,9 +97,9 @@ adapters/static/
   README.md
 ```
 
-At build time, `build.mjs` reads `dist/<path>/index.html` or `dist/<path>.html`, runs `optimizeHtml`, and atomically writes `dist/_marque/<path>/index.html` (or `dist/_marque/index.html` for `/`), resolving symlinks via `realpath` and pruning stale or failed variants.
+At build time, `build.mjs` reads `dist/<path>/index.html` or `dist/<path>.html`, runs `optimizeHtml`, and atomically writes `dist/_marque/<path>/index.html` (or `dist/_marque/index.html` for `/`), plus `index.md` beside it with `--markdown` (and `index.md.json` for the page's own Markdown headers), resolving symlinks via `realpath` and pruning stale or failed variants.
 
-At request time, `nginx.conf` and `Caddyfile` (modeled by `selectVariant`) rewrite only `GET` requests matching an exact enrolled path, empty query string, reader token, and none of the bypass headers (including conditional validator headers `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` and any request `Cache-Control`, because static server configs cannot parse directives). Both block direct `/_marque/...` access with `404` (case-insensitively), strip validators and inherited CDN cache headers, send `Cache-Control: private, no-store`, `Vary: User-Agent`, `X-Robots-Tag: noindex`, and `X-Content-Type-Options: nosniff`, and fall back to the original page if a variant file is missing or deleted mid-request.
+At request time, `nginx.conf` and `Caddyfile` (modeled by `selectVariant`) rewrite only `GET` requests matching an exact enrolled path, empty query string, reader token, and none of the bypass headers (including conditional validator headers `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` and any request `Cache-Control`, because static server configs cannot parse directives). Both block direct `/_marque/...` access with `404` (case-insensitively), strip validators and inherited CDN cache headers, send `Cache-Control: private, no-store`, `Vary: User-Agent`, `X-Robots-Tag: noindex`, and `X-Content-Type-Options: nosniff`, and fall back to the original page if a variant file is missing or deleted mid-request. Neither reads `Accept`, so a reader that asks for Markdown gets compact HTML and any `index.md` files stay unused. Use `createDirHandler` with `markdown: true` to serve them.
 
 ### Static cache safety and boundaries
 
@@ -95,13 +116,13 @@ Full guide in [`adapters/vercel/README.md`](../adapters/vercel/README.md).
 adapters/vercel/
   index.mjs         re-exports plus createHandleRequest test hook
   rewrites.mjs      marqueRewrites, marqueHeaders, matchRewrite, compileHasValue
-  handler.mjs       createHandler({ paths, prefix, upstream?, loadPage?, analytics?, waitUntil?, cache? })
+  handler.mjs       createHandler({ paths, prefix, upstream?, loadPage?, analytics?, waitUntil?, cache?, markdown?, metrics?, siteOrigin? })
   cache.mjs         re-exports the portable cache (cache/index.mjs) that createHandler({ cache }) uses
   contracts.mjs     path check and header names shared by every entry point
   vercel.json       identical rules for non-Next deployments
   prebuilt.mjs      CLI that optimizes enrolled pages and builds .vercel/output (Build Output API v3)
   prebuilt-runtime.mjs   createPrebuiltMiddleware, the Edge runtime that serves those compact pages
-  middleware.mjs    createMiddleware({ paths, loadPage, analytics?, responseHeaders? }) for custom Edge middleware
+  middleware.mjs    createMiddleware({ paths, loadPage, analytics?, responseHeaders?, markdown?, metrics?, siteOrigin? }) for custom Edge middleware
   verify-pilot.mjs  preview verifier for one enrolled path and one control path, with an offline rehearsal
   vercel.test.mjs, cache.test.mjs, prebuilt.test.mjs, verify-pilot.test.mjs   offline test suites
   CACHE.md, README.md
@@ -156,6 +177,8 @@ Full guide in [`adapters/aws/README.md`](../adapters/aws/README.md) and Lambda p
 
 Each enrolled path gets one exact-path CloudFront `CacheBehaviors` entry configured with all 7 methods, `Managed-CachingDisabled`, `Managed-AllViewerExceptHostHeader`, and the generated `cloudfront-js-2.0` viewer-request function. Eligible reader `GET`s route via OAC SigV4 to an on-demand arm64 Lambda behind an `AWS_IAM` Function URL, which re-checks eligibility, fetches the fixed HTTPS site origin, runs `core.optimize`, and returns `Cache-Control: private, no-store`. Every other request reaches your site origin with cookies, credentials, query strings, methods, and framework headers intact.
 
+Conditional requests (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`) bypass both layers, because a rewritten page has no validators of its own. The CloudFront Function (Layer 1) sends them straight to your site origin. If one still reaches the Lambda (Layer 2), it passes the request through unoptimized and returns your origin's answer, such as `304` or `412`.
+
 ### Optional durable analytics
 
 `AnalyticsDurable=true` (off by default) adds a queue and a second Lambda to the stack. It requires `AnalyticsCollectorUrl` and `AnalyticsCollectorTokenSecretArn`.
@@ -201,10 +224,29 @@ Only `GET`s from the three reader tokens on enrolled paths are counted. The page
 
 **Do not compare compact share between adapters.** `cloudflare` and `static` count bypassed requests as `original`, `vercel` sees only some of them, and `aws` sees almost none, so the same traffic gives a higher share on `aws`.
 
-- **Bytes.** `vercel`, `cloudflare`, and `aws` report decoded HTML bytes when they read the page. Prebuilt Vercel sites report the sizes measured at build time. `static` always reports `null`, because its variants are built ahead of time.
+- **Bytes.** `vercel`, `cloudflare`, and `aws` report decoded bytes when they read the page. Prebuilt Vercel sites report the sizes measured at build time. `static` always reports `null`, because its variants are built ahead of time.
 - **Normalizer.** nginx and Caddy lines are not strict events: nginx writes local time offsets, and Caddy adds `status`. `access-log.mjs` converts them and drops every line with an unknown field. The other adapters write strict events directly.
 - **Page IDs.** A path with characters that are not safe in a page ID, such as `%` or non-ASCII letters, is still optimized but not counted.
 - **Staging.** Set the environment to `test` wherever smoke tests run. `marque report` counts only `production` by default.
+
+### Serving metrics (`marque.metrics.v1`)
+
+`metrics: true` adds a `metrics` object to each event. It is off by default and does nothing unless analytics is on. `null` means not measured. `format` is `html` or `markdown` on a compact response, and appears whenever Markdown is on, even without `metrics: true`.
+
+| Adapter | How to turn it on | What `processingUs` covers | `region` | Compression fields |
+| --- | --- | --- | --- | --- |
+| `cloudflare` | `MARQUE_METRICS = "true"`, or `metrics: true` on `createWorker` | Nothing on a deployed Worker, so `null`. The clock freezes while code runs, and Marque's work after the origin's body arrives is all synchronous | `null`. A colo says where the request arrived, not where the Worker is set to run | `null` |
+| `aws` | `Metrics=true` stack parameter (`MARQUE_METRICS`), or `metrics: true` in code | `optimize()`, after the origin's body has been read | The Lambda's own `AWS_REGION` | `null` |
+| `static`, Node | `metrics: true` beside `analytics` | Finding and reading the variant, and building the response | `null` | `null` |
+| `vercel`, static site | `--metrics` with `--analytics-json` or `--analytics-http` | The middleware's own work | The function's own `VERCEL_REGION` | `br` or `gzip` sizes estimated at build time, not measured on the wire |
+| `static`, nginx and Caddy | Not available | | | |
+| `vercel`, Route Handler or custom middleware | `metrics: true` beside `analytics` on `createHandler` or `createMiddleware` | Marque's own work, without waiting for the upstream page, its body, `loadPage`, or the cache | The function's own `VERCEL_REGION` | `null` |
+
+- **`processingUs`** is elapsed time from a monotonic clock, in microseconds. It is not CPU time. It leaves out the wait for the origin, the transfer of its body, and delivery to the reader: `cloudflare` and `aws` start the clock from `core.optimize`'s `onProcessingStart`, once the whole body has been read. On `cloudflare`, `aws`, and `static`, a clock that did not advance gives `null`, never `0`.
+- **`region`** comes only from the runtime's own metadata, never from a request header.
+- **Compression fields** are `compression`, `compressedBytesBefore`, and `compressedBytesAfter`. They are `null` everywhere except prebuilt Vercel sites because compression happens after Marque. Use [`marque measure`](../cli/MEASURE.md) for bytes on the wire.
+- **`htmlBytesAfter`** counts the decoded UTF-8 bytes of what was served, which is Markdown when `format` is `markdown`.
+- **Log formats without metrics.** `nginx-analytics.conf`, `Caddyfile.analytics`, and `access-log.mjs` stay on the ten-key `marque.response.v1` event, and `access-log.mjs` drops a line that has `metrics`. On Cloudflare, metrics reach JSON lines and callbacks but not the Analytics Engine columns.
 
 ## Acceptance matrix (`registerAcceptanceSuite`)
 

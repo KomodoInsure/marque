@@ -5,7 +5,7 @@ Marque core is a portable optimizer for approved public HTML pages. When a user-
 The runtime is plain ESM JavaScript with zero dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`), so it runs unchanged on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun, and AWS Lambda. It makes no network calls, no AI calls, and no telemetry. The same input always produces the same output.
 
 ```js
-import { isReader, shouldOptimize, optimize, optimizeHtml } from "marque";
+import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, prefersMarkdown } from "marque";
 // Equivalent subpath export: "marque/core", or "./core/index.mjs" in a source checkout.
 
 const paths = ["/pricing", "/guides/migration"];
@@ -18,39 +18,47 @@ export default {
 
 ## Install and packaging
 
-The package is `marque` version `0.1.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
+The package is `marque` version `0.2.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
 
 ```sh
 # in the marque source checkout
 npm pack --dry-run                         # inspect included files
-npm pack                                   # writes marque-0.1.0.tgz
+npm pack                                   # writes marque-0.2.0.tgz
 
 # in your project
-npm install /path/to/marque/marque-0.1.0.tgz
+npm install /path/to/marque/marque-0.2.0.tgz
 ```
 
-The `marque-0.1.0.tgz` tarball ships four things.
+The `marque-0.2.0.tgz` tarball ships five things.
 
-- The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`), excluding tests and `core/scripts/`.
-- The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
-- Optional analytics: `analytics/*.mjs`, excluding tests, exposed at the `"marque/analytics"` subpath. Each delivery method has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"` and `"marque/analytics/aws"`.
-- The `marque` CLI: `cli/*.mjs`, excluding tests, wired as `bin.marque` at `./cli/check.mjs`.
+- The portable core: `core/*.mjs` (`index`, `reader`, `policy`, `optimize`, `html`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
+- The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
+- Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
+- The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
+- The `marque` CLI: `cli/*.mjs`, excluding tests, with the `check`, `report` and `measure` subcommands and their internal helpers, wired as `bin.marque` at `./cli/check.mjs`.
 
-Tests, store conformance suites and live-service test harnesses stay out of the tarball. It also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `cli/README.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`. Hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
+The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host `.svg` icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
 
-`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same eight portable Web-API exports and never imports `cache/`, `analytics/`, `cli/`, or `node:*`. The other subpaths load independently:
+Tests, store conformance suites and live-service test harnesses stay out. Except for the five Vercel overlay files behind `"marque/vercel/overlay"`, hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
+
+`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same ten portable Web-API exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
 
 | Import | File | Provides |
 | --- | --- | --- |
 | `"marque/cache"` | `cache/index.mjs` | `createCompactHtmlCache`, `createMemoryCacheStore`, `createLayeredCacheStore`. It never loads the Redis store below |
 | `"marque/cache/redis"` | `cache/redis.mjs` | `createRedisCacheStore`, a shared store for Redis 6.2+ and Valkey. You supply the client |
-| `"marque/analytics"` | `analytics/index.mjs` | The event collector and schema. It never loads any of the delivery modules below |
+| `"marque/analytics"` | `analytics/index.mjs` | The event collector and schema. It never loads any of the opt-in analytics modules below |
 | `"marque/analytics/http"` | `analytics/http.mjs` | `createHttpSink` |
 | `"marque/analytics/queue"` | `analytics/queue.mjs` | `createQueueSink`, `createQueueWorker`, for any queue driver |
 | `"marque/analytics/redis"` | `analytics/redis.mjs` | `createRedisQueue`, a Redis or Valkey Streams driver. You supply the client |
 | `"marque/analytics/aws"` | `analytics/aws.mjs` | `createSqsQueue`, `createSnsQueue` and a Lambda batch handler. With your own send callback, the AWS SDK is never loaded |
+| `"marque/analytics/postgres"` | `analytics/postgres.mjs` | `createPostgresQueue`, an event log and outbox for Postgres 10+, `createPostgresForwarder`, which delivers its events to a sink, and `createPostgresSchemaSql` and `createPostgresGrantsSql` for setup. You supply the client |
+| `"marque/analytics/ingress"` | `analytics/ingress.mjs` | `createAnalyticsIngressHandler` for Web requests and `createNodeIngressHandler` for Node's `(req, res)`. Both receive authenticated events over HTTP and pass them to a durable store you supply |
+| `"marque/analytics/posthog"` | `analytics/posthog.mjs` | `createPostHogSink`, which sends events to a PostHog project without the PostHog SDK, plus an optional worker heartbeat |
+| `"marque/vercel/overlay"` | `adapters/vercel/overlay.mjs` | `overlayBuildOutput`, which adds Marque to an existing Vercel Build Output folder or removes it, and `buildNativeStaticOutput`, for a static site that Vercel builds itself. Build-time only, and needs Node 22+ |
+| `"marque/package.json"` | `package.json` | The package manifest |
 
-The CLI is reachable only through the `marque` bin. The package has zero runtime dependencies and no native add-ons.
+The CLI (`marque check`, `marque report` and `marque measure`) is reachable only through the `marque` bin and is not in `exports`. The package has zero runtime dependencies and no native add-ons.
 
 ## User-agents
 
@@ -95,7 +103,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 
 ### Local preview check
 
-Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.1.0` tarball.
+Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.2.0` tarball.
 
 ```sh
 marque check https://example.com/pricing          # live URL (source checkout: node cli/check.mjs check <url>)
@@ -114,7 +122,7 @@ Avoid `curl -s https://example.com/pricing | grep '$49'`. It gives false positiv
 
 ## API
 
-These eight exports are stable for adapters.
+These ten exports are stable for adapters.
 
 | Export | Signature | Notes |
 | --- | --- | --- |
@@ -122,6 +130,8 @@ These eight exports are stable for adapters.
 | `shouldOptimize` | `(request: Request, paths: string[]) => boolean` | Synchronous. Checks only the request side and never throws. |
 | `optimize` | `(request, response, paths, options?) => Promise<Response>` | Returns either a rewritten `Response` or the original `response` object, unread. |
 | `optimizeHtml` | `(html: string, options?) => string` | Synchronous string transform for static builds. Returns `html` unchanged when it does not transform. |
+| `htmlToMarkdown` | `(html: string, options?) => string \| null` | Synchronous. Converts a page, compact or original, to Markdown. Returns `null` when it cannot convert without losing content, and never throws. |
+| `prefersMarkdown` | `(acceptHeader: unknown) => boolean` | Synchronous. Returns `true` only when an `Accept` value prefers `text/markdown` to HTML. Never throws. |
 | `DEFAULT_MAX_BYTES` | `1048576` | Default 1 MiB input size cap. |
 | `READER_PATTERN_SOURCE` | `string` | Exact RegExp source `(?:^\|[\s(;])(?:ChatGPT-User\|Claude-User\|Perplexity-User)(?=\/\|[\s;)]\|$)`. |
 | `READER_PATTERN_FLAGS` | `"i"` | Case-insensitive and non-global, so `.test()` keeps no `lastIndex` state. |
@@ -129,15 +139,37 @@ These eight exports are stable for adapters.
 
 `isReader` builds its RegExp directly from `READER_PATTERN_SOURCE` and `READER_PATTERN_FLAGS`. The pattern uses ES5 syntax only (a lookahead with no lookbehind, named groups, `\p{...}`, or `u`/`s` flags), so runtimes such as CloudFront Functions (`cloudfront-js-2.0`) can inline it verbatim at build time.
 
-`options` accepts `{ maxBytes?: number, minTextLength?: number }` on both entry points, and `optimize` also accepts `onDecision?: (decision) => void`. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` observer) are ignored.
+`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void` and `onProcessingStart?: () => void`, and `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` observer) are ignored.
+
+### Serving Markdown (`markdown`)
+
+`optimize` serves compact HTML by default and ignores `Accept`. Pass `markdown: true` (exactly `true`) to let an eligible reader ask for Markdown instead.
+
+```js
+optimize(request, await fetch(request), paths, { markdown: true });
+```
+
+Every request, response, and HTML check still runs first, so this option never makes another reader or page eligible. `optimize` then returns `text/markdown; charset=utf-8` when all of these hold.
+
+- `prefersMarkdown(request.headers.get("accept"))` is `true`. `text/markdown` must be named with `q` above 0. It must beat an explicit `text/html`, and it wins a tie with `text/*` or `*/*`. A missing or malformed `Accept`, or one with only wildcards, gets HTML.
+- The page converts without losing content.
+- The Markdown is smaller in bytes than both the original page and the compact HTML.
+
+Otherwise the reader gets the compact HTML, or the original response if there was nothing to remove. A page with nothing to remove can still be served as smaller Markdown.
+
+Markdown names the page's URL as its source and resolves relative links against it. That URL is `request.url` unless you pass `options.url`. If your adapter's request points at a private origin host, pass the public page URL, or `null` to leave out the `Source:` line and keep links root-relative (`/guides/migration`). An invalid `url` acts like `null` and never falls back to `request.url`.
 
 ### Decision reporting (`onDecision`)
 
-When `options.onDecision` is a function, `optimize` calls it exactly once per call, synchronously, just before returning. Non-function values are ignored. It receives a plain object with exactly four keys.
+When `options.onDecision` is a function, `optimize` calls it exactly once per call, synchronously, just before returning. Non-function values are ignored. It receives a plain object with exactly four keys, or five with `markdown: true`.
 
 ```js
 { outcome: "optimized" | "unchanged" | "bypass" | "fallback", reason: string, bytesBefore: number | null, bytesAfter: number | null }
+// with markdown: true, also
+{ format: "markdown" | "html" | null }
 ```
+
+`format` names the rewrite that was served and is `null` whenever the original response is returned. Both formats report `reason: "optimized"`. If reading the `markdown` option itself throws, the `runtime_error` snapshot has four keys.
 
 | `outcome` | `reason` values | `bytesBefore` / `bytesAfter` |
 | --- | --- | --- |
@@ -155,11 +187,16 @@ Byte counts are body bytes as `optimize` reads them (after any automatic `fetch(
 
 The snapshot carries only these codes and counts, never body text, URLs, paths, headers, user agents, credentials, or error messages. A callback that throws, or returns a promise that rejects, never changes the returned `Response` and never causes an unhandled rejection. Reasons are stable snake_case codes suitable for counters and logs.
 
+### Timing (`onProcessingStart`)
+
+When `options.onProcessingStart` is a function, `optimize` calls it with no arguments, at most once, after the whole body has been read and before any work on it. Time from there to `onDecision` to measure Marque's own work without the origin download. It is never called on a bypass, a failed body read (`too_large`, `binary_body` or `stream_error` while reading), or an empty body. Non-function values are ignored, and a callback that throws or rejects never changes the response.
+
 ### Internal module exports
 
-`core/index.mjs` keeps exactly the eight exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
+`core/index.mjs` keeps exactly the ten exports above. Adapters, tests, and tooling in a source checkout may also import these module-level helpers, which are not part of the stable public API.
 
 - `core/policy.mjs`: `requestEligibility(request, paths)` returns `{ ok: true }` or `{ ok: false, reason }`, and `inspectResponseEligibility(response, maxBytes)` returns `{ ok: true, charset }` or `{ ok: false, reason }`. Neither throws, and both use the `bypass` reason codes listed above. `shouldOptimize` and `responseEligibility` are thin wrappers over them. A missing or invalid `maxBytes` means `DEFAULT_MAX_BYTES`. `parseDirectives`, `directives`, `parseHtmlContentType`, and `CDN_CACHE_HEADERS` are exported here too.
+- `core/optimize.mjs`: the header rules used for Markdown responses. `mergeRobotsTag(existingHeader, metaDirectives)` returns the merged `X-Robots-Tag` or `null`, `hasCanonicalLinkHeader(linkValue)` tells whether a `Link` value already names a canonical URL, and `formatCanonicalLink(canonicalUrl)` returns a `Link` entry, or `null` for an unusable URL.
 - `core/html.mjs`: `inspectHtml(html, options?)` runs the transform in one tokenizer pass and returns `{ html, changed, reason, stats }`, where `reason` is `optimized`, `no_change`, or a fallback code with `html: null`. Its `options.onToken` observer receives one plain object per token, with `kind` of `script`, `style`, `link`, `comment`, `tag`, or `text`. Tokens carry `inert` (inside an inert `<template>`), and `tag` and `text` tokens also carry `hidden` (inside a hidden element or closed `<dialog>`). Observer errors are ignored. `optimize` never passes `onToken` through.
 
 ### Platforms that cannot import the core
@@ -217,13 +254,13 @@ Any grammar violation marks the entire header `malformed` and returns an empty `
 - Fatal UTF-8 decoding rejects invalid UTF-8 sequences.
 - With `charset=us-ascii`, any byte above `0x7f` bypasses.
 - When `Content-Type` omits `charset`, the first 1,024 characters are prescanned attribute-aware like a browser's encoding prescan, skipping comments and other tags and checking `<meta charset>` and `<meta http-equiv="content-type" content="...charset=...">`. Any declared charset outside UTF-8 bypasses, except `<meta charset="us-ascii">` or `ascii` when every byte is `0x7f` or lower. Text inside `<meta name="description">` or commented-out `<meta>` tags is ignored.
-- When the transform falls back or leaves the HTML identical, `optimize` returns the original response so a page with nothing removable keeps its shared-cache headers.
+- When the transform falls back, or leaves the HTML identical and no Markdown is served, `optimize` returns the original response so a page with nothing removable keeps its shared-cache headers.
 
 Every bypass or fallback returns the exact original `response` object unread, and `optimize` never throws.
 
 ### Telling a pass-through from a rewrite
 
-- With `optimize`, `result === response` holds for every bypass, fallback, and no-op, leaving the original body unread. `result !== response` holds only when the HTML changed.
+- With `optimize`, `result === response` holds for every bypass, fallback, and no-op, leaving the original body unread. `result !== response` holds only when the page was rewritten as compact HTML or Markdown.
 - Adapters that read or re-wrap the body (for example to build a Lambda Function URL payload) should capture `const transformed = result !== response` before consuming `result`. Headers alone can be ambiguous because an ineligible private origin page may already carry `Cache-Control: private, no-store` and `Vary: User-Agent`.
 - With `optimizeHtml`, `optimized !== html` holds only when the HTML changed.
 
@@ -234,7 +271,11 @@ A rewrite returns a new `Response` with status `200` and the original `statusTex
 - Deleted headers include `content-length`, `content-encoding`, `etag`, `last-modified`, `accept-ranges`, `content-md5`, `digest`, `content-digest`, `repr-digest`, `cdn-cache-control`, `cloudflare-cdn-cache-control`, `vercel-cdn-cache-control`, `surrogate-control`, `edge-control`, `expires`, `age`, and `pragma`.
 - `cache-control` is set to `private, no-store`.
 - `User-Agent` is appended once to `Vary` (case-insensitive check). Existing tokens remain (`Accept-Encoding` becomes `Accept-Encoding, User-Agent`), and `Vary: *` stays `*`.
-- Every other header stays intact, including `Content-Type`, `Content-Language`, `X-Robots-Tag`, and `Link`.
+- With `markdown: true`, `Accept` is added to `Vary` in the same way, on compact HTML as well as Markdown (`Accept-Encoding` becomes `Accept-Encoding, Accept, User-Agent`).
+- A Markdown rewrite sets `Content-Type` to `text/markdown; charset=utf-8` and `X-Content-Type-Options` to `nosniff`, replacing any origin value, so a browser never treats it as HTML.
+- Markdown cannot carry `<meta name="robots">`, so a Markdown rewrite adds the page's rules to `X-Robots-Tag`, including any `follow` or `index` that still applies. They go before the first crawler-specific rule, so `googlebot: noarchive` on a page that says `noindex` becomes `noindex, googlebot: noarchive`. General rules the page contradicts are dropped: `index` and `all` for `noindex` or `none`, and `follow` for `nofollow` or `none`. If the page has no rules, or only says `index, follow`, `X-Robots-Tag` is left alone.
+- A Markdown rewrite adds the page's `<link rel="canonical">` to `Link` as `<url>; rel="canonical"`, after any existing entries. It adds nothing if `Link` already names a canonical URL, if the page names several different ones, or if the URL is unusable (not HTTP or HTTPS, a `.invalid` host, or credentials).
+- Every other header stays intact, including `Content-Language` and, on compact HTML, `Content-Type`, `X-Content-Type-Options`, `X-Robots-Tag`, and `Link`.
 
 After building the rewrite, `optimize` cancels the original response body to release the buffered tee branch. Run `optimize` in front of any shared cache of the final response, and verify with alternating browser and reader `GET` requests that each receives the right version.
 

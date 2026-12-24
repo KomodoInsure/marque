@@ -19,7 +19,7 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 ## Runtime and packaging
 
 - `export async function handler(event, context)` is an async ESM entrypoint with no callback and no npm or native dependencies. `context` is optional and is read only by [durable analytics](#durable-analytics), for `getRemainingTimeInMillis()`. It runs on `nodejs22.x` and `nodejs24.x`. Configuration loads lazily from `process.env` on the first call and reloads only when those environment variables change, so importing the module never throws.
-- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, core?, fetch?, analytics?, writeLine?, durableAnalytics? }`, defaulting `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
+- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, siteOrigin?, markdown?, metrics?, region?, core?, fetch?, analytics?, writeLine?, durableAnalytics? }`, defaulting `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
 - Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, and `analytics/*.mjs` at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown. `#marque/analytics/queue` and `#marque/analytics/aws` resolve the same way, but load only when durable analytics has its first event.
 - Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, and `UNSAFE_REQUEST_HEADERS` from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, `inspectResponseEligibility`, and `responseEligibility` (the fallback when a core has no `inspectResponseEligibility`) from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
 
@@ -33,6 +33,10 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_MAX_RESPONSE_BYTES` | Optional integer from 1 to 4500000 (default 4194304, 4 MiB) |
 | `MARQUE_REQUIRE_SERVICE_AUTH` | Optional `true` (default) or `false` (local development only) |
 | `MARQUE_FUNCTION_URL_DOMAIN` | Optional extra self-loop guard |
+| `MARQUE_MARKDOWN` | Exactly `true` passes `markdown: true` to core (default off). Needs `MARQUE_SITE_ORIGIN` |
+| `MARQUE_SITE_ORIGIN` | The site's public origin, such as `https://www.example.com`, for the source line and links in Markdown. Unset or empty means none. Any other invalid value is a configuration error, even with Markdown off |
+| `MARQUE_METRICS` | Exactly `true` adds [serving metrics](#serving-metrics) to analytics events (default off) |
+| `AWS_REGION` | Set by the Lambda runtime. The `region` in those metrics, or `null` when it is not a valid region code (`analytics/schema.mjs` `isValidRegion`: 2 to 32 lowercase letters, digits, or single inner hyphens, letter first) |
 | `MARQUE_ANALYTICS_JSON` | Exactly `true` writes one JSON line per analytics event to stdout (default off) |
 | `MARQUE_ANALYTICS_ENABLED` | Exactly `false` turns those lines and durable analytics off again |
 | `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Any other value is recorded as `test` |
@@ -54,7 +58,7 @@ Missing or invalid configuration returns `500 config-invalid`, logs one `console
 | `version`, `rawPath`, `requestContext.http.method` | `version` must equal `"2.0"` and `rawPath` must start with `/`, otherwise returns `400 invalid-event` |
 | `rawPath` | Exact case-sensitive match against `paths`, never normalized or percent-decoded |
 | `rawQueryString` | Non-empty values pass through with the query preserved on the origin URL. A bare `?` arrives as `""` with no trailing `?` |
-| `headers` | Lowercased, with only the outbound allowlist forwarded upstream |
+| `headers` | Lowercased, with only the [outbound allowlist](#outbound-origin-request-headers) forwarded upstream, plus conditional headers on a pass-through |
 | `cookies[]` | Any entry marks viewer credentials and merges into `cookie` on the core `Request` |
 | `requestContext.authorizer.iam` | Evidence of AWS IAM service auth |
 | `requestContext.domainName` | Used only for self-loop detection, never as the origin |
@@ -93,6 +97,7 @@ With `requireServiceAuth: false` (local development only), each `viewer-credenti
 
 - `originBaseUrl` must use `https://` (`http://` is rejected as mixed content), with no userinfo, query, or fragment. An optional path prefix is permitted.
 - The origin host cannot be `localhost`, an IP literal, `*.lambda-url.<region>.on.aws`, or `functionUrlDomain`.
+- `siteOrigin` is `null` or an exact public `https://host[:port]` origin, with an optional final slash and no userinfo, path, query, fragment, or surrounding space. Its host cannot be any host refused above or an `.invalid` name. It is required when `markdown` is `true`, with no fallback to `originBaseUrl`, `Host`, `X-Forwarded-Host`, or `requestContext.domainName`. It may equal the origin of `originBaseUrl` when you set it so.
 - Each path in `paths` must begin with `/`, stay within `MAX_PUBLIC_PATH_LENGTH = 255` characters (CloudFront's `PathPattern` limit), and contain no `//`, `.` or `..` segments, `*`, `?`, `#`, `%`, `\`, whitespace, or control characters. `/` and `/docs/api` are valid.
 
 Per-request checks run in this order, with zero upstream fetches on the first five.
@@ -102,7 +107,7 @@ Per-request checks run in this order, with zero upstream fetches on the first fi
 3. Methods outside `GET` and `HEAD` return `405` with `allow: GET, HEAD`.
 4. Unenrolled `rawPath` returns `404 path-not-enrolled`.
 5. Missing service auth returns `403 service-auth-required` when `requireServiceAuth` is enabled.
-6. The origin URL is constructed as `origin + pathPrefix + rawPath [+ "?" + rawQueryString]` and verified against the configured origin. Core's `Request` uses `origin + rawPath` (without `pathPrefix`) so exact path checks match public paths.
+6. The origin URL is constructed as `origin + pathPrefix + rawPath [+ "?" + rawQueryString]` and verified against the configured origin. Core's `Request` uses `siteOrigin + rawPath`, or `origin + rawPath` without a `siteOrigin` (never with `pathPrefix`), so exact path checks match public paths and Markdown only ever names the public origin.
 7. `fetch(url, { method, headers, redirect: "manual", signal })` runs under a ref'd `AbortController` timer bounding the fetch, `core.optimize`, and body read, returning `504` on timeout.
 8. 3xx responses are returned unfollowed with `location` intact and never optimized.
 
@@ -110,7 +115,8 @@ Per-request checks run in this order, with zero upstream fetches on the first fi
 
 | Header | Rule |
 | --- | --- |
-| `accept`, `accept-language` | Copied from the viewer (the only allowlisted viewer headers) |
+| `accept`, `accept-language` | Copied from the viewer (the only viewer headers sent when the page may be optimized) |
+| `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since` | Copied from the viewer only on a pass-through, see [Conditional requests](#conditional-requests). Never sent when the page may be optimized |
 | `user-agent` | Fixed `Marque-Origin-Fetch/1` (`core.isReader` is `false`, preventing loops through CloudFront) |
 | `accept-encoding` | Fixed `identity` |
 | `x-marque-origin-fetch` | Fixed `1` |
@@ -118,14 +124,27 @@ Per-request checks run in this order, with zero upstream fetches on the first fi
 
 Contract tests verify against both a recording fetch and Kestrel's `fetchOrigin` that neither IAM service auth headers nor viewer credentials, `if-range`, or `x-amz-cf-id` ever reach the origin.
 
+### Conditional requests
+
+A rewrite carries no `ETag` or `Last-Modified`, so only the origin can evaluate a validator. `CONDITIONAL_REQUEST_HEADERS` lists `if-match`, `if-none-match`, `if-modified-since`, and `if-unmodified-since`. Any of them, whatever its value, keeps a request from being optimized in both layers:
+
+- **Layer 1.** The viewer-request function sets `x-marque-variant: origin` and makes no `cf.*` call, so the site origin gets the request directly and the Lambda is not invoked.
+- **Layer 2.** If one reaches the Lambda anyway, `core.optimize` is not called. The four headers go out on the origin request and the origin's `304`, `412`, or `200` comes back unoptimized, with `private, no-store` in the [private partition](#private-partition-invariant).
+
+Layer 2 passes validators on for every ineligible request, such as a non-reader or `HEAD`, not only for readers. Node's `fetch()` adds `Cache-Control: no-cache` and `Pragma: no-cache` to a request with validators, and some origins then answer `200` with the full page instead of `304`. Layer 1 has no such effect.
+
+In [response analytics](#response-analytics), a `304` or `200` is `original/request_bypass` and a `412` is `error/upstream_4xx`. A request that Layer 1 sent to the site emits nothing.
+
 ## Optimization rules
 
 A request is optimized only when every condition below holds, otherwise the origin body returns unchanged under the private partition invariant.
 
-- **Adapter request checks.** Method is `GET`, `rawQueryString` is empty, no viewer credentials exist, none of `NON_CREDENTIAL_BYPASS_HEADERS` (derived directly from core's `UNSAFE_REQUEST_HEADERS`, including the 7 Next.js/RSC framework headers, minus credentials) is present, `hasUnsafeRequestCacheControl(cache-control)` is `false` (strict RFC 9111 §5.2 `parseDirectives`, rejecting `no-transform` and any malformed value), and `core.isReader(ua)` is `true`. When `x-marque-variant` is present it must equal `reader`, and when `requireServiceAuth` is `true` (all OAC deployments) `x-marque-variant: reader` is required so the Lambda trusts only requests vetted by the CloudFront viewer-request function before OAC stripped viewer headers.
+- **Adapter request checks.** Method is `GET`, `rawQueryString` is empty, no viewer credentials exist, none of `NON_CREDENTIAL_BYPASS_HEADERS` (derived directly from core's `UNSAFE_REQUEST_HEADERS`, including the 7 Next.js/RSC framework headers, minus credentials) or `CONDITIONAL_REQUEST_HEADERS` is present, `hasUnsafeRequestCacheControl(cache-control)` is `false` (strict RFC 9111 §5.2 `parseDirectives`, rejecting `no-transform` and any malformed value), and `core.isReader(ua)` is `true`. When `x-marque-variant` is present it must equal `reader`, and when `requireServiceAuth` is `true` (all OAC deployments) `x-marque-variant: reader` is required so the Lambda trusts only requests vetted by the CloudFront viewer-request function before OAC stripped viewer headers.
 - **Core request checks.** `core.shouldOptimize(coreRequest, paths)` returns `true`.
 - **Origin response checks.** `isOptimizableOriginResponse(response, optimizeMaxBytes)` checks core's `inspectResponseEligibility` plus strict malformed-directive rejection across `Cache-Control` and all `CDN_CACHE_HEADERS`, refusing `private`, `no-store`, `no-transform`, `Set-Cookie`, `Signature`, and `Signature-Input`.
 - **Byte cap and clone safety.** `optimizeMaxBytes = min(core.DEFAULT_MAX_BYTES, maxResponseBytes)`. The handler retains a clone of the original response while invoking `core.optimize(coreRequest, response, paths, { maxBytes: optimizeMaxBytes })`, returning the original clone on decline, exception, or timeout.
+- **Markdown.** With `markdown: true`, that options object also gets `markdown: true`. Core alone reads `Accept` and picks `text/markdown; charset=utf-8` or compact HTML. Markdown is returned as UTF-8 text, never base64, under the same rules as any other rewrite. The options are unchanged while it is off.
+- **Timing.** With `metrics: true` and a counted request, the options also get `onProcessingStart`, see [Serving metrics](#serving-metrics).
 - **Rewrite detection.** `isRewrittenResponse(result)` requires status `200`, `cache-control` containing `private` and `no-store` without `public`, and `vary` containing `User-Agent` or `*`. On a rewrite, the handler keeps core's `cache-control` and `vary` and deletes `CDN_CACHE_HEADERS`, `expires`, `age`, `pragma`, and `set-cookie` as defense in depth. Outside the private partition, unrewritten responses keep their original `cache-control`.
 
 ### Private partition invariant
@@ -202,6 +221,17 @@ With `analytics` or `MARQUE_ANALYTICS_JSON` set, the handler emits at most one `
 - JSON lines go through `writeLine(line)`, which defaults to `process.stdout.write(line + "\n")`. `jsonLog: true` also uses `writeLine`, never `console.log`, because Lambda prefixes console output with the request ID.
 - The stdout write is fire and forget: never awaited, and not guaranteed to finish before Lambda freezes the environment.
 - A sink that throws, rejects, or never settles cannot change or delay the response.
+
+### Serving metrics
+
+With `metrics: true`, every event gets a `metrics` object (`marque.metrics.v1`). Without analytics the option does nothing: no clock is read, and core gets no observer. It never changes a response.
+
+| Field | Value |
+| --- | --- |
+| `format` | `html` or `markdown` for `compact`, otherwise `null`. `markdown: true` alone also adds it, for requests that core handled |
+| `processingUs` | Elapsed time from core's `onProcessingStart` until `core.optimize()` settles, from `process.hrtime.bigint()`, in whole microseconds and at least 1. Core calls that hook after it has read the whole origin body, so this excludes the wait for the origin's response headers, the body download, the envelope, and the queue. `null` when the hook did not run (request or response not eligible, failed read, empty body, page over core's size limit, or a `core` without the hook) or core did not finish in time |
+| `region` | `region` from `deps`, or `AWS_REGION`. Never a request header |
+| `compression`, `compressedBytesBefore`, `compressedBytesAfter` | Always `null` |
 
 ## Durable analytics
 

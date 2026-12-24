@@ -34,6 +34,34 @@ Use this adapter for prebuilt static pages served by nginx, Caddy, or a Node ser
 
 Node servers can call `selectVariant(request, paths)` (the executable spec for both snippets) or `createDirHandler({ distDir, paths })` from `index.mjs`.
 
+## Opt-in Markdown
+
+A reader can ask for Markdown with an `Accept` header, such as `Accept: text/markdown`. This is off by default and works only with the Node handlers in `index.mjs`.
+
+1. Build with `--markdown`. Add `--site-origin` with your site's public origin so the Markdown can name its source and use absolute links.
+
+   ```sh
+   node adapters/static/build.mjs --dist dist --paths /pricing,/guides/migration --markdown --site-origin https://example.com
+   ```
+
+   Each page that converts gets `dist/_marque/<path>/index.md` beside its `index.html`. A page with compact HTML that does not convert, or whose Markdown is not smaller than both the original and the compact HTML, keeps its compact HTML. The script names it on stderr (`marque: no markdown /pricing: ...`), and the exit code does not change. Building again without `--markdown` deletes every `index.md` and `index.md.json`.
+
+   An already-clean public page, with nothing to strip, normally fails the build. With `--markdown` it gets `index.md` alone when its Markdown is smaller, with no redundant `index.html`, and readers that do not ask for Markdown get the original. The script prints `marque: markdown  /pricing` for it and does not count it as generated. If there is no smaller Markdown either, the page is still an error and the script exits `1`.
+
+   Markdown has no `<head>`, so when a page restricts robots (such as `noarchive`, `noai`, or `max-snippet:0`) or names one canonical URL, the build also writes `index.md.json`. The Node handlers send what it holds as `X-Robots-Tag`, always with `noindex`, and `Link: <...>; rel="canonical"`. A page that names several different canonical URLs gets no `Link`. If you copy the files elsewhere, keep each `index.md.json` beside its `index.md`.
+
+   `--site-origin` takes an exact `http` or `https` origin. A path, query, fragment, credentials, spaces, or an `.invalid` host is refused. Without the flag, links stay as they are in the page and no source line is added.
+
+2. Turn it on in the handler.
+
+   ```js
+   const handle = createDirHandler({ distDir: "dist", paths: ["/pricing"], markdown: true });
+   ```
+
+Only a request that already qualifies for the compact page can get Markdown, and `core/` alone decides whether its `Accept` header prefers it. If the `.md` file is missing or unreadable, or its `index.md.json` is there but invalid, the reader gets the compact HTML, and if that is missing too, the original page. With `markdown: true`, both compact formats send `Vary: Accept-Encoding, User-Agent, Accept`. Direct requests to `/_marque/.../index.md` and `index.md.json` return `404`.
+
+**`nginx.conf` and `Caddyfile` serve compact HTML only.** They ignore `Accept` on purpose. Choosing a format correctly means parsing quality values, wildcards and quoted parameters (RFC 9110), which their maps and matchers cannot do reliably. With those snippets a reader that asks for Markdown still gets compact HTML, any `index.md` files stay unused, and `/_marque/` stays blocked. Skip `--markdown` there, or send enrolled paths to a Node server that uses `createDirHandler`.
+
 ## Verify
 
 ```sh
@@ -55,7 +83,7 @@ Analytics answers one question: when an assistant fetched an enrolled page for a
 | Result | Reason | Meaning |
 | --- | --- | --- |
 | `compact` | `prebuilt` | The reader got the variant. |
-| `original` | `variant_unavailable` | The request qualified, but the variant file was missing, so the original was served. Run `build.mjs`. |
+| `original` | `variant_unavailable` | The request qualified, but the variant file was missing, so the original was served. Run `build.mjs`. A clean page that has only `index.md` also gives this for readers that take HTML, and needs no rebuild. |
 | `original` | `request_bypass` | A query string, cookie, or other bypass header kept the original. The Node handler gives finer reasons, such as `query_string`. |
 | `error` | `upstream_4xx`, `upstream_5xx` | The response was `4xx` or `5xx`. |
 
@@ -70,6 +98,10 @@ const handle = createDirHandler({ distDir: "dist", paths: ["/pricing"], analytic
 ```
 
 `jsonLog: true` prints one JSON line per event with `console.log`. If your server prints other lines to stdout too, use `analytics: (event) => ...` to send events elsewhere.
+
+Add `metrics: true` next to `analytics` to give each event a `metrics` object. For a compact page it holds the `format` served (`html` or `markdown`) and `processingUs`, the time Marque spent finding and reading the variant and building the response. That is wall time in whole microseconds, without network time. `region` and the compression fields are always `null`, because this adapter knows neither, and it never guesses them from request headers. Every metric is `null` for an original page. With `markdown: true` and no `metrics`, compact events carry only the `format`.
+
+nginx and Caddy log lines have no `metrics`, and `access-log.mjs` drops a line that does.
 
 ### nginx
 
@@ -135,10 +167,15 @@ Remove the server snippet and reload nginx or Caddy, then delete `dist/_marque` 
 
 | Export | Purpose |
 | --- | --- |
-| `buildVariants({ read, write, remove, listExisting, paths })` | Storage-agnostic build that generates, validates, and prunes variants |
-| `generateStaticDir({ distDir, outDir = "_marque", paths })` | Filesystem build used by `build.mjs` |
-| `selectVariant(request, paths)` | Returns `"/_marque/<path>/index.html"` (or `"/_marque/index.html"` for `"/"`) or `null` |
-| `createHandleRequest({ paths, upstream, analytics })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them |
-| `createDirHandler({ distDir, paths, analytics })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets |
+| `buildVariants({ read, write, remove, listExisting, paths })` | Storage-agnostic build that generates, validates, and prunes variants. For Markdown, add `markdown`, `siteOrigin`, `htmlToMarkdown`, `writeMarkdown`, `removeMarkdown`, and `listExistingMarkdown`, plus `writeMarkdownHeaders`, `removeMarkdownHeaders`, and `listExistingMarkdownHeaders` for the headers in the returned `markdownHeaders` map |
+| `generateStaticDir({ distDir, outDir = "_marque", paths, markdown, siteOrigin })` | Filesystem build used by `build.mjs` |
+| `selectVariant(request, paths, { markdown })` | Returns `"/_marque/<path>/index.html"` (or `"/_marque/index.html"` for `"/"`) or `null`. With `markdown: true` it returns the `index.md` path when the request prefers Markdown, whether or not that file exists |
+| `variantPath(path)`, `markdownVariantPath(path)` | The two file paths for an enrolled path |
+| `variantResponse(body, method, { format, markdown, headers })` | The response for a variant. For Markdown, pass the page's entry from `markdownHeaders` as `headers` |
+| `createHandleRequest({ paths, upstream, origin, siteOrigin, analytics, markdown, metrics })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them. `origin` is only where pages are fetched from, and it never appears in Markdown |
+| `isSiteOrigin(value)` | Whether `value` is an exact public origin that `siteOrigin` accepts |
+| `createDirHandler({ distDir, paths, analytics, markdown, metrics })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets, plus opt-in Markdown |
+
+`markdown` and `metrics` default to `false`. `siteOrigin` is the public origin used in Markdown, as for `--site-origin`, and an invalid one throws a `TypeError`. The handlers and builders use core's `prefersMarkdown` and `htmlToMarkdown` unless you pass your own under the same names.
 
 Run adapter tests with `node --test adapters/static/*.test.mjs`.

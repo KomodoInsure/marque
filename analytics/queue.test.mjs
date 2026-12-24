@@ -1460,3 +1460,141 @@ test("end to end: an outage and a crash before the ACK store the event exactly o
   assert.deepEqual([batch.acknowledgedIds, batch.results[0].status, memory.pending.size], [["a"], 200, 0]);
   assert.deepEqual([...collector], [[idempotencyKey, JSON.stringify(event())]]);
 });
+
+// --- The metrics extension ---------------------------------------------------------
+
+/** The optional extension of an event, fully measured. */
+const metrics = (overrides = {}) => ({
+  schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+  compressedBytesBefore: 2101, compressedBytesAfter: 913, ...overrides,
+});
+/** The same object with its keys the other way round, nested ones too. */
+const reversed = value => (value === null || typeof value !== "object" ? value
+  : Object.fromEntries(Object.entries(value).reverse().map(([key, inner]) => [key, reversed(inner)])));
+
+const extendedEvent = (overrides, eventOverrides) => event({ ...eventOverrides, metrics: metrics(overrides) });
+const MALFORMED_METRICS = [
+  null, undefined, "s3cr3t", [], {}, metrics({ s3cr3t: 1 }), metrics({ schema: "s3cr3t" }), metrics({ format: "s3cr3t" }), metrics({ processingUs: -1 }),
+  metrics({ region: "s3cr3t region" }), metrics({ compression: "s3cr3t" }), metrics({ compressedBytesBefore: null }),
+];
+
+test("an envelope keeps metrics, in canonical order at every level", () => {
+  const canonical = envelope({ event: extendedEvent() });
+  const text = JSON.stringify(canonical);
+  const made = createQueueEnvelope(reversed(extendedEvent()), { idempotencyKey: KEY, enqueuedAt: canonical.enqueuedAt });
+  assert.equal(JSON.stringify(made), text);
+  assert.deepEqual(validateQueueEnvelope(reversed(canonical)), { ok: true });
+  assert.equal(serializeQueueEnvelope(reversed(canonical)), text);
+  for (const input of [text, JSON.stringify(reversed(canonical)), reversed(canonical)]) {
+    const parsed = parseQueueEnvelope(input);
+    assert.deepEqual([parsed.ok, JSON.stringify(parsed.envelope)], [true, text]);
+  }
+  // Copies: the producer's own object cannot change one later.
+  const mine = extendedEvent();
+  const copy = createQueueEnvelope(mine);
+  mine.metrics.processingUs = 1;
+  assert.deepEqual(copy.event, extendedEvent());
+
+  const base = createQueueEnvelope(event());
+  assert.equal(Object.hasOwn(base.event, "metrics"), false, "a base event gains nothing");
+});
+
+test("the largest extended event fits, and the size limit still holds", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const largest = extendedEvent(
+    { processingUs: 3_600_000_000, region: "r".repeat(32), compression: "gzip", compressedBytesBefore: max, compressedBytesAfter: max },
+    { page: `/${"a".repeat(254)}`, htmlBytesBefore: max, htmlBytesAfter: max },
+  );
+  const text = serializeQueueEnvelope(envelope({ idempotencyKey: "k".repeat(128), event: largest }));
+  assert.ok(text !== null && text.length < MAX_QUEUE_ENVELOPE_BYTES / 3, String(text?.length));
+  assert.equal(parseQueueEnvelope(text.padEnd(MAX_QUEUE_ENVELOPE_BYTES, " ")).ok, true);
+  assert.deepEqual(parseQueueEnvelope(text.padEnd(MAX_QUEUE_ENVELOPE_BYTES + 1, " ")), { ok: false, reason: "payload_too_large" });
+});
+
+test("malformed metrics invalidate the envelope and are never dropped from it", async () => {
+  for (const value of MALFORMED_METRICS) {
+    const bad = event({ metrics: value });
+    assert.equal(createQueueEnvelope(bad), null, inspect(value));
+    assert.equal(serializeQueueEnvelope(envelope({ event: bad })), null);
+    for (const check of [validateQueueEnvelope, parseQueueEnvelope]) {
+      assert.deepEqual(check(envelope({ event: bad })), { ok: false, reason: "invalid_event" }, inspect(value));
+    }
+    const { sink, calls } = producer();
+    const result = await sink(bad);
+    assert.deepEqual([...pickEnqueue(result), calls.length], [false, "invalid_event", 0, false, 0]);
+    assert.ok(!inspect(result).includes("s3cr3t"));
+  }
+  // A getter that changes its answer cannot get another value in.
+  let reads = 0;
+  const shifty = Object.defineProperty(event(), "metrics", { get: () => (reads++ < 1 ? metrics() : metrics({ region: "s3cr3t region" })), enumerable: true });
+  assert.equal(createQueueEnvelope(shifty), null);
+});
+
+test("the sink stores frozen metrics, the same for every attempt", async () => {
+  const attempts = [];
+  const vandal = ({ envelope: given, body, idempotencyKey }) => {
+    assert.throws(() => { given.event.metrics.region = "changed"; }, TypeError);
+    assert.throws(() => { delete given.event.metrics; }, TypeError);
+    attempts.push([JSON.stringify(given), body, idempotencyKey]);
+    return attempts.length < 3 ? { ok: false, reason: "queue_unavailable" } : stored();
+  };
+  const { sink, calls } = producer(vandal, { maxRetries: 5 });
+  const mine = reversed(extendedEvent());
+  const pending = sink(mine, { idempotencyKey: KEY });
+  mine.metrics.format = "changed";
+  assert.deepEqual(pickEnqueue(await pending), [true, "enqueued", 3, false]);
+  const want = JSON.stringify(envelope({ enqueuedAt: "2026-12-21T17:51:16Z", event: extendedEvent() }));
+  assert.deepEqual(attempts, Array(3).fill([want, want, KEY]));
+  assert.ok(Object.isFrozen(calls[0].item.envelope.event.metrics));
+  assert.equal(Object.isFrozen(mine.metrics), false, "the caller's object is left alone");
+});
+
+test("a deliverer hands on base and extended events alike, and dead-letters malformed metrics", async () => {
+  const seen = [];
+  const { deliver, deliverBatch } = createQueueDeliverer({ sink: (given, options) => { seen.push([given, options.idempotencyKey]); return unavailable(given, options); } });
+  const body = JSON.stringify(reversed(envelope({ event: extendedEvent() })));
+  for (const deliveryCount of [1, 2, 5]) {
+    const decision = await deliver({ id: "m", body, deliveryCount });
+    assert.deepEqual([decision.action, decision.idempotencyKey], [deliveryCount === 5 ? "dead_letter" : "retry", KEY]);
+  }
+  assert.deepEqual(seen.map(([given, key]) => [JSON.stringify(given), key]), Array(3).fill([JSON.stringify(extendedEvent()), KEY]));
+
+  seen.length = 0;
+  const bodies = [event(), extendedEvent(), event({ metrics: metrics({ format: "s3cr3t" }) }), extendedEvent({ format: "html", processingUs: 0 })]
+    .map(each => JSON.stringify(envelope({ event: each })));
+  const batch = await deliverBatch(bodies.map((text, i) => ({ id: `m${i}`, body: text })));
+  assert.deepEqual(batch.results.map(({ action, reason, poison }) => [action, reason, poison]), [
+    ["retry", "server_error", false], ["retry", "server_error", false], ["dead_letter", "invalid_event", true], ["retry", "server_error", false],
+  ]);
+  assert.deepEqual(seen.map(([given]) => given), [event(), extendedEvent(), extendedEvent({ format: "html", processingUs: 0 })]);
+  assert.ok(!inspect(batch, { depth: 9 }).includes("s3cr3t"));
+});
+
+test("a worker keeps metrics and the key through retries, reclaims and dead letters", async () => {
+  const events = { base: event(), extended: extendedEvent(), stuck: extendedEvent({ region: "eu-west-1" }), broken: event({ metrics: { s3cr3t: 1 } }) };
+  const items = Object.entries(events).map(([id, each]) => message(id, { body: JSON.stringify(envelope({ idempotencyKey: keyOf(id), event: each })) }));
+  const memory = memoryQueue(items);
+  const { deadLetter } = memory.queue;
+  const deadBodies = [];
+  memory.queue.deadLetter = (original, info) => { deadBodies.push(original.body); return deadLetter(original, info); };
+  const attempts = {};
+  const sink = (given, options) => {
+    const { idempotencyKey: key } = options;
+    (attempts[key] ??= []).push(JSON.stringify(given));
+    return (key === keyOf("stuck") || attempts[key].length < 3 ? unavailable : acked)(given, options);
+  };
+  const work = () => createQueueWorker({ queue: memory.queue, sink, defaultRetryDelayMs: 0, maxDeliveries: 4 }).drainOnce({ waitTimeMs: 0 });
+
+  assert.deepEqual(counts(await work()), [4, 0, 3, 0, 1, 3]);
+  assert.deepEqual(counts(await work()), [3, 0, 3, 0, 0, 3]);
+  for (const entry of memory.pending.values()) entry.dueAt = 0; // another worker's lease ended
+  assert.deepEqual(counts(await work()), [3, 2, 1, 0, 0, 1]);
+  assert.deepEqual(counts(await work()), [1, 0, 0, 0, 1, 0]);
+
+  assert.deepEqual(attempts, Object.fromEntries([["base", 3], ["extended", 3], ["stuck", 4]].map(([id, times]) => [keyOf(id), Array(times).fill(JSON.stringify(events[id]))])));
+  assert.deepEqual(deadBodies, [items[3].body, items[2].body], "a dead letter is the stored text, so a replay loses nothing");
+  assert.deepEqual(memory.dead.map(info => [info.reason, info.poison, info.exhausted, info.idempotencyKey]), [
+    ["invalid_event", true, false, null], ["server_error", false, true, keyOf("stuck")],
+  ]);
+  assert.equal(memory.pending.size, 0);
+});

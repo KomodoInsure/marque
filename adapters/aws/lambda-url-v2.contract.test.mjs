@@ -11,8 +11,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { EVENT_KEYS, parseEventLine, validateEvent } from "../../analytics/index.mjs";
+import { EVENT_EXTENDED_KEYS, EVENT_KEYS, isValidRegion, parseEventLine, validateEvent } from "../../analytics/index.mjs";
 import { parseQueueEnvelope } from "../../analytics/queue.mjs";
+import * as layer1 from "./cloudfront-viewer-request.mjs";
 import * as repoHandler from "./handler.mjs";
 import * as fx from "./lambda-url-v2.fixtures.mjs";
 
@@ -28,7 +29,7 @@ const {
   validateLambdaUrlConfig, MAX_PUBLIC_PATH_LENGTH,
   VARIANT_HEADER, READER_VARIANT, hasMalformedQuotes, hasUnsafeRequestCacheControl, isRawEncodedBody,
   parseDirectives,
-  LAMBDA_URL_MAX_ENVELOPE_BYTES,
+  LAMBDA_URL_MAX_ENVELOPE_BYTES, CONDITIONAL_REQUEST_HEADERS,
 } = repoHandler;
 
 const {
@@ -43,6 +44,8 @@ const {
   KESTREL_SESSION_COOKIE, kestrelOriginHeaders,
 } = fx;
 
+/** The public origin of these tests. DEFAULT_ORIGIN_BASE_URL is the private backend behind it. */
+const SITE_ORIGIN = "https://aster.example";
 const ORIGIN_PRICING = `${DEFAULT_ORIGIN_BASE_URL}/pricing`;
 
 async function optionalImport(relative) {
@@ -77,7 +80,8 @@ function spyCore({ forceEligible = false, optimize } = {}) {
 function setup({ origin = "public-html", fetch, core = spyCore(), ...config } = {}) {
   fetch ??= createRecordingFetch(origin);
   const handler = createHandler({
-    originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: DEFAULT_PUBLIC_PATHS, core, fetch, ...config,
+    originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: DEFAULT_PUBLIC_PATHS, core, fetch,
+    ...(config.markdown === true ? { siteOrigin: SITE_ORIGIN } : {}), ...config,
   });
   return { handler, fetch, core };
 }
@@ -409,6 +413,77 @@ describe("request gates", () => {
   });
 });
 
+describe("conditional requests are the origin's to answer", () => {
+  const ETAG = '"v1"';
+  const LAST_MODIFIED = "Sat, 19 Dec 2026 12:00:00 GMT";
+  const EARLIER = "Fri, 18 Dec 2026 12:00:00 GMT";
+  /** An origin with validators, as RFC 9110 section 13 has it. */
+  const conditionalOrigin = ({ init }) => {
+    const sent = new Headers(init.headers);
+    const since = (name) => Date.parse(sent.get(name));
+    const failed = (sent.has("if-match") && sent.get("if-match") !== ETAG) || since("if-unmodified-since") < Date.parse(LAST_MODIFIED);
+    const unchanged = sent.get("if-none-match") === ETAG || since("if-modified-since") >= Date.parse(LAST_MODIFIED);
+    if (!failed && !unchanged) return createOriginResponse();
+    return new Response(null, { status: failed ? 412 : 304, headers: { etag: ETAG, "last-modified": LAST_MODIFIED, "cache-control": "public, max-age=60", "cdn-cache-control": "max-age=600" } });
+  };
+  const CASES = [
+    ["if-none-match", ETAG, 304, "original", "request_bypass"],
+    ["if-modified-since", LAST_MODIFIED, 304, "original", "request_bypass"],
+    ["if-match", '"v0"', 412, "error", "upstream_4xx"],
+    ["if-unmodified-since", EARLIER, 412, "error", "upstream_4xx"],
+  ];
+
+  test("the cases cover every conditional header", () => {
+    assert.deepEqual(CASES.map(([name]) => name).sort(), [...CONDITIONAL_REQUEST_HEADERS].sort());
+  });
+
+  for (const [name, value, status, result, reason] of CASES) {
+    for (const accept of ["text/html", "text/markdown"]) {
+      test(`${name} with Accept: ${accept}: forwarded, ${status}, never optimized`, async () => {
+        for (const forceEligible of [false, true]) {
+          const events = [];
+          const { res, fetch, core } = await run(createOacSignedEvent({ headers: { accept, [name]: value } }), {
+            origin: conditionalOrigin, markdown: true, metrics: true, region: null, core: spyCore({ forceEligible }), analytics: (e) => events.push(e),
+          });
+          assert.equal(core.calls.optimize.length, 0);
+          assert.equal(fetch.calls.length, 1);
+          assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING, allowConditional: true });
+          assert.equal(fetch.calls[0].headers[name], value);
+          assert.deepEqual([res.statusCode, res.body, res.headers.etag, res.headers["last-modified"]], [status, "", ETAG, LAST_MODIFIED]);
+          assertPrivateFallback(res, name);
+          assert.deepEqual(events.map((e) => [e.result, e.reason, e.metrics.format, e.metrics.processingUs]), [[result, reason, null, null]]);
+        }
+      });
+    }
+
+    test(`${name} that the page passes gets the whole original page`, async () => {
+      const passing = { "if-none-match": '"v0"', "if-modified-since": EARLIER, "if-match": ETAG, "if-unmodified-since": LAST_MODIFIED }[name];
+      const events = [];
+      const { res, core } = await run(createOacSignedEvent({ headers: { [name]: passing } }), { origin: conditionalOrigin, analytics: (e) => events.push(e) });
+      assert.equal(res.statusCode, 200);
+      assertUnoptimized(res);
+      assertPrivateFallback(res, name);
+      assert.equal(core.calls.optimize.length, 0);
+      assert.deepEqual(events.map((e) => `${e.result}/${e.reason}`), ["original/request_bypass"]);
+    });
+  }
+
+  test("only validators are added: credentials, ranges, host and x-amz-* stay behind, and an optimized fetch gets none", async () => {
+    const validators = Object.fromEntries(CASES.map(([name, value]) => [name, value]));
+    const { fetch } = await run(createOacSignedEvent({
+      includeSigV4Header: true,
+      headers: { ...validators, range: "bytes=0-9", "if-range": ETAG, cookie: "session=x", "poppy-session": "p", "proxy-authorization": "Basic x", "cache-control": "no-cache" },
+    }));
+    assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING, allowConditional: true });
+    assert.ok(!hasAmzHeader(fetch.calls[0].headers));
+    for (const [name, value] of Object.entries(validators)) assert.equal(fetch.calls[0].headers[name], value);
+
+    const eligible = await run(createOacSignedEvent());
+    assertOptimized(eligible.res);
+    assertCleanOriginFetch(eligible.fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+  });
+});
+
 describe("origin response gates (real core policy)", () => {
   test("unsafe origin responses pass through unchanged, even if core were forced eligible", async () => {
     const presets = [
@@ -697,7 +772,7 @@ describe("env-backed handler(event) entrypoint", () => {
   const KEYS = ["MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
     "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
     "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
-    "MARQUE_ANALYTICS_DURABLE_MODE"];
+    "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION"];
 
   async function withEnv(env, fn) {
     const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
@@ -752,6 +827,11 @@ describe("env-backed handler(event) entrypoint", () => {
       { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_ORIGIN_TIMEOUT_MS: "soon" },
       { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_MAX_RESPONSE_BYTES: "9000000" },
       { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_REQUIRE_SERVICE_AUTH: "maybe" },
+      ...[undefined, "", "http://aster.example", "https://aster.example/path", " https://aster.example", "aster.example"].map((MARQUE_SITE_ORIGIN) => ({
+        MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_MARKDOWN: "true",
+        ...(MARQUE_SITE_ORIGIN === undefined ? {} : { MARQUE_SITE_ORIGIN }),
+      })),
+      { MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_SITE_ORIGIN: "https://aster.example/path" }, // even with Markdown off
     ]) {
       await withEnv(env, async (logs) => {
         const fetch = createRecordingFetch("public-html");
@@ -979,6 +1059,7 @@ describe("Layer 1 router variant gate", () => {
   test("constants match Layer 1", () => {
     assert.equal(VARIANT_HEADER, "x-marque-variant");
     assert.equal(READER_VARIANT, "reader");
+    assert.deepEqual(CONDITIONAL_REQUEST_HEADERS, layer1.CONDITIONAL_REQUEST_HEADERS);
   });
 
   test("OAC reader request missing x-marque-variant, or with any non-reader value, is never optimized", async () => {
@@ -1943,6 +2024,479 @@ describe("response analytics: privacy and isolation", () => {
       assert.deepEqual(unhandled, []);
     } finally {
       process.off("unhandledRejection", onUnhandled);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in Markdown and metrics
+// ---------------------------------------------------------------------------
+
+describe("opt-in markdown and metrics", () => {
+  const MARKDOWN = "# Pricing\n\nTeam: $49 \u2013 \u20ac45 \ud83d\ude80\n";
+  const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+  const UNMEASURED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+  const prefers = (accept, options = {}) => createOacSignedEvent({ ...options, headers: { accept, ...options.headers } });
+  const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
+
+  /**
+   * A core that keeps to the contract of optimize(..., { markdown: true }), whatever this
+   * checkout's core supports. `declines`: it has no safe Markdown for the page. `claim`
+   * is a format it names whatever it serves, and `untyped` leaves out the Content-Type.
+   * `hookless`: an older core that never calls onProcessingStart.
+   */
+  const markdownCore = ({ declines = false, before = () => {}, body = MARKDOWN, omitFormat = false, claim = null, untyped = false, hookless = false, headers: extra = {} } = {}) => spyCore({
+    async optimize(request, response, paths, { markdown, onDecision, onProcessingStart, ...options }) {
+      if (!hookless) onProcessingStart?.();
+      await before();
+      if (markdown !== true) return defaultCore.optimize(request, response, paths, { ...options, onDecision });
+      const wanted = request.headers.get("accept") === "text/markdown" && !declines;
+      let decision = null;
+      const compact = await defaultCore.optimize(request, response, paths, { ...options, onDecision: (d) => { decision = d; } });
+      const rewritten = compact !== response;
+      const format = omitFormat ? {} : { format: rewritten ? claim ?? (wanted ? "markdown" : "html") : null };
+      onDecision?.({ ...decision, ...(rewritten && wanted ? { bytesAfter: Buffer.byteLength(body) } : {}), ...format });
+      if (!rewritten) return response;
+      const headers = new Headers({ ...Object.fromEntries(compact.headers), ...extra });
+      headers.set("vary", `${headers.get("vary")}, Accept`);
+      if (wanted) headers.set("content-type", MARKDOWN_TYPE);
+      const result = new Response(wanted ? body : compact.body, { headers });
+      if (untyped) result.headers.delete("content-type");
+      return result;
+    },
+  });
+
+  /** One request with analytics on: the response, its event, and the metrics apart from both schemas. */
+  async function measure(event, options) {
+    const events = [];
+    const { res, core } = await run(event, { analytics: (e) => { events.push(e); }, ...options });
+    assert.equal(events.length, 1);
+    assert.deepEqual(validateEvent(events[0]), { ok: true });
+    const { metrics, ...rest } = events[0];
+    if (!metrics) return { res, core, event: rest, metrics: undefined };
+    const { schema, ...values } = metrics;
+    assert.equal(schema, "marque.metrics.v1");
+    return { res, core, event: rest, metrics: values };
+  }
+
+  test("off by default: core gets no markdown option, and events have no metrics", async () => {
+    for (const options of [{}, { markdown: false, metrics: false }, { region: "us-east-1" }]) {
+      const { res, core } = await run(prefers("text/markdown"), { ...options, core: markdownCore() });
+      assertOptimized(res);
+      assert.match(res.headers["content-type"], /^text\/html/);
+      assert.deepEqual(core.calls.optimize[0].options, { maxBytes: DEFAULT_MAX_BYTES });
+      const { event, metrics } = await measure(prefers("text/markdown"), { ...options, core: markdownCore() });
+      assert.deepEqual([Object.keys(event), metrics], [[...EVENT_KEYS], undefined]);
+    }
+  });
+
+  test("configuration: booleans and a region code only, and exact strings from the environment", () => {
+    const base = { originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: DEFAULT_PUBLIC_PATHS };
+    const pick = ({ markdown, metrics, region }) => [markdown, metrics, region];
+    assert.deepEqual(pick(validateLambdaUrlConfig(base)), [false, false, null]);
+    assert.deepEqual(pick(validateLambdaUrlConfig({ ...base, markdown: true, siteOrigin: SITE_ORIGIN, metrics: true, region: "us-gov-west-1" })), [true, true, "us-gov-west-1"]);
+    assert.deepEqual(pick(validateLambdaUrlConfig({ ...base, region: undefined })), [false, false, null]);
+    for (const bad of [
+      { markdown: "true" }, { markdown: 1 }, { markdown: null }, { metrics: "false" }, { metrics: null },
+      { region: "" }, { region: "US-EAST-1" }, { region: "us east 1" }, { region: "us-east-1\n" }, { region: 1 }, { region: false },
+    ]) assert.throws(() => validateLambdaUrlConfig({ ...base, ...bad }), TypeError, JSON.stringify(bad));
+
+    assert.deepEqual(pick(configFromEnv({})), [false, false, null]);
+    assert.deepEqual(pick(configFromEnv({ MARQUE_MARKDOWN: "true", MARQUE_METRICS: "true", AWS_REGION: "eu-west-1" })), [true, true, "eu-west-1"]);
+    for (const value of ["", "false", "TRUE", "1", " true"]) assert.deepEqual(pick(configFromEnv({ MARQUE_MARKDOWN: value, MARQUE_METRICS: value })), [false, false, null], value);
+    for (const value of ["", "EU-WEST-1", "eu west", "https://x.example"]) assert.equal(configFromEnv({ AWS_REGION: value }).region, null, value);
+  });
+
+  test("configuration takes exactly the regions an event can carry, so none turns into null on the way", async () => {
+    const base = { originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: DEFAULT_PUBLIC_PATHS };
+    for (const region of ["us-east-1", "us-gov-west-1", "us-iso-east-1", "ap-southeast-7", "a1", "a".repeat(32)]) {
+      assert.ok(isValidRegion(region), region);
+      assert.equal(validateLambdaUrlConfig({ ...base, region }).region, region);
+      assert.equal(configFromEnv({ AWS_REGION: region }).region, region);
+      assert.equal((await measure(createOacSignedEvent(), { metrics: true, region })).metrics.region, region);
+    }
+    for (const region of ["a", "1-us-east", "-us-east-1", "us-east-1-", "us--east-1", "-", "123", "a".repeat(33), "a".repeat(64), "us-east-1\n"]) {
+      assert.ok(!isValidRegion(region), region);
+      assert.throws(() => validateLambdaUrlConfig({ ...base, region }), { name: "TypeError", message: 'region must be a lowercase region code such as "us-east-1", or null' }, region);
+      assert.equal(configFromEnv({ AWS_REGION: region }).region, null, region);
+    }
+  });
+
+  test("markdown: readers that prefer it get UTF-8 Markdown, never base64 and never shared-cacheable", async () => {
+    const stale = { "cdn-cache-control": "max-age=60", "surrogate-control": "max-age=60", expires: "Thu, 31 Dec 2026 00:00:00 GMT", age: "5", pragma: "x", "set-cookie": "a=b" };
+    for (const headers of [{}, stale]) {
+      const { res, core } = await run(prefers("text/markdown"), { markdown: true, core: markdownCore({ headers }) });
+      assert.deepEqual(core.calls.optimize[0].options, { maxBytes: DEFAULT_MAX_BYTES, markdown: true });
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers["content-type"], MARKDOWN_TYPE);
+      assert.equal(res.headers["cache-control"], "private, no-store");
+      assert.deepEqual(res.headers.vary.split(", ").slice(-2), ["User-Agent", "Accept"]);
+      assert.deepEqual([res.body, res.isBase64Encoded, res.cookies], [MARKDOWN, false, undefined]);
+      for (const h of [...EXPECTED_STRIPPED_ON_REWRITE, ...SHARED_LIFETIME_HEADERS()]) assert.ok(!(h in res.headers), h);
+    }
+  });
+
+  test("markdown: everyone else gets what they got before, HTML when core has no safe Markdown", async () => {
+    for (const [event, options] of [
+      [prefers("text/html"), {}], [prefers("text/html, text/markdown;q=0.5"), {}], [createOacSignedEvent(), {}],
+      [prefers("text/markdown"), { declines: true }],
+    ]) {
+      const { res } = await run(event, { markdown: true, core: markdownCore(options) });
+      assertOptimized(res);
+      assert.match(res.headers["content-type"], /^text\/html/);
+      assert.match(res.headers.vary, /\bUser-Agent, Accept$/);
+    }
+    for (const [label, options] of Object.entries({
+      "core throws": { core: markdownCore({ before: () => { throw new Error("core failed"); } }) },
+      "private origin page": { origin: () => createOriginResponse({ headers: { "cache-control": "private" } }), core: markdownCore() },
+    })) {
+      const { res } = await run(prefers("text/markdown"), { markdown: true, ...options });
+      assertUnoptimized(res);
+      assertPrivateFallback(res, label);
+      assert.match(res.headers["content-type"], /^text\/html/);
+    }
+    const { res, core } = await run(prefers("text/markdown", { rawQueryString: "a=1" }), { markdown: true, core: markdownCore() });
+    assertUnoptimized(res);
+    assert.equal(core.calls.optimize.length, 0);
+  });
+
+  test("siteOrigin: required with markdown, and an exact public https origin or nothing", () => {
+    const base = { originBaseUrl: DEFAULT_ORIGIN_BASE_URL, paths: DEFAULT_PUBLIC_PATHS };
+    const siteOriginOf = (options) => validateLambdaUrlConfig({ ...base, ...options }).siteOrigin;
+    for (const none of [{}, { siteOrigin: null }, { siteOrigin: undefined }]) {
+      assert.equal(siteOriginOf(none), null);
+      for (const make of [validateLambdaUrlConfig, createHandler]) {
+        assert.throws(() => make({ ...base, ...none, markdown: true }), { name: "TypeError", message: "siteOrigin is required when markdown is true" });
+      }
+    }
+    for (const [value, want] of [
+      ["https://aster.example", "https://aster.example"], ["https://aster.example/", "https://aster.example"], ["https://aster.example:8443", "https://aster.example:8443"],
+      [DEFAULT_ORIGIN_BASE_URL, DEFAULT_ORIGIN_BASE_URL], // the operator may serve one host as both
+    ]) assert.equal(siteOriginOf({ siteOrigin: value, markdown: true, functionUrlDomain: LAMBDA_URL_DOMAIN }), want);
+
+    for (const bad of [
+      "http://aster.example", "https://aster.example/path", "https://aster.example//", "https://user:pw@aster.example", "https://aster.example?a=1", "https://aster.example#x",
+      "https://aster.example?", "https://aster.example#", "https://localhost", "https://x.localhost", "https://127.0.0.1", "https://2130706433", "https://[::1]",
+      "https://x.lambda-url.us-east-1.on.aws", `https://${LAMBDA_URL_DOMAIN}`, "https://aster.invalid", "https://aster.invalid.", "https://invalid", "",
+      " https://aster.example", "https://aster.example ", "https://aster.example\n", "https://aster\t.example", "https://ASTER.example", "https://aster.example:443",
+      "aster.example", "//aster.example", "ftp://aster.example", "null", 123, true, false, {}, ["https://aster.example"], new URL("https://aster.example"),
+    ]) {
+      for (const markdown of [false, true]) {
+        for (const make of [validateLambdaUrlConfig, createHandler]) {
+          assert.throws(() => make({ ...base, markdown, siteOrigin: bad }), (error) => error instanceof TypeError && /^siteOrigin /.test(error.message) && !error.message.includes("pw"), String(bad));
+        }
+      }
+    }
+    for (const functionUrlDomain of ["fn.aster.example", "FN.aster.example."]) {
+      for (const siteOrigin of ["https://fn.aster.example", "https://fn.aster.example.", "https://fn.aster.example:8443"]) {
+        assert.throws(() => siteOriginOf({ siteOrigin, functionUrlDomain }), { name: "TypeError", message: /equals the Function URL domain/ });
+      }
+    }
+
+    assert.equal(configFromEnv({}).siteOrigin, null);
+    assert.equal(configFromEnv({ MARQUE_SITE_ORIGIN: "" }).siteOrigin, null);
+    for (const raw of ["https://aster.example", " ", "nope"]) assert.equal(configFromEnv({ MARQUE_SITE_ORIGIN: raw }).siteOrigin, raw, "checked later, never dropped");
+  });
+
+  const CANONICAL = '<link rel="canonical" href="https://aster.example/pricing">';
+  const WITHOUT_CANONICAL = SAMPLE_HTML.replace(CANONICAL, "");
+  assert.notEqual(WITHOUT_CANONICAL, SAMPLE_HTML);
+  const serves = (body) => () => createOriginResponse({ body });
+  const GUIDE_LINK = "[Check compatibility](https://aster.example/guides/migration)";
+
+  test("real core: Markdown names the public origin, never the backend it was fetched from", async () => {
+    for (const [html, provenance] of [
+      [SAMPLE_HTML, "Canonical: https://aster.example/pricing"],
+      [WITHOUT_CANONICAL, "Source: https://aster.example/pricing"],
+      [SAMPLE_HTML.replace(CANONICAL, '<link rel="canonical" href="/pricing">'), "Canonical: https://aster.example/pricing"],
+    ]) {
+      for (const originBaseUrl of [DEFAULT_ORIGIN_BASE_URL, `${DEFAULT_ORIGIN_BASE_URL}/internal`]) {
+        const { res, fetch, core } = await run(prefers("text/markdown"), { originBaseUrl, siteOrigin: "https://aster.example", markdown: true, origin: serves(html) });
+        assert.equal(res.headers["content-type"], MARKDOWN_TYPE);
+        assert.equal(res.isBase64Encoded, false);
+        assert.ok(res.body.split("\n").includes(provenance), res.body);
+        assert.ok(res.body.includes(GUIDE_LINK), res.body);
+        assert.doesNotMatch(JSON.stringify(res), /origin\.aster|internal/);
+        assert.equal(core.calls.optimize[0].url, "https://aster.example/pricing");
+        assert.equal(fetch.calls.length, 1);
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: `${originBaseUrl}/pricing` });
+      }
+    }
+  });
+
+  test("real core: a spoofed host never reaches Markdown, whichever way it arrives", async () => {
+    const spoofed = {
+      host: "evil.example", "x-forwarded-host": "evil.example", "x-original-host": "evil.example", forwarded: "host=evil.example",
+      "x-forwarded-proto": "http", referer: "https://evil.example/", origin: "https://evil.example",
+    };
+    for (const domainName of [LAMBDA_URL_DOMAIN, "evil.example"]) {
+      for (const html of [SAMPLE_HTML, WITHOUT_CANONICAL]) {
+        const { res, fetch } = await run(prefers("text/markdown", { domainName, headers: spoofed }), { markdown: true, origin: serves(html) });
+        assert.equal(res.headers["content-type"], MARKDOWN_TYPE);
+        assert.ok(res.body.includes(GUIDE_LINK));
+        assert.match(res.body, /^(?:Source|Canonical): https:\/\/aster\.example\/pricing$/m);
+        assert.doesNotMatch(JSON.stringify(res), /evil\.example|origin\.aster\.example|lambda-url/);
+        assertCleanOriginFetch(fetch.calls[0], { expectedUrl: ORIGIN_PRICING });
+      }
+    }
+  });
+
+  test("real core: compact HTML for readers that prefer it and pages without Markdown, noindex as a header on Markdown only", async () => {
+    const varies = (res) => { for (const name of ["User-Agent", "Accept"]) assert.ok(res.headers.vary.split(", ").includes(name), res.headers.vary); };
+    const NOINDEX = WITHOUT_CANONICAL.replace("<title>", '<meta name="robots" content="noindex"><title>');
+    // Cents or a footnote? Core does not guess.
+    const UNCONVERTIBLE = SAMPLE_HTML.replace("$19 per seat", "$19<sup>99</sup> per seat");
+    for (const [accept, html] of [
+      ["text/html", SAMPLE_HTML], ["text/html, text/markdown;q=0.5", SAMPLE_HTML], ["*/*", SAMPLE_HTML], ["text/html", NOINDEX], ["text/markdown", UNCONVERTIBLE],
+    ]) {
+      const { res } = await run(prefers(accept), { markdown: true, origin: serves(html) });
+      assert.match(res.headers["content-type"], /^text\/html/, accept);
+      assert.equal(res.headers["cache-control"], "private, no-store");
+      assert.equal(res.body, defaultCore.optimizeHtml(html), accept);
+      assert.equal(res.headers["x-robots-tag"], "noarchive", "only the origin's own: compact HTML keeps its robots tag");
+      varies(res);
+    }
+    const { res } = await run(prefers("text/markdown"), { markdown: true, origin: serves(NOINDEX) });
+    assert.deepEqual([res.headers["content-type"], res.headers["x-robots-tag"], res.headers["cache-control"]], [MARKDOWN_TYPE, "noarchive, noindex", "private, no-store"]);
+    varies(res);
+  });
+
+  test("the real core with the option serves what it returns for it", async () => {
+    for (const accept of ["text/markdown", "text/html"]) {
+      const event = prefers(accept);
+      const request = new Request(`${SITE_ORIGIN}/pricing`, { headers: { "user-agent": event.headers["user-agent"], accept } });
+      const want = await defaultCore.optimize(request, createOriginResponse(), DEFAULT_PUBLIC_PATHS, { markdown: true });
+      const { res } = await run(event, { markdown: true });
+      assert.deepEqual([res.headers["content-type"], res.headers.vary, res.body], [want.headers.get("content-type"), want.headers.get("vary"), await want.text()]);
+    }
+  });
+
+  test("events name the format served, from core's decision or the response's own type", async () => {
+    for (const metricsOn of [false, true]) {
+      const options = { markdown: true, metrics: metricsOn, region: "us-east-1" };
+      for (const omitFormat of [false, true]) {
+        const markdown = await measure(prefers("text/markdown"), { ...options, core: markdownCore({ omitFormat }) });
+        assert.deepEqual([markdown.event.result, markdown.event.reason, markdown.metrics.format], ["compact", "optimized", "markdown"]);
+        assert.equal(markdown.event.htmlBytesAfter, Buffer.byteLength(MARKDOWN));
+        const html = await measure(prefers("text/html"), { ...options, core: markdownCore({ omitFormat }) });
+        assert.deepEqual([html.event.result, html.metrics.format], ["compact", "html"]);
+      }
+      const original = await measure(prefers("text/markdown"), { ...options, core: markdownCore({ before: () => { throw new Error("x"); } }) });
+      assert.deepEqual([original.event.reason, original.metrics.format], ["runtime_error", null]);
+      // Never optimized, so there is nothing to say unless metrics are asked for.
+      const unmeasured = metricsOn ? { format: null, processingUs: null, region: "us-east-1", ...UNMEASURED } : undefined;
+      assert.deepEqual((await measure(prefers("text/markdown", { rawQueryString: "a=1" }), options)).metrics, unmeasured);
+      assert.deepEqual((await measure(prefers("text/markdown"), { ...options, origin: () => new TypeError("x") })).metrics, unmeasured);
+    }
+  });
+
+  test("a core that names the wrong format cannot mislabel a response: its own type wins, and core is asked only without one", async () => {
+    for (const claim of ["markdown", "html"]) {
+      for (const served of ["html", "markdown"]) {
+        for (const untyped of [false, true]) {
+          const { res, metrics } = await measure(prefers(`text/${served}`), { markdown: true, core: markdownCore({ claim, untyped }) });
+          assert.equal("content-type" in res.headers, !untyped);
+          assert.equal(metrics.format, untyped ? claim : served, `${claim} ${served} ${untyped}`);
+        }
+      }
+    }
+  });
+
+  test("an event has exactly the ten base keys with both options off, and exactly `metrics` on top with either on", async () => {
+    for (const [options, keys] of [
+      [{}, EVENT_KEYS], [{ markdown: false, metrics: false }, EVENT_KEYS],
+      [{ markdown: true }, EVENT_EXTENDED_KEYS], [{ metrics: true }, EVENT_EXTENDED_KEYS], [{ markdown: true, metrics: true }, EVENT_EXTENDED_KEYS],
+    ]) {
+      for (const accept of ["text/html", "text/markdown"]) {
+        const events = [];
+        await run(prefers(accept), { analytics: (e) => { events.push(e); }, core: markdownCore(), ...options });
+        assert.equal(events.length, 1);
+        assert.deepEqual(Object.keys(events[0]), [...keys], JSON.stringify(options));
+        assert.equal(keys.length, options.markdown || options.metrics ? 11 : 10);
+        assert.equal(events[0].metrics?.schema, keys.length === 11 ? "marque.metrics.v1" : undefined);
+        assert.deepEqual(validateEvent(events[0]), { ok: true });
+      }
+    }
+  });
+
+  test("a core that always names the format adds no metrics with both options off", async () => {
+    const namesFormat = () => spyCore({
+      optimize: (request, response, paths, { onDecision, ...options }) => defaultCore.optimize(request, response, paths, {
+        ...options, onDecision: onDecision && ((snapshot) => onDecision({ ...snapshot, format: "html" })),
+      }),
+    });
+    for (const options of [{}, { markdown: false, metrics: false }]) {
+      const events = [];
+      const { res } = await run(createOacSignedEvent(), { ...options, analytics: (e) => { events.push(e); }, core: namesFormat() });
+      assertOptimized(res);
+      assert.equal(events.length, 1);
+      const [event] = events;
+      assert.deepEqual(Object.keys(event), [...EVENT_KEYS]);
+      assert.equal(EVENT_KEYS.length, 10);
+      assert.ok(!("metrics" in event));
+      assert.deepEqual([event.result, event.reason, event.htmlBytesAfter], ["compact", "optimized", Buffer.byteLength(res.body)]);
+      assert.deepEqual(validateEvent(event), { ok: true });
+    }
+    const { metrics } = await measure(createOacSignedEvent(), { metrics: true, core: namesFormat() });
+    assert.equal(metrics.format, "html", "control: it is there when asked for");
+  });
+
+  test("processingUs is core's work alone: not the origin, the rest of the handler or the queue", async (t) => {
+    let now = 1_000_000_000n;
+    t.mock.method(process.hrtime, "bigint", () => now);
+    const pass = (ns) => { now += ns; };
+    const origin = () => { pass(30_000_000_000n); return createOriginResponse(); };
+    const durableAnalytics = { sendMessage: async () => { pass(40_000_000_000n); return { MessageId: "m-1" }; }, queueUrl: "https://sqs.us-east-1.amazonaws.com/123456789012/q" };
+    for (const [ns, us] of [[3_500_000n, 3500], [1_500n, 2], [1_499n, 1], [500n, 1], [1n, 1], [0n, null], [-5_000n, null]]) {
+      const { event, metrics } = await measure(createOacSignedEvent(), { metrics: true, region: "us-east-1", origin, durableAnalytics, core: markdownCore({ before: () => pass(ns) }) });
+      assert.equal(event.result, "compact");
+      assert.deepEqual(metrics, { format: "html", processingUs: us, region: "us-east-1", ...UNMEASURED }, `${ns} ns`);
+    }
+    // The time was spent whether or not its result could be served.
+    const spend = () => pass(2_000_000n);
+    for (const [reason, options] of Object.entries({
+      runtime_error: { core: markdownCore({ before: () => { spend(); throw new Error("x"); } }) },
+      too_large: { markdown: true, core: markdownCore({ before: spend, body: '"'.repeat(3_500_000) }) },
+    })) {
+      const { event, metrics } = await measure(prefers("text/markdown"), { metrics: true, region: null, ...options });
+      assert.equal(event.reason, reason);
+      assert.deepEqual(metrics, { format: null, processingUs: 2000, region: null, ...UNMEASURED });
+    }
+  });
+
+  test("on the real clock, a slow origin does not count and a timeout leaves the time unknown", async () => {
+    const started = process.hrtime.bigint();
+    const { metrics } = await measure(createOacSignedEvent(), { metrics: true, origin: async () => { await sleep(400); return createOriginResponse(); } });
+    const totalUs = Number((process.hrtime.bigint() - started) / 1000n);
+    assert.ok(Number.isSafeInteger(metrics.processingUs) && metrics.processingUs > 0, String(metrics.processingUs));
+    assert.ok(metrics.processingUs <= totalUs - 390_000, `${metrics.processingUs} of ${totalUs}`);
+
+    const late = await measure(createOacSignedEvent(), { metrics: true, timeoutMs: 40, core: markdownCore({ before: () => sleep(120) }) });
+    assert.deepEqual([late.res.statusCode, late.event.reason, late.metrics.processingUs, late.metrics.format], [504, "upstream_timeout", null, null]);
+  });
+
+  test("real core: a page that streams in slowly is not counted as processing", async () => {
+    for (const accept of ["text/html", "text/markdown"]) {
+      const bytes = new TextEncoder().encode(SAMPLE_HTML);
+      const chunks = [bytes.slice(0, 200), bytes.slice(200)];
+      const origin = () => new Response(new ReadableStream({
+        async pull(controller) {
+          await sleep(80);
+          if (chunks.length) controller.enqueue(chunks.shift()); else controller.close();
+        },
+      }), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+      const started = performance.now();
+      const { event, metrics } = await measure(prefers(accept), { markdown: true, metrics: true, origin });
+      assert.ok(performance.now() - started >= 150, "control: the page did stream slowly");
+      assert.deepEqual([event.result, metrics.format], ["compact", accept.slice(5)]);
+      assert.ok(Number.isSafeInteger(metrics.processingUs) && metrics.processingUs > 0 && metrics.processingUs < 50_000, String(metrics.processingUs));
+    }
+  });
+
+  test("processingUs is null, never a guess, when core does not say it started", async (t) => {
+    let reads = 0;
+    const bigint = process.hrtime.bigint.bind(process.hrtime);
+    t.mock.method(process.hrtime, "bigint", () => { reads++; return bigint(); });
+    const unknown = async (reason, options) => {
+      const { event, metrics } = await measure(prefers("text/markdown"), { markdown: true, metrics: true, region: null, ...options });
+      assert.deepEqual([event.reason, metrics.processingUs], [reason, null]);
+    };
+    await unknown("optimized", { core: markdownCore({ hookless: true, before: () => sleep(5) }) });
+    await unknown("runtime_error", { core: markdownCore({ hookless: true, before: () => { throw new Error("x"); } }) });
+    // Real core: nothing was read, or there was nothing to work on.
+    await unknown("empty_body", { origin: () => createOriginResponse({ body: "", headers: { "content-length": null } }) });
+    await unknown("cache_control_forbidden", { origin: "private-html" });
+    assert.equal(reads, 0, "no start, so no clock is read");
+  });
+
+  test("real core: what the page said in its head becomes headers on Markdown only", async () => {
+    const html = SAMPLE_HTML.replace("<title>", '<meta name="robots" content="noindex, noai, max-snippet:0"><title>');
+    assert.ok(html.includes(CANONICAL));
+    const origin = () => createOriginResponse({ body: html, headers: { "x-robots-tag": "googlebot: noarchive" } });
+    const headersFor = async (accept) => {
+      const { headers } = (await run(prefers(accept), { markdown: true, origin })).res;
+      return ["content-type", "x-robots-tag", "x-content-type-options", "link"].map((name) => headers[name]);
+    };
+    assert.deepEqual(await headersFor("text/markdown"), [
+      MARKDOWN_TYPE, "noindex, noai, max-snippet:0, googlebot: noarchive", "nosniff", '<https://aster.example/pricing>; rel="canonical"',
+    ]);
+    assert.deepEqual(await headersFor("text/html"), ["text/html; charset=utf-8", "googlebot: noarchive", undefined, undefined]);
+  });
+
+  test("region is the runtime's AWS_REGION, never a header", async (t) => {
+    const saved = process.env.AWS_REGION;
+    t.after(() => { if (saved === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = saved; });
+    const spoofed = {
+      "cloudfront-viewer-country": "DE", "x-amz-cf-pop": "FRA56-P1", "x-forwarded-for": "203.0.113.9", "aws-region": "ap-south-1", "x-aws-region": "ap-south-1", "cf-ray": "1-IAD",
+    };
+    const regionOf = async (options) => {
+      const { event, metrics } = await measure(createOacSignedEvent({ headers: spoofed }), { metrics: true, ...options });
+      assert.doesNotMatch(JSON.stringify([event, metrics]), /DE"|FRA56|203\.0|ap-south|IAD/);
+      return metrics.region;
+    };
+    for (const [value, want] of [["eu-central-1", "eu-central-1"], ["Not A Region", null], ["", null]]) {
+      process.env.AWS_REGION = value;
+      assert.equal(await regionOf({}), want, value);
+    }
+    delete process.env.AWS_REGION;
+    assert.equal(await regionOf({}), null);
+    process.env.AWS_REGION = "eu-central-1";
+    assert.equal(await regionOf({ region: "us-west-2" }), "us-west-2", "a region set in code wins");
+    assert.equal(await regionOf({ region: null }), null);
+  });
+
+  test("metrics never change a response, and without analytics nothing is measured", async (t) => {
+    let reads = 0;
+    const bigint = process.hrtime.bigint.bind(process.hrtime);
+    t.mock.method(process.hrtime, "bigint", () => { reads++; return bigint(); });
+    for (const markdown of [false, true]) {
+      for (const [event, origin] of [
+        [prefers("text/markdown"), "public-html"], [prefers("text/html"), "public-html"], [prefers("text/html", { rawQueryString: "a=1" }), "public-html"],
+        [prefers("text/html"), () => createOriginResponse({ status: 503 })], [prefers("text/html"), () => new TypeError("x")],
+      ]) {
+        const send = async (options) => (await run(event, { markdown, origin, core: markdownCore(), ...options })).res;
+        const want = await send({});
+        reads = 0;
+        const { res, core } = await run(event, { markdown, origin, core: markdownCore(), metrics: true });
+        assert.deepEqual(res, want);
+        for (const { options } of core.calls.optimize) assert.deepEqual(options, { maxBytes: DEFAULT_MAX_BYTES, ...(markdown ? { markdown } : {}) });
+        assert.equal(reads, 0, "no destination, so no clock is read");
+        assert.deepEqual(await send({ metrics: true, analytics: () => {} }), want);
+      }
+    }
+  });
+
+  test("handler.handler re-reads each variable when it changes", async () => {
+    const env = {
+      MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_ANALYTICS_JSON: "true",
+      MARQUE_METRICS: undefined, MARQUE_MARKDOWN: undefined, MARQUE_SITE_ORIGIN: undefined, AWS_REGION: undefined,
+    };
+    const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    const savedFetch = globalThis.fetch;
+    const set = (values) => { for (const [k, v] of Object.entries(values)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } };
+    const step = async (values) => {
+      set(values);
+      globalThis.fetch = createRecordingFetch("public-html");
+      const lines = await captureStdout(async () => assertOptimized(await envHandler(prefers("text/html"))));
+      assert.equal(lines.length, 1);
+      return parseEventLine(lines[0].slice(0, -1)).metrics;
+    };
+    try {
+      set(env);
+      assert.equal(await step({}), undefined);
+      const first = await step({ MARQUE_METRICS: "true", AWS_REGION: "us-east-1" });
+      assert.deepEqual([first.region, first.format, first.processingUs > 0], ["us-east-1", "html", true]);
+      assert.equal((await step({ AWS_REGION: "us-west-2" })).region, "us-west-2");
+      const markdownOnly = await step({ MARQUE_METRICS: "false", MARQUE_MARKDOWN: "true", MARQUE_SITE_ORIGIN: SITE_ORIGIN });
+      assert.deepEqual([markdownOnly.region, markdownOnly.format, markdownOnly.processingUs], [null, "html", null]);
+      for (const origin of ["https://www.aster.example", "https://docs.aster.example"]) {
+        set({ MARQUE_SITE_ORIGIN: origin, MARQUE_ANALYTICS_JSON: undefined });
+        globalThis.fetch = createRecordingFetch(serves(WITHOUT_CANONICAL));
+        assert.ok((await envHandler(prefers("text/markdown"))).body.startsWith(`Source: ${origin}/pricing\n`), origin);
+      }
+    } finally {
+      globalThis.fetch = savedFetch;
+      set(saved);
     }
   });
 });

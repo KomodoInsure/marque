@@ -1,11 +1,15 @@
-// Vercel / Next.js routing rules for Marque. Pure data plus a tiny offline
-// matcher; no node:* imports, no dependencies beyond core (Web-standard only).
+// Vercel / Next.js routing rules for Marque, and what a page's HTML says about its
+// own Markdown version. Pure data plus a tiny offline matcher; no node:* imports,
+// no dependencies beyond core (Web-standard only).
 //
 // One exact `beforeFiles` rewrite per enrolled path. Browsers never match the
 // user-agent clause, so they never reach Marque code. The rule is only a
 // prefilter: core's shouldOptimize/optimize make the final decision.
+import { inspectHtml } from "../../core/html.mjs";
 import { UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
-import { CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath } from "./contracts.mjs";
+import {
+  CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath, assertSiteOrigin, formatCanonicalLink, hasCanonicalLinkHeader, mergeRobotsTag,
+} from "./contracts.mjs";
 
 export { CACHE_STATUS_HEADERS, ROOT_SEGMENT, assertExactPath };
 
@@ -202,4 +206,154 @@ export function matchRewrite(rules, request) {
     return { rule, url: target.href };
   }
   return null;
+}
+
+// ---------------------------------------------------------------- a page's own metadata
+
+/** Elements whose content is markup, but not the page's own metadata. */
+const INERT_ELEMENTS = new Set(["template", "noscript", "svg", "math"]);
+const FOREIGN_ELEMENTS = new Set(["svg", "math"]);
+
+/**
+ * Every `<link>`, `<meta>` and `<base>` that is really part of a page: nothing in a comment, in raw text, or
+ * in an inert element. Core's tokenizer decides what is a tag, so a page's headers and its compact version
+ * read the same markup. Ends at markup that never closes.
+ * @param {string} html
+ * @returns {Array<{ name: string, attrs: Record<string, string> }>}
+ */
+function metadataTags(html) {
+  const tags = [];
+  if (typeof html !== "string" || html.length === 0) return tags;
+  const open = []; // the inert elements around this point
+  const onToken = (token) => {
+    if (token.kind === "link") {
+      if (open.length === 0) tags.push({ name: "link", attrs: token.attrs });
+      return;
+    }
+    if (token.kind !== "tag") return;
+    const { name, attrs } = token;
+    if (token.end) {
+      const at = INERT_ELEMENTS.has(name) ? open.lastIndexOf(name) : -1;
+      if (at !== -1) open.length = at;
+      return;
+    }
+    const isForeign = FOREIGN_ELEMENTS.has(name) || open.some((outer) => FOREIGN_ELEMENTS.has(outer));
+    if (isForeign && token.selfClosing) return;
+    if (INERT_ELEMENTS.has(name)) open.push(name);
+    else if (open.length === 0 && (name === "meta" || name === "base")) tags.push({ name, attrs });
+  };
+  // Only the tokens matter here: whether the page can be made compact is not this function's question.
+  inspectHtml(html, { maxBytes: Number.MAX_SAFE_INTEGER, minTextLength: 1, onToken });
+  return tags;
+}
+
+const NAMED_ENTITIES = { amp: "&", quot: '"', apos: "'", lt: "<", gt: ">" };
+
+/** An attribute's value with its numeric and basic named character references decoded, once. */
+const decodeAttribute = (value) => value.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|quot|apos|lt|gt));/gi, (reference, decimal, hex, name) => {
+  if (name) return NAMED_ENTITIES[name.toLowerCase()];
+  const code = decimal ? Number(decimal) : parseInt(hex, 16);
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : reference;
+});
+
+const attributeOf = (tag, name) => (Object.hasOwn(tag.attrs, name) ? decodeAttribute(tag.attrs[name]).trim() : "");
+
+/** A URL reference resolved against `base`, or null. */
+function resolveUrl(reference, base) {
+  try {
+    return new URL(reference, base).href;
+  } catch {
+    return null;
+  }
+}
+
+/** The robots rules a page may state. Anything else in the tag is left out of the header. */
+const ROBOTS_RULE_RE = new RegExp(`^(?:${[
+  "noindex", "nofollow", "none", "noarchive", "nosnippet", "noimageindex", "notranslate", "nositelinkssearchbox", "indexifembedded", "noai", "noimageai",
+  "index", "follow", "all", "max-(?:snippet|video-preview):(?:-1|\\d{1,10})", "max-image-preview:(?:none|standard|large)",
+  "unavailable_after: ?(?=[^ ]*\\d)[a-z0-9:+. -]{4,40}",
+].join("|")})$`);
+/** Rules that change nothing on their own: a page that has only these is an ordinary indexable page. */
+const PERMISSIVE_ROBOTS_RULES = new Set(["index", "follow", "all", "indexifembedded"]);
+
+/** The rules in one robots `content` value, in lowercase and without the ones that are not valid. */
+function robotsRules(content) {
+  return content.toLowerCase().replace(/\s+/g, " ")
+    // "Wed, 03 Dec 2025 ..." would be cut in two at its comma, and says no more than the date does.
+    .replace(/\b(unavailable_after ?: ?)(?:mon|tue|wed|thu|fri|sat|sun)[a-z]* ?, ?/g, "$1")
+    .split(",")
+    .map((rule) => rule.trim().replace(/^(max-[a-z-]+) ?: ?/, "$1:").replace(/^unavailable_after ?:/, "unavailable_after:"))
+    .filter((rule) => ROBOTS_RULE_RE.test(rule));
+}
+
+/** All of a page's robots rules, or none when they do not restrict anything. */
+function restrictiveRobotsRules(rules) {
+  if (rules.every((rule) => PERMISSIVE_ROBOTS_RULES.has(rule))) return [];
+  const overruled = new Set();
+  const isNone = rules.includes("none");
+  if (isNone || rules.includes("noindex")) overruled.add("index").add("all");
+  if (isNone || rules.includes("nofollow")) overruled.add("follow").add("all"); // "all" is "index, follow"
+  return [...new Set(rules)].filter((rule) => !overruled.has(rule));
+}
+
+/**
+ * What a page's `<head>` says that its Markdown version can only say in response headers: its canonical
+ * URL, and its robots rules when they restrict something.
+ * @param {string} html the original page
+ * @param {{ enrolledPath?: string, siteOrigin?: string | null }} [options] the page's own URL. Without a
+ *   valid `siteOrigin` a relative canonical is unknown, and a page that names none gets none
+ * @returns {{ canonicalUrl: string | null, ambiguousCanonical: boolean, metaRobotsDirectives: string[] }}
+ *   `ambiguousCanonical` when the page names several different URLs, so none of them is used
+ */
+export function extractHtmlMarkdownMetadata(html, { enrolledPath, siteOrigin } = {}) {
+  let origin = null;
+  try {
+    origin = assertSiteOrigin(siteOrigin);
+  } catch {
+    // Not a usable origin: the same as none.
+  }
+  const hrefs = [];
+  const rules = [];
+  let base = null;
+  for (const tag of metadataTags(html)) {
+    if (tag.name === "link") {
+      const href = attributeOf(tag, "href");
+      if (href !== "" && attributeOf(tag, "rel").toLowerCase().split(/\s+/).includes("canonical")) hrefs.push(href);
+    } else if (tag.name === "meta") {
+      if (attributeOf(tag, "name").toLowerCase() === "robots") rules.push(...robotsRules(attributeOf(tag, "content")));
+    } else if (tag.name === "base" && Object.hasOwn(tag.attrs, "href")) base ??= attributeOf(tag, "href");
+  }
+
+  const pageUrl = origin && resolveUrl(enrolledPath || "/", origin);
+  const baseUrl = pageUrl && ((base && resolveUrl(base, pageUrl)) ?? pageUrl);
+  const resolveCanonical = (href) => {
+    if (/^https?:\/\//i.test(href)) return resolveUrl(href);
+    return baseUrl && !/^[a-z][a-z0-9+.-]*:/i.test(href) ? resolveUrl(href, baseUrl) : null;
+  };
+  const canonicals = new Set(hrefs.map(resolveCanonical).filter((url) => formatCanonicalLink(url) !== null));
+  const ambiguousCanonical = canonicals.size > 1;
+  let canonicalUrl = null;
+  if (canonicals.size === 1) [canonicalUrl] = canonicals;
+  else if (hrefs.length === 0 && enrolledPath) canonicalUrl = pageUrl;
+  return { canonicalUrl, ambiguousCanonical, metaRobotsDirectives: restrictiveRobotsRules(rules) };
+}
+
+/**
+ * The response headers of a page's Markdown version: the site's own for that path, plus what the page's
+ * HTML says in its `<head>`. A page that search engines may index stays that way. X-Content-Type-Options is
+ * always nosniff, whatever the site sets: Markdown can quote markup, and must never be read as HTML.
+ * @param {Record<string, string> | null | undefined} baseHeaders the site's headers for the path, lowercase names
+ * @param {{ canonicalUrl?: string | null, ambiguousCanonical?: boolean, metaRobotsDirectives?: string[] }} [metadata]
+ *   from extractHtmlMarkdownMetadata()
+ * @returns {Record<string, string>} a new object with lowercase names
+ */
+export function buildMarkdownResponseHeaders(baseHeaders, metadata) {
+  const { canonicalUrl = null, ambiguousCanonical = false, metaRobotsDirectives = [] } = metadata ?? {};
+  const headers = { ...baseHeaders };
+  headers["x-content-type-options"] = "nosniff";
+  const robots = mergeRobotsTag(headers["x-robots-tag"], metaRobotsDirectives);
+  if (robots !== null) headers["x-robots-tag"] = robots;
+  const canonical = ambiguousCanonical || hasCanonicalLinkHeader(headers.link) ? null : formatCanonicalLink(canonicalUrl);
+  if (canonical !== null) headers.link = headers.link ? `${headers.link}, ${canonical}` : canonical;
+  return headers;
 }

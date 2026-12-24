@@ -1507,6 +1507,75 @@ describe("startup recovery", () => {
     await assertFailsClosed("", EVENTS[0], "corrupt_events");
   });
 
+  describe("files from before events had one key order", () => {
+    /** The same base event as line(over), with its keys as an older collector kept them. */
+    const legacyLine = over => JSON.stringify(Object.fromEntries(Object.entries(event(over)).reverse()));
+    const legacyRecord = (n, over) => `{"k":"${key(n)}","e":${legacyLine(over)}}\n`;
+    const OLD_JOURNAL = [legacyRecord(0, { page: "/a" }), JOURNAL[1], legacyRecord(2, { page: "/c" })];
+    const OLD_EVENTS = [`${legacyLine({ page: "/a" })}\n`, EVENTS[1], `${legacyLine({ page: "/c" })}\n`];
+
+    test("they open unchanged, also when events.jsonl is behind, and keep deduplicating", async () => {
+      assert.notEqual(OLD_JOURNAL[0], JOURNAL[0]);
+      const cases = [
+        [OLD_EVENTS.join(""), 0, 0],
+        [OLD_EVENTS[0] + OLD_EVENTS[1], 0, 1],
+        [OLD_EVENTS[0].slice(0, 30), 30, 3],
+        [null, 0, 3],
+      ];
+      for (const [events, eventsTruncatedBytes, eventsReplayed] of cases) {
+        const dataDir = seed(OLD_JOURNAL.join(""), events);
+        await withCollector({ dataDir }, async ({ url, recovery }) => {
+          assert.deepEqual(recovery, { events: 3, journalTruncatedBytes: 0, eventsTruncatedBytes, eventsReplayed });
+          assert.equal(read(eventsOf(dataDir)), OLD_EVENTS.join(""), "restored in the journal's own bytes");
+          for (const [i, page] of PAGES.entries()) {
+            assertAck(await postEvent(url, i, { page }), 200, key(i));
+            assertAck(await post(url, legacyLine({ page }), { "Idempotency-Key": key(i) }), 200, key(i));
+            assertRefused(await postEvent(url, i, { page, htmlBytesAfter: 401 }), 409, "idempotency_conflict");
+          }
+          assertAck(await post(url, legacyLine(), { "Idempotency-Key": key(9) }), 201, key(9));
+        });
+        // New lines are canonical, old ones stay as they were, and the mix opens again.
+        const [journal, stored] = [`${OLD_JOURNAL.join("")}${record(key(9))}\n`, `${OLD_EVENTS.join("")}${line()}\n`];
+        assert.deepEqual([read(journalOf(dataDir)), read(eventsOf(dataDir))], [journal, stored]);
+        await withCollector({ dataDir }, ({ recovery }) =>
+          assert.deepEqual(recovery, { events: 4, journalTruncatedBytes: 0, eventsTruncatedBytes: 0, eventsReplayed: 0 }));
+        assert.deepEqual([read(journalOf(dataDir)), read(eventsOf(dataDir))], [journal, stored]);
+      }
+    });
+
+    test("one event under one key in both orders counts once", async () => {
+      const dataDir = seed(OLD_JOURNAL[0] + JOURNAL[0], null);
+      await withCollector({ dataDir }, ({ recovery }) => assert.equal(recovery.events, 1));
+      assert.equal(read(eventsOf(dataDir)), OLD_EVENTS[0]);
+    });
+
+    test("only the key order of a base event may differ", async () => {
+      const [old] = OLD_JOURNAL;
+      const metrics = createEvent({ ...event(), region: "iad1" }).metrics;
+      const extended = JSON.stringify({ metrics, ...event() });
+      assert.notEqual(serializeEvent(JSON.parse(extended)), null, "valid but for its order");
+      for (const bad of [
+        old.replace('{"htmlBytesAfter"', '{"ip":"canary","htmlBytesAfter"'),
+        old.replace('{"htmlBytesAfter"', '{"htmlBytesAfter":1,"htmlBytesAfter"'), // a repeated key
+        old.replace('","', '", "'),
+        old.replace("}}\n", "}}\r\n"),
+        old.replace('"htmlBytesAfter":400', '"htmlBytesAfter":4e2'),
+        old.replace('"/a"', '"\\u002fa"'),
+        old.replace('"/a"', '"/a?canary"'),
+        `{"e":${legacyLine()},"k":"${key(0)}"}\n`,
+        `\ufeff${old}`,
+        `{"k":"${key(0)}","e":${extended}}\n`,
+      ]) {
+        assert.notEqual(bad, old);
+        await assertFailsClosed(bad, null, "corrupt_journal");
+        await assertFailsClosed(OLD_JOURNAL[2] + bad, OLD_EVENTS[2], "corrupt_journal");
+      }
+      // events.jsonl still has to match the journal byte for byte.
+      await assertFailsClosed(old, EVENTS[0], "corrupt_events");
+      await assertFailsClosed(JOURNAL[0], OLD_EVENTS[0], "corrupt_events");
+    });
+  });
+
   test("the CLI says what it recovered", async () => {
     const dataDir = seed(JOURNAL.join(""), EVENTS[0]);
     appendFileSync(journalOf(dataDir), "torn-canary");
@@ -1626,5 +1695,125 @@ test("marque report reads events.jsonl directly, with exact numbers after retrie
         before: 1000 + 1000 + 5000 + 300 + 2000, after: 400 + 400 + 1500 + 300 + 700, saved: 6000, percentSaved: 64.5, measured: 5, unmeasured: 0,
       });
     }
+  });
+});
+
+// --- The metrics extension ---------------------------------------------------------------------
+
+describe("events with metrics", () => {
+  const metrics = (over = {}) => ({
+    schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+    compressedBytesBefore: 420, compressedBytesAfter: 170, ...over,
+  });
+  const NONE = { format: null, compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+  const reversed = value => (value === null || typeof value !== "object" ? value
+    : Object.fromEntries(Object.entries(value).reverse().map(([name, inner]) => [name, reversed(inner)])));
+  /** Base and extended events, as an upgraded and a not yet upgraded site send them to one collector. */
+  const MIXED = [
+    {}, { metrics: metrics() }, { page: "/docs" }, { page: "/docs", metrics: metrics({ format: "html", processingUs: 0, compression: "gzip" }) },
+    { result: "original", reason: "query_string", htmlBytesBefore: null, htmlBytesAfter: null, metrics: metrics(NONE) },
+    { result: "error", reason: "upstream_5xx", metrics: metrics({ ...NONE, region: null }) },
+  ];
+  const JOURNAL = MIXED.map((over, i) => `${record(key(i), over)}\n`);
+  const EVENTS = MIXED.map(over => `${line(over)}\n`);
+  const seed = (journal, events) => {
+    const dataDir = freshDir();
+    writeFileSync(journalOf(dataDir), journal);
+    writeFileSync(eventsOf(dataDir), events);
+    return dataDir;
+  };
+
+  test("mixed events are stored whole, deduplicated across key order and a restart, and reported", async () => {
+    const dataDir = freshPath();
+    await withCollector({ dataDir }, async ({ url }) => {
+      for (const [i, over] of MIXED.entries()) {
+        assertAck(await post(url, JSON.stringify(reversed(event(over))), { "Idempotency-Key": key(i) }), 201, key(i));
+      }
+    });
+    await withCollector({ dataDir }, async ({ url, recovery }) => {
+      assert.deepEqual(recovery, { events: MIXED.length, journalTruncatedBytes: 0, eventsTruncatedBytes: 0, eventsReplayed: 0 });
+      for (const [i, over] of MIXED.entries()) {
+        assertAck(await postEvent(url, i, over), 200, key(i));
+        assertAck(await post(url, JSON.stringify({ ...event(over), ...(over.metrics && { metrics: reversed(over.metrics) }) }), { "Idempotency-Key": key(i) }), 200, key(i));
+      }
+      // The metrics are part of the event that owns the key.
+      for (const [i, over] of [[1, { metrics: metrics({ processingUs: 1835 }) }], [1, { metrics: metrics({ region: null }) }], [1, {}], [0, { metrics: metrics() }]]) {
+        assertRefused(await postEvent(url, i, over), 409, "idempotency_conflict");
+      }
+    });
+    assert.deepEqual([read(journalOf(dataDir)), read(eventsOf(dataDir))], [JOURNAL.join(""), EVENTS.join("")]);
+
+    const [stdout, stderr] = [capture(), capture()];
+    assert.equal(await runReport([eventsOf(dataDir), "--json"], { stdout, stderr }), 0);
+    const { input, totals } = JSON.parse(stdout.text);
+    assert.deepEqual([input.lines, input.validEvents, input.invalidLines, stderr.text], [MIXED.length, MIXED.length, 0, ""]);
+    assert.deepEqual([totals.compact, totals.original, totals.errors], [4, 1, 1]);
+    assert.deepEqual([totals.bytes.before, totals.bytes.after], [4000, 1600]);
+  });
+
+  test("a crash between or inside mixed lines is recovered without losing metrics", async () => {
+    const last = MIXED.length - 1;
+    // events.jsonl is behind, with a torn line inside an extended event's metrics.
+    const torn = EVENTS[1].slice(0, EVENTS[1].indexOf("processingUs"));
+    const behind = seed(JOURNAL.join(""), EVENTS[0] + torn);
+    await withCollector({ dataDir: behind }, async ({ url, recovery }) => {
+      assert.deepEqual(recovery, { events: MIXED.length, journalTruncatedBytes: 0, eventsTruncatedBytes: torn.length, eventsReplayed: last });
+      assertAck(await postEvent(url, 1, MIXED[1]), 200, key(1));
+    });
+    assert.equal(read(eventsOf(behind)), EVENTS.join(""));
+
+    // The journal itself was cut off inside the metrics: that event was never confirmed.
+    const cut = JOURNAL[last].slice(0, JOURNAL[last].indexOf("region"));
+    const unfinished = seed(JOURNAL.slice(0, last).join("") + cut, EVENTS.slice(0, last).join(""));
+    await withCollector({ dataDir: unfinished }, async ({ url, recovery }) => {
+      assert.deepEqual(recovery, { events: last, journalTruncatedBytes: cut.length, eventsTruncatedBytes: 0, eventsReplayed: 0 });
+      assertAck(await postEvent(url, last, MIXED[last]), 201, key(last));
+    });
+    assert.deepEqual([read(journalOf(unfinished)), read(eventsOf(unfinished))], [JOURNAL.join(""), EVENTS.join("")]);
+  });
+
+  test("a journal or events file whose metrics were edited stops startup", async () => {
+    const reordered = `{"k":"${key(1)}","e":${JSON.stringify({ ...event(), metrics: reversed(metrics()) })}}\n`;
+    const invalid = JOURNAL[1].replace("us-east-1", "canary region");
+    const stripped = JOURNAL[1] + JOURNAL[0].replace(key(0), key(1)); // one key, with and without metrics
+    for (const [journal, events, code] of [
+      [JOURNAL[0] + reordered, EVENTS[0], "corrupt_journal"], [JOURNAL[0] + invalid, EVENTS[0], "corrupt_journal"], [stripped, "", "corrupt_journal"],
+      [JOURNAL[1], EVENTS[1].replace("1834", "1835"), "corrupt_events"], [JOURNAL[1], EVENTS[0], "corrupt_events"],
+    ]) {
+      const dataDir = seed(journal, events);
+      await assert.rejects(createCollectorServer({ dataDir, token: TOKEN, port: 0 }).listen(), failsWith(code));
+      assert.deepEqual([read(journalOf(dataDir)), read(eventsOf(dataDir))], [journal, events], "nothing was changed");
+    }
+  });
+
+  test("malformed metrics are a 400 with a fixed code, and nothing is stored without them", () => withCollector({}, async collector => {
+    for (const [value, reason] of [
+      [null, "invalid_metrics"], ["canary", "invalid_metrics"], [{}, "invalid_metrics_keys"], [metrics({ canary: 1 }), "invalid_metrics_keys"],
+      [metrics({ schema: "canary" }), "invalid_metrics_schema"], [metrics({ format: "canary" }), "invalid_format"],
+      [metrics({ processingUs: 1.5 }), "invalid_processing_us"], [metrics({ region: "canary region" }), "invalid_region"],
+      [metrics({ compression: "canary" }), "invalid_compression"], [metrics({ compressedBytesBefore: null }), "invalid_compressed_bytes_before"],
+      [metrics({ compressedBytesAfter: -1 }), "invalid_compressed_bytes_after"],
+    ]) {
+      const res = await post(collector.url, JSON.stringify({ ...event(), metrics: value }));
+      assertRefused(res, 400, "invalid_event", { reason });
+      assert.doesNotMatch(res.text, /canary/);
+    }
+    assert.doesNotMatch(JSON.stringify(collector.logs), /canary/);
+    assertNothingStored(collector);
+  }));
+
+  test("a custom store gets the line and the event in the same canonical order", async () => {
+    const calls = [];
+    const store = { commit: async (...args) => { calls.push(args); return { status: "created" }; } };
+    const collector = createCollectorServer({ token: TOKEN, port: 0, store });
+    const { url } = await collector.listen();
+    try {
+      for (const [i, over] of MIXED.entries()) {
+        assertAck(await post(url, JSON.stringify(reversed(event(over)), null, 1), { "Idempotency-Key": key(i) }), 201, key(i));
+      }
+    } finally {
+      await collector.close();
+    }
+    assert.deepEqual(calls.map(([k, text, given]) => [k, text, JSON.stringify(given)]), MIXED.map((over, i) => [key(i), line(over), line(over)]));
   });
 });

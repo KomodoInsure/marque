@@ -1418,6 +1418,7 @@ test("a page that is gone from the store is not served from a front cache, nor p
 test("a page someone changed in the store is not served", async () => {
   const tamper = {
     "Set-Cookie": meta => { meta.replayHeaders.push(["set-cookie", "a=b"]); },
+    "another format": meta => { meta.replayHeaders = [["content-type", "text/markdown; charset=utf-8"]]; },
     "a nonce": meta => { meta.replayHeaders.push(["content-security-policy", "script-src 'nonce-x'"]); },
     "another page": meta => { meta.canonicalUrl = "https://example.com/other"; },
   };
@@ -1441,6 +1442,102 @@ test("a page someone changed in the store is not served", async () => {
     change(prefix, () => value);
     assert.equal(await one.get(), "miss v1");
     assert.equal(await one.get(), "hit v1");
+  }
+});
+
+// --- HTML and Markdown ----------------------------------------------------------------------
+
+/** The pages the server holds. An answer that is not stored leaves only its order, which stops older fetches. */
+const storedPages = redis => redis.pageKeys.flatMap(key => [...redis.hash(key).keys()].filter(field => /^[mb]:/.test(field)));
+
+test("Markdown never reaches the server, and HTML stored without the option is replayed to vary on Accept", async () => {
+  for (const frontCache of [false, true]) {
+    const { store, clock, redis } = setup();
+    let type = "text/markdown; charset=utf-8";
+    const send = (cache, headers = {}) => cache.resolve({
+      request: new Request(URL_A, { headers }),
+      fetchUpstream: async () => page("v1"),
+      transform: async response => ({
+        response: new Response(await response.text(), { headers: { "content-type": type, "cache-control": "private, no-store", vary: "User-Agent" } }), rewritten: true,
+      }),
+    });
+    const show = ({ cacheStatus, response }) => [cacheStatus, response.headers.get("content-type"), response.headers.get("vary")];
+    const old = createCompactHtmlCache({ store, now: clock, frontCache });
+    const current = createCompactHtmlCache({ store, now: clock, frontCache, markdown: true });
+
+    for (const cache of [old, current]) assert.deepEqual(show(await send(cache)), ["miss", type, "User-Agent"]);
+    assert.deepEqual(storedPages(redis), []);
+    for (const key of redis.pageKeys) assert.doesNotMatch(JSON.stringify([...redis.hash(key)]), /markdown|full/);
+
+    type = "text/html";
+    assert.deepEqual([show(await send(old)), show(await send(old))], [["miss", type, "User-Agent"], ["hit", type, "User-Agent"]]);
+    assert.equal(redis.pageKeys.length, 1);
+    for (const accept of [undefined, "text/html", "text/html, text/markdown;q=0.5", "text/html, text/markdown"]) {
+      assert.deepEqual(show(await send(current, accept ? { accept } : {})), ["hit", "text/html", "User-Agent, Accept"], accept);
+    }
+
+    type = "text/markdown; charset=utf-8";
+    redis.log.length = 0;
+    for (const accept of ["text/markdown", "text/markdown;q=1, text/html;q=0.5"]) {
+      assert.deepEqual(show(await send(current, { accept })), ["bypass", type, "User-Agent"], accept);
+    }
+    assert.equal(redis.log.length, 0, "the server is not asked");
+    for (const cache of [old, current]) {
+      assert.deepEqual(show(await send(cache, NO_CACHE)), ["miss", type, "User-Agent"]);
+      assert.equal(show(await send(cache)).slice(0, 2).join(" "), "hit text/html", "the stored page stays");
+    }
+  }
+});
+
+test("every Content-Type core accepts as UTF-8 HTML is stored, shared and replayed, and no other", async () => {
+  for (const frontCache of [false, true]) {
+    for (const type of ["text/html; charset=utf-8;", "text/html;charset=UTF-8; profile=x", "text/html; charset=unicode-1-1-utf-8"]) {
+      const { store, clock, redis } = setup();
+      const origin = createOrigin();
+      origin.answer = () => page("v1", { "content-type": type });
+      const [one, two] = [createInstance(store, clock, origin, { frontCache }), createInstance(store, clock, origin, { frontCache, markdown: true })];
+      assert.deepEqual([await one.get(), await one.get(), await two.get(), await two.get()], ["miss v1", "hit v1", "hit v1", "hit v1"], type);
+      assert.deepEqual([one.failures, two.failures, one.cache.stats().storeErrors, two.cache.stats().storeErrors], [[], [], 0, 0], type);
+      assert.deepEqual([origin.fetches, redis.pageKeys.length], [1, 1], type);
+    }
+    for (const type of ["text/markdown; charset=utf-8", "text/html; charset=iso-8859-1"]) {
+      const { store, clock, redis } = setup();
+      const cache = createCompactHtmlCache({ store, now: clock, frontCache });
+      for (let i = 0; i < 2; i++) {
+        const { cacheStatus } = await cache.resolve({
+          request: new Request(URL_A),
+          fetchUpstream: async () => page("v1"),
+          transform: async () => ({ response: new Response("v1", { headers: { "content-type": type } }), rewritten: true }),
+        });
+        assert.equal(cacheStatus, "miss", type);
+      }
+      assert.deepEqual([storedPages(redis), cache.stats().storeErrors], [[], 0], type);
+    }
+  }
+});
+
+test("Markdown of a newer version drops the stored HTML of the older one for every instance", async () => {
+  for (const frontCache of [false, true]) {
+    const { store, clock } = setup();
+    let version = "v1";
+    let type = "text/html";
+    const make = () => {
+      const cache = createCompactHtmlCache({ store, now: clock, frontCache });
+      return async (headers = {}) => {
+        const { cacheStatus, response } = await cache.resolve({
+          request: new Request(URL_A, { headers }),
+          fetchUpstream: async () => page(version),
+          transform: async response => ({ response: new Response(await response.text(), { headers: { "content-type": type } }), rewritten: true }),
+        });
+        return `${cacheStatus} ${await response.text()}`;
+      };
+    };
+    const [one, two] = [make(), make()];
+    assert.deepEqual([await one(), await two()], ["miss full v1", "hit full v1"]);
+    [version, type] = ["v2", "text/markdown; charset=utf-8"];
+    assert.equal(await one(NO_CACHE), "miss full v2");
+    type = "text/html";
+    assert.deepEqual([await two(), await one()], ["miss full v2", "hit full v2"], "never v1 again");
   }
 });
 

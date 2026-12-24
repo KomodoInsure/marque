@@ -11,7 +11,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -27,6 +27,7 @@ import {
 } from "../../analytics/postgres.mjs";
 import { createPostHogSink, derivePostHogEventUuid } from "../../analytics/posthog.mjs";
 import { createEvent, serializeEvent } from "../../analytics/schema.mjs";
+import { REPORT_SQL } from "./maintenance.mjs";
 
 const TIMEOUT = { timeout: 60_000 };
 const noop = () => undefined;
@@ -922,5 +923,297 @@ test("a real statement timeout is a temporary queue_timeout", TIMEOUT, async () 
   } finally {
     await holder.close();
     await admin.exec(`ALTER ROLE ${INGRESS} RESET statement_timeout`);
+  }
+});
+
+// --- Events with metrics --------------------------------------------------------------
+
+/** Both schemas from nothing, with the files that an owner runs: only the passwords are filled in. */
+async function installFromFiles() {
+  const read = name => readFileSync(new URL(name, import.meta.url), "utf8");
+  const roles = read("./roles.sql").replaceAll("'<REPLACE_WITH_STRONG_RANDOM_PASSWORD>'", () => `'${randomBytes(32).toString("hex")}'`);
+  const owner = await openConnection({ user: OWNER });
+  try {
+    await owner.exec(`DROP SCHEMA IF EXISTS ${PRODUCTION.schema}, ${TEST.schema} CASCADE`);
+    await owner.exec(read("./schema.sql"));
+    await owner.exec(createPostgresSchemaSql({ schema: TEST.schema })); // as the end of schema.sql says
+    await owner.exec(roles);
+  } finally {
+    await owner.close();
+  }
+}
+
+/** The production table's columns, constraints, indexes and grants. */
+async function describeTable() {
+  const { rows } = await admin.query(
+    `SELECT 'column' AS kind, attname::text AS name, concat_ws(' ', format_type(atttypid, atttypmod), attnotnull, attacl) AS definition
+       FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0
+     UNION ALL SELECT 'constraint', conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = $1::regclass
+     UNION ALL SELECT 'index', indexrelid::regclass::text, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = $1::regclass
+     UNION ALL SELECT 'grants', relname, relacl::text FROM pg_class WHERE oid = $1::regclass
+     ORDER BY kind, name`, [EVENTS],
+  );
+  return rows;
+}
+
+const UNCOMPRESSED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+const makeMetrics = (fields = {}) => ({
+  format: "markdown", processingUs: 412, region: "us-east-1", compression: "br", compressedBytesBefore: 20_000, compressedBytesAfter: 5_000, ...fields,
+});
+const BYPASS = { result: "original", reason: "query_string", htmlBytesBefore: null, htmlBytesAfter: null };
+const FAILURE = { result: "error", reason: "upstream_timeout", htmlBytesBefore: null, htmlBytesAfter: null };
+const backwards = object => Object.fromEntries(Object.entries(object).reverse());
+
+/** One of each kind, each on its own page. */
+const mixedEvents = () => [
+  makeEvent({ page: "/base" }),
+  makeEvent({ page: "/html", metrics: makeMetrics({ format: "html", processingUs: 0, compression: "gzip" }) }),
+  makeEvent({ page: "/markdown-br", htmlBytesAfter: 9_000, metrics: makeMetrics() }),
+  makeEvent({ page: "/markdown-gzip", htmlBytesAfter: 9_000, metrics: makeMetrics({ compression: "gzip" }) }),
+  makeEvent({ page: "/bypass", ...BYPASS, metrics: makeMetrics({ format: null, processingUs: 35, ...UNCOMPRESSED }) }),
+  makeEvent({ page: "/error", ...FAILURE, metrics: makeMetrics({ format: null, processingUs: 5_000_000, ...UNCOMPRESSED }) }),
+];
+
+/** The `metrics` that a PostHog capture describes, or undefined. */
+function metricsOf(properties) {
+  if (properties.marque_metrics_schema === undefined) return undefined;
+  const { marque_processing_us: processingUs = null, marque_compressed_bytes_before: compressedBytesBefore = null } = properties;
+  assert.equal(properties.marque_processing_measured, processingUs !== null);
+  assert.equal(properties.marque_compressed_bytes_estimated, compressedBytesBefore !== null);
+  return {
+    schema: properties.marque_metrics_schema, format: properties.marque_format ?? null, processingUs, region: properties.marque_region ?? null,
+    compression: properties.marque_compression ?? null, compressedBytesBefore, compressedBytesAfter: properties.marque_compressed_bytes_after ?? null,
+  };
+}
+
+test("events with metrics need no change to the installed table or roles", TIMEOUT, async t => {
+  await installFromFiles();
+  const installed = await describeTable();
+  assert.ok(installed.some(({ kind, definition }) => kind === "constraint" && definition === "CHECK ((schema_version = 'marque.response.v1'::text))"));
+  const ingress = productionQueue(INGRESS);
+  const immutable = async () => (await admin.query(`SELECT id, ${IMMUTABLE_COLUMNS.join(", ")} FROM ${EVENTS} ORDER BY id`)).rows;
+  let stored;
+
+  try {
+    await t.test("ingress stores them next to events without metrics", async () => {
+      stored = await commitAll(ingress, mixedEvents());
+      for (const { key, event } of stored) {
+        const line = serializeEvent(event);
+        const { htmlBytesBefore: before, htmlBytesAfter: after } = event;
+        assertFields(await rowOf(key), {
+          schema_version: "marque.response.v1", canonical_event: line, payload_sha256: createHash("sha256").update(line).digest("hex"),
+          page: event.page, result: event.result, html_bytes_before: before === null ? null : String(before), html_bytes_after: after === null ? null : String(after),
+        });
+      }
+      assert.deepEqual(stored.map(({ event }) => Object.hasOwn(event, "metrics")), [false, true, true, true, true, true]);
+    });
+
+    await t.test("ingress recognizes reordered metrics and refuses different ones", async () => {
+      const before = await immutable();
+      const { key, id, event } = stored[2];
+      const reordered = backwards({ ...event, metrics: backwards(event.metrics) });
+      const changed = { ...event, metrics: { ...event.metrics, processingUs: event.metrics.processingUs + 1 } };
+      const { metrics, ...without } = event;
+      assert.notEqual(JSON.stringify(reordered), JSON.stringify(event));
+      assertResult(await ingress.commit(key, JSON.stringify(reordered), reordered), { status: "duplicate", id });
+      for (const other of [changed, without]) assertResult(await commit(ingress, key, other), { status: "conflict" });
+      assertResult(await commit(ingress, key, { ...event, metrics: { ...metrics, region: "Not A Region" } }), { status: "failed", reason: "invalid_event", retryable: false });
+
+      // The same over HTTP, as a sender's own JSON.
+      const token = "live-ingress-token-4f1d";
+      const handler = createAnalyticsIngressHandler({
+        store: ingress, token, allowedEnvironments: ["production"], allowedAdapters: ["vercel"], allowedPages: stored.map(row => row.event.page),
+      });
+      const post = async (value, idempotencyKey) => (await handler(new Request("https://ingest.example.com/events", {
+        method: "POST", body: JSON.stringify(value),
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
+      }))).status;
+      assert.deepEqual([await post(event, key), await post(reordered, key), await post(changed, key), await post(without, key)], [200, 200, 409, 409]);
+      const newKey = makeKey();
+      assert.equal(await post(reordered, newKey), 201);
+      assert.equal((await rowOf(newKey)).canonical_event, serializeEvent(event), "in canonical order");
+      await admin.query(`DELETE FROM ${EVENTS} WHERE idempotency_key = $1`, [newKey]);
+      assert.deepEqual(await immutable(), before);
+    });
+
+    await t.test("the README's rollback check counts what an older forwarder could not read", async () => {
+      const [, sql] = /```sql\n(SELECT delivery_state, count.+?)```/s.exec(readFileSync(new URL("./README.md", import.meta.url), "utf8"));
+      const check = async () => (await createPoolerClient({ user: READER }).query(sql)).rows;
+      assert.deepEqual(await check(), [{ delivery_state: "pending", count: "5" }]);
+      await admin.exec(`UPDATE ${EVENTS} SET delivery_state = 'delivered', delivered_at = now()`);
+      assert.deepEqual(await check(), []);
+      await admin.exec(`UPDATE ${EVENTS} SET delivery_state = 'pending', delivered_at = NULL`);
+    });
+
+    await t.test("a worker gets them back whole from every state", async () => {
+      const before = await immutable();
+      const worker = productionQueue(WORKER, { consumer: "worker-a" });
+      const hasty = productionQueue(WORKER, { consumer: "worker-b", leaseMs: 1 });
+      const assertWhole = messages => {
+        assert.deepEqual(messages.map(({ idempotencyKey }) => idempotencyKey).sort(), stored.map(({ key }) => key).sort());
+        for (const message of messages) {
+          const { event } = stored.find(({ key }) => key === message.idempotencyKey);
+          assert.equal(JSON.stringify(message.event), serializeEvent(event));
+          assert.deepEqual(JSON.parse(message.body).event, event);
+          assert.ok(Object.isFrozen(message.event) && Object.isFrozen(message.event.metrics ?? message.event));
+        }
+        return messages;
+      };
+      const settle = async (messages, run) => { for (const message of messages) assert.equal((await run(message)).ok, true); };
+
+      await settle(assertWhole(await worker.receive()), message => worker.release(message));
+      await settle(assertWhole(await worker.receive()), message => worker.nack(message, { reason: "server_error", status: 503 }));
+      assertWhole(await hasty.claimPending());
+      await delay(20);
+      const reclaimed = assertWhole(await worker.claimPending());
+      assert.ok(reclaimed.every(({ deliveryCount }) => deliveryCount === 3));
+      await settle(reclaimed, message => worker.deadLetter(message, { reason: "server_error", status: 503, exhausted: true }));
+      assert.equal((await worker.replayDeadLetters()).replayedCount, stored.length);
+      await settle(assertWhole(await worker.receive()), message => worker.release(message));
+      assert.deepEqual(await immutable(), before, "what was stored never changed");
+    });
+
+    await t.test("the forwarder sends them to PostHog, also after a retry and a replay", async () => {
+      const posthog = await startPostHog({ "/markdown-br": [503], "/error": [503, 503], "/bypass": [400] });
+      try {
+        const worker = productionQueue(WORKER, { consumer: "worker-a", leaseMs: 10_000 });
+        const forwarder = createPostgresForwarder({
+          queue: worker, environment: "production", maxDeliveries: 2, defaultRetryDelayMs: 50, maxRetryDelayMs: 50,
+          sink: createPostHogSink({
+            host: posthog.host, token: "phc_live_harness", siteId: "example.com", environment: "production", allowLoopbackHttp: true, maxRetries: 0,
+          }),
+        });
+        assertFields(await forwarder.runOnce(), { ok: true, received: 6, delivered: 3, retried: 2, deadLettered: 1 });
+        await delay(60);
+        assertFields(await forwarder.runOnce(), { ok: true, reclaimed: 2, delivered: 1, deadLettered: 1 });
+        assert.equal((await worker.replayDeadLetters({ includePoison: true })).replayedCount, 2);
+        assertFields(await forwarder.runOnce(), { ok: true, received: 2, delivered: 2 });
+        assertFields(await worker.inspect(), { pendingCount: 0, leasedCount: 0, deliveredCount: 6, deadLetterCount: 0 });
+
+        for (const [{ key, event }, attempts] of stored.map((row, i) => [row, [1, 1, 2, 1, 2, 3][i]])) {
+          const sent = posthog.requests.filter(({ page }) => page === event.page);
+          assert.equal(sent.length, attempts, event.page);
+          for (const { body } of sent) {
+            assert.equal(body.uuid, await derivePostHogEventUuid(key));
+            assertFields(body.properties, { marque_schema: "marque.response.v1", marque_result: event.result, marque_reason: event.reason });
+            assert.deepEqual(metricsOf(body.properties), event.metrics, event.page);
+          }
+        }
+      } finally {
+        await posthog.close();
+      }
+    });
+
+    await t.test("every report runs as the reader, with and without metrics in the table", async () => {
+      const reader = createPoolerClient({ user: READER });
+      const report = async () => {
+        const results = {};
+        for (const [title, sql] of Object.entries(REPORT_SQL)) results[title] = (await reader.query(sql)).rows;
+        return results;
+      };
+      const titles = {
+        share: "Compact share by page. Errors are counted apart",
+        decoded: "Decoded bytes saved, where both sizes were measured",
+        readers: "Visits by reader",
+        reasons: "Top reasons for an original page or an error",
+        latency: "Processing latency by adapter, result, format and region, where it was measured",
+        encodings: "Estimated same-codec compressed bytes saved, by encoding and format",
+        pages: "Estimated same-codec compressed bytes saved, by page, with the compact visits that have no estimate",
+      };
+      assert.deepEqual(Object.keys(REPORT_SQL), Object.values(titles), "every report is checked below");
+      const assertReports = async expected => {
+        const results = await report();
+        for (const [name, rows] of Object.entries(expected)) assert.deepEqual(results[titles[name]], rows, name);
+      };
+
+      await admin.exec(`TRUNCATE ${EVENTS}`);
+      await assertReports({ share: [], decoded: [], readers: [], reasons: [], latency: [], encodings: [], pages: [] });
+
+      // The reports cover 30 days up to now.
+      const now = Date.now() - 60_000;
+      const recent = fields => makeEvent({ ts: now, page: "/docs", ...fields });
+      await commitAll(ingress, [recent({ page: "/base" }), recent({ page: "/base", htmlBytesAfter: 40_000 })]);
+      const noEstimate = { estimated_bytes_before: null, estimated_bytes_after: null, estimated_bytes_saved: null };
+      await assertReports({
+        decoded: [{ page: "/base", measured: "2", bytes_before: "240000", bytes_after: "70000", bytes_saved: "170000" }],
+        latency: [], encodings: [], pages: [{ page: "/base", estimated_requests: "0", unestimated_requests: "2", ...noEstimate }],
+      });
+
+      const markdown = (processingUs, fields) => recent({ htmlBytesAfter: 10_000, metrics: makeMetrics({ processingUs, ...fields }) });
+      const html = { format: "html", compression: "gzip", compressedBytesBefore: 30_000, compressedBytesAfter: 12_000 };
+      await commitAll(ingress, [
+        // Out of order, and with an even count: the lower median would be 200, an interpolated one 550.
+        markdown(900), markdown(100), markdown(1_501), markdown(200, { compression: "gzip", compressedBytesBefore: 24_000, compressedBytesAfter: 6_000 }),
+        recent({ page: "/pricing", metrics: makeMetrics({ ...html, processingUs: 0 }) }),
+        recent({ page: "/pricing", metrics: makeMetrics({ ...html, processingUs: 2_500, compressedBytesAfter: 31_000 }) }), // larger than the original
+        recent({ adapter: "aws", metrics: makeMetrics({ format: "html", processingUs: null, region: null, ...UNCOMPRESSED }) }),
+        recent({ ...BYPASS, metrics: makeMetrics({ format: null, processingUs: 35, region: "eu-west-1", ...UNCOMPRESSED }) }),
+        recent({ ...BYPASS, reader: "Claude-User" }),
+        recent({ ...FAILURE, metrics: makeMetrics({ format: null, processingUs: 5_000_000, ...UNCOMPRESSED }) }),
+        // Too old to count.
+        recent({ ts: now - 31 * 86_400_000, metrics: makeMetrics({ processingUs: 77 }) }),
+      ]);
+      // Of the other environment, which only a queue without a pin would store here.
+      await commitAll(createPostgresQueue({ client: createPoolerClient({ user: INGRESS }) }), [recent({ environment: "test", metrics: makeMetrics({ processingUs: 88 }) })]);
+
+      const latency = (result, format, region, measured, zeros, [p50, p50ms], [p95, p95ms]) => ({
+        adapter: "vercel", result, format, region, measured_requests: measured, zero_us_samples: zeros,
+        p50_processing_us: p50, p95_processing_us: p95, p50_processing_ms: p50ms, p95_processing_ms: p95ms,
+      });
+      await assertReports({
+        share: [
+          { page: "/docs", compact: "5", original: "2", errors: "1", compact_share: "0.7143" },
+          { page: "/base", compact: "2", original: "0", errors: "0", compact_share: "1.0000" },
+          { page: "/pricing", compact: "2", original: "0", errors: "0", compact_share: "1.0000" },
+        ],
+        decoded: [
+          { page: "/docs", measured: "5", bytes_before: "600000", bytes_after: "70000", bytes_saved: "530000" },
+          { page: "/pricing", measured: "2", bytes_before: "240000", bytes_after: "60000", bytes_saved: "180000" },
+          { page: "/base", measured: "2", bytes_before: "240000", bytes_after: "70000", bytes_saved: "170000" },
+        ],
+        readers: [
+          { reader: "ChatGPT-User", result: "compact", visits: "9" },
+          { reader: "ChatGPT-User", result: "error", visits: "1" },
+          { reader: "ChatGPT-User", result: "original", visits: "1" },
+          { reader: "Claude-User", result: "original", visits: "1" },
+        ],
+        reasons: [{ result: "original", reason: "query_string", visits: "2" }, { result: "error", reason: "upstream_timeout", visits: "1" }],
+        latency: [
+          latency("compact", "markdown", "us-east-1", "4", "0", ["900", "0.90"], ["1501", "1.50"]),
+          latency("compact", "html", "us-east-1", "2", "1", ["2500", "2.50"], ["2500", "2.50"]),
+          latency("error", null, "us-east-1", "1", "0", ["5000000", "5000.00"], ["5000000", "5000.00"]),
+          latency("original", null, "eu-west-1", "1", "0", ["35", "0.04"], ["35", "0.04"]),
+        ],
+        encodings: [
+          { compression: "br", format: "markdown", estimated_requests: "3", estimated_bytes_before: "60000", estimated_bytes_after: "15000", estimated_bytes_saved: "45000", estimated_saved_share: "0.7500" },
+          { compression: "gzip", format: "markdown", estimated_requests: "1", estimated_bytes_before: "24000", estimated_bytes_after: "6000", estimated_bytes_saved: "18000", estimated_saved_share: "0.7500" },
+          { compression: "gzip", format: "html", estimated_requests: "2", estimated_bytes_before: "60000", estimated_bytes_after: "43000", estimated_bytes_saved: "17000", estimated_saved_share: "0.2833" },
+        ],
+        pages: [
+          { page: "/docs", estimated_requests: "4", unestimated_requests: "1", estimated_bytes_before: "84000", estimated_bytes_after: "21000", estimated_bytes_saved: "63000" },
+          { page: "/pricing", estimated_requests: "2", unestimated_requests: "0", estimated_bytes_before: "60000", estimated_bytes_after: "43000", estimated_bytes_saved: "17000" },
+          { page: "/base", estimated_requests: "0", unestimated_requests: "2", ...noEstimate },
+        ],
+      });
+
+      // The vector that integration/report.test.mjs uses: marque report and PostHog's quantileExact give the same.
+      await admin.exec(`TRUNCATE ${EVENTS}`);
+      await commitAll(ingress, [800, 0, null, 200, 100].map(processingUs => markdown(processingUs)));
+      const [row, ...others] = (await report())[titles.latency];
+      assert.deepEqual(others, []);
+      const { p50_processing_us, p95_processing_us, p50_processing_ms, p95_processing_ms, measured_requests, zero_us_samples } =
+        Object.fromEntries(Object.entries(row).map(([name, value]) => [name, Number(value)]));
+      assert.equal(p50_processing_us, 200);
+      assert.equal(p95_processing_us, 800);
+      assert.equal(p50_processing_ms, 0.2);
+      assert.equal(p95_processing_ms, 0.8);
+      assert.equal(measured_requests, 4);
+      assert.equal(zero_us_samples, 1);
+    });
+
+    assert.deepEqual(await describeTable(), installed, "no column, constraint, index or grant changed");
+  } finally {
+    // roles.sql gave them timeouts and passwords. The other tests set their own.
+    await admin.exec([INGRESS, WORKER, READER, TEST_INGRESS, TEST_WORKER].map(role => `ALTER ROLE ${role} RESET ALL;`).join("\n"));
   }
 });

@@ -144,12 +144,98 @@ timestamp is the event's own, however late it is delivered.
 | `marque_result`, `marque_reason` | `compact`, `original` or `error`, and the fixed reason code |
 | `marque_is_compact`, `marque_is_original`, `marque_is_error` | The result as booleans |
 | `marque_bytes_measured` | Whether both sizes are known |
-| `marque_html_bytes_before`, `marque_html_bytes_after` | Decoded HTML sizes. Left out when unmeasured |
-| `marque_html_bytes_saved` | Before minus after. Negative when the HTML grew. Left out when unmeasured |
+| `marque_html_bytes_before` | Decoded UTF-8 bytes of the original HTML. Left out when unmeasured |
+| `marque_html_bytes_after` | Decoded UTF-8 bytes of what was served: HTML, or Markdown when `marque_format` is `markdown`. Left out when unmeasured |
+| `marque_html_bytes_saved` | Before minus after. Negative when what was served is larger. Left out when unmeasured |
 | `marque_test_run_id` | Only on test events, when you set `testRunId` |
 
 Compact share is `compact / (compact + original)`. Count errors separately, and filter on
-`marque_environment`.
+`marque_environment`. The `html` in the byte properties is their first name, kept so that your
+insights go on working. It does not say that HTML was served.
+
+#### With metrics
+
+An event can carry the optional `metrics` extension, `marque.metrics.v1`. It then has these
+properties too. Other events, called base v1 here, have **none** of them, and are sent exactly as
+before.
+
+| Property | Value |
+|---|---|
+| `marque_metrics_schema` | `marque.metrics.v1` |
+| `marque_format` | `html` or `markdown`. Left out when not reported, as on errors |
+| `marque_processing_measured` | Whether the processing time is known |
+| `marque_processing_us` | Whole microseconds, `0` included. Left out when unmeasured |
+| `marque_region` | The region code from the host's own runtime, such as `us-east-1`. Left out when unknown |
+| `marque_compressed_bytes_estimated` | Whether both compressed sizes are known, for one codec |
+| `marque_compression` | `br` or `gzip`. Left out without an estimate |
+| `marque_compressed_bytes_before`, `marque_compressed_bytes_after` | Estimated compressed sizes of the original HTML and of what was served. Left out without an estimate |
+| `marque_compressed_bytes_saved` | Before minus after. Negative when it grew. Left out without an estimate |
+
+**A missing value is never sent as `0`.** The two booleans say whether there is one, so filter on
+them, and do not turn a missing property into `0` in your own queries.
+
+- **Three kinds of bytes.** The `marque_html_bytes_*` properties are decoded text. The
+  `marque_compressed_bytes_*` ones are a model: both sizes are worked out during the build with
+  the same codec. Neither is what crossed the network, which Marque does not see. Your host
+  compresses with settings of its own.
+- **Processing time is the adapter's own part.** It is not time to first byte, and it leaves out
+  sending analytics. Each adapter times its own span, so compare a number only within one
+  `marque_adapter`. On AWS and Cloudflare it starts once the origin's whole body has been read, so
+  it includes neither the wait for the response headers nor the download.
+- **The built-in adapters never report `0`.** Vercel, AWS, Cloudflare and Node static all round a
+  positive interval to whole microseconds, at least `1`. When the clock is unavailable, moves
+  backwards or does not advance, `marque_processing_us` is left out and
+  `marque_processing_measured` is `false`.
+- **An explicit `0` from a custom or external producer is still a sample.** The PostHog sink sends
+  it and the dashboard counts it, apart from unmeasured events. Many of them can pull quantiles low.
+- **Expect no processing time from Cloudflare Workers in production.** Workers stop the clock
+  between I/O, and the timed work has none, so it is normally unmeasured.
+
+To tell old and new events apart in HogQL:
+
+```sql
+-- Events with metrics
+properties.marque_metrics_schema = 'marque.metrics.v1'
+-- Base v1 events
+properties.marque_metrics_schema IS NULL
+-- Only events with a processing time, for a quantile
+coalesce(toString(properties.marque_processing_measured), 'false') = 'true'
+  AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL
+```
+
+For quantiles use `quantileExact(0.5)(...)`, with that last filter in `WHERE`. HogQL does not have
+`quantileExactIf`, `quantileExactLow` or `quantileExactInclusive`. ClickHouse takes the sample at
+index `floor(p * n)` of the sorted values, so with an even number of samples p50 is the upper of
+the two middle ones, not their average.
+
+#### Upgrade in this order
+
+An older version of Marque's analytics refuses an event with `metrics` as `invalid_event`. What
+that costs depends on where it happens:
+
+- **An older HTTP ingress loses the event.** It answers `400`, which is final: the sender does not
+  retry, and nothing is dead-lettered.
+- **An older worker or forwarder dead-letters it.** The event is still there to replay.
+
+So:
+
+1. Update everything that receives events first: collectors, queue workers and forwarders, the
+   PostHog sink in them, **and the HTTP ingress** (`marque/analytics/ingress`). They still take base
+   v1 events.
+2. Only then turn on metrics or Markdown where events are made. Markdown adds `metrics` too.
+3. Update the [dashboard](#build-the-dashboard) whenever you like. It shows both kinds of event.
+
+**To go back:**
+
+1. Turn metrics and Markdown off where events are made, and wait until no older deployment serves
+   traffic.
+2. Empty the queue or outbox of events with `metrics` while the new workers still run: pending,
+   leased **and dead-lettered** ones. Replay the dead letters, or remove those you do not need.
+3. Downgrade the ingress first, then the workers, forwarders and the PostHog sink in them. An ingress
+   that is still new could otherwise accept an event that the older worker cannot read.
+
+[The table in QUEUE.md](./QUEUE.md#events-with-metrics) has both orders, and how to recover events that
+an older worker dead-lettered.
 
 ### `marque_worker_heartbeat`
 
@@ -184,7 +270,7 @@ await derivePostHogEventUuid(idempotencyKey);
 
 [`examples/analytics-posthog/`](../examples/analytics-posthog/README.md) in the source checkout
 creates a dashboard for these two events with the `hog` CLI, in a way you can repeat for each
-project.
+project. It updates a dashboard from an earlier version in place.
 
 ## Privacy and your product metrics
 
@@ -305,4 +391,5 @@ interval.
   cron ran, and an alert on the outbox's age and dead letters.
 - **The assistant is a hint.** It comes from the `User-Agent`, which anyone can send.
 - **CDN cache hits are invisible.** Requests that never reach the adapter are not counted.
-- **Bytes are decoded HTML**, not compressed bytes on the wire.
+- **Bytes are not wire bytes.** They are decoded sizes of the original HTML and of the HTML or
+  Markdown served. The compressed sizes are estimates from the build.

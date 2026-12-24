@@ -60,6 +60,19 @@ nor your enrolled paths, so without it a browser could get a cached compact page
 Readers always get `Cache-Control: private, no-store`, so no cache outside yours keeps the
 compact page.
 
+### With Markdown
+
+If your `transform` calls `optimize()` with `markdown: true`, create the cache with
+`markdown: true` as well. It is off by default. **The cache only ever holds HTML:**
+
+- A request whose `Accept` prefers Markdown bypasses the cache. It reads, stores and purges
+  nothing, and does not wait for or share another request's fetch.
+- A Markdown page from `transform` is served but never stored; a stored HTML page stays if its ETag still matches and is superseded if the origin sent a newer version.
+- Pages stored before you turned the option on are safe to keep. They still go only to readers
+  that take HTML, now with `Accept` in `Vary`.
+
+`Accept` is read by core's `prefersMarkdown()` (`core/negotiation.mjs`).
+
 ### In memory
 
 Without a `store`, everything about the cache takes effect at once:

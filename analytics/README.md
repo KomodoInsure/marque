@@ -107,6 +107,91 @@ Each counted request produces at most one event:
 {"schema":"marque.response.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345}
 ```
 
+Both sizes are decoded UTF-8 bytes, not bytes on the wire:
+
+- `htmlBytesBefore` is the original HTML.
+- `htmlBytesAfter` is what was served, **HTML or Markdown**. The name is older than
+  Markdown support, so do not read it as an HTML size.
+
+### Serving metrics
+
+An event can also carry an optional `metrics` object. It is off by default, and the
+event is still `marque.response.v1`:
+
+```json
+{"schema":"marque.metrics.v1","format":"markdown","processingUs":1840,"region":"iad1","compression":"br","compressedBytesBefore":1710,"compressedBytesAfter":690}
+```
+
+The adapters have their own switches, listed in their guides. In your own handler, set
+any of the fields directly on the last argument of `recordResponse(response, meta)`,
+`recordBypassResponse(response, request, paths, meta)` or `recordError(error, meta)`:
+
+```js
+tracker?.recordResponse(response, { processingUs, region: process.env.MY_HOST_REGION });
+```
+
+A `format` on the decision given to `observeDecision` counts too. One field is enough
+to add `metrics`, and all the others are then `null`. No other field is allowed, and a
+value that does not fit becomes `null` without losing the event.
+
+**`null` means not measured. It is never the same as `0`.**
+
+| Field | Meaning |
+|---|---|
+| `format` | What was served: `html` or `markdown`. An original is never `markdown`, and an error has none |
+| `processingUs` | Marque's own processing time in whole microseconds, up to one hour |
+| `region` | Where the handler ran, such as `iad1` or `us-east-1` |
+| `compression`, `compressedBytesBefore`, `compressedBytesAfter` | Estimated compressed sizes of the original and of what was served, both in `br` or both in `gzip`. All three or none |
+
+- **`processingUs` is handler time only.** It is not the reader's time to first byte (TTFB)
+  and leaves out delivery. Each adapter times a different piece of work, so compare within
+  one adapter. On AWS and Cloudflare it starts once the origin's whole body has been read,
+  so it includes neither the wait for the response headers nor the download. It is `null`
+  when processing never started, such as for a bypass or an empty or oversized page.
+- **The built-in adapters never report `0`.** Vercel, AWS, Cloudflare and Node static all
+  round a positive interval to whole microseconds, at least `1`. They report `null` when the
+  clock is unavailable, moves backwards or does not advance.
+- **An explicit `0` from a custom or external producer is still a sample.** The wire format and
+  `marque report` accept and count it, apart from `null`. Many of them can pull the percentiles
+  low.
+- **Expect `null` on Cloudflare Workers in production.** Workers move their clock only on
+  I/O, and the timed work has none. That means unknown, never `0`.
+- **`region` must come from the host's own runtime**, such as an environment variable the
+  platform sets. Never copy it from a request or response header: a client can send
+  anything, and an edge location is not where the handler ran.
+- **The compressed sizes are a model, not a measurement.** They are computed when the page
+  is built. They are not bytes seen on the wire, and your host may compress differently or
+  not at all.
+
+Workers Analytics Engine has no columns for `metrics`, and nginx and Caddy logs cannot
+carry them.
+
+#### Turn metrics on safely
+
+A version of Marque from before `metrics` rejects an event that has them. An older
+HTTP collector or ingress answers `400`, which is final, and the event is lost.
+
+**To turn them on**, upgrade everything that receives events first:
+
+1. Upgrade the collector, the queue workers and forwarders, the PostHog sink and the machine
+   that runs `marque report`.
+2. Upgrade the HTTP ingress.
+3. Then turn on metrics where events are made. Turning on Markdown also adds `metrics`, for
+   the `format`.
+
+**To roll back**, go the other way:
+
+1. Turn both off where events are made, and wait until no older deployment serves traffic.
+2. Empty every queue and outbox of events with `metrics`: pending, leased and dead-lettered.
+3. Downgrade the HTTP ingress, then the workers and forwarders.
+4. **Before you downgrade a self-hosted collector, stop it and archive `journal.jsonl` and
+   `events.jsonl` together.** A collector from before `metrics` refuses to open files that
+   contain such events, and stops with `corrupt_journal`.
+
+[Events with metrics](./QUEUE.md#events-with-metrics) has the details for queues.
+
+Events with and without `metrics` can share a log, a queue and a report.
+
 ## Reliable HTTP delivery
 
 `createHttpSink` POSTs each event to a collector you run: best-effort delivery
@@ -327,12 +412,38 @@ Reads one local file of JSON lines, or stdin when no file or `-` is given.
   the counted events. They are not a reporting window: the log may start earlier
   or end later. Left out (`null` in JSON) when nothing was counted.
 - **By family** totals each assistant across all pages, before the detail per page.
-- **html bytes** sums only responses with both a before and an after size. Other
-  delivered responses are listed as `unmeasured`, not guessed. Sizes are decoded
-  HTML, not bytes on the wire.
+- **decoded bytes** sums the original HTML and what was served, HTML or Markdown, for
+  responses with both sizes. Other delivered responses are listed as `unmeasured`, not
+  guessed. These are not bytes on the wire.
 - **top reasons** says why pages were served as the original or failed.
 - **environment** defaults to `production`. Excluded `test` events are still
   shown as a count.
+
+When the log has [serving metrics](#serving-metrics), the text report adds the lines and
+tables below. The JSON report always has the same figures for every row, and also
+`byFormat`, `byRegion` and `byScopeFormatRegion` (adapter, result, format and region).
+
+- **formats** counts `html`, `markdown` and `unreported`. An event without a format is
+  never assumed to be HTML.
+- **latency** is the p50 and p95 of `processingUs` over compact, original and failed
+  responses. Events without a time are `unmeasured` and left out. A clock that did
+  not advance is `unmeasured` on every built-in adapter, so expect no latency from Cloudflare
+  Workers in production. `at 0 us` counts the explicit `0` samples, which come from custom or
+  external producers. Many of them can pull the percentiles low.
+- **est. compressed** sums the estimated sizes, separately for `br` and `gzip`. Delivered
+  responses without an estimate are `unestimated`. Savings are negative when the served
+  version is larger.
+- **By format** and **By region** split the same figures. Events without a format or region
+  are in the row `(unreported)`. The parentheses keep it apart from any real region name.
+
+The percentiles are exact, with no interpolation or sampling. `marque report`, the PostHog
+dashboard and the `report-sql` queries of
+[`examples/analytics-postgres/maintenance.mjs`](../examples/analytics-postgres/README.md) all
+use the definition of ClickHouse's `quantileExact`: with `n` sorted values, the one at
+position `floor(p * n)`, counted from 0. The median of an even count is therefore the
+upper middle value: `0, 100, 200, 800` gives a p50 of 200 and a p95 of 800. JSON has them
+in microseconds (`p50Us`, `p95Us`) and in milliseconds rounded to two decimals. Compare the
+microseconds when you need an exact match.
 
 | Exit code | Meaning |
 |-----:|---------|
@@ -343,10 +454,11 @@ Reads one local file of JSON lines, or stdin when no file or `-` is given.
 ## Limits and privacy
 
 - Events hold the page path or alias you configured, a timestamp, byte counts
-  and fixed codes. They never hold a requested URL, query, IP address, header or
+  and fixed codes. Optional metrics add a processing time and the region code of
+  your own host. They never hold a requested URL, query, IP address, header or
   raw `User-Agent`.
 - The report is offline and read-only. Lines that are not valid events are
   counted as `invalid` and never printed.
 - It reads at most 8 KiB per line, 1,000,000 lines and 256 MiB, and says so when
-  it stops early. Beyond 200 pages or 32 reasons per row, the rest are grouped as
-  `(other)` and `(other reasons)`.
+  it stops early. Beyond 200 pages, 64 regions or 32 reasons per row, the rest are
+  grouped as `(other)` and `(other reasons)`. The first ones in the log keep their own row.

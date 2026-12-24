@@ -1049,3 +1049,55 @@ test("real fetch: a refused connection is a network error", async () => {
   await withServer(() => {}, async factory => { make = factory; });
   assert.deepEqual(pick(await make({ maxRetries: 1 })(event())), [false, "network_error", null, 2, true]);
 });
+
+// --- The metrics extension -------------------------------------------------------
+
+/** The optional extension of an event, fully measured. */
+const metrics = (overrides = {}) => ({
+  schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+  compressedBytesBefore: 2101, compressedBytesAfter: 913, ...overrides,
+});
+/** The same object with its keys the other way round, nested ones too. */
+const reversed = value => (value === null || typeof value !== "object" ? value
+  : Object.fromEntries(Object.entries(value).reverse().map(([key, inner]) => [key, reversed(inner)])));
+
+test("an extended event is one canonical body, which every retry repeats under one key", async () => {
+  const extended = event({ metrics: metrics() });
+  const { sink, calls } = setup([fail(503), fail(500), ack]);
+  const mine = reversed(extended);
+  const delivery = sink(mine);
+  mine.metrics.region = "changed";
+  const diagnostic = await delivery;
+  assert.deepEqual(pick(diagnostic), [true, "ack", 201, 3, false]);
+  assert.deepEqual(calls.map(c => c.init.body), Array(3).fill(JSON.stringify(extended)));
+  assert.deepEqual(calls.map(c => sentKey(c.init)), Array(3).fill(diagnostic.idempotencyKey));
+  assert.ok(!JSON.stringify(diagnostic).includes("us-east-1"));
+});
+
+test("base and extended events share one sink, and null stays null", async () => {
+  const unmeasured = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+  const events = [
+    event(),
+    event({ metrics: metrics({ format: "html", processingUs: 0, compression: "gzip" }) }),
+    event({ metrics: metrics({ format: null, processingUs: null, region: null, ...unmeasured }) }),
+    event({ result: "error", reason: "upstream_5xx", htmlBytesBefore: null, htmlBytesAfter: null, metrics: metrics({ format: null, ...unmeasured }) }),
+  ];
+  const { sink, calls } = setup();
+  for (const each of events) assert.equal((await sink(each)).ok, true);
+  assert.deepEqual(calls.map(c => c.init.body), events.map(each => JSON.stringify(each)));
+});
+
+test("malformed metrics fail as invalid_event before any request, and are never sent without them", async () => {
+  const throwing = Object.defineProperty(event(), "metrics", { get: boom, enumerable: true });
+  const bad = [
+    null, "canary", [], {}, metrics({ extra: "canary" }), metrics({ schema: "canary" }), metrics({ format: "canary" }), metrics({ processingUs: -1 }),
+    metrics({ region: "canary region" }), metrics({ compression: "canary" }), metrics({ compression: null }), metrics({ compressedBytesAfter: null }),
+  ].map(value => event({ metrics: value }));
+  for (const value of [throwing, event({ metrics: undefined }), ...bad]) {
+    const { sink, calls, results } = setup();
+    const diagnostic = await sink(value);
+    assert.deepEqual([...pick(diagnostic), diagnostic.idempotencyKey], [false, "invalid_event", null, 0, false, null], inspect(value));
+    assert.deepEqual([calls.length, results.length], [0, 1]);
+    assert.ok(!inspect(diagnostic).includes("canary"));
+  }
+});

@@ -12,10 +12,12 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 
 import { createAnalyticsCollector, isInternalSubrequest, parseEventLine } from "../../analytics/index.mjs";
 import { aggregateStream } from "../../cli/report.mjs";
 import * as core from "../../core/index.mjs";
+import { prefersMarkdown } from "../../core/negotiation.mjs";
 import { registerAcceptanceSuite } from "../../integration/acceptance/harness.mjs";
 import { NON_READER_USER_AGENTS, USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL } from "../../integration/site/origin.mjs";
@@ -23,13 +25,16 @@ import * as contractsModule from "./contracts.mjs";
 import * as handlerModule from "./handler.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, createMiddleware } from "./index.mjs";
 import * as middlewareModule from "./middleware.mjs";
+import { optimizeEnrolledHtml } from "./prebuilt-bundle.mjs";
 import { compilePage, createPrebuiltMiddleware } from "./prebuilt-runtime.mjs";
 import * as runtimeModule from "./prebuilt-runtime.mjs";
 import {
   EDGE_BUNDLE_LIMIT_BYTES, MIDDLEWARE_MAX_MISSING, MIDDLEWARE_MISSING_HEADERS, MIDDLEWARE_RUNTIME_ONLY_HEADERS,
   assertPortableBundle, buildConfig, buildStaticOutput, createOutputRouter, findStaticSource, main,
 } from "./prebuilt.mjs";
-import { CACHE_STATUS_HEADERS, HANDLER_ONLY_HEADERS, MISSING_HEADERS, assertExactPath } from "./rewrites.mjs";
+import {
+  CACHE_STATUS_HEADERS, HANDLER_ONLY_HEADERS, MISSING_HEADERS, assertExactPath, buildMarkdownResponseHeaders, extractHtmlMarkdownMetadata,
+} from "./rewrites.mjs";
 import * as rewritesModule from "./rewrites.mjs";
 
 const { FORBIDDEN_RESPONSE_HEADERS } = middlewareModule;
@@ -122,6 +127,9 @@ const BOTH = { ...ON, analyticsHttp: true };
 
 const COVERAGE = HTML["coverage/index.html"];
 const COVERAGE_COMPACT = core.optimizeHtml(COVERAGE);
+/** What a reader that prefers Markdown sends, and one that does not. */
+const ACCEPTS = { html: { accept: "text/html, text/markdown;q=0.5" }, markdown: { accept: "text/markdown, text/html;q=0.5" } };
+const BOTH_ORDERS = [["html", "markdown"], ["markdown", "html"]];
 const PAGE_PATHS = ["/", "/coverage/", "/glossary/aggregate-limit/"];
 const ASSET_PATHS = Object.keys(ASSETS).map((file) => `/${file}`);
 
@@ -566,6 +574,30 @@ describe("vercel prebuilt: a damaged pages.js serves the original static page", 
 
 // ---------------------------------------------------------------- the prebuilt runtime
 
+// The runtime's own encodes of enrolled HTML and Markdown, and the bodies of the responses it makes.
+async function observeEncoding(fn) {
+  const encoded = [];
+  const bodies = [];
+  const { encode } = TextEncoder.prototype;
+  const RealResponse = globalThis.Response;
+  TextEncoder.prototype.encode = function (text) {
+    if (/^(?:<!DOCTYPE|# )/.test(text)) encoded.push(text);
+    return encode.call(this, text);
+  };
+  globalThis.Response = class extends RealResponse {
+    constructor(body, init) {
+      super(body, init);
+      if (body !== null) bodies.push(body);
+    }
+  };
+  try {
+    await fn({ encoded, bodies });
+  } finally {
+    TextEncoder.prototype.encode = encode;
+    globalThis.Response = RealResponse;
+  }
+}
+
 describe("vercel prebuilt runtime: createPrebuiltMiddleware", () => {
   const paths = ["/coverage/"];
   const pages = { "/coverage/": pageEntry(COVERAGE) };
@@ -602,30 +634,6 @@ describe("vercel prebuilt runtime: createPrebuiltMiddleware", () => {
       }
     }
   });
-
-  // The runtime's own encodes of enrolled HTML, and the bodies of the responses it makes.
-  async function observeEncoding(fn) {
-    const encoded = [];
-    const bodies = [];
-    const { encode } = TextEncoder.prototype;
-    const RealResponse = globalThis.Response;
-    TextEncoder.prototype.encode = function (text) {
-      if (String(text).startsWith("<!DOCTYPE")) encoded.push(text);
-      return encode.call(this, text);
-    };
-    globalThis.Response = class extends RealResponse {
-      constructor(body, init) {
-        super(body, init);
-        if (body !== null) bodies.push(body);
-      }
-    };
-    try {
-      await fn({ encoded, bodies });
-    } finally {
-      TextEncoder.prototype.encode = encode;
-      globalThis.Response = RealResponse;
-    }
-  }
 
   test("a page is encoded on its first compact response only, and its bytes are reused", async () => {
     const all = { "/": pageEntry(HTML["index.html"]), ...pages, "/glossary/aggregate-limit/": pageEntry(HTML["glossary/aggregate-limit/index.html"]) };
@@ -730,6 +738,300 @@ describe("vercel prebuilt runtime: createPrebuiltMiddleware", () => {
     // Characters are not bytes.
     assert.equal(compilePage(() => ({ html: "é", bytesBefore: 9, bytesAfter: 1 })).state, "invalid");
     assert.equal(compilePage(() => ({ html: "é", bytesBefore: 9, bytesAfter: 2 })).state, "ready");
+  });
+});
+
+/** A page entry with a Markdown version, as a --markdown build writes it. */
+const MARKDOWN_TEXT = "# Coverage\n\nThe aggregate limit is $2,000,000 per policy year — see “limits”.\n";
+const markdownEntry = (changes) => ({ ...pageEntry(COVERAGE), markdown: MARKDOWN_TEXT, markdownBytesAfter: Buffer.byteLength(MARKDOWN_TEXT), ...changes });
+
+describe("vercel prebuilt runtime: markdown and metrics", () => {
+  const paths = ["/coverage/"];
+  const pages = { "/coverage/": markdownEntry() };
+  const analyticsOn = { createCollector: createAnalyticsCollector, isInternalSubrequest };
+  const visit = (middleware, headers = {}) => middleware(request("/coverage/", { headers }));
+
+  test("rejects bad options at construction", () => {
+    for (const name of ["markdown", "metrics"]) {
+      for (const value of ["true", 1, 0, null, {}]) {
+        assert.throws(() => createPrebuiltMiddleware({ paths, pages, prefersMarkdown, [name]: value }), { name: "TypeError", message: `marque: ${name} must be true or false` });
+      }
+    }
+    for (const value of [undefined, null, true, "x"]) {
+      assert.throws(() => createPrebuiltMiddleware({ paths, pages, markdown: true, prefersMarkdown: value }), { name: "TypeError", message: /needs a prefersMarkdown function/ });
+    }
+    assert.throws(() => createPrebuiltMiddleware({ paths, pages, markdown: true, prefersMarkdown, markdownHeaders: { Vary: "x" } }), /vary must not be set/);
+  });
+
+  test("each format is served to the reader that prefers it, in either order, and Vary names Accept for both", async () => {
+    for (const order of BOTH_ORDERS) {
+      const middleware = createPrebuiltMiddleware({ paths, pages, markdown: true, prefersMarkdown });
+      for (const format of [...order, ...order]) {
+        const response = await visit(middleware, ACCEPTS[format]);
+        assert.equal(response.headers.get("content-type"), `text/${format}; charset=utf-8`);
+        assert.equal(response.headers.get("vary"), "User-Agent, Accept");
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.equal(await response.text(), format === "html" ? COVERAGE_COMPACT : MARKDOWN_TEXT);
+      }
+    }
+    // Off, the same request gets the compact HTML, and nothing varies by Accept.
+    const response = await visit(createPrebuiltMiddleware({ paths, pages }), ACCEPTS.markdown);
+    assert.deepEqual([response.headers.get("vary"), await response.text()], ["User-Agent", COVERAGE_COMPACT]);
+  });
+
+  test("a page whose HTML is not its stated size never has its Markdown served, whichever is asked for first", async () => {
+    const good = pages["/coverage/"];
+    for (const bytesAfter of [good.bytesAfter + 1, good.bytesAfter - 1]) {
+      const damaged = markdownEntry({ bytesAfter });
+      for (const order of [["markdown", "html", "markdown"], ["html", "markdown", "html"], ["markdown", "markdown", "html"]]) {
+        await observeEncoding(async ({ encoded, bodies }) => {
+          const events = [];
+          const middleware = createPrebuiltMiddleware({
+            paths, pages: { "/coverage/": damaged }, markdown: true, prefersMarkdown, metrics: true, analytics: (event) => events.push(event), ...analyticsOn,
+          });
+          for (const format of order) assertContinues(await visit(middleware, ACCEPTS[format]));
+          assert.deepEqual(events.map(({ result, reason, metrics }) => [result, reason, metrics.format]), Array(3).fill(["error", "adapter_error", null]), order.join());
+          assert.deepEqual([encoded, bodies], [[COVERAGE_COMPACT], []], "the HTML is checked once, and its Markdown is not even encoded");
+        });
+      }
+      assert.deepEqual(compilePage(() => damaged), { state: "invalid" });
+    }
+  });
+
+  test("nothing is encoded before it is needed: no page at startup, and no Markdown for a reader of HTML", async () => {
+    const home = { ...pageEntry(HTML["index.html"]), markdown: "# Home\n", markdownBytesAfter: 7 };
+    const [C, M] = [COVERAGE_COMPACT, MARKDOWN_TEXT];
+    for (const [order, changes, encodedAfterEach, servedFormats] of [
+      [["html", "html", "markdown", "markdown", "html"], {}, [[C], [C], [C, M], [C, M], [C, M]], ["html", "html", "markdown", "markdown", "html"]],
+      [["markdown", "markdown", "html", "html"], {}, Array(4).fill([C, M]), ["markdown", "markdown", "html", "html"]],
+      // Damaged Markdown is tried once. The HTML is sound, and answers.
+      [["markdown", "markdown", "html"], { markdownBytesAfter: Buffer.byteLength(M) + 1 }, Array(3).fill([C, M]), ["html", "html", "html"]],
+      [["markdown", "html"], { markdown: undefined }, [[C], [C]], ["html", "html"]],
+    ]) {
+      await observeEncoding(async ({ encoded }) => {
+        const middleware = createPrebuiltMiddleware({ paths: ["/", ...paths], pages: { "/": home, "/coverage/": markdownEntry(changes) }, markdown: true, prefersMarkdown });
+        assert.deepEqual(encoded, [], "nothing at startup");
+        for (const [i, format] of order.entries()) {
+          const response = await visit(middleware, ACCEPTS[format]);
+          assert.equal(response.headers.get("content-type"), `text/${servedFormats[i]}; charset=utf-8`);
+          assert.equal(await response.text(), servedFormats[i] === "html" ? C : M);
+          assert.deepEqual(encoded, encodedAfterEach[i], `${order}: request ${i}, and never the home page`);
+        }
+      });
+    }
+  });
+
+  test("whenever the runtime continues, the format in the event is null, because nothing here sees what answers", async () => {
+    const UNKNOWN = { schema: "marque.metrics.v1", format: null, processingUs: null, region: null, compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+    for (const markdown of [false, true]) {
+      for (const metrics of [false, true]) {
+        for (const format of ["html", "markdown"]) {
+          const events = [];
+          let now = 0;
+          const middleware = createPrebuiltMiddleware({
+            paths: ["/coverage/", "/new/", "/damaged/"], pages: { ...pages, "/damaged/": markdownEntry({ bytesAfter: 7 }) }, markdown, metrics, prefersMarkdown,
+            nowMs: () => ++now, readRegion: () => "sfo1", analytics: (event) => events.push(event), ...analyticsOn,
+          });
+          for (const [pathname, headers, result, reason] of [
+            ["/coverage/", { cookie: "a=b" }, "original", "unsafe_request_header"], ["/coverage/", { "cf-access-token": "t" }, "original", "unsafe_request_header"],
+            ["/coverage/", { range: "bytes=0-9" }, "original", "unsafe_request_header"], ["/coverage/?a=1", {}, "original", "query_string"],
+            ["/coverage/", { "cache-control": "no-transform" }, "original", "request_no_transform"],
+            ...runtimeModule.CONDITIONAL_REQUEST_HEADERS.map((name) => ["/coverage/", { [name]: "*" }, "original", "request_bypass"]),
+            ["/new/", {}, "original", "variant_unavailable"], ["/damaged/", {}, "error", "adapter_error"],
+          ]) {
+            const label = JSON.stringify({ markdown, metrics, format, pathname, headers });
+            assertContinues(await middleware(request(pathname, { headers: { ...ACCEPTS[format], "accept-encoding": "br", ...headers } })));
+            const [event, ...others] = events.splice(0);
+            assert.deepEqual([event.result, event.reason, others], [result, reason, []], label);
+            const expected = metrics ? { ...UNKNOWN, processingUs: 1000, region: "sfo1" } : markdown ? UNKNOWN : undefined;
+            assert.deepEqual(event.metrics, expected, label);
+          }
+        }
+      }
+    }
+  });
+
+  test("Markdown is always sent as nosniff, whatever the site's headers say, and HTML with the site's own value", async () => {
+    const CSP_ONLY = { "Content-Security-Policy": CSP };
+    for (const name of ["X-Content-Type-Options", "x-content-type-options"]) {
+      for (const value of ["foo", "", "NoSniff", "nosniff", "nosniff, foo"]) {
+        const own = { ...CSP_ONLY, [name]: value };
+        for (const [label, options] of Object.entries({
+          "one set for both": { responseHeaders: own }, "a Map": { responseHeaders: new Map(Object.entries(own)) },
+          "both given": { responseHeaders: own, markdownHeaders: own }, "a function": { responseHeaders: () => own, markdownHeaders: () => own },
+          "none for the Markdown of this path": { responseHeaders: () => own, markdownHeaders: () => undefined },
+        })) {
+          const middleware = createPrebuiltMiddleware({ paths, pages, markdown: true, prefersMarkdown, ...options });
+          for (const [format, sent] of [["markdown", "nosniff"], ["html", value]]) {
+            assert.deepEqual(Object.fromEntries((await visit(middleware, ACCEPTS[format])).headers), {
+              "content-type": `text/${format}; charset=utf-8`, "cache-control": "private, no-store", vary: "User-Agent, Accept",
+              "content-security-policy": CSP, "x-content-type-options": sent,
+            }, `${label}: ${name}: ${value}`);
+          }
+        }
+      }
+    }
+    // A value for the Markdown alone changes neither.
+    const middleware = createPrebuiltMiddleware({ paths, pages, markdown: true, prefersMarkdown, responseHeaders: CSP_ONLY, markdownHeaders: { "X-Content-Type-Options": "foo" } });
+    assert.equal((await visit(middleware, ACCEPTS.markdown)).headers.get("x-content-type-options"), "nosniff");
+    assert.equal((await visit(middleware, ACCEPTS.html)).headers.has("x-content-type-options"), false);
+  });
+
+  test("the clock is read only when an event may carry the time", async () => {
+    let reads = 0;
+    const timed = { paths, pages, markdown: true, prefersMarkdown, metrics: true, nowMs: () => ++reads };
+    const onEvent = () => {};
+    for (const [label, options, expected] of [
+      ["no analytics", {}, 0], ["analytics off", { analytics: false }, 0], ["metrics off", { metrics: false, analytics: onEvent, ...analyticsOn }, 0],
+      ["one collector", { analytics: onEvent, ...analyticsOn }, 2], ["a collector for each request", { analyticsForRequest: () => onEvent, ...analyticsOn }, 2],
+    ]) {
+      const middleware = createPrebuiltMiddleware({ ...timed, ...options });
+      for (const headers of [ACCEPTS.html, ACCEPTS.markdown, { cookie: "a=b" }, { "if-none-match": "*" }]) {
+        reads = 0;
+        await visit(middleware, headers);
+        assert.equal(reads, expected, `${label}: ${JSON.stringify(headers)}`);
+      }
+    }
+  });
+
+  test("a serving time is null for a clock that is broken, stands still or runs backwards, and never 0", async () => {
+    const { MAX_PROCESSING_US, computeProcessingUs } = contractsModule;
+    assert.equal(MAX_PROCESSING_US, 600_000_000);
+    const cases = [
+      [5, 5, null], [0, 0, null], [10, 11.2345678, 1235], [10, 10.0001, 1], [0, Number.MIN_VALUE, 1], [-2, -1, 1000], [0, 600_000, MAX_PROCESSING_US], [0, 1e21, MAX_PROCESSING_US],
+      [-Number.MAX_VALUE, Number.MAX_VALUE, MAX_PROCESSING_US],
+      [10, 9.9999, null], [10, 2, null], [Number.MAX_VALUE, -Number.MAX_VALUE, null],
+      ...[undefined, null, NaN, Infinity, -Infinity, "1", 1n, {}].flatMap((bad) => [[bad, 5, null], [5, bad, null], [bad, bad, null]]),
+    ];
+    for (const [started, ended, expected] of cases) {
+      const label = `${String(started)} to ${String(ended)}`;
+      assert.equal(computeProcessingUs(started, ended), expected, label);
+      const events = [];
+      const readings = [started, ended];
+      const middleware = createPrebuiltMiddleware({ paths, pages, metrics: true, nowMs: () => readings.shift(), analytics: (event) => events.push(event), ...analyticsOn });
+      assert.equal(await (await visit(middleware)).text(), COVERAGE_COMPACT);
+      assert.deepEqual(events.map(({ result, metrics }) => [result, metrics.processingUs]), [["compact", expected]], label);
+    }
+  });
+});
+
+// ---------------------------------------------------------------- conditional requests
+
+describe("vercel prebuilt: conditional requests get the static file", () => {
+  const DATE = "Tue, 01 Dec 2026 09:00:00 GMT";
+  const CONDITIONS = [
+    { "if-match": '"v1"' }, { "if-match": "*" }, { "if-none-match": '"v1"' }, { "if-none-match": "*" }, { "if-none-match": 'W/"v1", "v2"' }, { "if-none-match": "" },
+    { "if-modified-since": DATE }, { "if-modified-since": "not a date" }, { "if-unmodified-since": DATE }, { "if-none-match": '"v1"', "if-modified-since": DATE },
+  ];
+  const paths = ["/coverage/"];
+  const pages = { "/coverage/": markdownEntry() };
+  const resultsOf = (events) => events.map(({ result, reason, htmlBytesBefore, htmlBytesAfter }) => [result, reason, htmlBytesBefore, htmlBytesAfter]);
+  const BYPASSED = ["original", "request_bypass", null, null];
+
+  const recording = (options) => {
+    const events = [];
+    const middleware = createPrebuiltMiddleware({
+      paths, pages, prefersMarkdown, analytics: (event) => events.push(event), createCollector: createAnalyticsCollector, isInternalSubrequest, ...options,
+    });
+    return { events, visit: (headers, pathname = "/coverage/", rest = {}) => middleware(request(pathname, { ...rest, headers })) };
+  };
+
+  test("the list is the four headers that need a validator", () => {
+    const { CONDITIONAL_REQUEST_HEADERS, hasConditionalHeader } = runtimeModule;
+    assert.deepEqual([...CONDITIONAL_REQUEST_HEADERS], ["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"]);
+    assert.ok(Object.isFrozen(CONDITIONAL_REQUEST_HEADERS));
+    for (const headers of CONDITIONS) assert.equal(hasConditionalHeader(request("/coverage/", { headers })), true, JSON.stringify(headers));
+    for (const headers of [{}, { "if-range": '"v1"' }, { etag: '"v1"' }, ACCEPTS.markdown]) assert.equal(hasConditionalHeader(request("/coverage/", { headers })), false);
+    // Core has no such rule: the dynamic handler forwards these headers to an origin that has validators.
+    for (const name of CONDITIONAL_REQUEST_HEADERS) assert.equal(core.UNSAFE_REQUEST_HEADERS.includes(name), false, name);
+  });
+
+  test("the runtime continues for HTML and Markdown alike, in either order, before and after the page is prepared", async () => {
+    for (const order of BOTH_ORDERS) {
+      for (const markdown of [true, false]) {
+        const { events, visit } = recording({ markdown });
+        const conditional = async () => {
+          for (const condition of CONDITIONS) {
+            for (const format of order) assertContinues(await visit({ ...ACCEPTS[format], ...condition }));
+          }
+          assert.deepEqual(resultsOf(events.splice(0)), Array(2 * CONDITIONS.length).fill(BYPASSED));
+        };
+        await conditional();
+        for (const format of order) {
+          assert.equal(await (await visit(ACCEPTS[format])).text(), markdown && format === "markdown" ? MARKDOWN_TEXT : COVERAGE_COMPACT);
+        }
+        assert.deepEqual(events.splice(0).map(({ result, reason }) => [result, reason]), Array(2).fill(["compact", "prebuilt"]));
+        await conditional();
+      }
+    }
+  });
+
+  test("with metrics the event says how long it took, and leaves open what the static file answered", async () => {
+    let now = 0;
+    for (const format of ["html", "markdown"]) {
+      const { events, visit } = recording({ markdown: true, metrics: true, nowMs: () => ++now, readRegion: () => "sfo1" });
+      assertContinues(await visit({ ...ACCEPTS[format], "accept-encoding": "br", "if-none-match": "*" }));
+      assert.deepEqual(events.map(({ metrics }) => metrics), [{
+        schema: "marque.metrics.v1", format: null, processingUs: 1000, region: "sfo1", compression: null, compressedBytesBefore: null, compressedBytesAfter: null,
+      }]);
+    }
+  });
+
+  test("a request that core refuses keeps core's reason, and one that is not counted stays so", async () => {
+    for (const condition of CONDITIONS) {
+      for (const format of ["html", "markdown"]) {
+        for (const [headers, pathname, rest, reason] of [
+          [{ cookie: "a=b" }, "/coverage/", {}, "unsafe_request_header"], [{ "cf-access-token": "t" }, "/coverage/", {}, "unsafe_request_header"],
+          [{ range: "bytes=0-9" }, "/coverage/", {}, "unsafe_request_header"], [{}, "/coverage/?a=1", {}, "query_string"],
+          [{ "cache-control": "no-transform" }, "/coverage/", {}, "request_no_transform"],
+          [{}, "/coverage/", { ua: BROWSER_UA }, null], [{}, "/coverage/", { method: "HEAD" }, null], [{ "x-marque-bypass": "1" }, "/coverage/", {}, null], [{}, "/other/", {}, null],
+        ]) {
+          const { events, visit } = recording({ markdown: true });
+          assertContinues(await visit({ ...ACCEPTS[format], ...condition, ...headers }, pathname, rest));
+          assert.deepEqual(events.map((event) => event.reason), reason ? [reason] : [], JSON.stringify([condition, headers, pathname]));
+        }
+      }
+    }
+  });
+
+  test("a sink or collector that fails still leaves the request to the static file", async () => {
+    const fail = () => { throw new Error("broken"); };
+    const broken = { startRequest: () => ({ recordResponse: fail, recordBypassResponse: fail, recordError: fail }) };
+    for (const options of [{ analytics: false }, { analytics: fail }, { analytics: {}, createCollector: () => broken }]) {
+      assertContinues(await recording(options).visit({ "if-none-match": "*" }));
+    }
+  });
+
+  test("in a built folder the static file answers, as it does for a browser, and the visit is logged as a bypass", async () => {
+    const markdownBuild = await build({ ...ON, markdown: true }, "conditional");
+    for (const { dir } of [built.on, markdownBuild]) {
+      for (const order of BOTH_ORDERS) {
+        const router = await createOutputRouter(dir);
+        for (const condition of CONDITIONS) {
+          for (const format of order) {
+            const headers = { ...ACCEPTS[format], ...condition };
+            const reader = await ask(router, "/coverage/", { headers });
+            const browser = await ask(router, "/coverage/", { headers, ua: BROWSER_UA });
+            assertOriginal(reader);
+            assert.deepEqual([reader.headers, reader.calls, browser.headers, browser.calls, browser.lines], [browser.headers, 1, reader.headers, 0, []]);
+            assert.deepEqual(resultsOf(reader.lines.map((line) => parseEventLine(line))), [BYPASSED], JSON.stringify(headers));
+          }
+        }
+        for (const format of order) {
+          const response = await ask(router, "/coverage/", { headers: ACCEPTS[format] });
+          const isMarkdown = dir === markdownBuild.dir && format === "markdown";
+          assert.equal(response.headers["content-type"], `text/${isMarkdown ? "markdown" : "html"}; charset=utf-8`);
+          assert.equal(parseEventLine(response.lines[0]).result, "compact");
+        }
+        // The route keeps a Cookie away from the function, and the function refuses one by itself.
+        const headers = { cookie: "a=b", "if-none-match": "*" };
+        const { calls, lines } = await ask(router, "/coverage/", { headers });
+        assert.deepEqual([calls, lines], [0, []]);
+        const direct = await captureLogs(async () => (await importFunction(dir))(request("/coverage/", { headers })));
+        assertContinues(direct.result);
+        assert.deepEqual(direct.lines.map((line) => parseEventLine(line).reason), ["unsafe_request_header"]);
+      }
+    }
   });
 });
 
@@ -1562,6 +1864,379 @@ export default async function middleware(request, context) {
   });
 });
 
+describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
+  const ORIGIN = "https://example.com";
+  const BAD_ORIGINS = [
+    "", "example.com", "//example.com", "ftp://example.com", "https://EXAMPLE.com", "https://example.com:443", " https://example.com", "https://example.com//",
+    "https://example.com/docs", "https://example.com/?a=1", "https://example.com/#a", "https://user:hunter2@example.com", "https://site.invalid", 42, true, {}, [],
+  ];
+  const ANALYTICS = { quiet: {}, on: { analytics: true }, http: { analyticsHttp: true }, both: { analytics: true, analyticsHttp: true } };
+  const REGION_READ = "process.env.VERCEL_REGION";
+  const readFunction = ({ dir }) => new Map(tree(path.join(dir, FUNC)).map((rel) => [rel, readFileSync(path.join(dir, FUNC, rel), "utf8")]));
+  const expectedPage = async (options) => (await optimizeEnrolledHtml(Buffer.from(COVERAGE), "/coverage/", "coverage/index.html", options)).page;
+
+  /** Run `fn`, and count the size estimates made while it runs. The function's own size takes a gzip too, without a level. */
+  async function countEstimates(fn) {
+    const { brotliCompressSync, gzipSync } = zlib;
+    const counts = { br: 0, gzip: 0 };
+    zlib.brotliCompressSync = (...args) => { counts.br++; return brotliCompressSync(...args); };
+    zlib.gzipSync = (...args) => { if (args.length > 1) counts.gzip++; return gzipSync(...args); };
+    syncBuiltinESMExports();
+    try {
+      return { result: await fn(), counts };
+    } finally {
+      Object.assign(zlib, { brotliCompressSync, gzipSync });
+      syncBuiltinESMExports();
+    }
+  }
+
+  test("every combination holds the code it needs, and no more", async () => {
+    for (const markdown of [false, true]) {
+      for (const metrics of [false, true]) {
+        for (const profile of [false, true]) {
+          for (const [name, analytics] of Object.entries(ANALYTICS)) {
+            const label = JSON.stringify({ markdown, metrics, profile, ...analytics });
+            const { dir, summary } = await build({ ...SITE_OPTIONS, paths: ["/coverage/"], analyticsEnv: "test", ...analytics, markdown, metrics, profile });
+            const isMeasured = metrics && name !== "quiet";
+            assert.deepEqual([summary.markdown, summary.metrics, summary.siteOrigin], [markdown, isMeasured, null], label);
+            const files = readFunction({ dir });
+            assert.doesNotThrow(() => assertPortableBundle(files, { ...analytics, markdown, metrics, profile }), label);
+            assert.deepEqual([...files.keys()].filter((rel) => rel.startsWith("core/")), [...(markdown ? ["core/negotiation.js"] : []), "core/policy.js", "core/reader.js"], label);
+
+            const index = files.get("index.js");
+            assert.equal(index.includes("prefersMarkdown"), markdown, label);
+            assert.equal(files.get("pages.js").includes("MARKDOWN_HEADERS"), markdown, label);
+            assert.equal(index.includes("metrics: true"), isMeasured, label);
+            assert.equal(index.includes(REGION_READ), profile || isMeasured, label);
+            assert.equal(/Server-Timing|X-Marque-Region/i.test(index), profile, label);
+            assert.deepEqual((await import(pathToFileURL(path.join(dir, FUNC, "pages.js")).href)).PAGES, { "/coverage/": await expectedPage({ markdown, metrics: isMeasured }) }, label);
+            if (!markdown && !isMeasured && !profile) assert.deepEqual(digest(dir), digest(built[name].dir), "exactly the build without the options");
+          }
+        }
+      }
+    }
+  });
+
+  test("metrics without analytics are off: no size is estimated or written, and the report says why", async () => {
+    for (const markdown of [false, true]) {
+      for (const profile of [false, true]) {
+        const options = { ...SITE_OPTIONS, paths: ["/coverage/"], markdown, profile };
+        const plain = await build(options);
+        const { result: { dir, summary }, counts } = await countEstimates(() => build({ ...options, metrics: true }));
+        assert.deepEqual(counts, { br: 0, gzip: 0 });
+        assert.deepEqual(digest(dir), digest(plain.dir), "exactly the build without metrics");
+        assert.deepEqual({ ...summary, outputDir: null }, { ...plain.summary, outputDir: null });
+        assert.equal(summary.metrics, false);
+        assert.equal("compressed" in summary.enrolledSummary[0], false);
+        assert.doesNotMatch(readFunction({ dir }).get("pages.js"), /"compressed"/);
+
+        for (const analytics of [ANALYTICS.on, ANALYTICS.http, ANALYTICS.both]) {
+          const counted = await countEstimates(() => build({ ...options, ...analytics, metrics: true }));
+          const versions = markdown ? 3 : 2;
+          assert.deepEqual(counted.counts, { br: versions, gzip: versions });
+          assert.equal(counted.result.summary.metrics, true);
+          assert.deepEqual(Object.keys(counted.result.summary.enrolledSummary[0].compressed), ["raw", "html", ...(markdown ? ["markdown"] : [])]);
+          assert.match(readFunction(counted.result).get("pages.js"), /"compressed":/);
+        }
+      }
+    }
+
+    const report = async (options) => (await captureLogs(() => build({ ...SITE_OPTIONS, paths: ["/coverage/"], quiet: false, ...options }))).lines.join("\n");
+    const ignored = await report({ metrics: true });
+    assert.match(ignored, /^ {2}metrics {7}no effect: analytics is off, and only its events carry them$/m);
+    assert.doesNotMatch(ignored, /compressed/);
+    assert.match(await report({ metrics: true, analytics: true }), /^ {2}metrics {7}on, in analytics events only$/m);
+    for (const options of [{}, { analytics: true }, { enabled: false, metrics: true }]) assert.doesNotMatch(await report(options), /metrics/);
+  });
+
+  test("with Marque off they do nothing", async () => {
+    const { dir, summary } = await build({ ...SITE_OPTIONS, enabled: false, markdown: true, metrics: true, siteOrigin: ORIGIN });
+    assert.deepEqual([summary.markdown, summary.metrics], [false, false]);
+    assert.deepEqual(digest(dir), digest(built.off.dir));
+  });
+
+  test("a built folder serves both formats, and each event says which one and its estimated sizes", async () => {
+    const { dir } = await build({ ...ON, markdown: true, metrics: true, siteOrigin: ORIGIN });
+    const expected = await expectedPage({ markdown: true, metrics: true, siteOrigin: ORIGIN });
+    const link = `<${ORIGIN}/coverage/>; rel="canonical"`;
+    const router = await createOutputRouter(dir);
+    for (const format of ["html", "markdown", "html"]) {
+      for (const codec of ["br", "gzip"]) {
+        const { status, headers, text, lines } = await ask(router, "/coverage/", { headers: { ...ACCEPTS[format], "accept-encoding": codec } });
+        assert.deepEqual([status, text], [200, expected[format]]);
+        assert.deepEqual(headers, {
+          "content-type": `text/${format}; charset=utf-8`, "cache-control": "private, no-store", vary: "User-Agent, Accept",
+          "content-security-policy": CSP, "x-content-type-options": "nosniff", "x-robots-tag": "noindex", ...(format === "markdown" && { link }),
+        });
+        const { result, htmlBytesBefore, htmlBytesAfter, metrics: { processingUs, region, ...metrics } } = parseEventLine(lines[0]);
+        assert.deepEqual([result, htmlBytesBefore, htmlBytesAfter], ["compact", Buffer.byteLength(COVERAGE), Buffer.byteLength(expected[format])]);
+        assert.ok(processingUs === null || (Number.isSafeInteger(processingUs) && processingUs >= 1), String(processingUs));
+        assert.deepEqual(metrics, {
+          schema: "marque.metrics.v1", format, compression: codec, compressedBytesBefore: expected.compressed.raw[codec], compressedBytesAfter: expected.compressed[format][codec],
+        });
+      }
+    }
+    assertOriginal(await ask(router, "/coverage/", { ua: BROWSER_UA, headers: ACCEPTS.markdown }));
+  });
+
+  test("refuses values that are not booleans, and anything but an exact origin, before it writes", async () => {
+    const dir = freshDir("refused-options");
+    for (const enabled of [true, false]) {
+      const refuses = (options, message) => assert.rejects(buildStaticOutput({ staticDir, outDir: dir, ...ON, enabled, ...options }), (error) =>
+        error instanceof TypeError && message.test(error.message) && !error.message.includes("hunter2"), JSON.stringify(options));
+      for (const name of ["markdown", "metrics"]) {
+        for (const value of ["true", 1, 0, null, {}]) await refuses({ [name]: value }, new RegExp(`^marque: ${name} must be true or false$`));
+      }
+      for (const siteOrigin of BAD_ORIGINS) await refuses({ siteOrigin }, /^marque: siteOrigin must be the site's exact http or https origin/);
+    }
+    assert.equal(existsSync(dir), false);
+    for (const [siteOrigin, expected] of [[undefined, null], [null, null], [ORIGIN, ORIGIN], [`${ORIGIN}/`, ORIGIN], ["http://localhost:3000", "http://localhost:3000"]]) {
+      assert.equal((await build({ ...ON, siteOrigin })).summary.siteOrigin, expected);
+    }
+  });
+
+  test("the bundle check allows core/negotiation.js with markdown only, and core/markdown.js never", async () => {
+    const files = readFunction(await build({ ...ON, analytics: false, markdown: true }));
+    assert.doesNotThrow(() => assertPortableBundle(files, { markdown: true }));
+    for (const markdown of [undefined, false]) assert.throws(() => assertPortableBundle(files, { markdown }), /core\/negotiation\.js must not be in the function bundle/);
+    for (const markdown of [true, false]) {
+      for (const metrics of [true, false]) {
+        for (const profile of [true, false]) {
+          for (const analytics of Object.values(ANALYTICS)) {
+            assert.throws(() => assertPortableBundle(new Map([["core/markdown.js", ""]]), { ...analytics, markdown, metrics, profile }), /core\/markdown\.js must not be in the function bundle/);
+          }
+        }
+      }
+    }
+  });
+
+  test("the bundle check lets index.js read the region for a profile or for counted metrics, and send it for a profile only", () => {
+    const withIndex = (code, rel = "index.js") => new Map([["index.js", "export default 1;"], [rel, `export default () => ${code};`]]);
+    for (const markdown of [true, false]) {
+      for (const metrics of [true, false, undefined, "true", 1]) {
+        for (const profile of [true, false]) {
+          for (const [name, analytics] of Object.entries(ANALYTICS)) {
+            const options = { ...analytics, markdown, metrics, profile };
+            const label = JSON.stringify(options);
+            const check = (...args) => () => assertPortableBundle(withIndex(...args), options);
+            if (profile || (metrics === true && name !== "quiet")) assert.doesNotThrow(check(REGION_READ), label);
+            else assert.throws(check(REGION_READ), /index\.js uses process\./, label);
+            // Only that one setting, only there, and only to read.
+            for (const code of ["process.env.VERCEL_REGION_2", "process.env.VERCEL_ENV", "process.env", `(${REGION_READ} = "sfo1")`]) assert.throws(check(code), /index\.js uses /, `${code} ${label}`);
+            assert.throws(check(REGION_READ, "core/policy.js"), /core\/policy\.js uses process\./, label);
+
+            for (const code of ['headers.append("Server-Timing", "x")', 'headers.set("X-Marque-Region", "sfo1")', 'headers.set("server-timing", "x")', 'headers.set("x-marque-region", "x")']) {
+              if (profile) assert.doesNotThrow(check(code), `${code} ${label}`);
+              else assert.throws(check(code), /which only a profiled build may/, `${code} ${label}`);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  // Tags that a page only quotes, or never renders, say nothing about the page itself.
+  describe("canonical and robots tags that are not the page's own", () => {
+    const FAKE = '<link rel="canonical" href="https://demo.example/doc"><meta name="robots" content="noindex, nofollow">';
+    const REAL = '<link rel="canonical" href="/sale"><meta name="robots" content="nosnippet">';
+    const DOUBLE_ESCAPED = `<!--<script>inner</script>${FAKE}-->`;
+    const QUOTED = {
+      "a double-escaped script": `<script>${DOUBLE_ESCAPED}</script>`,
+      "a double-escaped JSON-LD script, which the compact page keeps": `<script type="application/ld+json">${DOUBLE_ESCAPED}</script>`,
+      "a script": `<script>const tags = '${FAKE}';</script>`,
+      "a comment": `<!-- ${FAKE} -->`,
+      "a style": `<style>/* ${FAKE} */</style>`,
+      "a template": `<template>${FAKE}</template>`,
+      "a declarative shadow root": `<template shadowrootmode="open">${FAKE}</template>`,
+      "a noscript": `<noscript>${FAKE}</noscript>`,
+      "an svg": `<svg>${FAKE}</svg>`,
+      "an svg with self-closing elements": `<svg><template/><svg/>${FAKE}</svg>`,
+      "CDATA in an svg": `<svg><![CDATA[</svg>${FAKE}]]></svg>`,
+      "a math": `<math>${FAKE}</math>`,
+    };
+    const OWN = { link: `<${ORIGIN}/coverage/>; rel="canonical"` };
+    const NAMED = { link: `<${ORIGIN}/sale>; rel="canonical"`, "x-robots-tag": "nosnippet" };
+    const metadataOf = (html) => extractHtmlMarkdownMetadata(html, { enrolledPath: "/coverage/", siteOrigin: ORIGIN });
+    const page = (markup) => `<!DOCTYPE html><html><head>${markup}<title>Plans</title></head><body><p>Plans</p></body></html>`;
+
+    test("are left out of the headers, and the page's own are kept on either side of them", () => {
+      for (const [label, quoted] of Object.entries(QUOTED)) {
+        for (const [markup, expected] of [[quoted, OWN], [quoted + REAL, NAMED], [REAL + quoted, NAMED]]) {
+          const metadata = metadataOf(page(markup));
+          assert.equal(metadata.ambiguousCanonical, false, label);
+          assert.deepEqual(buildMarkdownResponseHeaders({}, metadata), { "x-content-type-options": "nosniff", ...expected }, label);
+        }
+      }
+    });
+
+    test("a page's own tags count after a self-closing svg and inside a hidden element", () => {
+      for (const markup of [`<svg/>${REAL}`, `<div hidden>${REAL}</div>`, `<base href="${ORIGIN}/">${REAL}`]) {
+        assert.deepEqual(buildMarkdownResponseHeaders({}, metadataOf(page(markup))), { "x-content-type-options": "nosniff", ...NAMED }, markup);
+      }
+    });
+
+    test("a permissive robots rule gives way only to one that contradicts it", () => {
+      for (const [content, expected] of [
+        ["all, nofollow", ["nofollow"]], ["nofollow, all", ["nofollow"]], ["all, follow, nofollow", ["nofollow"]],
+        ["noindex, follow", ["noindex", "follow"]], ["index, nofollow", ["index", "nofollow"]], ["all, noindex", ["noindex"]], ["all, nosnippet", ["all", "nosnippet"]],
+      ]) {
+        const tags = content.split(", ").map((rule) => `<meta name="robots" content="${rule}">`).join("");
+        for (const markup of [`<meta name="robots" content="${content}">`, tags]) {
+          assert.deepEqual(metadataOf(page(markup)).metaRobotsDirectives, expected, markup);
+        }
+      }
+    });
+
+    test("a built folder sends the same headers", async () => {
+      for (const label of ["a double-escaped script", "a double-escaped JSON-LD script, which the compact page keeps", "a declarative shadow root"]) {
+        for (const [real, expected] of [["", OWN], [REAL, NAMED]]) {
+          const site = siteWith({ "coverage/index.html": COVERAGE.replace("<title>", () => `${QUOTED[label]}${real}<title>`) });
+          const { dir } = await build({ ...ON, analytics: false, headerRules: [], staticDir: site, markdown: true, siteOrigin: ORIGIN });
+          const { headers } = await ask(await createOutputRouter(dir), "/coverage/", { headers: ACCEPTS.markdown });
+          assert.deepEqual(headers, {
+            "content-type": "text/markdown; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept", "x-content-type-options": "nosniff", ...expected,
+          }, label);
+        }
+      }
+    });
+  });
+
+  // Vercel may put a route's header over the function's own, so what the <head> says must survive that.
+  describe("a site header that could replace one the Markdown needs", () => {
+    const LINK_PRELOAD = "</_astro/site.css>; rel=preload; as=style";
+    const CANONICAL = `<${ORIGIN}/coverage/>; rel="canonical"`;
+    const withHead = (markup) => siteWith({ "coverage/index.html": COVERAGE.replace("<title>", () => `${markup}<title>`) });
+    const ruleFor = (headers, src = "^/(.*)$") => ({ src, headers });
+    const options = (headerRules, rest) => ({ ...ON, analytics: false, headerRules, markdown: true, ...rest });
+    const NOINDEX = '<meta name="robots" content="noindex">';
+    const sites = {};
+    before(() => {
+      sites.plain = staticDir;
+      sites.noindex = withHead(NOINDEX);
+      sites.strict = withHead('<meta name="robots" content="noindex, nofollow">');
+      sites.canonical = withHead(`<link rel="canonical" href="${ORIGIN}/coverage/">`);
+    });
+
+    // [site, header, the site's own value, the value its Markdown needs, siteOrigin]
+    const REFUSED = [
+      ["noindex", "X-Robots-Tag", "all", "noindex"],
+      ["noindex", "X-Robots-Tag", "noarchive", "noarchive, noindex"],
+      ["noindex", "x-robots-tag", "googlebot: nofollow", "noindex, googlebot: nofollow"],
+      ["strict", "X-Robots-Tag", "noindex", "noindex, nofollow"],
+      ["canonical", "Link", LINK_PRELOAD, `${LINK_PRELOAD}, ${CANONICAL}`],
+      ["plain", "Link", LINK_PRELOAD, `${LINK_PRELOAD}, ${CANONICAL}`, ORIGIN],
+    ];
+
+    test("is refused, and the value the message asks for is accepted", async () => {
+      for (const [site, name, own, needed, siteOrigin] of REFUSED) {
+        const label = `${site}: ${name}: ${own}`;
+        const dir = freshDir("conflict");
+        const buildWith = (value, rest) => buildStaticOutput({ ...options([ruleFor({ [name]: value })], rest), staticDir: sites[site], outDir: dir, siteOrigin });
+        await assert.rejects(buildWith(own), (error) => {
+          assert.equal(error.constructor, Error, label);
+          assert.ok(error.message.startsWith(`marque: /coverage/: the site's own ${name.toLowerCase() === "link" ? "Link" : "X-Robots-Tag"} header, ${JSON.stringify(own)}, may replace `), error.message);
+          assert.ok(error.message.includes(`needs, ${JSON.stringify(needed)}, and`), error.message);
+          return true;
+        }, label);
+        assert.equal(existsSync(dir), false, label);
+
+        await buildWith(needed);
+        const router = await createOutputRouter(dir);
+        for (const format of ["markdown", "html"]) {
+          const { headers } = await ask(router, "/coverage/", { headers: ACCEPTS[format] });
+          assert.deepEqual([headers["content-type"], headers[name.toLowerCase()]], [`text/${format}; charset=utf-8`, needed], label);
+        }
+        // Without Markdown the page's own <head> still says it.
+        await buildWith(own, { markdown: false });
+        assert.equal((await ask(await createOutputRouter(dir), "/coverage/")).headers[name.toLowerCase()], own);
+      }
+    });
+
+    test("is accepted when it loses nothing", async () => {
+      const own = `<${ORIGIN}/other/>; rel="canonical"`;
+      for (const [site, rules, expected, siteOrigin] of [
+        ["plain", [ruleFor({ "X-Robots-Tag": "noindex" })], { "x-robots-tag": "noindex" }],
+        ["plain", [ruleFor({ "X-Robots-Tag": "all" })], { "x-robots-tag": "all" }],
+        ["noindex", [ruleFor({ "X-Robots-Tag": "noindex" })], { "x-robots-tag": "noindex" }],
+        ["noindex", [ruleFor({ "X-Robots-Tag": "noindex, nofollow" })], { "x-robots-tag": "noindex, nofollow" }],
+        ["plain", [ruleFor({ Link: LINK_PRELOAD })], { link: LINK_PRELOAD }], // no canonical URL is known
+        ["canonical", [ruleFor({ Link: own })], { link: own }], // the site names its own
+        // A header the site does not set there cannot replace anything.
+        ["noindex", [], { "x-robots-tag": "noindex" }], ["canonical", [], { link: CANONICAL }], ["plain", [], { link: CANONICAL }, ORIGIN], ["plain", [], {}],
+        ["noindex", [ruleFor({ "X-Robots-Tag": "all", Link: LINK_PRELOAD }, "^/glossary/(.*)$")], { "x-robots-tag": "noindex" }, null],
+        // The last rule wins, as in Vercel's router.
+        ["noindex", [ruleFor({ "X-Robots-Tag": "all" }), ruleFor({ "x-robots-tag": "noindex" }, "^/coverage/$")], { "x-robots-tag": "noindex" }],
+      ]) {
+        const { dir } = await build({ ...options(rules), staticDir: sites[site], siteOrigin });
+        const { "x-robots-tag": robots, link, ...headers } = (await ask(await createOutputRouter(dir), "/coverage/", { headers: ACCEPTS.markdown })).headers;
+        assert.equal(headers["content-type"], "text/markdown; charset=utf-8");
+        assert.deepEqual({ ...(robots !== undefined && { "x-robots-tag": robots }), ...(link !== undefined && { link }) }, expected, JSON.stringify([site, rules]));
+      }
+    });
+
+    test("X-Content-Type-Options may only be nosniff with Markdown", async () => {
+      for (const name of ["X-Content-Type-Options", "x-content-type-options"]) {
+        const headerRules = [ruleFor({ [name]: "foo" })];
+        await assert.rejects(build(options(headerRules)), /matches enrolled path \/coverage\/: x-content-type-options must be nosniff for Markdown responses/);
+        assert.throws(() => buildConfig({ paths: ["/coverage/"], headerRules, markdown: true }), TypeError);
+        assert.doesNotThrow(() => buildConfig({ paths: ["/coverage/"], headerRules }));
+        assert.doesNotThrow(() => buildConfig({ paths: ["/"], headerRules: [ruleFor({ [name]: "foo" }, "^/coverage/$")], markdown: true }));
+      }
+      for (const value of ["nosniff", "NoSniff"]) await build(options([ruleFor({ "X-Content-Type-Options": value })]));
+    });
+
+    test("matters only on a page that has a Markdown version", async () => {
+      // So short a page, at so long a URL, that its Markdown would be larger than its HTML.
+      const HTML_ONLY = `/${"long-".repeat(40)}name/`;
+      const html = `<!DOCTYPE html><html lang="en"><head><title>Short</title>${NOINDEX}<style>.card{display:grid;gap:1rem;padding:2rem}</style></head>
+<body class="card"><main><h1>Short</h1><p>One plain sentence is all there is on this page.</p></main><script src="/a.js"></script></body></html>`;
+      const site = siteWith({ [`${HTML_ONLY.slice(1)}index.html`]: html, "coverage/index.html": COVERAGE.replace("<title>", `${NOINDEX}<title>`) });
+      const buildWith = (rules, paths, rest) => build({ ...options(rules), staticDir: site, paths, siteOrigin: ORIGIN, ...rest });
+      const markdownHeadersOf = async (dir) => (await import(pathToFileURL(path.join(dir, FUNC, "pages.js")).href)).MARKDOWN_HEADERS;
+
+      for (const [name, value, refusal] of [
+        ["X-Robots-Tag", "all", /^marque: \/coverage\/: the site's own X-Robots-Tag header, "all", may replace /],
+        ["Link", LINK_PRELOAD, /^marque: \/coverage\/: the site's own Link header, /],
+        ["X-Content-Type-Options", "foo", /^marque: header rule 1: matches enrolled path \/coverage\/: x-content-type-options must be nosniff for Markdown responses$/],
+      ]) {
+        const csp = ruleFor({ "Content-Security-Policy": CSP });
+        const own = { "content-security-policy": CSP, [name.toLowerCase()]: value };
+        for (const [paths, src] of [[[HTML_ONLY], "^/(.*)$"], [[HTML_ONLY, "/coverage/"], `^${HTML_ONLY}$`], [["/coverage/", HTML_ONLY], `^${HTML_ONLY}$`]]) {
+          const { dir, summary } = await buildWith([csp, ruleFor({ [name]: value }, src)], paths);
+          const sizes = Object.fromEntries(summary.enrolledSummary.map((page) => [page.path, page.markdownBytes]));
+          assert.equal(sizes[HTML_ONLY], null);
+          if (paths.includes("/coverage/")) assert.ok(sizes["/coverage/"] > 0);
+          assert.deepEqual(Object.keys(await markdownHeadersOf(dir)), paths.filter((p) => p === "/coverage/"), "headers for a Markdown version that exists, and no other");
+
+          // Both through the router, which adds the site's rules itself, and from the function alone.
+          const router = await createOutputRouter(dir);
+          const handle = await importFunction(dir);
+          for (const format of ["markdown", "html"]) {
+            const expected = { "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept", ...own };
+            for (const response of [await ask(router, HTML_ONLY, { headers: ACCEPTS[format] }), await snapshot(await handle(request(HTML_ONLY, { headers: ACCEPTS[format] })))]) {
+              assert.deepEqual([response.status, response.headers], [200, expected], `${name}, ${format}`);
+              assert.equal(Buffer.from(response.body, "base64").toString(), core.optimizeHtml(html));
+            }
+          }
+          if (!paths.includes("/coverage/")) continue;
+          const { headers } = await ask(router, "/coverage/", { headers: ACCEPTS.markdown });
+          assert.deepEqual(headers, {
+            "content-type": "text/markdown; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent, Accept", "content-security-policy": CSP,
+            "x-content-type-options": "nosniff", "x-robots-tag": "noindex", link: CANONICAL,
+          });
+        }
+        // The same rule on a page that has one is refused as before, wherever that page is in the list.
+        for (const paths of [["/coverage/"], [HTML_ONLY, "/coverage/"], ["/coverage/", HTML_ONLY]]) {
+          for (const src of ["^/(.*)$", "^/coverage/$"]) {
+            await assert.rejects(buildWith([csp, ruleFor({ [name]: value }, src)], paths), (error) => refusal.test(error.message), `${name}: ${paths} ${src}`);
+            await buildWith([csp, ruleFor({ [name]: value }, src)], paths, { markdown: false });
+          }
+        }
+      }
+    });
+  });
+});
+
 // ---------------------------------------------------------------- config and files
 
 describe("vercel prebuilt: config.json", () => {
@@ -2302,6 +2977,46 @@ describe("vercel prebuilt: command line", () => {
     const { stdout: usage } = run("--help");
     assert.match(usage, /--analytics-http .*\n?.*with or without\s+--analytics-json/);
     assert.match(usage, /MARQUE_ANALYTICS_URL and MARQUE_ANALYTICS_TOKEN/);
+  });
+
+  test("--markdown, --metrics and --site-origin build what the API does, and are described and documented", async () => {
+    const base = ["--static-dir", staticDir, "--paths", "/coverage/"];
+    for (const [args, options, reported] of [
+      [["--markdown"], { markdown: true }, [/^ {2}markdown {6}on, .*Site origin not given$/m, / as Markdown$/m]],
+      [["--metrics"], {}, [/^ {2}metrics {7}no effect: analytics is off/m, /^(?!.*compressed).*$/s]],
+      [["--metrics", "--analytics-json"], { metrics: true, analytics: true }, [/^ {2}metrics {7}on, in analytics events only$/m, /^ {2}compressed {4}\/coverage\/ {2}HTML: br \d+ -> \d+, gzip \d+ -> \d+ bytes, estimated by this build$/m]],
+      [["--markdown", "--metrics", "--analytics-http", "--site-origin", "https://example.com/"], { markdown: true, metrics: true, analyticsHttp: true, siteOrigin: "https://example.com" },
+        [/Site origin https:\/\/example\.com$/m, /^ {2}compressed {4}\/coverage\/ {2}Markdown: br /m]],
+    ]) {
+      const dir = freshDir("cli-extras");
+      const result = run(...base, "--out-dir", dir, ...args);
+      assert.deepEqual([result.status, result.stderr], [0, ""], args.join(" "));
+      assert.deepEqual(digest(dir), digest((await build({ paths: ["/coverage/"], quiet: true, ...options })).dir), args.join(" "));
+      for (const pattern of reported) assert.match(result.stdout, pattern);
+    }
+    const plain = run(...base, "--out-dir", freshDir("cli-no-extras"));
+    assert.doesNotMatch(plain.stdout, /markdown|metrics|compressed|origin/i);
+
+    const dir = freshDir("cli-extras-refused");
+    for (const [args, status, message] of [
+      [["--markdown=yes"], 2, /--markdown/], [["--metrics=yes"], 2, /--metrics/], [["--site-origin"], 2, /--site-origin/],
+      ...["example.com", "https://example.com/docs", "https://user:hunter2@example.com"].map((origin) => [["--markdown", "--site-origin", origin], 1, /^marque: siteOrigin must be the site's exact http or https origin.*\n$/]),
+    ]) {
+      const result = run(...base, "--out-dir", dir, ...args);
+      assert.deepEqual([result.status, result.stdout], [status, ""], args.join(" "));
+      assert.match(result.stderr, message);
+      assert.doesNotMatch(result.stderr, /hunter2/);
+    }
+    const headersFile = path.join(writeTree(freshDir("cli-conflict"), { "headers.json": JSON.stringify([{ src: "/coverage/", headers: { Link: "</a.css>; rel=preload" } }]) }), "headers.json");
+    const conflict = run(...base, "--out-dir", dir, "--headers-json", headersFile, "--markdown", "--site-origin", "https://example.com");
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /^marque: \/coverage\/: the site's own Link header, .* may replace the one its Markdown version needs, .*\n$/);
+    assert.equal(existsSync(dir), false);
+
+    const { stdout: usage } = run("--help");
+    for (const pattern of [/^ {2}--markdown {2,}.*text\/markdown[^-]*\(off by default\)$/m, /^ {2}--metrics {2,}[^-]*\(off by default\)/m, /Without --analytics-json or --analytics-http this has no\s+effect/, /^ {2}--site-origin <origin> .*https:\/\/example\.com, for --markdown/m]) {
+      assert.match(usage, pattern);
+    }
   });
 
   test("the collector's URL and token are never arguments", () => {
