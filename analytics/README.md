@@ -396,6 +396,16 @@ PostHog SDK. [`POSTHOG.md`](./POSTHOG.md) covers setup, the properties it sends 
 [`examples/analytics-posthog/`](../examples/analytics-posthog/README.md) in the source checkout
 creates a dashboard for these events.
 
+**On Vercel**, static and overlay builds can send to PostHog by themselves, with
+`--analytics-posthog` or the `analyticsPostHog` option. That needs no Postgres, queue, cron job
+or ingestion route, but an event is lost if PostHog stays unreachable past a few retries. The
+[Vercel guide](../adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog)
+has the setup, and [`POSTHOG.md`](./POSTHOG.md#direct-or-durable) compares it with a queue.
+
+The host, the destination and durability are separate choices. Whichever you make,
+[count each request once](#record-events): send it to PostHog directly or through a queue,
+never both.
+
 ## Read the report
 
 ```sh

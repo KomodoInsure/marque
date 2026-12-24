@@ -1,6 +1,7 @@
 // A PostHog dashboard for the events ./posthog.mjs sends, as plain data: one
-// dashboard and twelve SQL insights for one site and environment. Pure functions
-// on standard Web APIs. Nothing here talks to PostHog;
+// dashboard and twelve SQL insights for one site and environment, or eleven
+// without the one for outbox workers. Pure functions on standard Web APIs.
+// Nothing here talks to PostHog;
 // examples/analytics-posthog/provision-dashboard.mjs does that.
 import { EVENT_ENVIRONMENTS, READER_FAMILIES } from "./schema.mjs";
 import { POSTHOG_EVENTS, isValidSiteId } from "./posthog.mjs";
@@ -21,6 +22,9 @@ export const POSTHOG_DASHBOARD_PANEL_KEYS = Object.freeze([
   "estimated_compressed_savings_totals",
   "estimated_compressed_savings_by_page",
 ]);
+
+/** The one panel that reads worker heartbeats, which direct delivery never sends. */
+const WORKER_PANEL_KEY = "delivery_health";
 
 const DEFAULT_DAYS = 14;
 const MAX_DAYS = 365;
@@ -115,15 +119,18 @@ const lineSettings = columns => ({ xAxis: { column: "day" }, yAxis: columns.map(
 const daily = { groupBy: "day", orderBy: "day ASC", limit: MAX_DAY_ROWS };
 
 /**
- * What each panel shows, without its site, environment and time range. Descriptions
- * fit PostHog's 400 characters. A panel that gets a new title keeps the old one in
- * `legacyTitles`, so that its insight is found and renamed instead of made again.
+ * What each panel shows, without its site, environment and time range. A
+ * description is one sentence, within PostHog's 400 characters. `legacyTitles` are
+ * the titles earlier versions gave the panel, newest first, so that its insight is
+ * found and renamed instead of made again. They were written `Marque [site/env] title`.
+ * `directDescription` replaces the description on a dashboard without the worker panel.
  */
 const PANELS = Object.freeze({
   reader_requests_over_time: {
-    title: "Reader Requests Over Time",
-    description: "Daily GET requests on enrolled pages by assistant, with the total. The assistant comes from the User-Agent, " +
-      "which anyone can send. Requests a CDN answered from its cache are not seen.",
+    label: "Requests by assistant",
+    legacyTitles: ["Reader Requests Over Time"],
+    description: "Daily GET requests on enrolled pages by assistant, going by a User-Agent that anyone can send and without the requests " +
+      "a CDN answered from its cache.",
     display: "ActionsLineGraph",
     chartSettings: lineSettings(READER_FAMILIES.map(readerColumn)),
     columns: [
@@ -134,10 +141,10 @@ const PANELS = Object.freeze({
     ...daily,
   },
   top_pages: {
-    title: "Top Enrolled Pages",
-    description: "Enrolled pages by assistant requests. Delivered is compact plus original. Compact rate is compact / delivered, " +
-      "so errors are left out. Bytes saved are decoded UTF-8 bytes, original HTML minus the HTML or Markdown served, not wire " +
-      "bytes, and only where both sizes were measured. Events without metrics are in latency_unmeasured and in neither format.",
+    label: "Top pages",
+    legacyTitles: ["Top Enrolled Pages"],
+    description: "Enrolled pages by assistant requests, with the compact share of delivered pages and the measured decoded bytes saved " +
+      "(original HTML minus the HTML or Markdown served, not wire bytes).",
     display: "ActionsTable",
     columns: [
       "properties.marque_page AS page",
@@ -158,9 +165,9 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   compact_rate_over_time: {
-    title: "Compact Share Over Time",
-    description: "Daily share of delivered pages that were compact: compact / (compact + original). Errors are left out and have " +
-      "their own panel. A day with no delivered page has no value.",
+    label: "Compact responses",
+    legacyTitles: ["Compact Share Over Time"],
+    description: "Daily percentage of delivered pages that were compact instead of original, leaving out errors.",
     display: "ActionsLineGraph",
     chartSettings: lineSettings(["compact_rate_pct"]),
     columns: [
@@ -173,9 +180,9 @@ const PANELS = Object.freeze({
     ...daily,
   },
   original_reasons: {
-    title: "Original Responses & Reasons",
-    description: "Why assistants got the original page instead of a compact one, by fixed reason code. An original response is a " +
-      "safe fallback, not an error.",
+    label: "Why readers got the original",
+    legacyTitles: ["Original Responses & Reasons"],
+    description: "Why assistants got the original page instead of a compact one, which is a safe fallback and not an error.",
     display: "ActionsTable",
     columns: [
       "properties.marque_reason AS reason",
@@ -190,11 +197,10 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   bytes_saved: {
-    title: "Decoded Representation Bytes Saved",
-    legacyTitles: ["Decoded HTML Bytes Saved"],
-    description: "Daily decoded UTF-8 bytes saved: the original HTML (bytes_before) minus the representation served (bytes_after, " +
-      "HTML or Markdown), not compressed bytes on the wire. Negative when the served one is larger. Responses without both " +
-      "sizes are counted in unmeasured_delivered and never guessed.",
+    label: "Decoded bytes saved",
+    legacyTitles: ["Decoded Representation Bytes Saved", "Decoded HTML Bytes Saved"],
+    description: "Daily decoded UTF-8 bytes saved (original HTML minus the HTML or Markdown served, not compressed wire bytes), only where " +
+      "both sizes were measured.",
     display: "ActionsBar",
     chartSettings: lineSettings(["bytes_saved"]),
     columns: [
@@ -209,9 +215,12 @@ const PANELS = Object.freeze({
     ...daily,
   },
   serving_errors: {
-    title: "Reader Serving Errors by Reason",
-    description: "Errors the origin or the adapter returned to an assistant, by reason, page and adapter. These are failed page " +
-      "requests. Problems delivering analytics events are in the outbox worker panel.",
+    label: "Serving errors",
+    legacyTitles: ["Reader Serving Errors by Reason"],
+    description: "Failed page requests by reason, page and adapter, not analytics delivery failures, which appear in runtime error logs " +
+      "or, with a queue or outbox worker, in Queue health.",
+    directDescription: "Failed page requests by reason, page and adapter, not analytics delivery failures, which appear in your host's runtime " +
+      "error logs.",
     display: "ActionsTable",
     columns: [
       "properties.marque_reason AS reason",
@@ -226,10 +235,10 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   delivery_health: {
-    title: "Outbox Worker Health & Delivery Issues",
-    description: "The heartbeats each outbox worker sent. An empty gauge is unknown, not 0. WARNING: PostHog cannot see events that never arrive, or a worker that " +
-      "cannot reach PostHog, so an empty or old row is not health. Pair this with an external monitor on the Postgres outbox's " +
-      "depth and oldest age, and on failed or missed cron and worker runs.",
+    label: "Queue health",
+    legacyTitles: ["Outbox Worker Health & Delivery Issues"],
+    description: "For queue or outbox workers only, so empty on direct delivery: the latest heartbeat, backlog and delivery totals, where a " +
+      "blank gauge is unknown, not 0, and an empty or old row is not proof of health.",
     display: "ActionsTable",
     event: POSTHOG_EVENTS.workerHealth,
     columns: [
@@ -253,10 +262,9 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   serving_latency_over_time: {
-    title: "Processing Time Over Time",
-    description: "Exact daily p50 and p95 of handler processing time (ClickHouse quantileExact, the upper median when the count is " +
-      "even), over measured events only. Missing or legacy values are left out, never 0. Excludes TTFB and analytics delivery. " +
-      "zero_us_samples counts 0 us readings, below the timer's resolution. Cloudflare's clock only advances on I/O.",
+    label: "Processing time",
+    legacyTitles: ["Processing Time Over Time"],
+    description: "Daily p50 and p95 handler processing time over measured requests only, not including TTFB or analytics delivery.",
     display: "ActionsLineGraph",
     chartSettings: lineSettings(["p50_processing_ms", "p95_processing_ms"]),
     columns: [DAY, ...LATENCY_MS, ...LATENCY_US, "count() AS measured_requests", ZERO_US_SAMPLES],
@@ -264,10 +272,10 @@ const PANELS = Object.freeze({
     ...daily,
   },
   serving_latency_by_scope: {
-    title: "Processing Time by Adapter, Result, Format & Region",
-    description: "Exact p50 and p95 processing time by adapter, scope (compact, original or error), format and region, over measured " +
-      "events only (ClickHouse quantileExact, the upper median when the count is even). Compare within an adapter: each times its own " +
-      "span, and Cloudflare's clock only advances on I/O. zero_us_samples counts 0 us readings, below the timer's resolution.",
+    label: "Latency by region",
+    legacyTitles: ["Processing Time by Adapter, Result, Format & Region"],
+    description: "The p50 and p95 handler processing time by adapter, result, format and region over measured requests only, to compare " +
+      "within one adapter because each has its own clock and span.",
     display: "ActionsTable",
     columns: [
       "properties.marque_adapter AS adapter",
@@ -285,10 +293,10 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   telemetry_coverage_by_version: {
-    title: "Telemetry Coverage by Event Version",
-    description: "Which events carry metrics. Separates base_v1 events, sent without them, from v1+metrics events by adapter, scope, " +
-      "format and region, and counts latency_measured, latency_unmeasured, compressed_estimated and compressed_unestimated. " +
-      "Errors have no size to estimate. Missing telemetry is counted here and never treated as 0.",
+    label: "Measurement coverage",
+    legacyTitles: ["Telemetry Coverage by Event Version"],
+    description: "How many requests have a processing time and a compressed-size estimate, by event version, adapter, result, format and " +
+      "region, with missing ones counted as such and never as 0.",
     display: "ActionsTable",
     columns: [
       "if(coalesce(toString(properties.marque_metrics_schema), '') = 'marque.metrics.v1', 'v1+metrics', 'base_v1') AS event_version",
@@ -307,10 +315,10 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   estimated_compressed_savings_totals: {
-    title: "Estimated Compressed Savings by Encoding",
-    description: "Modeled savings by encoding (br or gzip) and format served (HTML or Markdown): both sizes estimated at build time " +
-      "with the same codec, NOT bytes observed on the wire. Delivered responses without an estimate (no supported " +
-      "Accept-Encoding, an adapter that makes none, or a legacy v1 event) are apart, as encoding (unestimated).",
+    label: "Savings by format",
+    legacyTitles: ["Estimated Compressed Savings by Encoding"],
+    description: "Modeled compressed savings by encoding (br or gzip) and format (HTML or Markdown), estimated at build time and not observed " +
+      "on the wire, with responses that have no estimate as (unestimated).",
     display: "ActionsTable",
     columns: [
       `${orElse("marque_compression", "unestimated")} AS encoding`,
@@ -329,10 +337,10 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   estimated_compressed_savings_by_page: {
-    title: "Estimated Compressed Savings by Page",
-    description: "Modeled savings per page by encoding (br or gzip) and format served (HTML or Markdown): both sizes estimated at " +
-      "build time with the same codec, NOT bytes observed on the wire. Only responses with both estimates are included. " +
-      "Negative when the representation served compresses to more bytes.",
+    label: "Savings by page",
+    legacyTitles: ["Estimated Compressed Savings by Page"],
+    description: "Modeled compressed savings per page by encoding (br or gzip) and format (HTML or Markdown), estimated at build time and not " +
+      "observed on the wire, only for responses with both estimates.",
     display: "ActionsTable",
     columns: [
       "properties.marque_page AS page",
@@ -378,8 +386,8 @@ function renderSql({ event = POSTHOG_EVENTS.response, columns, where, groupBy, o
  * the same result. The names and tags identify what Marque manages, so that a
  * second run updates it instead of adding another. Each panel has its SQL twice:
  * in `query` with PostHog's {filters}, and as `standaloneSql` with a fixed range.
- * `legacyNames` is only on a panel that was renamed: the names its insight may
- * still have in PostHog.
+ * `legacyNames` are the names a panel's insight may still have in PostHog from an
+ * earlier version.
  *
  * Invalid options throw a TypeError with a fixed message that never quotes them.
  * @param {object} options
@@ -388,18 +396,25 @@ function renderSql({ event = POSTHOG_EVENTS.response, columns, where, groupBy, o
  * @param {string} [options.title] up to 120 characters; see defaultDashboardTitle()
  * @param {number} [options.days] the default time range, from 1 to 365
  * @param {number | string | null} [options.projectId] the PostHog project this is meant for
+ * @param {boolean} [options.includeWorkerHealth] false leaves out the delivery_health panel, for direct delivery
+ *   without an outbox worker (default true)
  * @returns {{ schema: string, siteId: string, environment: string, days: number, projectId: string | null,
  *   dashboard: { name: string, description: string, tags: string[], filters: object },
- *   panels: { key: string, name: string, legacyNames?: string[], description: string, tags: string[], query: object, standaloneSql: string }[] }}
+ *   panels: { key: string, name: string, legacyNames: string[], description: string, tags: string[], query: object, standaloneSql: string }[] }}
  */
 export function buildPostHogDashboardBlueprint(options) {
   if (options === null || typeof options !== "object") throw new TypeError("marque: PostHog dashboard options must be an object");
-  const { siteId, environment = "production", title, days = DEFAULT_DAYS, projectId } = options;
+  const { siteId, environment = "production", title, days = DEFAULT_DAYS, projectId, includeWorkerHealth = true } = options;
   checkScope(siteId, environment);
   if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) fail("days", `an integer from 1 to ${MAX_DAYS}`);
   const project = normalizeProjectId(projectId);
+  if (typeof includeWorkerHealth !== "boolean") fail("includeWorkerHealth", "true or false");
   const name = title === undefined ? defaultDashboardTitle(siteId, environment) : checkTitle(title);
   const tags = ["marque:managed", "marque:dashboard:reader-delivery:v1", `marque:site:${siteId}`, `marque:env:${environment}`];
+  const panelKeys = POSTHOG_DASHBOARD_PANEL_KEYS.filter(key => includeWorkerHealth || key !== WORKER_PANEL_KEY);
+  const pairWith = includeWorkerHealth
+    ? "runtime error log alerts and, if you run a queue or outbox worker, an external monitor on it"
+    : "runtime error log alerts and periodic live checks";
 
   return {
     schema: POSTHOG_DASHBOARD_SCHEMA,
@@ -409,10 +424,9 @@ export function buildPostHogDashboardBlueprint(options) {
     projectId: project,
     dashboard: {
       name,
-      description: `GET requests from ${READER_FAMILIES.join(", ")} on the enrolled pages of ${siteId} (${environment}). ` +
-        "The assistant is a hint from the User-Agent, which anyone can send. Requests a CDN answers from its cache never reach " +
-        "Marque and are not counted. PostHog telemetry cannot see events that never arrive: pair this dashboard with an external " +
-        "monitor on the Postgres outbox and its worker.",
+      description: `GET requests from ${READER_FAMILIES.join(", ")} on the enrolled pages of ${siteId} (${environment}), going by a ` +
+        "User-Agent that anyone can send and without the requests a CDN answered from its cache. PostHog cannot see events that " +
+        `never arrive: pair this dashboard with ${pairWith}.`,
       tags,
       filters: {
         date_from: `-${days}d`,
@@ -422,14 +436,13 @@ export function buildPostHogDashboardBlueprint(options) {
         ],
       },
     },
-    panels: POSTHOG_DASHBOARD_PANEL_KEYS.map(key => {
+    panels: panelKeys.map(key => {
       const panel = PANELS[key];
-      const nameOf = panelTitle => `Marque [${siteId}/${environment}] ${panelTitle}`;
       return {
         key,
-        name: nameOf(panel.title),
-        ...(panel.legacyTitles ? { legacyNames: panel.legacyTitles.map(nameOf) } : {}),
-        description: panel.description,
+        name: `${panel.label} · ${siteId} (${environment})`, // what it shows comes first, where a narrow tile cuts the rest
+        legacyNames: panel.legacyTitles.map(title => `Marque [${siteId}/${environment}] ${title}`),
+        description: includeWorkerHealth ? panel.description : panel.directDescription ?? panel.description,
         tags: [...tags, `marque:panel:${key}`],
         query: {
           kind: "DataVisualizationNode",

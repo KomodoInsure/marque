@@ -164,6 +164,7 @@ export const REQUIRED_FILES = Object.freeze([
   "integration/analytics-queue.test.mjs",
   "integration/analytics-queue-redis.live.mjs",
   "integration/analytics-overlay-postgres-posthog.test.mjs",
+  "integration/analytics-vercel-posthog-direct.test.mjs",
   "integration/aws-queue.test.mjs",
   "integration/measure.test.mjs",
   "integration/portability-boundaries.test.mjs",

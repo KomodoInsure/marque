@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
+import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
 import { optimize } from "../../core/index.mjs";
 import { assertSiteOrigin } from "./contracts.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, compilePage } from "./prebuilt-runtime.mjs";
@@ -52,6 +53,7 @@ export const PACKAGE_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const RUNTIME_ENTRY = "adapters/vercel/prebuilt-runtime.mjs";
 const ANALYTICS_ENTRY = "analytics/index.mjs";
 const HTTP_ANALYTICS_ENTRY = "analytics/http.mjs";
+const POSTHOG_ANALYTICS_ENTRY = "analytics/posthog.mjs";
 const NEGOTIATION_ENTRY = "core/negotiation.mjs";
 const PAGES_FILE = "pages.js";
 const INDEX_FILE = "index.js";
@@ -218,12 +220,13 @@ async function convertToMarkdown(compactHtml, htmlToMarkdown, { url, maxBytes })
 }
 
 /**
- * Whether a build has metrics. Only analytics events carry them, so with both kinds of analytics off there
+ * Whether a build has metrics. Only analytics events carry them, so with every kind of analytics off there
  * is nothing to measure: no sizes are estimated, and the function has none and reads neither clock nor region.
- * @param {{ metrics?: boolean, analytics?: boolean, analyticsHttp?: boolean }} options
+ * @param {{ metrics?: boolean, analytics?: boolean, analyticsHttp?: boolean, analyticsPostHog?: object | false | null }} options
  * @returns {boolean}
  */
-export const hasActiveMetrics = ({ metrics, analytics, analyticsHttp }) => metrics === true && (analytics === true || analyticsHttp === true);
+export const hasActiveMetrics = ({ metrics, analytics, analyticsHttp, analyticsPostHog }) =>
+  metrics === true && (analytics === true || analyticsHttp === true || Boolean(analyticsPostHog));
 
 /**
  * Optimize one enrolled page. The function serves these exact bytes for the life of the build, so
@@ -324,6 +327,147 @@ export function describeExtras({ enabled, markdown, metrics, siteOrigin }, { met
   ];
 }
 
+// ---------------------------------------------------------------- PostHog settings
+
+// The host and site ID rules are those of analytics/posthog.mjs, repeated here because this file must load
+// without it: a build that sends nothing to PostHog never reads that module.
+
+/** PostHog Cloud's capture hosts, by the short name `host` also takes. */
+export const POSTHOG_HOSTS = Object.freeze({ us: "https://us.i.posthog.com", eu: "https://eu.i.posthog.com" });
+/** The only settings a deployment may keep its project token in. */
+export const POSTHOG_TOKEN_ENV_VARS = Object.freeze(["MARQUE_POSTHOG_TOKEN", "POSTHOG_PROJECT_TOKEN"]);
+/** The only settings a deployment may keep its PostHog host in. */
+export const POSTHOG_HOST_ENV_VARS = Object.freeze(["MARQUE_POSTHOG_HOST", "POSTHOG_HOST"]);
+export const DEFAULT_POSTHOG_TOKEN_ENV = "MARQUE_POSTHOG_TOKEN";
+
+const POSTHOG_OPTION_KEYS = ["siteId", "host", "tokenEnv", "hostEnv"];
+const POSTHOG_SITE_ID = /^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$/;
+// The URL parser silently drops or rewrites these.
+const UNSAFE_URL_CHARS = /[\\\u0000-\u001f\u007f]/;
+
+/** An https: host without trailing slashes, or null when it is not an allowed one. */
+function normalizePostHogHost(raw) {
+  if (typeof raw !== "string") return null;
+  if (Object.hasOwn(POSTHOG_HOSTS, raw)) return POSTHOG_HOSTS[raw];
+  if (UNSAFE_URL_CHARS.test(raw) || raw !== raw.trim()) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null; // the parser's error message quotes the URL
+  }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "") return null;
+  return /[?#]/.test(url.href) ? null : url.href.replace(/\/+$/, "");
+}
+
+/**
+ * The checked `analyticsPostHog` option, or null when it is off. Every message is fixed: a token pasted into
+ * the wrong place must never reach a build log.
+ * @param {unknown} value `false`, null or undefined for off, or a plain object with
+ *   `siteId`, the site's own ID, such as "example.com",
+ *   `host`, "us", "eu" or an https: URL, and the fallback when `hostEnv` is given too,
+ *   `tokenEnv`, one of POSTHOG_TOKEN_ENV_VARS, and
+ *   `hostEnv`, one of POSTHOG_HOST_ENV_VARS. At least one of `host` and `hostEnv` is required
+ * @returns {Readonly<{ siteId: string, host: string | null, tokenEnv: string, hostEnv: string | null }> | null}
+ * @throws {TypeError}
+ */
+export function normalizePostHogOptions(value) {
+  if (value === false || value === null || value === undefined) return null;
+  if (typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw new TypeError("marque: analyticsPostHog must be false or a plain object with siteId, host, tokenEnv and hostEnv");
+  }
+  if (!Reflect.ownKeys(value).every((key) => POSTHOG_OPTION_KEYS.includes(key))) {
+    throw new TypeError("marque: analyticsPostHog takes only siteId, host, tokenEnv and hostEnv. Credentials are read only from the deployment's runtime environment variables, never from build options");
+  }
+  const { siteId, host = null, tokenEnv, hostEnv } = value;
+  if (typeof siteId !== "string" || !POSTHOG_SITE_ID.test(siteId) || siteId.includes("..")) {
+    throw new TypeError('marque: analyticsPostHog.siteId is required: 1 to 128 lowercase letters, digits and ". _ -", starting and ending with a letter or digit, without ".."');
+  }
+  const fixedHost = host === null ? null : normalizePostHogHost(host);
+  if (host !== null && fixedHost === null) {
+    throw new TypeError('marque: analyticsPostHog.host must be "us", "eu" or an https: URL without credentials, a query or a fragment');
+  }
+  const token = tokenEnv ?? DEFAULT_POSTHOG_TOKEN_ENV;
+  if (!POSTHOG_TOKEN_ENV_VARS.includes(token)) {
+    throw new TypeError(`marque: analyticsPostHog.tokenEnv must be the name of an environment variable, ${POSTHOG_TOKEN_ENV_VARS.join(" or ")}, never a token`);
+  }
+  const hostName = hostEnv === false ? null : hostEnv ?? null;
+  if (hostName !== null && !POSTHOG_HOST_ENV_VARS.includes(hostName)) {
+    throw new TypeError(`marque: analyticsPostHog.hostEnv must be the name of an environment variable, ${POSTHOG_HOST_ENV_VARS.join(" or ")}`);
+  }
+  if (fixedHost === null && hostName === null) throw new TypeError("marque: analyticsPostHog needs host, hostEnv or both");
+  return Object.freeze({ siteId, host: fixedHost, tokenEnv: token, hostEnv: hostName });
+}
+
+/**
+ * normalizePostHogOptions(), and the rules it has with the other analytics options: one remote destination
+ * only, and an environment chosen on purpose, because it decides which deployments may send anything.
+ * @param {{ analyticsPostHog?: unknown, analyticsHttp?: unknown, analyticsEnv?: unknown }} options as the caller gave them
+ * @returns {ReturnType<typeof normalizePostHogOptions>}
+ * @throws {TypeError}
+ */
+export function resolvePostHog({ analyticsPostHog, analyticsHttp, analyticsEnv }) {
+  const posthog = normalizePostHogOptions(analyticsPostHog);
+  if (posthog === null) return null;
+  // Any truthy value: beside PostHog, a collector URL passed by mistake must not be ignored in silence.
+  if (analyticsHttp) throw new TypeError("marque: choose either analyticsHttp or analyticsPostHog, not both");
+  if (analyticsEnv === undefined) throw new TypeError('marque: analyticsPostHog requires explicit analyticsEnv ("production" or "test")');
+  if (!EVENT_ENVIRONMENTS.includes(analyticsEnv)) throw new TypeError(`marque: analyticsEnv must be one of ${EVENT_ENVIRONMENTS.join(", ")}`);
+  return posthog;
+}
+
+/**
+ * Where a build's events go, for its report. Names of settings only, never their values.
+ * @param {{ analytics: boolean, analyticsHttp: boolean, analyticsPostHog: object | false, analyticsEnv: string }} summary
+ * @returns {string}
+ */
+export function describeAnalytics({ analytics, analyticsHttp, analyticsPostHog, analyticsEnv }) {
+  const sinks = [...(analytics ? ["JSON lines"] : []), ...(analyticsHttp ? ["HTTP POST"] : [])];
+  if (analyticsPostHog) {
+    const { siteId, host, tokenEnv, hostEnv } = analyticsPostHog;
+    const from = hostEnv === null ? host : `from ${hostEnv}${host === null ? "" : ` or else ${host}`}`;
+    sinks.push(`PostHog direct (${siteId}, token ${tokenEnv}, host ${from})`);
+  }
+  return `  analytics     ${sinks.length > 0 ? `${sinks.join(" and ")}, environment ${analyticsEnv}` : "off"}`;
+}
+
+/** The PostHog flags of both build commands, for parseArgs(). */
+export const POSTHOG_FLAGS = Object.freeze({
+  "analytics-posthog": { type: "boolean" }, "posthog-site-id": { type: "string" }, "posthog-host": { type: "string" },
+  "posthog-token-env": { type: "string" }, "posthog-host-env": { type: "string" },
+});
+
+export const POSTHOG_USAGE = `  --analytics-posthog      send each event straight to a PostHog project (off by default). Works with or without
+                           --analytics-json, not with --analytics-http. Needs --posthog-site-id, --analytics-env,
+                           and --posthog-host or --posthog-host-env. A production build sends only from Vercel's
+                           production environment, and a test build only outside it
+  --posthog-site-id <id>   the site's own ID in PostHog, such as example.com
+  --posthog-host <host>    us, eu or an https: URL. With --posthog-host-env, used when that setting is empty
+  --posthog-token-env <n>  the deployment's setting that holds the project token: ${POSTHOG_TOKEN_ENV_VARS[0]} (default)
+                           or ${POSTHOG_TOKEN_ENV_VARS[1]}. It is read there, never by this build
+  --posthog-host-env <n>   read the host from the deployment's ${POSTHOG_HOST_ENV_VARS.join(" or ")}`;
+
+/**
+ * The `analyticsPostHog` option that parsed flags ask for. buildStaticOutput() and overlayBuildOutput() check its values.
+ * @param {Record<string, string | boolean | undefined>} flags
+ * @returns {object | false}
+ * @throws {Error} for a --posthog-* flag without --analytics-posthog
+ */
+export function postHogOptionsFromFlags(flags) {
+  if (flags["analytics-posthog"]) {
+    return { siteId: flags["posthog-site-id"], host: flags["posthog-host"], tokenEnv: flags["posthog-token-env"], hostEnv: flags["posthog-host-env"] };
+  }
+  const stray = Object.keys(POSTHOG_FLAGS).find((name) => flags[name] !== undefined);
+  if (stray !== undefined) throw new Error(`--${stray} needs --analytics-posthog`);
+  return false;
+}
+
+/** What to print for bad arguments. Node quotes a stray one, which beside PostHog flags may well be a pasted token. */
+export function describeArgumentError(error, argv) {
+  const isStray = error.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL" && argv.some((arg) => /^--(?:analytics-)?posthog/.test(arg));
+  return isStray ? "unexpected argument without a flag" : error.message;
+}
+
 // ---------------------------------------------------------------- Edge function bundle
 
 // Static import/export statements at the start of a line (comments are ignored): prefix, specifier, quote.
@@ -369,10 +513,32 @@ const ANALYTICS_ENV_READ = /(?<![\w$.])process\.env\.MARQUE_ANALYTICS_(?:URL|TOK
 const PROFILE_ENV_READ = /(?<![\w$.])process\.env\.VERCEL_REGION(?![\w$])(?!\s*=(?!=))/g;
 /** The two settings the generated index.js of a preview self-access build may also read, spelled exactly so. */
 const PREVIEW_ENV_READ = /(?<![\w$.])process\.env\.VERCEL_(?:ENV|URL)(?![\w$])(?!\s*=(?!=))/g;
+/**
+ * What a generated index.js that sends to PostHog may read: its own token and host settings, the deployment's
+ * environment, and in a test build the test run ID. To read, never to change.
+ */
+function postHogEnvRead({ tokenEnv, hostEnv }, isTest) {
+  const names = [tokenEnv, ...(hostEnv === null ? [] : [hostEnv]), "VERCEL_ENV", ...(isTest ? [TEST_RUN_ENV] : [])];
+  return new RegExp(String.raw`(?<![\w$.])(?<!(?:\+\+|--|\bdelete)\s*)process\.env\.(?:${names.join("|")})(?![\w$])(?!\s*(?:\+\+|--|(?:\*\*|&&|\|\||\?\?|<<|>>>?|[-+*/%&|^])?=(?!=)))`, "g");
+}
+/** Traces of the kinds of remote analytics a build does not have. A function path is not one. */
+function foreignAnalyticsReference(posthog, isTest) {
+  const names = posthog === null
+    ? [...POSTHOG_TOKEN_ENV_VARS, ...POSTHOG_HOST_ENV_VARS, TEST_RUN_ENV, "createPostHogSink", "analytics_posthog_error"]
+    : [
+      "MARQUE_ANALYTICS_URL", "MARQUE_ANALYTICS_TOKEN", "createHttpSink", "analytics_http_error",
+      ...POSTHOG_TOKEN_ENV_VARS.filter((name) => name !== posthog.tokenEnv),
+      ...POSTHOG_HOST_ENV_VARS.filter((name) => name !== posthog.hostEnv),
+      ...(isTest ? [] : [TEST_RUN_ENV]),
+    ];
+  return new RegExp(String.raw`(?<!"\/[\w-]*)\b(?:${names.join("|")})\b`);
+}
 /** Traces of preview self-access, which no other build may hold. A function path is not one. */
 const PREVIEW_REFERENCE = /(?<!"\/[\w-]*)(?:\bVERCEL_(?:ENV|URL)\b|x-vercel-(?:trusted-oidc-idp|oidc)-token)/i;
 /** The response headers of a profiled build, which no other build may send. A function path is not one. */
 const PROFILE_HEADER = /(?<!"\/[\w-]*)\b(?:Server-Timing|X-Marque-Region)\b/i;
+/** The setting that tags test events with the run that made them. */
+const TEST_RUN_ENV = "MARQUE_TEST_RUN_ID";
 /** `process` in code. A function path such as "/process" is a string the generated file may hold. */
 const PROCESS_REFERENCE = /(?<!"\/[\w-]*)\bprocess\b/;
 
@@ -380,17 +546,25 @@ const PROCESS_REFERENCE = /(?<!"\/[\w-]*)\bprocess\b/;
  * Throws unless every file is .js or .json, every module resolves inside the bundle and uses Web APIs
  * only, and no module is there that the function does not need. Exported for tests.
  * @param {Map<string, string>} files
- * @param {{ analytics?: boolean, analyticsHttp?: boolean, profile?: boolean, previewOidcSelfAccess?: boolean, markdown?: boolean, metrics?: boolean }} [options]
+ * @param {{ analytics?: boolean, analyticsHttp?: boolean, analyticsPostHog?: object | false | null, analyticsEnv?: string,
+ *   profile?: boolean, previewOidcSelfAccess?: boolean, markdown?: boolean, metrics?: boolean }} [options] `analyticsEnv`
+ *   matters only with `analyticsPostHog`, where only a "test" build may read the test run ID
  */
 export function assertPortableBundle(files, {
-  analytics = false, analyticsHttp = false, profile = false, previewOidcSelfAccess = false, markdown = false, metrics = false,
+  analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv, profile = false, previewOidcSelfAccess = false,
+  markdown = false, metrics = false,
 } = {}) {
+  // Without an environment the bundle is held to the production rules, which allow less.
+  const posthog = resolvePostHog({ analyticsPostHog, analyticsHttp, analyticsEnv: analyticsEnv === undefined ? "production" : analyticsEnv });
+  const isTest = analyticsEnv === "test";
   if (previewOidcSelfAccess === true && analyticsHttp !== true) throw new TypeError("marque: previewOidcSelfAccess needs analyticsHttp");
   const isUnwanted = (name) => BUILD_ONLY_FILES.includes(name) ||
-    (!analytics && !analyticsHttp && name.startsWith("analytics/")) ||
-    (!analyticsHttp && name === jsName(HTTP_ANALYTICS_ENTRY)) ||
+    (!analytics && !analyticsHttp && !posthog && name.startsWith("analytics/")) ||
+    (!analyticsHttp && !posthog && name === jsName(HTTP_ANALYTICS_ENTRY)) || // analytics/posthog.js uses its helpers
+    (!posthog && name === jsName(POSTHOG_ANALYTICS_ENTRY)) ||
     (!markdown && name === jsName(NEGOTIATION_ENTRY));
-  const readsRegion = profile === true || hasActiveMetrics({ metrics, analytics, analyticsHttp });
+  const readsRegion = profile === true || hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
+  const foreignAnalytics = foreignAnalyticsReference(posthog, isTest);
   for (const [name, source] of files) {
     if (isUnwanted(name)) throw new Error(`marque: ${name} must not be in the function bundle`);
     if (name.endsWith(".json")) continue;
@@ -406,10 +580,18 @@ export function assertPortableBundle(files, {
     if (name === INDEX_FILE && analyticsHttp) code = code.replace(ANALYTICS_ENV_READ, "undefined");
     if (name === INDEX_FILE && readsRegion) code = code.replace(PROFILE_ENV_READ, "undefined");
     if (name === INDEX_FILE && previewOidcSelfAccess === true) code = code.replace(PREVIEW_ENV_READ, "undefined");
+    if (name === INDEX_FILE && posthog !== null) {
+      // The site ID and host are data too: a site may well be called "process.example".
+      code = code.replaceAll(`siteId: ${JSON.stringify(posthog.siteId)}`, 'siteId: ""');
+      if (posthog.host !== null) code = code.replaceAll(JSON.stringify(posthog.host), '""');
+      code = code.replace(postHogEnvRead(posthog, isTest), "undefined");
+    }
     const found = NOT_WEB_API.find((token) => code.includes(token)) ?? PROCESS_REFERENCE.exec(code)?.[0];
     if (found) throw new Error(`marque: ${name} uses ${found}, which the Edge runtime does not support`);
     const preview = name === INDEX_FILE && previewOidcSelfAccess !== true ? PREVIEW_REFERENCE.exec(code)?.[0] : undefined;
     if (preview) throw new Error(`marque: ${name} uses ${preview}, which only a previewOidcSelfAccess build may`);
+    const foreign = name === INDEX_FILE ? foreignAnalytics.exec(code)?.[0] : undefined;
+    if (foreign) throw new Error(`marque: ${name} uses ${foreign}, which this build's analytics options do not allow`);
     const profiled = name === INDEX_FILE && profile !== true ? PROFILE_HEADER.exec(code)?.[0] : undefined;
     if (profiled) throw new Error(`marque: ${name} uses ${profiled}, which only a profiled build may`);
   }
@@ -511,6 +693,44 @@ const baseHttpSinkOptions = {
 ${HTTP_SINK_TOKEN_AND_LOG}};
 `;
 
+/**
+ * The PostHog sink of a generated index.js. As with the HTTP sink, the deployment's settings are read for each
+ * event and the build holds only their names. A host setting with an unusable value fails the delivery: it never
+ * falls back to the build's own host. Before anything is sent the deployment's own environment must fit the
+ * build's, so a preview of a production build, or the reverse, sends nothing.
+ */
+function postHogSinkSource({ siteId, host, tokenEnv, hostEnv }, analyticsEnv) {
+  const setting = (name) => `() => { try { return process.env.${name}; } catch { return undefined; } }`;
+  const fallback = JSON.stringify(host);
+  const hostOption = hostEnv === null ? fallback : host === null ? setting(hostEnv)
+    : `() => { try { const value = process.env.${hostEnv}; return value === undefined || value === null || value === "" ? ${fallback} : value; } catch { return undefined; } }`;
+  const isTest = analyticsEnv === "test";
+  return `function logPostHogError(reason, status = null) {
+  try {
+    console.error(JSON.stringify({
+      marque: "analytics_posthog_error",
+      reason: typeof reason === "string" && /^[a-z0-9_]{1,40}$/.test(reason) ? reason : "unknown",
+      status: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+    }));
+  } catch {}
+}
+const rawPostHogSink = createPostHogSink({
+  host: ${hostOption},
+  token: ${setting(tokenEnv)},
+  siteId: ${JSON.stringify(siteId)},
+  environment: ${JSON.stringify(analyticsEnv)},${isTest ? `
+  testRunId: ${setting(TEST_RUN_ENV)},` : ""}
+  onError: ({ reason, status }) => logPostHogError(reason, status),
+});
+const postHogSink = (event, callOptions) => {
+  let vercelEnv;
+  try { vercelEnv = process.env.VERCEL_ENV; } catch { vercelEnv = undefined; }
+  if (vercelEnv ${isTest ? "===" : "!=="} "production") { logPostHogError("vercel_env_mismatch"); return; }
+  return rawPostHogSink(event, callOptions);
+};
+`;
+}
+
 const HANDLER_SOURCE = `export default async function middleware(request, context) {
   return handle(request, context);
 }
@@ -550,34 +770,37 @@ const PROFILED_HANDLER_SOURCE = `export default async function middleware(reques
  * The generated analytics option. Deployment tooling reads the setting from this exact line. A preview
  * self-access build makes a sink for each request, which alone holds that request's token.
  */
-function analyticsOption({ analytics, analyticsHttp, analyticsEnv, previewOidcSelfAccess }) {
+function analyticsOption({ analytics, analyticsHttp, posthog, analyticsEnv, previewOidcSelfAccess }) {
   const jsonLog = analytics ? "jsonLog: true, " : "";
   const environment = JSON.stringify(analyticsEnv);
   if (previewOidcSelfAccess) {
     return `analyticsForRequest: (request) => ({ ${jsonLog}sink: createHttpSink({ ...baseHttpSinkOptions, fetch: makeAnalyticsFetch(readPreviewOidcToken(request)) }), environment: ${environment} })`;
   }
+  if (posthog) return `analytics: { ${jsonLog}sink: postHogSink, environment: ${environment} }`;
   if (analyticsHttp) return `analytics: { ${jsonLog}sink: httpSink, environment: ${environment} }`;
   return `analytics: ${analytics ? JSON.stringify({ jsonLog: true, environment: analyticsEnv }) : "false"}`;
 }
 
 function indexSource({
-  analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
+  analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
 }) {
-  const counted = analytics || analyticsHttp;
+  const counted = analytics || analyticsHttp || posthog !== null;
   return `// Generated by ${generator}. Marque is free software: GNU AGPL, version 3 only.
 import { createPrebuiltMiddleware } from "./${jsName(RUNTIME_ENTRY)}";${markdown ? `
 import { prefersMarkdown } from "./${jsName(NEGOTIATION_ENTRY)}";` : ""}${counted ? `
 import { createAnalyticsCollector, isInternalSubrequest } from "./${jsName(ANALYTICS_ENTRY)}";` : ""}${analyticsHttp ? `
-import { createHttpSink } from "./${jsName(HTTP_ANALYTICS_ENTRY)}";` : ""}
+import { createHttpSink } from "./${jsName(HTTP_ANALYTICS_ENTRY)}";` : ""}${posthog ? `
+import { createPostHogSink } from "./${jsName(POSTHOG_ANALYTICS_ENTRY)}";` : ""}
 import { ${markdown ? "MARKDOWN_HEADERS, " : ""}PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
 
 ${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SINK_SOURCE}
+` : ""}${posthog ? `${postHogSinkSource(posthog, analyticsEnv)}
 ` : ""}${measured ? MEASURING_SOURCE : ""}const handle = createPrebuiltMiddleware({
   paths: Object.keys(PAGES),
   pages: PAGES,
   responseHeaders: (path) => RESPONSE_HEADERS[path],
   internalPath: ${JSON.stringify(`/${middlewarePath}`)},
-  ${analyticsOption({ analytics, analyticsHttp, analyticsEnv, previewOidcSelfAccess })},${counted ? `
+  ${analyticsOption({ analytics, analyticsHttp, posthog, analyticsEnv, previewOidcSelfAccess })},${counted ? `
   createCollector: createAnalyticsCollector,
   isInternalSubrequest,` : ""}${markdown ? `
   markdown: true,
@@ -601,7 +824,9 @@ ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOUR
  *   the pages that have a Markdown version. Defaults to `responseHeaders`
  * @param {boolean} [options.analytics] log JSON lines
  * @param {boolean} [options.analyticsHttp] POST events to a collector
- * @param {string} [options.analyticsEnv] "production" or "test"
+ * @param {object | false | null} [options.analyticsPostHog] send events straight to PostHog, as normalizePostHogOptions()
+ *   takes it. Not with `analyticsHttp`
+ * @param {string} [options.analyticsEnv] "production" or "test". Required with `analyticsPostHog`
  * @param {boolean} [options.profile]
  * @param {boolean} [options.previewOidcSelfAccess] let the HTTP sink reach a collector in the same protected
  *   preview deployment. Needs `analyticsHttp` and the "test" environment
@@ -613,23 +838,25 @@ ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOUR
  * @returns {{ files: Map<string, string>, bytes: number, gzipBytes: number }}
  */
 export function createFunctionBundle({
-  pages, responseHeaders, markdownHeaders = responseHeaders, analytics = false, analyticsHttp = false, analyticsEnv, profile = false,
+  pages, responseHeaders, markdownHeaders = responseHeaders, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv, profile = false,
   previewOidcSelfAccess = false, markdown = false, metrics = false, middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
 }) {
   for (const [name, value] of Object.entries({ markdown, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
+  const posthog = resolvePostHog({ analyticsPostHog, analyticsHttp, analyticsEnv });
   if (typeof previewOidcSelfAccess !== "boolean") throw new TypeError("marque: previewOidcSelfAccess must be true or false");
   if (previewOidcSelfAccess && !(analyticsHttp === true && analyticsEnv === "test")) {
     throw new TypeError('marque: previewOidcSelfAccess needs analyticsHttp and analyticsEnv "test"');
   }
-  const measured = hasActiveMetrics({ metrics, analytics, analyticsHttp });
+  const measured = hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
   const writtenPage = ({ compressed, ...page }) => (measured && compressed ? { ...page, compressed } : page);
   const entries = [
     RUNTIME_ENTRY,
     ...(markdown ? [NEGOTIATION_ENTRY] : []),
-    ...(analytics || analyticsHttp ? [ANALYTICS_ENTRY] : []),
+    ...(analytics || analyticsHttp || posthog ? [ANALYTICS_ENTRY] : []),
     ...(analyticsHttp ? [HTTP_ANALYTICS_ENTRY] : []),
+    ...(posthog ? [POSTHOG_ANALYTICS_ENTRY] : []),
   ];
   const files = new Map([
     [".vc-config.json", `${json({ runtime: "edge", entrypoint: INDEX_FILE })}\n`],
@@ -645,10 +872,10 @@ ${markdown ? `// The headers of each Markdown version, which also say what its p
 export const MARKDOWN_HEADERS = Object.freeze(${json(markdownHeaders)});
 ` : ""}`],
     [INDEX_FILE, indexSource({
-      analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
+      analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
     })],
   ]);
-  assertPortableBundle(files, { analytics, analyticsHttp, profile, previewOidcSelfAccess, markdown, metrics });
+  assertPortableBundle(files, { analytics, analyticsHttp, analyticsPostHog: posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, metrics });
   const bytes = Buffer.from([...files.values()].join(""));
   const gzipBytes = gzipSync(bytes).length;
   if (gzipBytes > EDGE_BUNDLE_LIMIT_BYTES) {

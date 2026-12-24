@@ -124,6 +124,8 @@ const SITE_OPTIONS = { trailingSlash: true, cleanUrls: true, headerRules: HEADER
 const ON = { ...SITE_OPTIONS, paths: ["/coverage/"], analytics: true, analyticsEnv: "test" };
 const HTTP = { ...ON, analytics: false, analyticsHttp: true };
 const BOTH = { ...ON, analyticsHttp: true };
+const POSTHOG_OPTIONS = { siteId: "example.com", host: "us", tokenEnv: "POSTHOG_PROJECT_TOKEN", hostEnv: "POSTHOG_HOST" };
+const POSTHOG = { ...ON, analytics: false, analyticsPostHog: POSTHOG_OPTIONS };
 
 const COVERAGE = HTML["coverage/index.html"];
 const COVERAGE_COMPACT = core.optimizeHtml(COVERAGE);
@@ -1215,6 +1217,37 @@ describe("vercel prebuilt: analytics and rollback", () => {
 
 // ---------------------------------------------------------------- HTTP analytics
 
+// The built modules, linked in a vm context that has Web APIs and nothing of Node's.
+const VM_SCRIPT = `
+  import { readFileSync } from "node:fs";
+  import path from "node:path";
+  import vm from "node:vm";
+  const [dir, extra] = process.argv.slice(1);
+  const errors = [];
+  const waits = [];
+  let requests = 0;
+  const context = vm.createContext({
+    Request, Response, Headers, URL, TextEncoder, TextDecoder, AbortController, crypto, setTimeout, clearTimeout,
+    fetch: async () => { requests++; return new Response(null); },
+    console: { log: () => {}, error: (line) => errors.push(line) },
+    ...JSON.parse(extra),
+  });
+  const modules = new Map();
+  const load = (file) => {
+    if (!modules.has(file)) modules.set(file, new vm.SourceTextModule(readFileSync(file, "utf8"), { context, identifier: file }));
+    return modules.get(file);
+  };
+  const entry = load(path.join(dir, "index.js"));
+  await entry.link((spec, from) => load(path.join(path.dirname(from.identifier), spec)));
+  await entry.evaluate();
+  const request = new Request("https://preview.example/coverage/", { headers: { "user-agent": "Claude-User/1.0" } });
+  const response = await entry.namespace.default(request, { waitUntil: (promise) => waits.push(promise) });
+  const text = await response.text();
+  await Promise.all(waits);
+  console.log(JSON.stringify({
+    processType: vm.runInContext("typeof process", context), status: response.status, headers: Object.fromEntries(response.headers), text, errors, requests, waits: waits.length,
+  }));`;
+
 describe("vercel prebuilt: --analytics-http", () => {
   const URL_NAME = "MARQUE_ANALYTICS_URL";
   const TOKEN_NAME = "MARQUE_ANALYTICS_TOKEN";
@@ -1420,37 +1453,6 @@ describe("vercel prebuilt: --analytics-http", () => {
     assert.deepEqual(unhandled, []);
   });
 
-  // The built modules, linked in a vm context that has Web APIs and nothing of Node's.
-  const VM_SCRIPT = `
-    import { readFileSync } from "node:fs";
-    import path from "node:path";
-    import vm from "node:vm";
-    const [dir, extra] = process.argv.slice(1);
-    const errors = [];
-    const waits = [];
-    let requests = 0;
-    const context = vm.createContext({
-      Request, Response, Headers, URL, TextEncoder, TextDecoder, AbortController, crypto, setTimeout, clearTimeout,
-      fetch: async () => { requests++; return new Response(null); },
-      console: { log: () => {}, error: (line) => errors.push(line) },
-      ...JSON.parse(extra),
-    });
-    const modules = new Map();
-    const load = (file) => {
-      if (!modules.has(file)) modules.set(file, new vm.SourceTextModule(readFileSync(file, "utf8"), { context, identifier: file }));
-      return modules.get(file);
-    };
-    const entry = load(path.join(dir, "index.js"));
-    await entry.link((spec, from) => load(path.join(path.dirname(from.identifier), spec)));
-    await entry.evaluate();
-    const request = new Request("https://preview.example/coverage/", { headers: { "user-agent": "Claude-User/1.0" } });
-    const response = await entry.namespace.default(request, { waitUntil: (promise) => waits.push(promise) });
-    const text = await response.text();
-    await Promise.all(waits);
-    console.log(JSON.stringify({
-      processType: vm.runInContext("typeof process", context), status: response.status, headers: Object.fromEntries(response.headers), text, errors, requests, waits: waits.length,
-    }));`;
-
   test("a runtime without process, or without process.env, still serves the compact page", () => {
     for (const [extra, processType] of [["{}", "undefined"], ['{"process":{}}', "object"]]) {
       for (const [name, waits] of [["http", 1], ["both", 1], ["quiet", 0]]) {
@@ -1468,6 +1470,131 @@ describe("vercel prebuilt: --analytics-http", () => {
 });
 
 // ---------------------------------------------------------------- profiling
+
+describe("vercel prebuilt: --analytics-posthog", () => {
+  const SETTINGS = ["VERCEL_ENV", "POSTHOG_PROJECT_TOKEN", "POSTHOG_HOST", "MARQUE_POSTHOG_TOKEN", "MARQUE_POSTHOG_HOST", "MARQUE_TEST_RUN_ID"];
+  const TOKEN = "phc_canary_token";
+  const PREVIEW = { VERCEL_ENV: "preview", POSTHOG_PROJECT_TOKEN: TOKEN };
+  const indexOf = (dir) => readFileSync(path.join(dir, FUNC, "index.js"), "utf8");
+  const failure = (reason, status = null) => ({ marque: "analytics_posthog_error", reason, status });
+
+  /** Run `fn` with only these settings and a fake PostHog that confirms every event. */
+  async function withPostHog(settings, fn) {
+    const seen = { posts: [], waits: [], errors: [] };
+    const saved = SETTINGS.map((name) => [name, process.env[name]]);
+    const apply = (entries) => entries.forEach(([name, value]) => {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    });
+    const { fetch } = globalThis;
+    const { error } = console;
+    apply(SETTINGS.map((name) => [name, settings[name]]));
+    globalThis.fetch = async (url, init) => {
+      seen.posts.push({ url, ...init });
+      return Response.json({ status: "Ok" });
+    };
+    console.error = (...args) => seen.errors.push(args.join(" "));
+    try {
+      const { lines } = await captureLogs(async () => {
+        await fn({ waitUntil: (promise) => seen.waits.push(promise) });
+        await Promise.all(seen.waits);
+      });
+      return { ...seen, lines };
+    } finally {
+      globalThis.fetch = fetch;
+      console.error = error;
+      apply(saved);
+    }
+  }
+
+  test("the summary holds the settings' names and the full host, and is false without it or with Marque off", async () => {
+    const summaryOf = async (options) => (await build(options)).summary;
+    const { analytics, analyticsHttp, analyticsPostHog, analyticsEnv } = await summaryOf(POSTHOG);
+    assert.deepEqual({ analytics, analyticsHttp, analyticsPostHog, analyticsEnv },
+      { analytics: false, analyticsHttp: false, analyticsPostHog: { ...POSTHOG_OPTIONS, host: "https://us.i.posthog.com" }, analyticsEnv: "test" });
+    assert.deepEqual((await summaryOf({ ...POSTHOG, analyticsPostHog: { siteId: "example.com", host: "eu" } })).analyticsPostHog,
+      { siteId: "example.com", host: "https://eu.i.posthog.com", tokenEnv: "MARQUE_POSTHOG_TOKEN", hostEnv: null });
+    for (const name of ["on", "quiet", "http", "both", "off"]) assert.equal(built[name].summary.analyticsPostHog, false, name);
+
+    const off = await build({ ...POSTHOG, enabled: false });
+    assert.equal(off.summary.analyticsPostHog, false);
+    assert.deepEqual(digest(off.dir), digest(built.off.dir));
+    for (const analyticsPostHog of [false, null, undefined]) assert.deepEqual(digest((await build({ ...ON, analyticsPostHog })).dir), digest(built.on.dir), "off is exactly the build without the option");
+  });
+
+  test("on, off and back to other analytics replace each other in one folder", async () => {
+    const { dir } = await build(POSTHOG);
+    const on = digest(dir);
+    for (const [options, expected] of [[{ ...POSTHOG, enabled: false }, digest(built.off.dir)], [POSTHOG, on], [ON, digest(built.on.dir)], [POSTHOG, on], [POSTHOG, on]]) {
+      await buildStaticOutput({ staticDir, outDir: dir, ...options });
+      assert.deepEqual(digest(dir), expected);
+    }
+  });
+
+  test("the function differs from the others only in index.js and the PostHog module, and its option is one exact line", async () => {
+    const [alone, withJson] = [await build(POSTHOG), await build({ ...POSTHOG, analytics: true })];
+    const http = tree(path.join(built.http.dir, FUNC));
+    for (const { dir } of [alone, withJson]) {
+      assert.deepEqual(tree(path.join(dir, FUNC)), [...http, "analytics/posthog.js"].sort());
+      const changed = digest(path.join(built.http.dir, FUNC)).filter(([rel, hash]) => new Map(digest(path.join(dir, FUNC))).get(rel) !== hash);
+      assert.deepEqual(changed.map(([rel]) => rel), ["index.js"]);
+      assert.doesNotMatch(indexOf(dir), /MARQUE_ANALYTICS|createHttpSink|httpSink/);
+      assert.deepEqual(readFileSync(path.join(dir, ".vercel/output/config.json")), readFileSync(path.join(built.http.dir, ".vercel/output/config.json")), "no other route");
+    }
+    const optionLine = (dir) => indexOf(dir).split("\n").filter((line) => line.startsWith("  analytics:"));
+    assert.deepEqual(optionLine(alone.dir), ['  analytics: { sink: postHogSink, environment: "test" },']);
+    assert.deepEqual(optionLine(withJson.dir), ['  analytics: { jsonLog: true, sink: postHogSink, environment: "test" },']);
+    for (const name of ["on", "quiet", "http", "both"]) assert.doesNotMatch(indexOf(built[name].dir), /posthog/i, name);
+  });
+
+  test("each compact response is one event, handed to waitUntil, and the same with JSON lines beside it", async () => {
+    for (const analytics of [false, true]) {
+      const handle = await importFunction((await build({ ...POSTHOG, analytics })).dir);
+      const { posts, waits, errors, lines } = await withPostHog(PREVIEW, async (context) => {
+        const read = await snapshot(await handle(request("/coverage/"), context));
+        assertCompact({ ...read, text: Buffer.from(read.body, "base64").toString("utf8") });
+        assertContinues(await handle(request("/coverage/", { ua: BROWSER_UA }), context));
+      });
+      assert.deepEqual([posts.length, waits.length, errors, lines.length], [1, 1, [], analytics ? 1 : 0]);
+      const { api_key: apiKey, event, distinct_id: distinctId, timestamp, properties } = JSON.parse(posts[0].body);
+      assert.deepEqual([posts[0].url, apiKey, event, distinctId], ["https://us.i.posthog.com/i/v0/e/", TOKEN, "marque_reader_response", "marque:v1:example.com:test:Claude-User"]);
+      assert.deepEqual([properties.marque_page, properties.marque_html_bytes_before, properties.marque_html_bytes_after], ["/coverage/", Buffer.byteLength(COVERAGE), Buffer.byteLength(COVERAGE_COMPACT)]);
+      for (const line of lines) {
+        const { ts, page: pagePath, htmlBytesBefore, htmlBytesAfter } = parseEventLine(line);
+        assert.deepEqual([ts, pagePath, htmlBytesBefore, htmlBytesAfter], [timestamp, properties.marque_page, properties.marque_html_bytes_before, properties.marque_html_bytes_after]);
+      }
+    }
+  });
+
+  test("a runtime without process, or without process.env, still serves the compact page and sends nothing", async () => {
+    // No VERCEL_ENV is not production. A host setting that cannot be read is not an empty one, so the build's host is not used.
+    const builds = { production: ["vercel_env_mismatch", 0], test: ["missing_host", 1] };
+    for (const [analyticsEnv, [reason, waits]] of Object.entries(builds)) {
+      const { dir } = await build({ ...POSTHOG, analyticsEnv });
+      for (const [extra, processType] of [["{}", "undefined"], ['{"process":{}}', "object"]]) {
+        const child = spawnSync(process.execPath,
+          ["--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", VM_SCRIPT, path.join(dir, FUNC), extra], { encoding: "utf8" });
+        assert.deepEqual([child.status, child.stderr], [0, ""], analyticsEnv);
+        const result = JSON.parse(child.stdout);
+        assertCompact(result);
+        assert.deepEqual([result.processType, result.requests, result.waits], [processType, 0, waits]);
+        assert.deepEqual(result.errors.map((line) => JSON.parse(line)), [failure(reason)]);
+      }
+    }
+  });
+
+  test("its bundle passes its own check, and no other build's", async () => {
+    const func = path.join((await build(POSTHOG)).dir, FUNC);
+    const files = new Map(tree(func).map((rel) => [rel, readFileSync(path.join(func, rel), "utf8")]));
+    const own = { analyticsPostHog: POSTHOG_OPTIONS, analyticsEnv: "test" };
+    assert.doesNotThrow(() => assertPortableBundle(files, own));
+    assert.throws(() => assertPortableBundle(files, { ...own, analyticsEnv: "production" }), /index\.js uses process/);
+    for (const options of [{}, { analytics: true }, { analyticsHttp: true }]) assert.throws(() => assertPortableBundle(files, options), /must not be in the function bundle/);
+    for (const code of ["process.env.MARQUE_POSTHOG_TOKEN", "process.env.MARQUE_ANALYTICS_URL", "process.env.VERCEL_URL", 'process.env.POSTHOG_PROJECT_TOKEN = "x"', "createHttpSink({})"]) {
+      assert.throws(() => assertPortableBundle(new Map([...files, ["index.js", `${files.get("index.js")}\n${code};`]]), own), /index\.js uses/, code);
+    }
+  });
+});
 
 describe("vercel prebuilt: --profile", () => {
   const REGION_NAME = "VERCEL_REGION";
@@ -1871,6 +1998,8 @@ describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
     "https://example.com/docs", "https://example.com/?a=1", "https://example.com/#a", "https://user:hunter2@example.com", "https://site.invalid", 42, true, {}, [],
   ];
   const ANALYTICS = { quiet: {}, on: { analytics: true }, http: { analyticsHttp: true }, both: { analytics: true, analyticsHttp: true } };
+  /** Used apart from the others, whose exact builds are compared with `built`. */
+  const DIRECT = { analyticsPostHog: POSTHOG_OPTIONS, analyticsEnv: "test" };
   const REGION_READ = "process.env.VERCEL_REGION";
   const readFunction = ({ dir }) => new Map(tree(path.join(dir, FUNC)).map((rel) => [rel, readFileSync(path.join(dir, FUNC, rel), "utf8")]));
   const expectedPage = async (options) => (await optimizeEnrolledHtml(Buffer.from(COVERAGE), "/coverage/", "coverage/index.html", options)).page;
@@ -1930,7 +2059,7 @@ describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
         assert.equal("compressed" in summary.enrolledSummary[0], false);
         assert.doesNotMatch(readFunction({ dir }).get("pages.js"), /"compressed"/);
 
-        for (const analytics of [ANALYTICS.on, ANALYTICS.http, ANALYTICS.both]) {
+        for (const analytics of [ANALYTICS.on, ANALYTICS.http, ANALYTICS.both, DIRECT, { ...DIRECT, analytics: true }]) {
           const counted = await countEstimates(() => build({ ...options, ...analytics, metrics: true }));
           const versions = markdown ? 3 : 2;
           assert.deepEqual(counted.counts, { br: versions, gzip: versions });
@@ -1945,7 +2074,7 @@ describe("vercel prebuilt: --markdown, --metrics and --site-origin", () => {
     const ignored = await report({ metrics: true });
     assert.match(ignored, /^ {2}metrics {7}no effect: analytics is off, and only its events carry them$/m);
     assert.doesNotMatch(ignored, /compressed/);
-    assert.match(await report({ metrics: true, analytics: true }), /^ {2}metrics {7}on, in analytics events only$/m);
+    for (const analytics of [ANALYTICS.on, DIRECT]) assert.match(await report({ metrics: true, ...analytics }), /^ {2}metrics {7}on, in analytics events only$/m);
     for (const options of [{}, { analytics: true }, { enabled: false, metrics: true }]) assert.doesNotMatch(await report(options), /metrics/);
   });
 
@@ -2977,6 +3106,71 @@ describe("vercel prebuilt: command line", () => {
     const { stdout: usage } = run("--help");
     assert.match(usage, /--analytics-http .*\n?.*with or without\s+--analytics-json/);
     assert.match(usage, /MARQUE_ANALYTICS_URL and MARQUE_ANALYTICS_TOKEN/);
+  });
+
+  const POSTHOG_ARGS = ["--analytics-posthog", "--posthog-site-id", "example.com", "--posthog-host", "us", "--posthog-token-env", "POSTHOG_PROJECT_TOKEN", "--posthog-host-env", "POSTHOG_HOST"];
+
+  test("--analytics-posthog builds what the API does, and is described and documented", async () => {
+    const base = ["--static-dir", staticDir, "--paths", "/coverage/"];
+    const direct = { paths: ["/coverage/"], quiet: true, analyticsPostHog: POSTHOG_OPTIONS };
+    const own = { siteId: "example.com", hostEnv: "MARQUE_POSTHOG_HOST" };
+    for (const [args, options, reported] of [
+      [[...POSTHOG_ARGS, "--analytics-env", "production"], { ...direct, analyticsEnv: "production" },
+        "PostHog direct (example.com, token POSTHOG_PROJECT_TOKEN, host from POSTHOG_HOST or else https://us.i.posthog.com), environment production"],
+      [[...POSTHOG_ARGS, "--analytics-env", "test", "--analytics-json", "--markdown", "--metrics"], { ...direct, analyticsEnv: "test", analytics: true, markdown: true, metrics: true },
+        "JSON lines and PostHog direct (example.com, token POSTHOG_PROJECT_TOKEN, host from POSTHOG_HOST or else https://us.i.posthog.com), environment test"],
+      [["--analytics-posthog", "--posthog-site-id", "example.com", "--posthog-host-env", "MARQUE_POSTHOG_HOST", "--analytics-env", "test"], { ...direct, analyticsPostHog: own, analyticsEnv: "test" },
+        "PostHog direct (example.com, token MARQUE_POSTHOG_TOKEN, host from MARQUE_POSTHOG_HOST), environment test"],
+      [["--analytics-posthog", "--posthog-site-id", "example.com", "--posthog-host", "eu", "--analytics-env", "test"], { ...direct, analyticsPostHog: { siteId: "example.com", host: "eu" }, analyticsEnv: "test" },
+        "PostHog direct (example.com, token MARQUE_POSTHOG_TOKEN, host https://eu.i.posthog.com), environment test"],
+    ]) {
+      const dir = freshDir("cli-posthog");
+      const result = run(...base, "--out-dir", dir, ...args);
+      assert.deepEqual([result.status, result.stderr], [0, ""], args.join(" "));
+      assert.deepEqual(digest(dir), digest((await build(options)).dir), args.join(" "));
+      assert.ok(result.stdout.split("\n").includes(`  analytics     ${reported}`), result.stdout);
+      const off = run(...base, "--out-dir", dir, ...args, "--off");
+      assert.equal(off.status, 0, off.stderr);
+      assert.doesNotMatch(off.stdout, /PostHog|analytics/);
+      assert.equal(existsSync(path.join(dir, FUNC)), false);
+    }
+    const { stdout: usage } = run("--help");
+    for (const pattern of [
+      /^ {2}--analytics-posthog {2,}[^-]*\(off by default\)/m, /^ {2}--posthog-site-id <id> /m, /^ {2}--posthog-host <host> /m, /^ {2}--posthog-token-env <n> /m, /^ {2}--posthog-host-env <n> /m,
+      /MARQUE_POSTHOG_TOKEN \(default\)\s+or POSTHOG_PROJECT_TOKEN/, /MARQUE_POSTHOG_HOST or POSTHOG_HOST/, /^ {2}--analytics-env <env> [^\n]*\n[^\n]*--analytics-posthog$/m,
+    ]) assert.match(usage, pattern);
+  });
+
+  test("--analytics-posthog: exit code 2 for bad arguments and 1 for bad values, and no value is ever repeated", () => {
+    const dir = freshDir("cli-posthog-refused");
+    const base = ["--static-dir", staticDir, "--out-dir", dir, "--paths", "/coverage/"];
+    const direct = [...POSTHOG_ARGS, "--analytics-env", "test"];
+    const SECRET = "canary-secret";
+    const usageErrors = [
+      ...[["site-id", SECRET], ["host", SECRET], ["token-env", `phc_${SECRET}`], ["host-env", SECRET]].map(([name, value]) => [[`--posthog-${name}`, value], new RegExp(`^marque: --posthog-${name} needs --analytics-posthog\\n`)]),
+      [[...direct, `phc_${SECRET}`], /^marque: unexpected argument without a flag\n/], [["--posthog-host", "us", `phc_${SECRET}`], /^marque: unexpected argument without a flag\n/],
+      [[`--analytics-posthog=phc_${SECRET}`], /--analytics-posthog/],
+      ...["--posthog-token", "--posthog-api-key", "--posthog-project-token"].flatMap((flag) => [[...direct, flag, `phc_${SECRET}`], [...direct, `${flag}=phc_${SECRET}`]].map((args) => [args, new RegExp(flag)])),
+    ];
+    const refusals = [
+      [POSTHOG_ARGS, /^marque: analyticsPostHog requires explicit analyticsEnv \("production" or "test"\)\n$/],
+      [[...POSTHOG_ARGS, "--analytics-env", SECRET], /^marque: analyticsEnv must be one of production, test\n$/],
+      [[...direct, "--analytics-http"], /^marque: choose either analyticsHttp or analyticsPostHog, not both\n$/],
+      [["--analytics-posthog", "--analytics-env", "test"], /^marque: analyticsPostHog\.siteId is required/],
+      [["--analytics-posthog", "--posthog-site-id", "example.com", "--analytics-env", "test"], /^marque: analyticsPostHog needs host, hostEnv or both\n$/],
+      ...[["site-id", `${SECRET}/`, "siteId"], ["host", `http://${SECRET}.example`, "host"], ["host", `https://u:${SECRET}@host.example`, "host"], ["token-env", `phc_${SECRET}`, "tokenEnv"], ["host-env", `https://${SECRET}.example`, "hostEnv"]]
+        .map(([flag, value, name]) => [[...direct, `--posthog-${flag}`, value], new RegExp(`^marque: analyticsPostHog\\.${name} [^\\n]*\\n$`)]),
+    ];
+    for (const [status, cases] of [[2, usageErrors], [1, refusals]]) {
+      for (const [args, message] of cases) {
+        const result = run(...base, ...args);
+        assert.deepEqual([result.status, result.stdout], [status, ""], args.join(" "));
+        assert.match(result.stderr, message, args.join(" "));
+        assert.equal(/^usage: /m.test(result.stderr), status === 2, args.join(" "));
+        assert.equal(result.stderr.includes(SECRET), false, args.join(" "));
+      }
+    }
+    assert.equal(existsSync(dir), false);
   });
 
   test("--markdown, --metrics and --site-origin build what the API does, and are described and documented", async () => {

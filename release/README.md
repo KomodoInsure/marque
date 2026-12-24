@@ -1,14 +1,14 @@
 # Releasing Marque
 
-Marque `0.2.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
+Marque `0.3.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
 `package.json` stays `"private": true`: nothing is published to the public npm
 registry. Operators get local artifacts and run them offline.
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.2.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery example, contributing guide, host icons, CI |
-| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.2.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque report` or `marque/vercel/overlay` in its build script |
-| The same files, packed by npm | `npm pack` | `marque-0.2.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.3.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery example, contributing guide, host icons, CI |
+| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.3.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque report` or `marque/vercel/overlay` in its build script |
+| The same files, packed by npm | `npm pack` | `marque-0.3.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
 All are built from the working tree with no network access, no dependencies and no
 credentials. `release/dist/` and `*.tgz` are git-ignored.
@@ -19,8 +19,8 @@ credentials. `release/dist/` and `*.tgz` are git-ignored.
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run release:source            # fails closed, writing nothing, if any curated file is missing
-npm run release:package           # release/dist/marque-0.2.0.tgz, fails closed the same way
-npm pack                          # optional: marque-0.2.0.tgz in the current directory, packed by npm
+npm run release:package           # release/dist/marque-0.3.0.tgz, fails closed the same way
+npm pack                          # optional: marque-0.3.0.tgz in the current directory, packed by npm
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`,
@@ -52,7 +52,8 @@ adapter, `integration/analytics-http-adapters.test.mjs`, the collector,
 `integration/analytics-collector.test.mjs`, the Redis/Valkey queue,
 `integration/analytics-queue.test.mjs` and the opt-in live `integration/analytics-queue-redis.live.mjs`,
 the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and PostHog,
-`integration/analytics-overlay-postgres-posthog.test.mjs`, the measuring tool,
+`integration/analytics-overlay-postgres-posthog.test.mjs`, direct PostHog delivery from Vercel builds,
+`integration/analytics-vercel-posthog-direct.test.mjs`, the measuring tool,
 `integration/measure.test.mjs`, `marque check --markdown`,
 `integration/check-markdown.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
@@ -106,11 +107,11 @@ What that guarantees:
 
 ```sh
 cd release/dist
-shasum -a 256 -c marque-source-0.2.0.tar.gz.sha256 marque-0.2.0.tgz.sha256     # macOS
-sha256sum -c marque-source-0.2.0.tar.gz.sha256 marque-0.2.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-source-0.3.0.tar.gz.sha256 marque-0.3.0.tgz.sha256     # macOS
+sha256sum -c marque-source-0.3.0.tar.gz.sha256 marque-0.3.0.tgz.sha256         # Linux
 
-mkdir -p /tmp/marque-check && tar -xzf marque-source-0.2.0.tar.gz -C /tmp/marque-check
-cd /tmp/marque-check/marque-source-0.2.0
+mkdir -p /tmp/marque-check && tar -xzf marque-source-0.3.0.tar.gz -C /tmp/marque-check
+cd /tmp/marque-check/marque-source-0.3.0
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run demo
@@ -139,7 +140,7 @@ and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package.
 
 ```sh
 mkdir site && cd site && npm init -y
-npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.2.0.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.3.0.tgz
 node -e 'import("marque").then((m) => console.log(Object.keys(m)))'
 node -e 'import("marque/cache").then((m) => console.log(typeof m.createCompactHtmlCache))'     # function
 node -e 'import("marque/cache/redis").then((m) => console.log(typeof m.createRedisCacheStore))' # function
@@ -195,13 +196,13 @@ the source archive.
 ## Vendor and pin the package in a separate site repository
 
 A private site repository can carry the exact package file and install it with no registry.
-Copy `marque-0.2.0.tgz` and `marque-0.2.0.tgz.sha256` from `release/dist/` into its `vendor/`
+Copy `marque-0.3.0.tgz` and `marque-0.3.0.tgz.sha256` from `release/dist/` into its `vendor/`
 directory and verify them there:
 
 ```sh
 cd vendor
-shasum -a 256 -c marque-0.2.0.tgz.sha256     # macOS
-sha256sum -c marque-0.2.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-0.3.0.tgz.sha256     # macOS
+sha256sum -c marque-0.3.0.tgz.sha256         # Linux
 cd ..
 ```
 
@@ -210,7 +211,7 @@ Pin the file by path in the site's `package.json`:
 ```json
 {
   "dependencies": {
-    "marque": "file:./vendor/marque-0.2.0.tgz"
+    "marque": "file:./vendor/marque-0.3.0.tgz"
   }
 }
 ```
@@ -237,11 +238,40 @@ changes. To upgrade, add the new version's two files, change the path in `packag
 The pinned package has everything `marque/vercel/overlay` needs, so a Vercel site's build script can
 [call it](../adapters/vercel/README.md#calling-it-from-a-build-script) with no Marque checkout.
 
+### Upgrading from 0.2.0 to 0.3.0
+
+`0.3.0` only adds to `0.2.0`: direct PostHog delivery from Vercel static and overlay builds, and clearer
+names on the PostHog dashboard. You can upgrade and change nothing else.
+
+**What stays the same**
+
+- The event schemas, `marque.response.v1` and `marque.metrics.v1`. Collectors, queues and outboxes on `0.2.0`
+  accept events from `0.3.0`, and the other way round.
+- No runtime dependencies, and the same five files behind `marque/vercel/overlay`.
+- Vercel builds with analytics off, with JSON lines only, or with HTTP delivery, including to a durable
+  outbox. For the same pages and options, the generated Edge function is byte for byte the same.
+
+**To upgrade a site,** put `marque-0.3.0.tgz` and its `.sha256` in `vendor/`, change the path in `package.json`
+from `marque-0.2.0.tgz`, run `npm install` as above, and commit the result. Your analytics keep working as they are.
+
+**To send to PostHog directly,** opt in with `--analytics-posthog` or `analyticsPostHog`. If you use an outbox
+today, do not only swap the flags: follow
+[the steps to cut over and drain it](../adapters/vercel/README.md#move-from-a-postgres-or-supabase-outbox), so that
+no visit is counted twice or left behind.
+
+**To upgrade the PostHog dashboard,** run
+[`provision-dashboard.mjs`](../examples/analytics-posthog/README.md#upgrade-an-earlier-dashboard) from the `0.3.0`
+source. It renames the panels of a `0.1` or `0.2.0` dashboard in place, and `--no-worker-health` suits direct
+delivery. Do not run an older copy of it afterwards.
+
+**To go back,** pin `marque-0.2.0.tgz` again and rebuild. First remove `--analytics-posthog` and the `--posthog-*`
+flags, or the `analyticsPostHog` option. `0.2.0` does not know them.
+
 ### License and notices
 
 Marque is licensed under `AGPL-3.0-only`. The package includes the full text in `LICENSE` and the host
 icon credits in `assets/hosts/README.md`. The matching source is
-`marque-source-0.2.0.tar.gz` with its `.sha256`, built from the same tree by
+`marque-source-0.3.0.tar.gz` with its `.sha256`, built from the same tree by
 `npm run release:source`. Keep it with the package it matches.
 
 ## What the source archive contains
@@ -260,7 +290,8 @@ committed yet are included and nothing else is:
   (sources, including the SQS consumer `adapters/aws/consumer.mjs` and `consumer.test.mjs`, and the Vercel
   overlay `overlay.mjs`, `prebuilt-bundle.mjs` and `rewrites.mjs`, tests including `overlay.test.mjs`, docs and config templates)
 - `integration/`, including `analytics-queue.test.mjs`, the opt-in live suite
-  `analytics-queue-redis.live.mjs`, `aws-queue.test.mjs` and `analytics-overlay-postgres-posthog.test.mjs`
+  `analytics-queue-redis.live.mjs`, `aws-queue.test.mjs`, `analytics-overlay-postgres-posthog.test.mjs` and
+  `analytics-vercel-posthog-direct.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
 - `examples/analytics-collector/`: only `collector.mjs` and its `README.md`, by exact name
 - `examples/analytics-queue/`: only `ingress.mjs`, `worker.mjs`, `redis-client.mjs` and their `README.md`, by exact name

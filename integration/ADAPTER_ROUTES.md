@@ -206,7 +206,7 @@ Only `GET`s from the three reader tokens on enrolled paths are counted. The page
 | `static`, nginx | nginx access log | [`nginx-analytics.conf`](../adapters/static/nginx-analytics.conf), read through `access-log.mjs` | Same as Node, plus locations with their own `access_log` unless the line is repeated |
 | `static`, Caddy | Caddy access log | [`Caddyfile.analytics`](../adapters/static/Caddyfile.analytics), read through `access-log.mjs` | Same as Node |
 | `vercel` | Route Handler | `analytics` option on `createHandler` | Requests that the rewrite's `missing` headers keep off the handler, and static files served first on non-Next deployments |
-| `vercel`, static site | Edge middleware | `--analytics-json`, `--analytics-http`, or both on `prebuilt.mjs` | Requests that the route's `missing` headers keep off the middleware |
+| `vercel`, static site | Edge middleware | `--analytics-json`, with or without one of `--analytics-http` and [`--analytics-posthog`](../adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog), on `prebuilt.mjs` or `overlay.mjs`. HTTP and PostHog are mutually exclusive. PostHog uses `createPostHogSink` directly in `waitUntil`, with no collector, queue, or cron job | Requests that the route's `missing` headers keep off the middleware |
 | `cloudflare` | Worker | `MARQUE_ANALYTICS` Analytics Engine binding, `MARQUE_ANALYTICS_JSON = "true"`, or the `analytics` option on `createWorker` | Requests with query parameters (Cloudflare exact routes without `*` do not invoke the Worker on them) |
 | `aws` | Lambda | `AnalyticsJson=true` stack parameter for JSON lines in CloudWatch, `AnalyticsDurable=true` for a queue (SQS by default, SNS fan-out with `AnalyticsDurableTransport=sns`) drained by `adapters/aws/consumer.mjs`, or both | Every bypass (query string, credentials, framework headers) that the CloudFront function sends straight to your site |
 
@@ -238,7 +238,7 @@ Only `GET`s from the three reader tokens on enrolled paths are counted. The page
 | `cloudflare` | `MARQUE_METRICS = "true"`, or `metrics: true` on `createWorker` | Nothing on a deployed Worker, so `null`. The clock freezes while code runs, and Marque's work after the origin's body arrives is all synchronous | `null`. A colo says where the request arrived, not where the Worker is set to run | `null` |
 | `aws` | `Metrics=true` stack parameter (`MARQUE_METRICS`), or `metrics: true` in code | `optimize()`, after the origin's body has been read | The Lambda's own `AWS_REGION` | `null` |
 | `static`, Node | `metrics: true` beside `analytics` | Finding and reading the variant, and building the response | `null` | `null` |
-| `vercel`, static site | `--metrics` with `--analytics-json` or `--analytics-http` | The middleware's own work | The function's own `VERCEL_REGION` | `br` or `gzip` sizes estimated at build time, not measured on the wire |
+| `vercel`, static site | `--metrics` with `--analytics-json`, `--analytics-http`, or `--analytics-posthog` (HTTP and PostHog are mutually exclusive) | The middleware's own work | The function's own `VERCEL_REGION` | `br` or `gzip` sizes estimated at build time, not measured on the wire |
 | `static`, nginx and Caddy | Not available | | | |
 | `vercel`, Route Handler or custom middleware | `metrics: true` beside `analytics` on `createHandler` or `createMiddleware` | Marque's own work, without waiting for the upstream page, its body, `loadPage`, or the cache | The function's own `VERCEL_REGION` | `null` |
 

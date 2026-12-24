@@ -1,7 +1,7 @@
 # Send events to PostHog
 
 `createPostHogSink` sends `marque.response.v1` events straight to a PostHog project from
-your server, so you can chart them next to your product data. It is opt-in, has no
+your server or Edge function, so you can chart them next to your product data. It is opt-in, has no
 dependency and does not use the PostHog SDK. Marque itself stays vendor-neutral: this is one
 destination among [several](./README.md#record-events), and nothing loads it until you do.
 
@@ -37,6 +37,58 @@ PostHog stays unreachable for longer than the sink retries.
 A missing or invalid value then fails that delivery without a request. Fixed values are
 checked at once, and `createPostHogSink` throws if they are invalid. The error never quotes
 them.
+
+### Direct from Vercel static and overlay builds
+
+On Vercel you do not have to wire the sink yourself. Builds made with `overlay.mjs`,
+`buildNativeStaticOutput` or `prebuilt.mjs` can put it in their Edge function. There is no database,
+queue, cron job or ingestion route:
+
+```sh
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+  --analytics-posthog --posthog-site-id site.example --posthog-host us \
+  --posthog-token-env POSTHOG_PROJECT_TOKEN --analytics-env production
+```
+
+In a build script, pass the same settings as `analyticsPostHog`. The token is read on the deployment,
+never by the build. The events are the ones described below, so the same dashboard shows them.
+[The Vercel guide](../adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog)
+has the setup, how Production and Preview are kept apart, and the limits.
+
+### Direct or durable
+
+The quick start and the Vercel option above are **direct**: one try with a few retries, then the event is
+gone. The two setups below are **durable**: they store the event first.
+
+| | Direct | Queue or outbox |
+|---|---|---|
+| You run | Nothing | A Redis, Valkey, SQS or Postgres queue, and a worker or cron job |
+| PostHog is down for a minute | The event is lost after the retries, within about 10 seconds by default | The event waits, and is sent later |
+| PostHog refuses it, for example a wrong token | Lost, with a reason in your logs | Kept, to fix and replay |
+| The host stops the work early | Lost, perhaps without a log line | Lost only if it was not stored yet |
+| Can you replay events? | No | Yes, while they are stored |
+| [`marque_worker_heartbeat`](#marque_worker_heartbeat) | Never sent, as there is no worker | Sent, if your worker reports it |
+| Watch | Runtime error logs for `analytics_posthog_error`, and a live check now and then | The queue's depth, age and dead letters, and that the worker ran |
+
+Start with direct delivery if you can accept a gap in the charts after an outage. Choose a queue or
+outbox if you cannot.
+
+**`onError` is your only signal** when you wire the sink yourself: `createPostHogSink` logs nothing on its
+own. The generated Vercel functions already log each failure as `analytics_posthog_error`.
+[Monitor delivery from outside](../examples/analytics-posthog/README.md#monitor-delivery-from-outside) has
+both sets of checks.
+
+#### From an outbox to direct delivery
+
+- **Never send the same visits both ways.** The two paths give one event different UUIDs, so PostHog counts it
+  twice. Switch in one deployment. A Vercel build refuses `--analytics-http` with `--analytics-posthog`.
+- **Drain before you turn off the worker.** Keep the intake, worker and cron job until no older deployment
+  sends to them and the outbox has nothing pending or leased. Replay its dead letters, or decide to give them
+  up.
+- **Keep the `siteId`,** so that your charts continue.
+
+[Move from a Postgres or Supabase outbox](../adapters/vercel/README.md#move-from-a-postgres-or-supabase-outbox) has
+every step, and how to go back.
 
 ### With a durable queue
 
@@ -270,7 +322,8 @@ await derivePostHogEventUuid(idempotencyKey);
 
 [`examples/analytics-posthog/`](../examples/analytics-posthog/README.md) in the source checkout
 creates a dashboard for these two events with the `hog` CLI, in a way you can repeat for each
-project. It updates a dashboard from an earlier version in place.
+project. It updates a dashboard from an earlier version in place. For direct delivery, add
+`--no-worker-health` to leave out the one panel that needs heartbeats.
 
 ## Privacy and your product metrics
 
@@ -358,6 +411,8 @@ key and the UUID.
 
 ## Worker heartbeat
 
+For a queue worker or forwarder. Direct delivery sends none.
+
 `sink.reportWorkerHealth(snapshot, options)` sends one `marque_worker_heartbeat`. Call it after
 every run: it sends far fewer than you report.
 
@@ -388,7 +443,8 @@ interval.
   After setup, look for the event in PostHog itself.
 - **Silence is not health.** A heartbeat cannot report that the worker stopped, that cron never
   ran or that PostHog is unreachable. **Pair it with a monitor outside this path**: a check that
-  cron ran, and an alert on the outbox's age and dead letters.
+  cron ran, and an alert on the outbox's age and dead letters. With direct delivery there is no
+  heartbeat at all: alert on your runtime error logs instead.
 - **The assistant is a hint.** It comes from the `User-Agent`, which anyone can send.
 - **CDN cache hits are invisible.** Requests that never reach the adapter are not counted.
 - **Bytes are not wire bytes.** They are decoded sizes of the original HTML and of the HTML or
