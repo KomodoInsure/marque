@@ -7,7 +7,7 @@ import { connect } from "node:net";
 import { inspect } from "node:util";
 import { createHttpSink } from "./http.mjs";
 import { createAnalyticsIngressHandler, createNodeIngressHandler, INGRESS_DEFAULTS } from "./ingress.mjs";
-import { EVENT_KEYS, serializeEvent } from "./schema.mjs";
+import { EVENT_EXTENDED_KEYS, EVENT_KEYS, EVENT_METRICS_KEYS, serializeEvent } from "./schema.mjs";
 
 const URL_OK = "https://ingress.example/v1/events?secret-query=1";
 const TOKEN = "ingest-token-1";
@@ -776,14 +776,14 @@ test("Node: a connection is kept after an answer that read or can skip the body"
 });
 
 /** Send one request whose body is read before the handler runs, which then finds `props` on it. A function is a getter. */
-async function sendConsumed(props, { options, ...request } = {}) {
+async function sendConsumed(props, { options, stored = event(), ...request } = {}) {
   let result;
   await withServer({ ...options }, async ({ port, store }) => {
     // Declares no length by default, so that only what the framework left can be too large.
     const { status, text } = await send(port, { headers: nodeHeaders(null, "Transfer-Encoding", "chunked"), ...request });
     const { error, reason } = JSON.parse(text);
     assert.equal(store.lines.size, status === 201 ? 1 : 0);
-    if (status === 201) assert.equal(store.lines.get(KEY), serializeEvent(event()));
+    if (status === 201) assert.equal(store.lines.get(KEY), serializeEvent(stored));
     result = [status, error, reason].filter(value => value !== undefined);
   }, async (handler, req, res) => {
     for await (const chunk of req) void chunk;
@@ -868,4 +868,129 @@ test("Node: no response or log entry carries request data", async () => {
     const output = inspect([failed, refused, logs]);
     for (const secret of [TOKEN, KEY, "secret", "/pricing", "boom", "ingress.example", "127.0.0.1"]) assert.ok(!output.includes(secret), secret);
   });
+});
+
+// --- The metrics extension -----------------------------------------------------------------------
+
+/** The optional extension of an event, fully measured. */
+const metrics = (overrides = {}) => ({
+  schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+  compressedBytesBefore: 2101, compressedBytesAfter: 913, ...overrides,
+});
+/** The same object with its keys the other way round, nested ones too. */
+const reversed = value => (value === null || typeof value !== "object" ? value
+  : Object.fromEntries(Object.entries(value).reverse().map(([key, inner]) => [key, reversed(inner)])));
+
+const UNCOMPRESSED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+const NO_BYTES = { htmlBytesBefore: null, htmlBytesAfter: null };
+const EXTENDED_EVENTS = {
+  "Markdown with br": event({ metrics: metrics() }),
+  "HTML with gzip in no measurable time": event({ metrics: metrics({ format: "html", processingUs: 0, compression: "gzip" }) }),
+  "nothing measured": event({ metrics: metrics({ format: null, processingUs: null, region: null, ...UNCOMPRESSED }) }),
+  "a bypass": event({ result: "original", reason: "query_string", ...NO_BYTES, metrics: metrics({ format: null, ...UNCOMPRESSED }) }),
+  "an error": event({ result: "error", reason: "upstream_5xx", ...NO_BYTES, metrics: metrics({ format: null, processingUs: 5_000_000, ...UNCOMPRESSED }) }),
+};
+const { region: _, ...WITHOUT_REGION } = metrics();
+const SECRET = "secret-metric";
+/** Events whose `metrics` are not in the contract, each with the schema's code for it. */
+const MALFORMED = [
+  ...[null, SECRET, 7, [metrics()]].map(value => [event({ metrics: value }), "invalid_metrics"]),
+  ...[{}, WITHOUT_REGION, metrics({ [SECRET]: 1 })].map(value => [event({ metrics: value }), "invalid_metrics_keys"]),
+  ...[
+    [{ schema: SECRET }, "invalid_metrics_schema"], [{ format: SECRET }, "invalid_format"],
+    ...[-1, 1.5, "1", 3_600_000_001].map(processingUs => [{ processingUs }, "invalid_processing_us"]),
+    ...[SECRET.toUpperCase(), `${SECRET} `, "", 1].map(region => [{ region }, "invalid_region"]),
+    [{ compression: SECRET }, "invalid_compression"], [{ compression: null }, "invalid_compression"],
+    ...[-1, null].map(compressedBytesBefore => [{ compressedBytesBefore }, "invalid_compressed_bytes_before"]),
+    ...["1", null].map(compressedBytesAfter => [{ compressedBytesAfter }, "invalid_compressed_bytes_after"]),
+  ].map(([overrides, reason]) => [event({ metrics: metrics(overrides) }), reason]),
+  [event({ result: "original", reason: "no_change", metrics: metrics() }), "invalid_format"],
+  [event({ result: "error", reason: "upstream_5xx", ...NO_BYTES, metrics: metrics() }), "invalid_format"],
+  [event({ result: "error", reason: "upstream_5xx", ...NO_BYTES, metrics: metrics({ format: null }) }), "invalid_compression"],
+  [{ ...event({ metrics: metrics() }), [SECRET]: 1 }, "invalid_keys"],
+];
+
+/** Send each body to the same kind of ingress, over Web requests or a Node socket: `[status, text]` for each. */
+const TRANSPORTS = {
+  async Web(bodies, overrides) {
+    const { handler, store, logs } = setup(overrides);
+    const answers = [];
+    for (const [key, body] of bodies) {
+      const response = await handler(post({ body, headers: { "Idempotency-Key": key } }));
+      answers.push([response.status, await response.text()]);
+    }
+    return { answers, store, logs };
+  },
+  async Node(bodies, overrides) {
+    const answers = [];
+    let state;
+    await withServer(overrides, async ({ port, store, logs }) => {
+      for (const [key, body] of bodies) {
+        const headers = nodeHeaders(body).map(value => (value === KEY ? key : value));
+        const { status, text } = await send(port, { body, headers });
+        answers.push([status, text]);
+      }
+      state = { store, logs };
+    });
+    return { answers, ...state };
+  },
+};
+const CREATED = [201, '{"ok":true,"duplicate":false}'];
+const DUPLICATE = [200, '{"ok":true,"duplicate":true}'];
+const CONFLICT = [409, '{"ok":false,"error":"idempotency_conflict"}'];
+
+for (const [name, sendAll] of Object.entries(TRANSPORTS)) {
+  test(`${name}: base and extended events reach the store whole and in canonical order`, async () => {
+    const events = [event(), ...Object.values(EXTENDED_EVENTS)];
+    const { answers, store } = await sendAll(events.map((value, i) => [`mixed-key-${i}`, JSON.stringify(reversed(value))]));
+    assert.deepEqual(answers, events.map(() => CREATED));
+    assert.deepEqual(store.calls.map(([key, line, given]) => [key, line, JSON.stringify(given)]), events.map((value, i) => {
+      const line = JSON.stringify(value);
+      return [`mixed-key-${i}`, line, line];
+    }));
+    const [[, , base], [, , extended]] = store.calls;
+    assert.deepEqual([Object.keys(base), Object.keys(extended)], [EVENT_KEYS, EVENT_EXTENDED_KEYS]);
+    assert.deepEqual(Object.keys(extended.metrics), EVENT_METRICS_KEYS);
+  });
+
+  test(`${name}: reordered metrics are a duplicate, and changed, added or removed ones a conflict`, async () => {
+    const original = event({ metrics: metrics() });
+    const { answers, store } = await sendAll([
+      original, { ...original, metrics: reversed(original.metrics) }, reversed(original),
+      event({ metrics: metrics({ processingUs: 1835 }) }), event({ metrics: metrics({ region: null }) }), event(), original,
+    ].map(value => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(answers, [CREATED, DUPLICATE, DUPLICATE, CONFLICT, CONFLICT, CONFLICT, DUPLICATE]);
+    assert.deepEqual([...store.lines], [[KEY, JSON.stringify(original)]]);
+
+    const upgraded = await sendAll([event(), original].map(value => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(upgraded.answers, [CREATED, CONFLICT], "a key keeps the event it was first used for");
+  });
+
+  test(`${name}: malformed metrics are a 400 with a fixed code, and reveal nothing`, async () => {
+    const { answers, store, logs } = await sendAll(MALFORMED.map(([value]) => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(answers, MALFORMED.map(([, reason]) => [400, JSON.stringify({ ok: false, error: "invalid_event", reason })]));
+    assert.deepEqual(logs.map(entry => entry.reason), MALFORMED.map(([, reason]) => reason));
+    assert.equal(store.calls.length, 0);
+    assert.doesNotMatch(inspect([answers, logs]), new RegExp(SECRET, "i"));
+  });
+}
+
+test("Node: an extended body that a framework already parsed keeps its metrics", async () => {
+  const stored = event({ metrics: metrics() });
+  assert.deepEqual(await sendConsumed({ body: reversed(stored) }, { stored }), [201]);
+  const malformed = event({ metrics: metrics({ format: SECRET }) });
+  assert.deepEqual(await sendConsumed({ body: malformed }), [400, "invalid_event", "invalid_format"]);
+});
+
+test("a lost ACK of an extended event is retried to a duplicate with the same bytes", async () => {
+  const { handler, store } = setup();
+  let sent = 0;
+  const fetch = async (url, init) => {
+    const response = await handler(new Request(url, init));
+    if (++sent === 1) throw new TypeError("connection reset");
+    return response;
+  };
+  const extended = event({ metrics: metrics() });
+  assert.deepEqual(pick(await sinkFor(handler, { fetch })(reversed(extended))), [true, "ack", 200, 2]);
+  assert.deepEqual(store.calls.map(([, line]) => line), Array(2).fill(JSON.stringify(extended)));
 });

@@ -37,12 +37,12 @@ function createClock(ms = T0) {
 }
 
 /** A cache with a scripted origin; `respond` answers once the queue is empty. */
-function rig(options = {}) {
+function rig({ create = createCompactHtmlCache, transform, ...options } = {}) {
   const clock = createClock();
   const queue = [];
   const failures = [];
   const r = { clock, calls: [], failures, respond: () => page("v1") };
-  r.cache = createCompactHtmlCache({
+  r.cache = create({
     now: clock, storeTimeoutMs: 10_000, onStoreError: failure => { failures.push(failure); }, ...options,
   });
   r.script = (...answers) => { queue.push(...answers); };
@@ -53,7 +53,7 @@ function rig(options = {}) {
       const next = queue.length > 0 ? queue.shift() : r.respond;
       return typeof next === "function" ? next() : next;
     },
-    transform: async response => ({ response, rewritten: response.status === 200 }),
+    transform: transform ?? (async response => ({ response, rewritten: response.status === 200 })),
   });
   r.get = async (headers, url) => {
     const result = await r.send(headers, url);
@@ -120,7 +120,7 @@ describe("cache modules", () => {
 
   test("the runtime modules use Web APIs only and never load a backend", async () => {
     const want = {
-      "policy.mjs": ["../core/policy.mjs"], "memory.mjs": ["./policy.mjs"], "front.mjs": ["./memory.mjs", "./policy.mjs"],
+      "policy.mjs": ["../core/negotiation.mjs", "../core/policy.mjs"], "memory.mjs": ["./policy.mjs"], "front.mjs": ["./memory.mjs", "./policy.mjs"],
       "index.mjs": ["./front.mjs", "./memory.mjs", "./policy.mjs"],
     };
     for (const [name, specifiers] of Object.entries(want)) {
@@ -128,6 +128,19 @@ describe("cache modules", () => {
       for (const text of ['"node:', "process.", "Buffer", "require(", "import(", "redis.mjs"]) assert.ok(!source.includes(text), `${name}: ${text}`);
       assert.deepEqual([...new Set(importsOf(source))].sort(), specifiers, name);
     }
+  });
+
+  test("the cache loads core's header rules only, never its HTML or Markdown code", async () => {
+    const seen = new Set();
+    const visit = async url => {
+      if (seen.has(url.href)) return;
+      seen.add(url.href);
+      for (const specifier of importsOf(await readFile(url, "utf8"))) await visit(new URL(specifier, url));
+    };
+    await visit(new URL("index.mjs", import.meta.url));
+    const root = new URL("../", import.meta.url).href;
+    assert.deepEqual([...seen].map(href => href.slice(root.length)).filter(file => !file.startsWith("cache/")).sort(),
+      ["core/negotiation.mjs", "core/policy.mjs", "core/reader.mjs"]);
   });
 
   test("index.mjs exports the public names", () => {
@@ -235,10 +248,12 @@ describe("cache options", () => {
 
   test("booleans, origins and header names are checked as before", () => {
     for (const options of [
-      { coalesce: 1 }, { coalesce: null }, { requestIdentityEncoding: "true" }, { allowedOrigins: [] }, { allowedOrigins: "https://a.example" },
+      { coalesce: 1 }, { coalesce: null }, { markdown: "true" }, { markdown: 1 }, { markdown: null }, { requestIdentityEncoding: "true" }, { allowedOrigins: [] }, { allowedOrigins: "https://a.example" },
       { allowedOrigins: ["https://a.example/path"] }, { allowedVaryHeaders: ["cookie"] }, { allowedVaryHeaders: ["x-api-key"] }, { allowedVaryHeaders: ["Accept"] },
       { allowedVaryHeaders: "accept" }, { absentOnlyVaryHeaders: ["authorization"] }, { extraReplayHeaders: ["set-cookie"] }, { extraReplayHeaders: ["x-vercel-id"] },
     ]) rejects(options);
+    assert.throws(() => createCompactHtmlCache({ markdown: "true" }), { name: "TypeError", message: "marque: cache markdown must be a boolean" });
+    assert.deepEqual([{}, { markdown: undefined }, { markdown: true }].map(options => policy.normalizeCacheOptions(options).markdown), [false, false, true]);
     assert.throws(() => createCompactHtmlCache({ maxEntry: 1 }), { message: 'marque: unknown cache option "maxEntry"' });
     assert.ok(createCompactHtmlCache({ allowedOrigins: ["https://a.example"], allowedVaryHeaders: ["x-country"], absentOnlyVaryHeaders: ["rsc"], extraReplayHeaders: ["x-version"] }));
   });
@@ -1970,5 +1985,258 @@ describe("a store that fails, hangs or lies", () => {
     await finishA(page("v2", vary));
     assert.deepEqual(await finishB(page("v3", vary)), ["miss", "v3"]);
     assert.deepEqual([await a.get(), await b.get()], [["hit", "v3"], ["hit", "v3"]], "a reader has already seen v3");
+  });
+});
+
+// --- HTML and Markdown -------------------------------------------------------------
+
+describe("the cache holds HTML only", () => {
+  const MARKDOWN = { accept: "text/markdown" };
+  const HTML = { accept: "text/html" };
+  const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+  /** What core.optimize(…, { markdown: true }) makes of a page for this request. */
+  const respondAs = (type, body) => new Response(body, { headers: { "content-type": type, "cache-control": "private, no-store", vary: "User-Agent, Accept" } });
+  const varyOf = response => response.headers.get("vary").toLowerCase().split(",").map(name => name.trim());
+  const WANTS_HTML = [
+    {}, HTML, { accept: "text/html, text/markdown;q=0.5" }, { accept: "text/html, text/markdown" }, { accept: "text/markdown, text/html" },
+    { accept: "*/*" }, { accept: "text/*" }, { accept: "text/markdown;q=0" }, { accept: "text/markdown;q=2" }, { accept: 'text/markdown, "' },
+  ];
+  const WANTS_MARKDOWN = [
+    MARKDOWN, { accept: "text/markdown;q=1, text/html;q=0.5" }, { accept: "text/html;q=0.5, TEXT/Markdown ; q=0.6" }, { accept: "text/markdown, */*;q=0.1" },
+  ];
+  /** The store with every call counted. A memory store stays as it is: the cache knows it by its brand. */
+  const spyOn = store => {
+    const spy = { calls: 0, store };
+    if (store && !isMemoryCacheStore(store)) {
+      spy.store = Object.fromEntries(Object.entries(store).map(([name, run]) => [name, (...args) => { spy.calls++; return run(...args); }]));
+    }
+    return spy;
+  };
+
+  test("ensureVaryAccept() adds Accept once", () => {
+    for (const [value, want] of [
+      [null, "Accept"], ["", "Accept"], ["User-Agent", "User-Agent, Accept"], ["Accept-Encoding, User-Agent", "Accept-Encoding, User-Agent, Accept"],
+      ["ACCEPT ,User-Agent", "ACCEPT, User-Agent"], ["*", "*"], ["User-Agent, *", "User-Agent, *"],
+    ]) assert.equal(policy.ensureVaryAccept(value), want, String(value));
+  });
+
+  test("mixed traffic: readers that take HTML share one page that varies on Accept, the others bypass it", async () => {
+    // What core makes of the page for this reader, in the format its Accept asks for.
+    const compact = { type: "text/html; charset=utf-8", text: "compact" };
+    const send = (cache, headers, calls) => cache.resolve({
+      request: new Request(URL_X, { headers }),
+      fetchUpstream: async () => { calls.push(headers); return page("v1"); },
+      transform: async () => ({
+        response: WANTS_MARKDOWN.includes(headers) ? respondAs(MARKDOWN_TYPE, "# v1") : respondAs(compact.type, compact.text), rewritten: true,
+      }),
+    });
+    for (const makeStore of [() => undefined, createMemoryCacheStore, createRemoteStore, createMinimalStore]) {
+      for (const first of WANTS_HTML) {
+        const spy = spyOn(makeStore());
+        const cache = createCompactHtmlCache({ now: createClock(), storeTimeoutMs: 10_000, store: spy.store, markdown: true });
+        const calls = [];
+        const expectHtml = async (headers, status) => {
+          const { cacheStatus, response } = await send(cache, headers, calls);
+          assert.deepEqual([cacheStatus, response.headers.get("content-type"), await response.text()], [status, compact.type, compact.text], JSON.stringify(headers));
+          assert.deepEqual(varyOf(response), ["user-agent", "accept"]);
+        };
+        const expectMarkdown = async headers => {
+          const before = [spy.calls, cache.stats()];
+          const { cacheStatus, response } = await send(cache, headers, calls);
+          assert.deepEqual([cacheStatus, response.headers.get("content-type"), await response.text()], ["bypass", MARKDOWN_TYPE, "# v1"], headers.accept);
+          assert.deepEqual([spy.calls, cache.stats()], [before[0], { ...before[1], bypassed: before[1].bypassed + 1 }]);
+        };
+        await expectMarkdown(MARKDOWN); // on an empty cache too
+        await expectHtml(first, "miss");
+        for (const headers of WANTS_MARKDOWN) {
+          await expectMarkdown(headers);
+          await expectHtml(first, "hit");
+        }
+        for (const headers of WANTS_HTML) await expectHtml(headers, "hit");
+        assert.equal(calls.length, 2 + WANTS_MARKDOWN.length);
+        assert.equal(cache.stats().stored, 1);
+      }
+    }
+  });
+
+  test("a request that prefers Markdown never touches the store, and never gets the stored HTML", async () => {
+    for (const makeStore of [() => undefined, createMemoryCacheStore, createRemoteStore]) {
+      const spy = spyOn(makeStore());
+      let answer = () => respondAs(MARKDOWN_TYPE, "# v1");
+      const r = rig({
+        store: spy.store, markdown: true,
+        transform: async response => ({ response: response.headers.has("x-markdown") ? answer() : response, rewritten: true }),
+      });
+      assert.deepEqual([await r.get(HTML), await r.get(HTML)], [["miss", "v1"], ["hit", "v1"]]);
+      const before = r.cache.stats();
+      spy.calls = 0;
+
+      r.script(page("v1", { "x-markdown": "1" }));
+      const { cacheStatus, response } = await r.send(MARKDOWN);
+      assert.deepEqual([cacheStatus, response.headers.get("content-type"), await response.text()], ["bypass", MARKDOWN_TYPE, "# v1"]);
+      // Core found no safe Markdown: this reader's HTML is not stored either.
+      answer = () => respondAs("text/html", "compact");
+      r.script(page("v1", { "x-markdown": "1" }));
+      assert.deepEqual(await r.get(MARKDOWN), ["bypass", "compact"]);
+      // Nor does what the origin tells this reader withdraw the page of others.
+      r.script(page("v2", { "cache-control": "private" }));
+      assert.deepEqual(await r.get({ ...MARKDOWN, ...NO_CACHE }), ["bypass", "v2"]);
+
+      assert.equal(spy.calls, 0);
+      assert.deepEqual(r.cache.stats(), { ...before, bypassed: before.bypassed + 3 });
+      assert.deepEqual(await r.get(HTML), ["hit", "v1"]);
+    }
+  });
+
+  test("readers that prefer Markdown do not wait for a fetch under way", async () => {
+    const r = rig({ markdown: true });
+    let arrive;
+    r.script(() => new Promise(resolve => { arrive = () => resolve(page("v1")); }));
+    const slow = r.get(HTML);
+    assert.deepEqual(await r.get(MARKDOWN), ["bypass", "v1"]);
+    arrive();
+    assert.deepEqual([await slow, r.calls.length], [["miss", "v1"], 2]);
+  });
+
+  test("Markdown from transform() is served and never stored, and the stored HTML stays", async () => {
+    for (const options of [{}, { markdown: true }]) {
+      for (const makeStore of [() => undefined, createMemoryCacheStore, createRemoteStore, createMinimalStore]) {
+        let type = MARKDOWN_TYPE;
+        const r = rig({ ...options, store: makeStore(), transform: async response => ({ response: respondAs(type, await response.text()), rewritten: true }) });
+        for (let i = 0; i < 2; i++) {
+          const { cacheStatus, response } = await r.send(HTML);
+          assert.deepEqual([cacheStatus, response.headers.get("content-type"), await response.text()], ["miss", MARKDOWN_TYPE, "v1"]);
+        }
+        assert.equal(r.cache.stats().stored, 0);
+
+        type = "text/html; charset=utf-8";
+        assert.deepEqual([await r.get(HTML), await r.get(HTML)], [["miss", "v1"], ["hit", "v1"]]);
+        type = MARKDOWN_TYPE;
+        assert.deepEqual(await r.get({ ...HTML, ...NO_CACHE }), ["miss", "v1"]);
+        const { cacheStatus, response } = await r.send(HTML);
+        assert.deepEqual([cacheStatus, response.headers.get("content-type")], ["hit", "text/html; charset=utf-8"]);
+        assert.deepEqual([r.cache.stats().stored, r.cache.stats().invalidated], [1, 0]);
+
+        // The origin's own word still counts: a page that is private now is withdrawn.
+        r.script(page("v2", { "cache-control": "private" }), page("v3"));
+        assert.deepEqual(await r.get({ ...HTML, ...NO_CACHE }), ["miss", "v2"]);
+        assert.deepEqual(await r.get(HTML), ["miss", "v3"]);
+        assert.deepEqual(r.failures, []);
+      }
+    }
+  });
+
+  /** Every spelling core reads as HTML in UTF-8, though a stricter reading of the header would not. */
+  const HTML_TYPES = ["text/html; charset=utf-8;", "text/html;charset=UTF-8; profile=x", "text/html; charset=unicode-1-1-utf-8"];
+
+  test("every Content-Type core accepts as UTF-8 HTML is stored and replayed, and no other", async () => {
+    for (const value of [...HTML_TYPES, "text/html", 'text/html; charset="utf-8"', "text/html; charset=us-ascii"]) assert.equal(policy.isCompactHtmlType(value), true, value);
+    for (const value of [null, "", MARKDOWN_TYPE, "text/html; charset=iso-8859-1", "text/html; charset=utf-8x", "text/htmlx"]) assert.equal(policy.isCompactHtmlType(value), false, String(value));
+
+    for (const makeStore of [() => undefined, createMemoryCacheStore, createRemoteStore, createMinimalStore]) {
+      for (const options of [{}, { markdown: true }]) {
+        for (const type of HTML_TYPES) {
+          const store = makeStore();
+          const make = () => {
+            const r = rig({ ...options, store });
+            r.respond = () => page("v1", { "content-type": type });
+            return r;
+          };
+          const r = make();
+          for (const status of ["miss", "hit"]) {
+            const { cacheStatus, response } = await r.send(HTML);
+            assert.deepEqual([cacheStatus, response.headers.get("content-type"), await response.text()], [status, type, "v1"], type);
+          }
+          const { stored, hits, storeErrors } = r.cache.stats();
+          assert.deepEqual([stored, hits, storeErrors, r.failures], [1, 1, 0, []], type);
+          if (store) {
+            const other = make(); // another instance, such as one after an upgrade
+            assert.deepEqual([await other.get(HTML), other.cache.stats().storeErrors, other.failures], [["hit", "v1"], 0, []], type);
+          }
+        }
+        for (const type of [MARKDOWN_TYPE, "text/html; charset=iso-8859-1"]) {
+          const r = rig({ ...options, store: makeStore(), transform: async response => ({ response: respondAs(type, await response.text()), rewritten: true }) });
+          assert.deepEqual([await r.get(HTML), await r.get(HTML)], [["miss", "v1"], ["miss", "v1"]], type);
+          assert.deepEqual([r.cache.stats().stored, r.failures], [0, []], type);
+        }
+      }
+    }
+  });
+
+  test("Markdown of a newer version drops the stored HTML of the older one, and of the same version keeps it", async () => {
+    for (const options of [{}, { markdown: true }]) {
+      for (const makeStore of [() => undefined, createMemoryCacheStore, createRemoteStore, createMinimalStore]) {
+        let type = "text/html; charset=utf-8";
+        const r = rig({ ...options, store: makeStore(), transform: async response => ({ response: respondAs(type, await response.text()), rewritten: true }) });
+        const refresh = async version => {
+          type = MARKDOWN_TYPE;
+          r.script(page(version, { etag: `"${version.slice(1)}"` }));
+          const { cacheStatus, response } = await r.send({ ...HTML, ...NO_CACHE });
+          assert.deepEqual([cacheStatus, response.headers.get("content-type"), await response.text()], ["miss", MARKDOWN_TYPE, version]);
+          type = "text/html; charset=utf-8";
+        };
+        r.script(page("v1", { etag: '"1"' }));
+        assert.deepEqual(await r.get(HTML), ["miss", "v1"]);
+
+        await refresh("v1");
+        assert.deepEqual([await r.get(HTML), r.cache.stats().invalidated], [["hit", "v1"], 0], "the same ETag");
+
+        await refresh("v2");
+        if (makeStore !== createMinimalStore) assert.equal(r.cache.stats().invalidated, 1); // that store counts nothing
+        r.script(page("v2", { etag: '"2"' }));
+        assert.deepEqual([await r.get(HTML), await r.get(HTML)], [["miss", "v2"], ["hit", "v2"]], "never v1 again");
+        assert.deepEqual([r.calls.length, r.failures], [4, []]);
+      }
+    }
+  });
+
+  test("a shared entry that is not HTML is refused; one without a type is not", async () => {
+    const memory = createMemoryCacheStore();
+    await rig({ store: memory }).get(HTML);
+    const { entries: [good] } = await memory.getUrl(URL_X, { nowMs: T0 });
+    const typed = value => ({ ...good, replayHeaders: value === null ? [] : [["content-type", value]] });
+    const config = policy.normalizeCacheOptions({});
+    for (const value of [null, "text/html", "text/html; charset=utf-8", ...HTML_TYPES]) assert.ok(policy.validateStoredEntry(typed(value), config, URL_X), String(value));
+    for (const value of [MARKDOWN_TYPE, "text/markdown", "TEXT/MARKDOWN", "text/plain", "", "text/html; charset=latin1", "text/html; charset=iso-8859-1", "text/html, text/markdown"]) {
+      assert.equal(policy.validateStoredEntry(typed(value), config, URL_X), null, value);
+      for (const options of [{}, { frontCache: true }, { markdown: true }, { frontCache: true, markdown: true }]) {
+        const store = createRemoteStore();
+        const { getUrl } = store;
+        const token = (await getUrl(URL_X, { scope: SCOPE })).token;
+        store.getUrl = async () => ({ entries: [typed(value)], token });
+        const r = rig({ store, ...options });
+        r.script(page("v2"));
+        const { cacheStatus, response } = await r.send(HTML);
+        assert.deepEqual([cacheStatus, response.headers.get("content-type"), await response.text()], ["miss", "text/html", "v2"], value);
+        assert.deepEqual(r.failures, [{ op: "getUrl", reason: "invalid_entry" }], value);
+      }
+    }
+  });
+
+  test("a page stored without the option is replayed with it to vary on Accept too", async () => {
+    for (const store of [createMemoryCacheStore(), createRemoteStore(), createMinimalStore()]) {
+      const off = rig({ store });
+      const vary = { vary: "Accept-Encoding" };
+      off.script(page("v1", vary));
+      assert.deepEqual(varyOf((await off.send(HTML)).response), ["accept-encoding"], "a miss passes on what transform() made");
+      // As 0.1.0 stored it: nothing in the entry says Accept matters.
+      const { entries: [stored] } = await store.getUrl(URL_X, { scope: SCOPE, nowMs: T0 });
+      assert.equal(stored.compactVary, "Accept-Encoding, User-Agent");
+      const spy = spyOn(store);
+      const on = rig({ store: spy.store, markdown: true });
+      for (const headers of WANTS_MARKDOWN) {
+        on.script(page("v1", vary));
+        spy.calls = 0;
+        assert.deepEqual([await on.get(headers), spy.calls, on.cache.stats().hits], [["bypass", "v1"], 0, 0], headers.accept);
+      }
+      for (const [headers, status] of [[HTML, "hit"], [NO_CACHE, "revalidated"]]) {
+        on.script(notModified("v1", vary));
+        const { cacheStatus, response } = await (status === "hit" ? rig({ store, markdown: true }) : on).send(headers);
+        assert.equal(cacheStatus, status);
+        assert.deepEqual(varyOf(response), ["accept-encoding", "user-agent", "accept"]);
+      }
+      const { cacheStatus, response } = await rig({ store }).send(HTML);
+      assert.deepEqual([cacheStatus, varyOf(response)], ["hit", ["accept-encoding", "user-agent"]]);
+    }
   });
 });

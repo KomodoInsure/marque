@@ -16,12 +16,19 @@ export { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, createMiddleware } fro
  * The handler's self-fetch goes back through `route`, exactly like the real
  * self-fetch goes back through Vercel routing, so the bypass header is what
  * terminates the loop.
- * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function, cache?: boolean | object | null }} options
+ * Every option but `upstream` is as for createHandler().
+ * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function, cache?: boolean | object | null, markdown?: boolean, metrics?: boolean, siteOrigin?: string | null, nowMs?: Function, readRegion?: Function, htmlToMarkdown?: Function, prefersMarkdown?: Function }} options
  * @returns {(request: Request) => Promise<Response>}
  */
-export function createHandleRequest({ paths, upstream, loadPage, prefix = "/api/marque", analytics, waitUntil, cache }) {
+export function createHandleRequest({
+  paths, upstream, loadPage, prefix = "/api/marque", analytics, waitUntil, cache,
+  markdown, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+}) {
   const rules = marqueRewrites(paths, { prefix });
-  const handlers = createHandler({ paths, prefix, loadPage, analytics, waitUntil, cache, upstream: (request) => route(request) });
+  const handlers = createHandler({
+    paths, prefix, loadPage, analytics, waitUntil, cache, upstream: (request) => route(request),
+    markdown, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  });
 
   // The handler's route (app/api/marque/[...path]/route.js) is directly
   // reachable on the host, exactly as on Vercel; it enforces enrollment itself.

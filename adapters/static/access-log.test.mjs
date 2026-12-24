@@ -150,6 +150,17 @@ describe("access-log: rejected records", () => {
     assert.equal(normalizeAccessLogRecord({ ...nginxRecord(), [Symbol("x")]: 1 }), null);
   });
 
+  test("serving metrics: no server log measures them, so a line that has them is not ours", () => {
+    const metrics = {
+      schema: "marque.metrics.v1", format: "html", processingUs: 12, region: null,
+      compression: null, compressedBytesBefore: null, compressedBytesAfter: null,
+    };
+    for (const extra of [{ metrics }, { metrics: null }, ...Object.entries(metrics).slice(1).map(([key, value]) => ({ [key]: value }))]) {
+      assertRejected(nginxRecord(extra), JSON.stringify(extra));
+      assertRejected(caddyRecord(extra), JSON.stringify(extra));
+    }
+  });
+
   test("a repeated key: a site field named like ours would replace the value", () => {
     assert.equal(JSON.parse(CADDY.repeatedKey).page, "/leak1", "JSON.parse keeps the last one");
     assert.equal(normalizeAccessLogLine(CADDY.repeatedKey), null);

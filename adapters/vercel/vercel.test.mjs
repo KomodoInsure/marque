@@ -11,19 +11,25 @@ import { gzipSync } from "node:zlib";
 import { parseEventLine, validateEvent } from "../../analytics/index.mjs";
 import { aggregateStream } from "../../cli/report.mjs";
 import * as core from "../../core/index.mjs";
+import { htmlToMarkdown } from "../../core/markdown.mjs";
+import { mergeRobotsTag as coreMergeRobotsTag } from "../../core/optimize.mjs";
 import {
   assertOptimized, assertPassthrough, makeRequest, registerAcceptanceSuite,
 } from "../../integration/acceptance/harness.mjs";
 import { NON_READER_USER_AGENTS, USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
 import { ACCOUNT_HTML, PRICING_HTML } from "../../integration/site/pages.mjs";
+import { createMemoryCacheStore } from "./cache.mjs";
+import { CONDITIONAL_REQUEST_HEADERS, hasConditionalHeader, mergeRobotsTag } from "./contracts.mjs";
 import {
-  BYPASS_HEADER, FRAMEWORK_HEADERS, createHandleRequest, createHandler, marqueHeaders, marqueRewrites, matchRewrite,
+  BYPASS_HEADER, FRAMEWORK_HEADERS, createCompactHtmlCache, createHandleRequest, createHandler, createMiddleware, marqueHeaders, marqueRewrites,
+  matchRewrite,
 } from "./index.mjs";
 import { CACHE_STATUS_HEADERS, INTERNAL_ROUTING_HEADERS } from "./handler.mjs";
+import * as runtimeModule from "./prebuilt-runtime.mjs";
 import {
   HANDLER_ONLY_HEADERS, MISSING_HEADERS, READER_TOKENS, READER_UA_VALUE, ROOT_SEGMENT, VERCEL_MAX_MISSING,
-  compileHasValue, conditionsMatch,
+  buildMarkdownResponseHeaders, compileHasValue, conditionsMatch,
 } from "./rewrites.mjs";
 
 const READER_UA = USER_AGENTS.readers["Claude-User"];
@@ -1422,5 +1428,1102 @@ describe("vercel: opt-in response analytics", () => {
     const readme = await readFile(new URL("./README.md", import.meta.url), "utf8");
     for (const text of ["lib/marque/{core,analytics,cache,adapters/vercel}", "jsonLog: true", "waitUntil: (promise) => after(() => promise)",
       "Coverage is partial", "`filesystem`", "loadPage` avoids the self-fetch"]) assert.ok(readme.includes(text), text);
+  });
+});
+
+// ---------------------------------------------------------------- opt-in Markdown and metrics
+
+const HTML_TYPE = "text/html; charset=utf-8";
+const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+const HTML_VARY = "Accept-Encoding, User-Agent"; // what these pages get with both options off
+const NEGOTIATED_VARY = "Accept-Encoding, User-Agent, Accept";
+const WANTS_MARKDOWN = { accept: "text/markdown" };
+const PRICING = "/api/marque/pricing";
+const COMPACT_PRICING = core.optimizeHtml(PRICING_HTML);
+const EVENT_TS = "2026-12-23T09:00:00Z";
+const V1_KEYS = ["schema", "ts", "environment", "adapter", "page", "reader", "result", "reason", "htmlBytesBefore", "htmlBytesAfter"];
+const UNCOMPRESSED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+
+const markdownOf = (body, url) => htmlToMarkdown(core.optimizeHtml(body), { url });
+const measured = (fields = {}) => ({ schema: "marque.metrics.v1", format: null, processingUs: null, region: null, ...UNCOMPRESSED, ...fields });
+const v1Event = (fields = {}, metrics) => ({
+  schema: "marque.response.v1", ts: EVENT_TS, environment: "production", adapter: "vercel", page: "/pricing", reader: "Claude-User",
+  result: "compact", reason: "optimized", htmlBytesBefore: null, htmlBytesAfter: null, ...fields, ...(metrics ? { metrics } : {}),
+});
+
+/** A public page. `head` goes into its <head>; a null header is left out. */
+const kestrelPage = (head = "", version = "v1") =>
+  `<!doctype html><html lang="en"><head><title>Kestrel plans</title>${head}<style>.a{color:red}</style><script>track()</script></head>` +
+  `<body><h1>Plans ${version}</h1><p>Starter is $19 per seat per month, billed monthly on every plan.</p>` +
+  `<p>Read the <a href="/guides/migration">migration guide</a>.</p></body></html>`;
+const respondWith = (body, { status = 200, ...headers } = {}) => async () => new Response(body, {
+  status,
+  headers: Object.entries({ "content-type": HTML_TYPE, "cache-control": "public, max-age=300", vary: "Accept-Encoding", ...headers })
+    .filter(([, value]) => value !== null),
+});
+
+/** The same page with nothing left to remove: core answers "no_change". */
+const cleanPage = (head, version) => core.optimizeHtml(kestrelPage(head, version));
+
+const HTTP_DATE = "Tue, 01 Dec 2026 09:00:00 GMT";
+/** The headers of requests that only the site itself can answer, with ordinary, odd and empty values. */
+const CONDITIONS = [
+  { "if-match": '"v1"' }, { "if-match": "*" }, { "if-match": "" },
+  { "if-none-match": '"v1"' }, { "if-none-match": 'W/"v1", "v2"' }, { "if-none-match": "" },
+  { "if-modified-since": HTTP_DATE }, { "if-modified-since": "not a date" }, { "if-modified-since": "" },
+  { "if-unmodified-since": HTTP_DATE }, { "if-unmodified-since": "" },
+  { "if-none-match": '"v1"', "if-modified-since": HTTP_DATE },
+];
+
+const textOf = async (response) => ({
+  status: response.status, type: response.headers.get("content-type"), vary: response.headers.get("vary"), body: await response.text(),
+});
+const bytesOf = async (response) => ({
+  status: response.status, statusText: response.statusText, headers: [...response.headers],
+  body: await response.arrayBuffer().then((bytes) => Buffer.from(bytes).toString("hex"), () => "body failed"),
+});
+
+/** A handler with core's converter and the events it sends. `...options` goes to createHandler(). */
+function markdownHandler(options = {}) {
+  const events = [];
+  const handlers = createHandler({
+    paths: ENROLLED_PATHS, upstream: fetchOrigin, markdown: true, htmlToMarkdown,
+    analytics: { onEvent: (event) => { events.push(event); }, now: () => EVENT_TS }, ...options,
+  });
+  return { events, handlers, get: (headers = {}, path = PRICING) => handlers.GET(handlerRequest(path, headers)) };
+}
+
+/** A store that instances can share: asynchronous, and only copies cross over. */
+function sharedStore(onCall = () => {}) {
+  const memory = createMemoryCacheStore();
+  const methods = ["getUrl", "put", "invalidateUrl", "invalidatePath", "clear", "beginFetch", "renew", "supersede", "validate", "deleteEntry"];
+  return Object.fromEntries(methods.map((method) => [method, async (...args) => {
+    onCall(method);
+    return structuredClone(await memory[method](...structuredClone(args)));
+  }]));
+}
+
+/** Set VERCEL_REGION for one test; undefined removes it. */
+function setRegion(t, value) {
+  const before = process.env.VERCEL_REGION;
+  const set = (region) => { if (region === undefined) delete process.env.VERCEL_REGION; else process.env.VERCEL_REGION = region; };
+  t.after(() => set(before));
+  set(value);
+}
+
+describe("vercel: markdown and metrics are off by default", () => {
+  test("a reader that prefers Markdown gets the same compact HTML, and none of the hooks run", async () => {
+    const hook = () => assert.fail("a hook ran");
+    const hooks = { nowMs: hook, readRegion: hook, htmlToMarkdown: hook, prefersMarkdown: hook, siteOrigin: ORIGIN_URL };
+    const { headers: wantHeaders, body } = await bytesOf(await createHandler({ paths: ENROLLED_PATHS, upstream: fetchOrigin }).GET(handlerRequest(PRICING)));
+    assert.equal(new Headers(wantHeaders).get("vary"), HTML_VARY);
+    const loadPage = (path) => fetchOrigin(new Request(ORIGIN_URL + path));
+    for (const off of [{}, { markdown: false, metrics: false }, { markdown: undefined, metrics: undefined, siteOrigin: null }]) {
+      for (const source of [{}, { loadPage }, { cache: true }]) {
+        const { events, get } = markdownHandler({ markdown: undefined, ...hooks, ...off, ...source });
+        for (let i = 0; i < 2; i++) {
+          const got = await bytesOf(await get(WANTS_MARKDOWN));
+          assert.deepEqual([got.status, got.headers.filter(([name]) => name !== "etag"), got.body], [200, wantHeaders, body]);
+        }
+        const event = v1Event({ htmlBytesBefore: Buffer.byteLength(PRICING_HTML), htmlBytesAfter: Buffer.byteLength(COMPACT_PRICING) });
+        assert.deepEqual(events, [event, event]);
+        for (const e of events) assert.deepEqual(Object.keys(e), V1_KEYS);
+      }
+    }
+  });
+
+  test("originals, bypasses and errors keep the exact 10-key event", async () => {
+    const boom = new Error("down");
+    const { events, get } = markdownHandler({ markdown: false, upstream: async (request) => {
+      if (request.headers.get("x-fail")) throw boom;
+      return fetchOrigin(request);
+    } });
+    await get({ range: "bytes=0-9", ...WANTS_MARKDOWN });
+    await get(WANTS_MARKDOWN, `${PRICING}?plan=team`);
+    await assert.rejects(get({ "x-fail": "1" }), (error) => error === boom);
+    assert.deepEqual(events.map((e) => [e.result, e.reason]), [
+      ["original", "unsafe_request_header"], ["original", "query_string"], ["error", "upstream_error"],
+    ]);
+    for (const event of events) assert.deepEqual([Object.keys(event), validateEvent(event)], [V1_KEYS, { ok: true }]);
+  });
+
+  test("bad options throw a TypeError when the handler or middleware is made", () => {
+    const make = [
+      (options) => createHandler({ paths: ENROLLED_PATHS, ...options }),
+      (options) => createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, ...options }),
+      (options) => createMiddleware({ paths: ENROLLED_PATHS, loadPage: () => null, ...options }),
+    ];
+    for (const create of make) {
+      for (const name of ["markdown", "metrics"]) {
+        for (const value of [null, "true", "", 0, 1, {}, () => true]) {
+          assert.throws(() => create({ [name]: value }), { name: "TypeError", message: new RegExp(`^marque: ${name} must be`) }, `${name} ${value}`);
+        }
+      }
+      for (const siteOrigin of ["", "kestrel.example", "https://kestrel.example/pricing", "https://u:p@kestrel.example", "ftp://kestrel.example", 42]) {
+        assert.throws(() => create({ siteOrigin }), { name: "TypeError", message: /^marque: siteOrigin must be/ }, String(siteOrigin));
+      }
+      for (const siteOrigin of [undefined, null, ORIGIN_URL, `${ORIGIN_URL}/`]) assert.doesNotThrow(() => create({ siteOrigin, markdown: true, metrics: true }));
+    }
+  });
+});
+
+describe("vercel: opt-in Markdown", () => {
+  test("Markdown needs an explicit preference; everything else gets compact HTML, and both vary on Accept", async () => {
+    const { get } = markdownHandler();
+    for (const accept of ["text/markdown", "text/markdown, text/html;q=0.9", "text/html;q=0.5, text/markdown", "text/markdown, */*;q=0.1", "TEXT/Markdown;q=0.2"]) {
+      assert.deepEqual(await textOf(await get({ accept })), {
+        status: 200, type: MARKDOWN_TYPE, vary: NEGOTIATED_VARY, body: markdownOf(PRICING_HTML),
+      }, accept);
+    }
+    for (const accept of [
+      undefined, "*/*", "text/*", "text/html", "text/markdown, text/html", "text/html, text/markdown", "text/markdown;q=0.5, text/html",
+      "text/markdown;q=0", "text/plain", "text/markdown;q=2", '"text/markdown',
+    ]) {
+      assert.deepEqual(await textOf(await get(accept === undefined ? {} : { accept })), {
+        status: 200, type: HTML_TYPE, vary: NEGOTIATED_VARY, body: COMPACT_PRICING,
+      }, String(accept));
+    }
+  });
+
+  test("a prefersMarkdown that throws or gives no clear yes means HTML", async () => {
+    for (const prefersMarkdown of [() => { throw new Error("x"); }, () => "yes", async () => true, () => undefined, "text/markdown"]) {
+      assert.equal((await markdownHandler({ prefersMarkdown }).get(WANTS_MARKDOWN)).headers.get("content-type"), HTML_TYPE);
+    }
+    const seen = [];
+    const { get } = markdownHandler({ prefersMarkdown: (accept) => { seen.push(accept); return true; } });
+    assert.equal((await get()).headers.get("content-type"), MARKDOWN_TYPE);
+    assert.deepEqual(seen, [null], "it gets the header, or null without one");
+  });
+
+  test("without an injected converter it uses core's, and compact HTML while core exports none", async () => {
+    const type = typeof core.htmlToMarkdown === "function" ? MARKDOWN_TYPE : HTML_TYPE;
+    for (const converter of [undefined, null]) {
+      const response = await markdownHandler({ htmlToMarkdown: converter }).get(WANTS_MARKDOWN);
+      assert.deepEqual([response.headers.get("content-type"), response.headers.get("vary")], [type, NEGOTIATED_VARY]);
+    }
+  });
+
+  // [label, createHandler options, upstream fetches for HTML, Markdown, HTML and for Markdown, HTML, Markdown]
+  const legacyCache = () => createCompactHtmlCache({ absentOnlyVaryHeaders: FRAMEWORK_HEADERS });
+  const SOURCES = [
+    ["no cache", () => ({}), 3, 3],
+    ["loadPage", () => ({ loadPage: (path) => fetchOrigin(new Request(ORIGIN_URL + path)), upstream: () => assert.fail("no self-fetch") }), 0, 0],
+    ["loadPage before a cache", () => ({ loadPage: (path) => fetchOrigin(new Request(ORIGIN_URL + path)), cache: true, upstream: () => assert.fail("no self-fetch") }), 0, 0],
+    ["cache: true", () => ({ cache: true }), 2, 3],
+    ["cache: { store }", () => ({ cache: { store: sharedStore(), storeTimeoutMs: 30_000 } }), 2, 3],
+    ["cache: { store, frontCache }", () => ({ cache: { store: sharedStore(), frontCache: true, storeTimeoutMs: 30_000 } }), 2, 3],
+    ["cache: options that say markdown: false", () => ({ cache: { markdown: false } }), 2, 3],
+    ["an injected cache made without markdown", () => ({ cache: legacyCache() }), 2, 3],
+  ];
+  for (const [label, options, htmlFirst, markdownFirst] of SOURCES) {
+    test(`${label}: HTML and Markdown never mix, in either order`, async () => {
+      const html = { status: 200, type: HTML_TYPE, vary: NEGOTIATED_VARY, body: COMPACT_PRICING };
+      const markdown = { status: 200, type: MARKDOWN_TYPE, vary: NEGOTIATED_VARY, body: markdownOf(PRICING_HTML) };
+      for (const [order, fetches] of [[[html, markdown, html], htmlFirst], [[markdown, html, markdown], markdownFirst]]) {
+        const given = options();
+        const upstream = spy(given.upstream);
+        const { events, get } = markdownHandler({ ...given, upstream });
+        for (const want of order) assert.deepEqual(await textOf(await get(want === markdown ? WANTS_MARKDOWN : {})), want);
+        assert.equal(upstream.calls.length, fetches);
+        assert.deepEqual(events, order.map((want) => v1Event(
+          { htmlBytesBefore: Buffer.byteLength(PRICING_HTML), htmlBytesAfter: Buffer.byteLength(want.body) },
+          measured({ format: want === markdown ? "markdown" : "html" }),
+        )));
+        for (const event of events) assert.deepEqual(validateEvent(event), { ok: true });
+      }
+    });
+  }
+
+  for (const [label, makeCaches] of [
+    ["the same injected cache", () => { const cache = legacyCache(); return [cache, cache]; }],
+    ["another instance on the same store", () => { const store = sharedStore(); return [{ store, storeTimeoutMs: 30_000 }, { store, storeTimeoutMs: 30_000 }]; }],
+  ]) {
+    test(`${label}: a page stored before markdown was on is replayed with Accept in Vary, and only to HTML readers`, async () => {
+      const [before, after] = makeCaches();
+      const legacy = markdownHandler({ markdown: false, cache: before });
+      assert.equal((await textOf(await legacy.get())).vary, HTML_VARY);
+      const upstream = spy();
+      const { get } = markdownHandler({ cache: after, upstream });
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(await textOf(await get()), { status: 200, type: HTML_TYPE, vary: NEGOTIATED_VARY, body: COMPACT_PRICING });
+        assert.equal(upstream.calls.length, i, "a hit");
+        assert.equal((await textOf(await get(WANTS_MARKDOWN))).type, MARKDOWN_TYPE);
+        assert.equal(upstream.calls.length, i + 1, "Markdown is made from the origin's page");
+      }
+      assert.equal((await textOf(await legacy.get(WANTS_MARKDOWN))).type, HTML_TYPE);
+    });
+  }
+
+  test("whatever the origin answers to a Markdown request, the cached HTML stays as it is", async () => {
+    const cache = legacyCache();
+    let respond = respondWith(kestrelPage("", "v1"), { etag: '"v1"' });
+    const upstream = spy((request) => respond(request));
+    const { get } = markdownHandler({ cache, upstream });
+    const warm = await textOf(await get());
+    const stats = cache.stats();
+    assert.equal(stats.entries, 1);
+    const boom = new Error("down");
+    for (const answer of [
+      respondWith(kestrelPage("", "v2"), { etag: '"v2"' }), // a new version
+      respondWith(kestrelPage(), { "cache-control": "private, no-store" }),
+      respondWith(kestrelPage(), { vary: "Cookie" }),
+      respondWith("gone", { status: 404 }),
+      respondWith(null, { status: 304, etag: '"v2"' }),
+      async () => { throw boom; },
+    ]) {
+      respond = answer;
+      for (const headers of [WANTS_MARKDOWN, { ...WANTS_MARKDOWN, "cache-control": "no-cache" }, { ...WANTS_MARKDOWN, "if-none-match": '"v1"' }]) {
+        await get(headers).catch((error) => assert.equal(error, boom));
+      }
+    }
+    assert.deepEqual(cache.stats(), stats, "no lookup, bypass, eviction or invalidation");
+    const calls = upstream.calls.length;
+    assert.deepEqual(await textOf(await get()), warm);
+    assert.equal(upstream.calls.length, calls, "still a hit");
+  });
+
+  test("a reader's own conditions go to the origin and its 304 and 412 come back as they are", async () => {
+    const NOT_MODIFIED = { etag: '"v1"', "cache-control": "public, max-age=300", vary: "Accept-Encoding", "content-type": null };
+    const conditional = (request) => {
+      if (request.headers.get("if-none-match") === '"v1"' || request.headers.has("if-modified-since")) return respondWith(null, { status: 304, ...NOT_MODIFIED })();
+      if (request.headers.has("if-match") || request.headers.has("if-unmodified-since")) return respondWith("no", { status: 412, etag: '"v1"' })();
+      return respondWith(kestrelPage(), { etag: '"v1"' })();
+    };
+    const cases = [
+      [{ "if-none-match": '"v1"' }, 304], [{ "if-modified-since": "Tue, 01 Dec 2026 09:00:00 GMT" }, 304],
+      [{ "if-match": '"v0"' }, 412], [{ "if-unmodified-since": "Tue, 01 Dec 2026 09:00:00 GMT" }, 412], [{ "if-none-match": '"v0"' }, 200],
+    ];
+    for (const cache of [undefined, true]) {
+      for (const [headers, status] of cases) {
+        const label = `cache: ${cache} ${JSON.stringify(headers)}`;
+        const off = markdownHandler({ markdown: false, upstream: conditional, cache });
+        const upstream = spy(conditional);
+        const on = markdownHandler({ upstream, cache });
+        const want = await bytesOf(await off.get(headers));
+        for (const accept of [{}, WANTS_MARKDOWN]) {
+          const got = await on.get({ ...headers, ...accept });
+          assert.equal(got.status, status, label);
+          const [name, value] = Object.entries(headers)[0];
+          assert.equal(upstream.calls.at(-1).headers.get(name), value, label);
+          if (status !== 200) assert.deepEqual(await bytesOf(got), want, label);
+          else assert.equal(got.headers.get("content-type"), accept === WANTS_MARKDOWN ? MARKDOWN_TYPE : HTML_TYPE, label);
+        }
+        for (const event of on.events) assert.deepEqual(validateEvent(event), { ok: true }, label);
+      }
+    }
+  });
+
+  test("the cache still revalidates HTML with the stored ETag after Markdown requests", async () => {
+    const upstream = spy((request) => (request.headers.has("if-none-match")
+      ? respondWith(null, { status: 304, etag: '"v1"', "cache-control": "public, max-age=0", "content-type": null })()
+      : respondWith(kestrelPage(), { etag: '"v1"', "cache-control": "public, max-age=0" })()));
+    const { get } = markdownHandler({ cache: true, upstream });
+    const types = [];
+    for (const headers of [{}, WANTS_MARKDOWN, {}]) types.push((await textOf(await get(headers))).type);
+    assert.deepEqual(types, [HTML_TYPE, MARKDOWN_TYPE, HTML_TYPE]);
+    assert.deepEqual(upstream.calls.map((call) => call.headers.get("if-none-match")), [null, null, '"v1"']);
+  });
+
+  const EXTERNAL = '<link rel="canonical" href="https://docs.example.org/plans?a=1&amp;b=2">';
+  const EXTERNAL_LINK = '<https://docs.example.org/plans?a=1&b=2>; rel="canonical"';
+  // [label, <head>, response headers, siteOrigin, expected Link, expected X-Robots-Tag]
+  const METADATA = [
+    ["an external canonical is kept", EXTERNAL, {}, null, EXTERNAL_LINK, null],
+    ["also with a siteOrigin", EXTERNAL, {}, ORIGIN_URL, EXTERNAL_LINK, null],
+    ["a page that names none is its own canonical", "", {}, ORIGIN_URL, `<${ORIGIN_URL}/pricing>; rel="canonical"`, null],
+    ["without a siteOrigin that is unknown", "", {}, null, null, null],
+    ["a relative canonical needs a siteOrigin", '<link rel="canonical" href="/plans">', {}, null, null, null],
+    ["and is resolved against it", '<link rel="canonical" href="/plans">', {}, ORIGIN_URL, `<${ORIGIN_URL}/plans>; rel="canonical"`, null],
+    ["two different canonicals give none", `${EXTERNAL}<link rel="canonical" href="${ORIGIN_URL}/x">`, {}, ORIGIN_URL, null, null],
+    ["the site's own Link header wins", EXTERNAL, { link: '<https://a.example/>; rel="canonical"' }, ORIGIN_URL, '<https://a.example/>; rel="canonical"', null],
+    ["another Link entry is kept", EXTERNAL, { link: '</a.css>; rel="preload"' }, null, `</a.css>; rel="preload", ${EXTERNAL_LINK}`, null],
+    ["noindex, follow is kept", '<meta name="robots" content="noindex, follow">', {}, null, null, "noindex, follow"],
+    ["the site's X-Robots-Tag is kept", "", { "x-robots-tag": "noarchive" }, null, null, "noarchive"],
+    ["and joined with the page's own", '<meta name="robots" content="noindex">', { "x-robots-tag": "noarchive" }, null, null, "noarchive, noindex"],
+    ["index, follow adds nothing", '<meta name="robots" content="index, follow">', {}, null, null, null],
+  ];
+  for (const [label, head, headers, siteOrigin, link, robots] of METADATA) {
+    test(`Markdown headers: ${label}`, async () => {
+      const { get } = markdownHandler({ upstream: respondWith(kestrelPage(head), { etag: '"v1"', "x-nextjs-cache": "HIT", ...headers }), siteOrigin });
+      const [html, markdown] = [await get(), await get(WANTS_MARKDOWN)];
+      assert.deepEqual(Object.fromEntries(markdown.headers), {
+        "content-type": MARKDOWN_TYPE, "cache-control": "private, no-store", vary: NEGOTIATED_VARY, "x-content-type-options": "nosniff",
+        ...(link === null ? {} : { link }), ...(robots === null ? {} : { "x-robots-tag": robots }),
+      });
+      assert.deepEqual(Object.fromEntries(html.headers), {
+        "content-type": HTML_TYPE, "cache-control": "private, no-store", vary: NEGOTIATED_VARY, ...headers,
+      }, "the compact HTML says these things itself");
+      const clean = markdownHandler({ upstream: respondWith(cleanPage(head), { etag: '"v1"', "x-nextjs-cache": "HIT", ...headers }), siteOrigin });
+      assert.deepEqual(await bytesOf(await clean.get(WANTS_MARKDOWN)), await bytesOf(markdown), "the same from a page with nothing to remove");
+    });
+  }
+
+  test("links resolve against siteOrigin alone, never against the request's own host", async () => {
+    for (const [siteOrigin, url, link] of [
+      [null, undefined, "](/guides/migration)"], [ORIGIN_URL, `${ORIGIN_URL}/pricing`, `](${ORIGIN_URL}/guides/migration)`],
+    ]) {
+      const seen = [];
+      const { handlers } = markdownHandler({
+        siteOrigin, upstream: respondWith(kestrelPage()), htmlToMarkdown: (html, options) => { seen.push([html, options.url]); return htmlToMarkdown(html, options); },
+      });
+      const response = await handlers.GET(new Request(`https://preview-x.vercel.app${PRICING}`, {
+        headers: { "user-agent": READER_UA, "x-forwarded-host": "evil.example", ...WANTS_MARKDOWN },
+      }));
+      const body = await response.text();
+      assert.ok(body.includes(link), body);
+      assert.doesNotMatch(body + [...response.headers].join(), /vercel\.app|evil\.example/);
+      assert.deepEqual(seen, [[core.optimizeHtml(kestrelPage()), url]], "the converter gets the compact page");
+    }
+  });
+
+  test("a page without usable Markdown is served as compact HTML, byte for byte", async () => {
+    const page = `\ufeff${kestrelPage().replace("Plans", "Plans \u20ac")}`; // a byte order mark must survive too
+    const want = await bytesOf(await markdownHandler({ upstream: respondWith(page) }).get());
+    const compactBytes = want.body.length / 2;
+    assert.ok(want.body.startsWith("efbbbf"));
+    for (const [label, converter] of Object.entries({
+      null: () => null, undefined: () => undefined, empty: () => "", blank: () => " \n\t", number: () => 42, object: () => ({ markdown: "# Plans" }),
+      nul: () => "# Plans\0", "lone surrogate": () => "# Plans \ud800", throws: () => { throw new Error("x"); }, rejects: async () => { throw new Error("x"); },
+      larger: (html) => `${html}    `, "as large": () => "x".repeat(compactBytes), "as large in bytes only": () => "\u20ac".repeat(Math.ceil(compactBytes / 3)),
+      "not a function": "x",
+    })) {
+      const { events, get } = markdownHandler({ upstream: respondWith(page), htmlToMarkdown: converter });
+      assert.deepEqual(await bytesOf(await get(WANTS_MARKDOWN)), want, label);
+      assert.deepEqual(events, [v1Event({ htmlBytesBefore: Buffer.byteLength(page), htmlBytesAfter: compactBytes }, measured({ format: "html" }))], label);
+    }
+    assert.equal(new Headers(want.headers).get("vary"), NEGOTIATED_VARY);
+    const smaller = markdownHandler({ upstream: respondWith(page), htmlToMarkdown: () => "x".repeat(compactBytes - 1) });
+    assert.equal((await smaller.get(WANTS_MARKDOWN)).headers.get("content-type"), MARKDOWN_TYPE, "one byte less is enough");
+  });
+
+  test("pages and requests that Marque does not optimize are never converted, and keep their own headers", async () => {
+    const converter = () => assert.fail("converted");
+    const shell = '<!doctype html><html><head><title>Kestrel</title></head><body><div id="root"></div><script src="/a.js"></script></body></html>';
+    for (const [label, upstream, headers, path, format] of [
+      ["SPA shell", respondWith(shell), {}, PRICING, "html"],
+      ["private page", respondWith(PRICING_HTML, { "cache-control": "private" }), {}, PRICING, "html"],
+      ["the site's own Markdown", respondWith("# Plans", { "content-type": "text/markdown" }), {}, PRICING, null],
+      ["redirect", respondWith(null, { status: 307, location: "/x", "content-type": null }), {}, PRICING, null],
+      ["query", fetchOrigin, {}, `${PRICING}?plan=team`, "html"],
+      ["range", fetchOrigin, { range: "bytes=0-9" }, PRICING, "html"],
+      ["no-transform", fetchOrigin, { "cache-control": "no-transform" }, PRICING, "html"],
+      ["cf-access-*", fetchOrigin, { "cf-access-other": "x" }, PRICING, "html"],
+    ]) {
+      for (const cache of [undefined, true]) {
+        const { events, get } = markdownHandler({ upstream, htmlToMarkdown: converter, cache });
+        const off = markdownHandler({ markdown: false, upstream });
+        assert.deepEqual(await bytesOf(await get({ ...headers, ...WANTS_MARKDOWN }, path)), await bytesOf(await off.get(headers, path)), label);
+        const [{ metrics, ...event }] = events;
+        assert.deepEqual([event, metrics], [off.events[0], measured({ format })], label);
+      }
+    }
+    const { handlers, get } = markdownHandler({ htmlToMarkdown: converter });
+    assert.equal((await get({ ...WANTS_MARKDOWN, "user-agent": BROWSER_UA })).headers.get("vary"), "Accept-Encoding");
+    for (const method of ["HEAD", "POST"]) {
+      const response = await handlers[method](handlerRequest(PRICING, WANTS_MARKDOWN, method));
+      assert.equal(response.headers.get("content-type"), HTML_TYPE, method);
+    }
+  });
+
+  test("through createHandleRequest: every option is forwarded, per page and for the homepage", async () => {
+    const events = [];
+    const route = createHandleRequest({
+      paths: ["/", "/pricing"], upstream: respondWith(kestrelPage()), markdown: true, metrics: true, siteOrigin: ORIGIN_URL, htmlToMarkdown,
+      prefersMarkdown: (accept) => accept === "application/x-md", nowMs: () => 5, readRegion: () => "fra1", analytics: (event) => { events.push(event); },
+    });
+    for (const path of ["/", "/pricing"]) {
+      const response = await route(makeRequest({ path, ua: READER_UA, headers: { accept: "application/x-md" } }));
+      assert.equal(response.headers.get("link"), `<${ORIGIN_URL}${path}>; rel="canonical"`);
+      assert.equal(await response.text(), markdownOf(kestrelPage(), ORIGIN_URL + path));
+    }
+    assert.deepEqual(events.map((e) => [e.page, e.metrics]), ["/", "/pricing"].map((page) => [page, measured({ format: "markdown", processingUs: 0, region: "fra1" })]));
+    const browser = { path: "/pricing", ua: BROWSER_UA, headers: WANTS_MARKDOWN };
+    assert.deepEqual(await bytesOf(await route(makeRequest(browser))), await bytesOf(await respondWith(kestrelPage())()));
+  });
+});
+
+/** A clock that only moves when a test says so, for exact times. */
+function virtualClock() {
+  const clock = { ms: 1000, reads: 0, nowMs: () => { clock.reads++; return clock.ms; }, wait: (ms) => { clock.ms += ms; } };
+  return clock;
+}
+
+/** A page body in two chunks, each of them `onPull()` later. */
+function slowBody(text, onPull) {
+  const bytes = Buffer.from(text);
+  const chunks = [bytes.subarray(0, 100), bytes.subarray(100)];
+  return new ReadableStream({
+    async pull(controller) {
+      await onPull();
+      if (chunks.length > 0) controller.enqueue(new Uint8Array(chunks.shift()));
+      else controller.close();
+    },
+  });
+}
+
+describe("vercel: opt-in serving metrics", () => {
+  const COMPACT = { htmlBytesBefore: Buffer.byteLength(PRICING_HTML), htmlBytesAfter: Buffer.byteLength(COMPACT_PRICING) };
+  const timed = (clock, options = {}) => markdownHandler({ metrics: true, nowMs: clock.nowMs, readRegion: () => "iad1", ...options });
+
+  test("exact microseconds of Marque's own work: waits for the page, its body, the cache and the sink do not count", async () => {
+    const clock = virtualClock();
+    const slowPage = async () => {
+      clock.wait(50);
+      return new Response(slowBody(PRICING_HTML, async () => { clock.wait(50); }), { headers: { "content-type": HTML_TYPE, "cache-control": "public, max-age=300" } });
+    };
+    const options = {
+      upstream: slowPage,
+      prefersMarkdown: (accept) => { clock.wait(0.25); return accept === "text/markdown"; },
+      htmlToMarkdown: (html, given) => { clock.wait(1.5); return htmlToMarkdown(html, given); },
+      analytics: { now: () => EVENT_TS },
+    };
+    for (const source of [
+      {}, { loadPage: slowPage, upstream: () => assert.fail("no self-fetch") },
+      { cache: { store: sharedStore(() => clock.wait(7)), storeTimeoutMs: 30_000 } },
+    ]) {
+      const events = [];
+      const { get } = timed(clock, { ...options, ...source, analytics: { ...options.analytics, onEvent: (e) => { clock.wait(1000); events.push(e); } } });
+      const started = clock.ms;
+      for (const headers of [{}, WANTS_MARKDOWN, {}]) await get(headers);
+      assert.ok(clock.ms - started > 3000, "the waits were real");
+      assert.deepEqual(events.map((e) => e.metrics), [["html", 250], ["markdown", 1750], ["html", 250]].map(
+        ([format, processingUs]) => measured({ format, processingUs, region: "iad1" })));
+      for (const event of events) assert.deepEqual(validateEvent(event), { ok: true });
+    }
+  });
+
+  test("core's own work on the page counts, once it has the whole body", async (t) => {
+    const clock = virtualClock();
+    const { decode } = TextDecoder.prototype;
+    const { events, get } = timed(clock, {
+      markdown: false,
+      upstream: async () => new Response(slowBody(PRICING_HTML, async () => { clock.wait(50); }), { headers: { "content-type": HTML_TYPE, "cache-control": "public, max-age=300" } }),
+    });
+    const mock = t.mock.method(TextDecoder.prototype, "decode", function (...args) {
+      clock.wait(2.0004);
+      return decode.apply(this, args);
+    });
+    const response = await get();
+    assert.equal(mock.mock.callCount(), 1);
+    mock.mock.restore();
+    assert.deepEqual(events, [v1Event(COMPACT, measured({ format: "html", processingUs: 2000, region: "iad1" }))]);
+    assert.equal(await response.text(), COMPACT_PRICING);
+  });
+
+  test("on the host's own clock too, the time never includes a wait", async (t) => {
+    setRegion(t, undefined);
+    let waitedMs = 0;
+    const wait = async () => {
+      const from = performance.now();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      waitedMs += performance.now() - from;
+    };
+    const { events, get } = timed(virtualClock(), {
+      nowMs: undefined, readRegion: undefined,
+      upstream: async () => {
+        await wait();
+        return new Response(slowBody(PRICING_HTML, wait), { headers: { "content-type": HTML_TYPE, "cache-control": "public, max-age=300" } });
+      },
+    });
+    const from = performance.now();
+    await get(WANTS_MARKDOWN);
+    const elapsedMs = performance.now() - from;
+    const { processingUs, region } = events[0].metrics;
+    assert.ok(waitedMs >= 50 && Number.isSafeInteger(processingUs) && processingUs > 0);
+    assert.ok(processingUs <= (elapsedMs - waitedMs) * 1000 + 1, `${processingUs} us of ${elapsedMs} ms, ${waitedMs} ms waiting`);
+    assert.equal(region, null);
+  });
+
+  test("a clock that fails, is not a number or goes backwards gives null, and the page all the same", async () => {
+    const want = await bytesOf(await markdownHandler().get(WANTS_MARKDOWN));
+    let ms = 1e6;
+    let reads = 0;
+    for (const [label, nowMs] of Object.entries({
+      throws: () => { throw new Error("x"); }, undefined: () => undefined, null: () => null, NaN: () => NaN, infinite: () => Infinity,
+      text: () => "12", bigint: () => 12n, promise: async () => 12, "not a function": 12, backwards: () => ms--,
+      "one bad reading": () => (++reads === 4 ? NaN : reads),
+    })) {
+      for (const cache of [undefined, true]) {
+        reads = 0;
+        const { events, get } = markdownHandler({ metrics: true, nowMs, cache });
+        assert.deepEqual(await bytesOf(await get(WANTS_MARKDOWN)), want, label);
+        await get();
+        assert.deepEqual(events.map((e) => e.metrics.processingUs).slice(0, 1), [null], label);
+        for (const event of events) assert.deepEqual(validateEvent(event), { ok: true }, label);
+      }
+    }
+  });
+
+  test("the region is the platform's own VERCEL_REGION, never a request header", async (t) => {
+    const spoofed = { "x-vercel-id": "sfo1::sfo1::abc", "x-vercel-region": "sfo1", "x-region": "sfo1" };
+    const regionOf = async (options = {}) => {
+      const { events, get } = markdownHandler({ metrics: true, ...options });
+      await get(spoofed);
+      assert.deepEqual(validateEvent(events[0]), { ok: true });
+      return events[0].metrics.region;
+    };
+    setRegion(t, undefined);
+    assert.equal(await regionOf(), null);
+    for (const [value, region] of [["iad1", "iad1"], ["dev1", "dev1"], ["", null], ["IAD1", null], ["iad1 ", null], ["iad1, sfo1", null], ["us-east-1", null]]) {
+      process.env.VERCEL_REGION = value;
+      assert.equal(await regionOf(), region, value);
+    }
+    process.env.VERCEL_REGION = "iad1";
+    for (const readRegion of [() => { throw new Error("x"); }, () => undefined, () => 1, async () => "iad1", "iad1"]) assert.equal(await regionOf({ readRegion }), null);
+    assert.equal(await regionOf({ readRegion: () => "fra1" }), "fra1");
+  });
+
+  test("bypasses, originals and errors carry time and region too, and errors no format", async () => {
+    const boom = new Error("connect ECONNREFUSED");
+    const timeout = new DOMException("timed out", "TimeoutError");
+    const plain = `<!doctype html><html><head><title>Kestrel</title></head><body><p>Starter is $19 per seat per month.</p></body></html>`;
+    const fail = (error) => async () => { throw error; };
+    for (const [label, options, headers, thrown, fields, format] of [
+      ["bypass", {}, { range: "bytes=0-9" }, null, { result: "original", reason: "unsafe_request_header" }, "html"],
+      ["nothing to remove", { upstream: respondWith(plain) }, {}, null,
+        { result: "original", reason: "no_change", htmlBytesBefore: plain.length, htmlBytesAfter: plain.length }, "html"],
+      ["JSON", { upstream: respondWith("{}", { "content-type": "application/json" }) }, {}, null, { result: "original", reason: "not_html" }, null],
+      ["404 page", { upstream: respondWith("gone", { status: 404 }) }, {}, null, { result: "error", reason: "upstream_4xx" }, null],
+      ["503 on a bypass", { upstream: respondWith("down", { status: 503 }) }, { range: "bytes=0-9" }, null, { result: "error", reason: "upstream_5xx" }, null],
+      ["no response at all", { upstream: async () => null }, {}, null, { result: "error", reason: "invalid_response" }, null],
+      ["upstream", { upstream: fail(boom) }, {}, boom, { result: "error", reason: "upstream_error" }, null],
+      ["upstream, bypass", { upstream: fail(boom) }, { range: "bytes=0-9" }, boom, { result: "error", reason: "upstream_error" }, null],
+      ["upstream timeout", { upstream: fail(timeout) }, {}, timeout, { result: "error", reason: "upstream_timeout" }, null],
+      ["upstream timeout behind the cache", { upstream: fail(timeout), cache: true }, {}, timeout, { result: "error", reason: "upstream_timeout" }, null],
+      ["loadPage", { loadPage: fail(timeout) }, {}, timeout, { result: "error", reason: "adapter_error" }, null],
+    ]) {
+      for (const markdown of [true, false]) {
+        const clock = virtualClock();
+        const { events, get } = timed(clock, { markdown, ...options });
+        if (thrown) await assert.rejects(get(headers), (error) => error === thrown, label);
+        else await get(headers);
+        assert.deepEqual(events, [v1Event(fields, measured({ format, processingUs: 0, region: "iad1" }))], label);
+        assert.deepEqual(validateEvent(events[0]), { ok: true }, label);
+      }
+    }
+  });
+
+  test("no response changes, whatever the page, and nothing about the measurement leaks into a header", async () => {
+    const page = { "content-type": HTML_TYPE, "cache-control": "public, max-age=300" };
+    const stream = (start) => async () => new Response(new ReadableStream({ start }), { headers: page });
+    const big = PRICING_HTML.replace("</body>", `<p>${"x".repeat(1_100_000)}</p></body>`);
+    const pages = {
+      pricing: fetchOrigin,
+      streamed: async () => new Response(slowBody(PRICING_HTML, async () => {}), { headers: page }),
+      "over core's limit": respondWith(big),
+      "over core's limit, streamed": async () => new Response(slowBody(big, async () => {}), { headers: page }),
+      "raw gzip": respondWith(gzipSync(PRICING_HTML), { "content-encoding": "gzip" }),
+      "invalid UTF-8": respondWith(Buffer.from([0x3c, 0x70, 0x3e, 0xff, 0xfe])),
+      empty: respondWith(""),
+      "no body": respondWith(null),
+      "body that fails": stream((controller) => { controller.enqueue(Buffer.from("<p>")); controller.error(new Error("reset")); }),
+      "body of text": stream((controller) => { controller.enqueue("<p>text</p>"); controller.close(); }),
+      private: respondWith(PRICING_HTML, { "cache-control": "private" }),
+    };
+    for (const [label, upstream] of Object.entries(pages)) {
+      for (const [headers, path] of [[{}], [WANTS_MARKDOWN], [{ range: "bytes=0-9" }], [{}, `${PRICING}?a=1`], [{ "user-agent": BROWSER_UA }]]) {
+        const [on, off] = [markdownHandler({ metrics: true, upstream }), markdownHandler({ upstream })];
+        const response = await on.get(headers, path);
+        for (const name of ["server-timing", "x-marque-region", "x-marque-timing"]) assert.equal(response.headers.has(name), false, name);
+        assert.deepEqual(await bytesOf(response), await bytesOf(await off.get(headers, path)), label);
+        const facts = ({ metrics, ...event }) => ({ ...event, format: metrics.format });
+        assert.deepEqual(on.events.map(facts), off.events.map(facts), label);
+        for (const event of on.events) assert.deepEqual(validateEvent(event), { ok: true }, label);
+      }
+    }
+  });
+
+  test("the clock is read only for a request that is counted", async () => {
+    const clock = virtualClock();
+    const { handlers, get } = timed(clock);
+    await get({ "user-agent": BROWSER_UA });
+    await handlers.HEAD(handlerRequest(PRICING, {}, "HEAD"));
+    await get({}, "/api/marque/account");
+    await timed(clock, { analytics: undefined }).get(WANTS_MARKDOWN);
+    assert.equal(clock.reads, 0);
+    await get();
+    assert.ok(clock.reads > 0);
+  });
+});
+
+// ---------------------------------------------------------------- conditional requests
+
+describe("vercel: a conditional request never gets a page from loadPage", () => {
+  const PUBLIC = { "cache-control": "public, max-age=300", vary: "Accept-Encoding" };
+  const ORIGIN_ANSWERS = {
+    304: respondWith(null, { status: 304, etag: '"v1"', "content-type": null, ...PUBLIC }),
+    412: respondWith("no", { status: 412, etag: '"v1"', "last-modified": HTTP_DATE }),
+    200: respondWith(kestrelPage(), { etag: '"v1"', "last-modified": HTTP_DATE }),
+  };
+
+  test("contracts.mjs lists the four headers, and the prebuilt runtime agrees", () => {
+    assert.deepEqual([...CONDITIONAL_REQUEST_HEADERS], ["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"]);
+    assert.ok(Object.isFrozen(CONDITIONAL_REQUEST_HEADERS));
+    for (const headers of CONDITIONS) {
+      for (const check of [hasConditionalHeader, runtimeModule.hasConditionalHeader]) assert.equal(check(handlerRequest("/pricing", headers)), true, JSON.stringify(headers));
+    }
+    for (const headers of [{}, WANTS_MARKDOWN, { "if-range": '"v1"' }, { etag: '"v1"' }]) {
+      for (const check of [hasConditionalHeader, runtimeModule.hasConditionalHeader]) assert.equal(check(handlerRequest("/pricing", headers)), false, JSON.stringify(headers));
+    }
+  });
+
+  for (const cache of [undefined, true]) {
+    for (const markdown of [false, true]) {
+      test(`handler, cache: ${cache}, markdown: ${markdown}: the app gets the condition, and its answer comes back`, async () => {
+        for (const condition of CONDITIONS) {
+          for (const [status, respond] of Object.entries(ORIGIN_ANSWERS)) {
+            for (const accept of [{}, WANTS_MARKDOWN]) {
+              const label = JSON.stringify([condition, status, accept]);
+              const upstream = spy(respond);
+              let loads = 0;
+              const { events, get } = markdownHandler({ upstream, cache, markdown, loadPage: () => { loads++; return respondWith(kestrelPage("", "loaded"))(); } });
+              const response = await get({ ...condition, ...accept });
+              assert.deepEqual([loads, upstream.calls.length], [0, 1], label);
+              for (const name of CONDITIONAL_REQUEST_HEADERS) assert.equal(upstream.calls[0].headers.get(name), condition[name] ?? null, label);
+              if (status !== "200") {
+                assert.deepEqual(await bytesOf(response), await bytesOf(await respond()), label);
+                assert.deepEqual([events[0].result, events[0].reason], status === "304" ? ["original", "status_not_200"] : ["error", "upstream_4xx"], label);
+              } else {
+                // The condition allows the whole page, so it is optimized like any other, and has no validator.
+                const isMarkdown = markdown && accept === WANTS_MARKDOWN;
+                assert.equal(await response.text(), isMarkdown ? markdownOf(kestrelPage()) : core.optimizeHtml(kestrelPage()), label);
+                assert.deepEqual([response.headers.get("etag"), response.headers.get("last-modified")], [null, null], label);
+                assert.deepEqual([events[0].result, events[0].reason], ["compact", "optimized"], label);
+              }
+              assert.equal(events.length, 1, label);
+              assert.deepEqual(validateEvent(events[0]), { ok: true }, label);
+
+              assert.ok((await (await get()).text()).includes("Plans loaded"), "the next plain request loads the page");
+              assert.deepEqual([loads, upstream.calls.length], [1, 1], label);
+            }
+          }
+        }
+      });
+    }
+  }
+
+  test("middleware: the static file answers, and the event is a bypass of unknown format", async () => {
+    for (const markdown of [false, true]) {
+      for (const metrics of [false, true]) {
+        const events = [];
+        let clockMs = 0;
+        const middleware = createMiddleware({
+          paths: ENROLLED_PATHS, loadPage: () => assert.fail("loaded"), markdown, metrics, nowMs: () => ++clockMs, readRegion: () => "sfo1",
+          analytics: { onEvent: (event) => { events.push(event); }, now: () => EVENT_TS },
+        });
+        for (const condition of CONDITIONS) {
+          for (const accept of [{}, WANTS_MARKDOWN]) {
+            const label = JSON.stringify([markdown, metrics, condition, accept]);
+            const response = await middleware(makeRequest({ path: "/pricing", ua: READER_UA, headers: { ...condition, ...accept } }));
+            assert.deepEqual([response.status, [...response.headers], await response.text()], [200, [["x-middleware-next", "1"]], ""], label);
+            const extended = metrics ? measured({ processingUs: 1000, region: "sfo1" }) : markdown ? measured() : undefined;
+            assert.deepEqual(events.splice(0), [v1Event({ result: "original", reason: "request_bypass" }, extended)], label);
+          }
+        }
+      }
+    }
+  });
+
+  test("middleware: core's own reason comes first, and a request that is not counted stays so", async () => {
+    const events = [];
+    const middleware = createMiddleware({ paths: ENROLLED_PATHS, loadPage: () => assert.fail("loaded"), analytics: (event) => { events.push(event); } });
+    for (const [spec, reason] of [
+      [{ path: "/pricing", headers: { cookie: "a=b" } }, "unsafe_request_header"], [{ path: "/pricing", headers: { "cf-access-other": "x" } }, "unsafe_request_header"],
+      [{ path: "/pricing?plan=team" }, "query_string"], [{ path: "/pricing", headers: { "cache-control": "no-transform" } }, "request_no_transform"],
+      [{ path: "/pricing", ua: BROWSER_UA }, null], [{ path: "/pricing", method: "HEAD" }, null], [{ path: "/account" }, null],
+    ]) {
+      const response = await middleware(makeRequest({ ua: READER_UA, ...spec, headers: { ...spec.headers, "if-none-match": "*" } }));
+      assert.equal(response.headers.get("x-middleware-next"), "1");
+      assert.deepEqual(events.splice(0).map((event) => event.reason), reason ? [reason] : [], JSON.stringify(spec));
+    }
+  });
+});
+
+// ---------------------------------------------------------------- pages with nothing to remove
+
+describe("vercel: a page with nothing to remove still has a smaller Markdown version", () => {
+  const HEAD = '<link rel="canonical" href="/plans"><meta name="robots" content="noindex, nofollow">';
+  const RAW = kestrelPage(HEAD);
+  const CLEAN = cleanPage(HEAD);
+  const MARKDOWN = htmlToMarkdown(CLEAN, { url: `${ORIGIN_URL}/pricing` });
+  const SIZE = Buffer.byteLength(CLEAN);
+  const PUBLIC = { "content-type": HTML_TYPE, "cache-control": "public, max-age=300" };
+  const MARKDOWN_EVENT = (metrics = {}) => v1Event({ htmlBytesBefore: SIZE, htmlBytesAfter: Buffer.byteLength(MARKDOWN) }, measured({ format: "markdown", ...metrics }));
+  const HTML_EVENT = (metrics = {}) => v1Event({ result: "original", reason: "no_change", htmlBytesBefore: SIZE, htmlBytesAfter: SIZE }, measured({ format: "html", ...metrics }));
+  /** Independent copies: what describes the original's bytes or its caching. */
+  const STALE = {
+    "content-length": String(SIZE), "content-encoding": "gzip", etag: '"v1"', "last-modified": HTTP_DATE, "accept-ranges": "bytes",
+    "content-md5": "x", digest: "x", "content-digest": "x", "repr-digest": "x", expires: HTTP_DATE, age: "5", pragma: "x", "cf-cache-status": "HIT",
+    "cdn-cache-control": "max-age=60", "cloudflare-cdn-cache-control": "max-age=60", "vercel-cdn-cache-control": "max-age=60", "surrogate-control": "max-age=60",
+    "edge-control": "max-age=60", "x-nextjs-cache": "HIT", "x-nextjs-prerender": "1", "x-nextjs-stale-time": "300", "x-vercel-cache": "HIT",
+  };
+  /** What only the middleware removes, for loaded pages. */
+  const LEAKY = { "x-cache": "HIT", "content-range": "bytes 0-1/2", "x-middleware-rewrite": "/elsewhere", "x-marque-debug": "1" };
+  const WANTED = {
+    "content-type": MARKDOWN_TYPE, "cache-control": "private, no-store", "x-content-type-options": "nosniff",
+    link: `<${ORIGIN_URL}/plans>; rel="canonical"`, "x-robots-tag": "noindex, nofollow",
+  };
+  const noFetch = () => assert.fail("no self-fetch");
+  const middlewareWith = (options) => {
+    const events = [];
+    const middleware = createMiddleware({
+      paths: ENROLLED_PATHS, markdown: true, htmlToMarkdown, siteOrigin: ORIGIN_URL,
+      analytics: { onEvent: (event) => { events.push(event); }, now: () => EVENT_TS }, ...options,
+    });
+    return { events, get: (headers = {}) => middleware(makeRequest({ path: "/pricing", ua: READER_UA, headers })) };
+  };
+  /** Each place a page can come from: [label, (respond, options) => { events, get }, whether it is the middleware] */
+  const PLACES = [
+    ["upstream", (respond, options) => markdownHandler({ upstream: respond, siteOrigin: ORIGIN_URL, ...options })],
+    ["upstream, cache", (respond, options) => markdownHandler({ upstream: respond, cache: true, siteOrigin: ORIGIN_URL, ...options })],
+    ["loadPage", (respond, options) => markdownHandler({ loadPage: () => respond(), upstream: noFetch, siteOrigin: ORIGIN_URL, ...options })],
+    ["loadPage, cache", (respond, options) => markdownHandler({ loadPage: () => respond(), cache: true, upstream: noFetch, siteOrigin: ORIGIN_URL, ...options })],
+    ["middleware", (respond, options) => middlewareWith({ loadPage: () => respond(), ...options }), true],
+  ];
+
+  test("the fixtures are what they say", () => {
+    assert.equal(core.optimizeHtml(CLEAN), CLEAN);
+    assert.notEqual(RAW, CLEAN);
+    assert.equal(htmlToMarkdown(core.optimizeHtml(RAW), { url: `${ORIGIN_URL}/pricing` }), MARKDOWN);
+    assert.ok(Buffer.byteLength(MARKDOWN) < SIZE);
+  });
+
+  for (const [label, place, isMiddleware] of PLACES) {
+    test(`${label}: Markdown without any header of the original's bytes or caching, exactly as from a page that core rewrites`, async () => {
+      for (const metrics of [false, true]) {
+        for (const own of [{}, STALE, { ...STALE, ...(isMiddleware && LEAKY), vary: "Accept-Encoding", "x-site": "kept" }]) {
+          const options = { metrics, nowMs: () => 7, readRegion: () => "iad1" };
+          const { events, get } = place(respondWith(CLEAN, { vary: null, ...own }), options);
+          const response = await get(WANTS_MARKDOWN);
+          const rewritten = await place(respondWith(RAW, { vary: null, ...own, ...(own["content-length"] && { "content-length": String(Buffer.byteLength(RAW)) }) }), options).get(WANTS_MARKDOWN);
+          assert.deepEqual(Object.fromEntries(response.headers), {
+            ...WANTED, vary: own.vary ? NEGOTIATED_VARY : "User-Agent, Accept", ...(own["x-site"] && { "x-site": "kept" }),
+          });
+          const got = await bytesOf(response);
+          assert.equal(Buffer.from(got.body, "hex").toString("utf8"), MARKDOWN);
+          assert.deepEqual(got, await bytesOf(rewritten));
+          assert.deepEqual(events, [MARKDOWN_EVENT(metrics ? { processingUs: 0, region: "iad1" } : {})]);
+          assert.deepEqual(validateEvent(events[0]), { ok: true });
+        }
+      }
+    });
+
+    test(`${label}: the original answers a reader that wants HTML, or whose Markdown is no use`, async () => {
+      const respond = respondWith(CLEAN, { etag: '"v1"', "x-nextjs-cache": "HIT" });
+      const want = await bytesOf(isMiddleware ? new Response(null, { headers: { "x-middleware-next": "1" } }) : await respond());
+      const cases = {
+        "wants HTML": [{ accept: "text/html" }], "says nothing": [{}], "a tie": [{ accept: "text/markdown, text/html" }],
+        null: [WANTS_MARKDOWN, () => null], blank: [WANTS_MARKDOWN, () => " \n"], nul: [WANTS_MARKDOWN, () => "# Plans\0"], "lone surrogate": [WANTS_MARKDOWN, () => "\ud800"],
+        throws: [WANTS_MARKDOWN, () => { throw new Error("x"); }], rejects: [WANTS_MARKDOWN, async () => { throw new Error("x"); }],
+        larger: [WANTS_MARKDOWN, (html) => `${html} `], "as large": [WANTS_MARKDOWN, () => "x".repeat(SIZE)],
+        "as large in bytes only": [WANTS_MARKDOWN, () => "\u20ac".repeat(Math.ceil(SIZE / 3))],
+      };
+      for (const metrics of [false, true]) {
+        for (const [name, [headers, converter = () => "# Never asked for"]] of Object.entries(cases)) {
+          const { events, get } = place(respond, { metrics, nowMs: () => 7, readRegion: () => "iad1", htmlToMarkdown: converter });
+          assert.deepEqual(await bytesOf(await get(headers)), want, name);
+          assert.deepEqual(events, [HTML_EVENT(metrics ? { processingUs: 0, region: "iad1" } : {})], name);
+        }
+        const smaller = place(respond, { metrics, htmlToMarkdown: () => "x".repeat(SIZE - 1) });
+        assert.equal((await smaller.get(WANTS_MARKDOWN)).headers.get("content-type"), MARKDOWN_TYPE, "one byte less is enough");
+      }
+    });
+
+    test(`${label}: the wait for a slow page or body is not in the time, and the conversion is`, async () => {
+      for (const [converter, wanted, processingUs] of [[(html, given) => htmlToMarkdown(html, given), MARKDOWN_EVENT, 1750], [() => null, HTML_EVENT, 1750]]) {
+        const clock = virtualClock();
+        const respond = async () => {
+          clock.wait(50);
+          return new Response(slowBody(CLEAN, async () => { clock.wait(50); }), { headers: PUBLIC });
+        };
+        const { events, get } = place(respond, {
+          metrics: true, nowMs: clock.nowMs, readRegion: () => "iad1",
+          prefersMarkdown: (accept) => { clock.wait(0.25); return accept === "text/markdown"; },
+          htmlToMarkdown: (html, given) => { clock.wait(1.5); return converter(html, given); },
+        });
+        const started = clock.ms;
+        await (await get(WANTS_MARKDOWN)).text();
+        assert.ok(clock.ms - started > 200, "the waits were real");
+        assert.deepEqual(events, [wanted({ processingUs, region: "iad1" })]);
+      }
+    });
+
+    test(`${label}: a page that core refuses is never converted, however clean its HTML is`, async () => {
+      const shell = '<!doctype html><html><head><title>Kestrel</title></head><body><div id="root"></div></body></html>';
+      const refused = {
+        private: respondWith(CLEAN, { "cache-control": "private" }), "no-store": respondWith(CLEAN, { "cache-control": "public, no-store" }),
+        "no-transform": respondWith(CLEAN, { "cache-control": "public, no-transform" }), "not public": respondWith(CLEAN, { "cache-control": "max-age=60" }),
+        "no cache-control": respondWith(CLEAN, { "cache-control": null }), "malformed cache-control": respondWith(CLEAN, { "cache-control": 'public, a="' }),
+        "private for a CDN": respondWith(CLEAN, { "cdn-cache-control": "private" }), "Set-Cookie": respondWith(CLEAN, { "set-cookie": "a=b" }),
+        Signature: respondWith(CLEAN, { signature: "sig1=:eA==:" }), "Signature-Input": respondWith(CLEAN, { "signature-input": "sig1=()" }),
+        "404": respondWith(CLEAN, { status: 404 }), "203": respondWith(CLEAN, { status: 203 }), "another charset": respondWith(CLEAN, { "content-type": "text/html; charset=iso-8859-1" }),
+        "not HTML": respondWith(CLEAN, { "content-type": "text/plain" }), "SPA shell": respondWith(shell), "too little text": respondWith("<!doctype html><p>Plans</p>"),
+        "truncated markup": respondWith(CLEAN.slice(0, CLEAN.lastIndexOf("<a href") + 4)), "invalid UTF-8": respondWith(Buffer.concat([Buffer.from(CLEAN), Buffer.from([0xff])])),
+        "over core's limit": respondWith(CLEAN.replace("</body>", `<p>${"x".repeat(1_100_000)}</p></body>`)), empty: respondWith(""),
+      };
+      for (const metrics of [false, true]) {
+        for (const [name, respond] of Object.entries(refused)) {
+          let conversions = 0;
+          const { events, get } = place(respond, { metrics, htmlToMarkdown: () => { conversions++; return "# x"; } });
+          const response = await get(WANTS_MARKDOWN);
+          if (isMiddleware) assert.equal(response.headers.get("x-middleware-next"), "1", name);
+          else assert.deepEqual(await bytesOf(response), await bytesOf(await respond()), name);
+          assert.equal(conversions, 0, name);
+          assert.ok(events.length === 1 && events[0].result !== "compact" && events[0].reason !== "no_change", name);
+        }
+      }
+    });
+  }
+
+  test("requests that core refuses get no Markdown of a clean page either", async () => {
+    for (const cache of [undefined, true]) {
+      const { events, get } = markdownHandler({ upstream: respondWith(CLEAN), cache, htmlToMarkdown: () => "# x" });
+      for (const [headers, path] of [[{ range: "bytes=0-9" }], [{ cookie: "a=b" }], [{ "cache-control": "no-transform" }], [{ "cf-access-other": "x" }], [{}, `${PRICING}?a=1`]]) {
+        assert.equal(await (await get({ ...WANTS_MARKDOWN, ...headers }, path)).text(), CLEAN, JSON.stringify(headers));
+      }
+      assert.equal(events.every((event) => event.result === "original" && event.metrics.format === "html"), true);
+    }
+  });
+
+  test("with markdown off a clean page is the original for every reader", async () => {
+    const respond = respondWith(CLEAN);
+    for (const metrics of [false, true]) {
+      const { events, get } = markdownHandler({ markdown: false, metrics, upstream: respond, htmlToMarkdown: () => assert.fail("converted") });
+      assert.deepEqual(await bytesOf(await get(WANTS_MARKDOWN)), await bytesOf(await respond()));
+      assert.equal(events[0].reason, "no_change");
+    }
+  });
+
+  test("a body that fetch decoded: Markdown says nothing of its encoding, and the original is still whole without it", async () => {
+    for (const metrics of [false, true]) {
+      const respond = async () => new Response(slowBody(CLEAN, async () => {}), { headers: { ...PUBLIC, "content-encoding": "br", "content-length": "99" } });
+      const options = { upstream: respond, decodedUpstream: true, siteOrigin: ORIGIN_URL, metrics };
+      const markdown = await markdownHandler(options).get(WANTS_MARKDOWN);
+      assert.deepEqual(Object.fromEntries(markdown.headers), { ...WANTED, vary: "User-Agent, Accept" });
+      assert.equal(await markdown.text(), MARKDOWN);
+      for (const headers of [WANTS_MARKDOWN, {}]) {
+        const original = await markdownHandler({ ...options, htmlToMarkdown: () => null }).get(headers);
+        assert.deepEqual([Object.fromEntries(original.headers), await original.text()], [PUBLIC, CLEAN]);
+      }
+    }
+  });
+
+  test("a 200 to a conditional request is converted too", async () => {
+    const { events, get } = markdownHandler({ upstream: respondWith(CLEAN, { etag: '"v2"' }), siteOrigin: ORIGIN_URL, loadPage: () => assert.fail("loaded") });
+    const response = await get({ ...WANTS_MARKDOWN, "if-none-match": '"v1"' });
+    assert.deepEqual([response.headers.get("etag"), await response.text()], [null, MARKDOWN]);
+    assert.deepEqual(events, [MARKDOWN_EVENT()]);
+  });
+
+  test("middleware: an HTML string works like a Response, and the site's own headers join either", async () => {
+    const siteHeaders = { "Content-Security-Policy": "default-src 'none'", "X-Robots-Tag": "index, follow, googlebot: follow", Link: '</a.css>; rel="preload"', "X-Content-Type-Options": "allow" };
+    for (const loadPage of [() => CLEAN, respondWith(CLEAN, { ...STALE, ...LEAKY, vary: null })]) {
+      const { events, get } = middlewareWith({ loadPage, responseHeaders: siteHeaders });
+      const response = await get(WANTS_MARKDOWN);
+      assert.deepEqual(Object.fromEntries(response.headers), {
+        ...WANTED, vary: "User-Agent, Accept", "content-security-policy": "default-src 'none'",
+        "x-robots-tag": "noindex, nofollow, googlebot: follow", link: `</a.css>; rel="preload", ${WANTED.link}`,
+      });
+      assert.equal(await response.text(), MARKDOWN);
+      assert.equal((await get()).headers.get("x-middleware-next"), "1");
+      assert.deepEqual(events, [MARKDOWN_EVENT(), HTML_EVENT()]);
+    }
+  });
+});
+
+// ---------------------------------------------------------------- headers that Markdown needs
+
+describe("vercel: nosniff, robots and canonical headers of Markdown", () => {
+  test("nothing the site sets weakens nosniff on Markdown, and its HTML keeps the site's value", async () => {
+    for (const value of ["", "allow", "foo", "nosniff", "NoSniff", "nosniff, allow"]) {
+      const own = { "x-content-type-options": value };
+      for (const metadata of [undefined, {}, { canonicalUrl: `${ORIGIN_URL}/`, metaRobotsDirectives: ["noindex"] }]) {
+        assert.equal(buildMarkdownResponseHeaders(own, metadata)["x-content-type-options"], "nosniff", value);
+      }
+      assert.deepEqual(own, { "x-content-type-options": value }, "the site's object is not changed");
+      for (const page of [kestrelPage(), cleanPage()]) {
+        const respond = respondWith(page, own);
+        for (const source of [{ upstream: respond }, { upstream: respond, cache: true }, { loadPage: respond }]) {
+          const { get } = markdownHandler(source);
+          const markdown = await get(WANTS_MARKDOWN);
+          assert.deepEqual([markdown.headers.get("content-type"), markdown.headers.get("x-content-type-options")], [MARKDOWN_TYPE, "nosniff"], value);
+          assert.equal((await get()).headers.get("x-content-type-options"), value);
+        }
+        for (const options of [{ loadPage: () => page, responseHeaders: own }, { loadPage: respond }]) {
+          const middleware = createMiddleware({ paths: ENROLLED_PATHS, markdown: true, htmlToMarkdown, ...options });
+          const markdown = await middleware(makeRequest({ path: "/pricing", ua: READER_UA, headers: WANTS_MARKDOWN }));
+          assert.deepEqual([markdown.headers.get("content-type"), markdown.headers.get("x-content-type-options")], [MARKDOWN_TYPE, "nosniff"], value);
+        }
+      }
+    }
+    for (const base of [undefined, null, {}]) assert.deepEqual(buildMarkdownResponseHeaders(base), { "x-content-type-options": "nosniff" });
+  });
+
+  // [the site's X-Robots-Tag, the page's rules, what Markdown says]
+  const ROBOTS = [
+    ["index, follow", ["nofollow"], "index, nofollow"], ["index, follow", ["none"], "none"], ["all, FOLLOW", ["noindex", "nofollow"], "noindex, nofollow"],
+    ["index, follow", ["noindex"], "follow, noindex"], ["follow", ["noindex", "follow"], "follow, noindex"],
+    ["all", ["nofollow"], "all, nofollow"], // core keeps "all" here too: crawlers obey the stricter rule
+    ["Follow, noarchive", ["nofollow"], "noarchive, nofollow"], ["nofollow", ["none"], "nofollow, none"], ["NoFollow", ["nofollow"], "NoFollow"],
+    // A crawler's own rules, and everything after its name, stay as they are.
+    ["googlebot: follow", ["nofollow"], "nofollow, googlebot: follow"], ["googlebot: follow", ["none"], "none, googlebot: follow"],
+    ["bingbot: index, follow", ["none"], "none, bingbot: index, follow"], ["follow, googlebot: follow, index", ["noindex", "nofollow"], "noindex, nofollow, googlebot: follow, index"],
+    ["index, follow, googlebot: index, follow, bingbot: all, follow", ["none"], "none, googlebot: index, follow, bingbot: all, follow"],
+    ["max-snippet: 20, follow, otherbot: follow", ["nofollow", "max-snippet:20"], "max-snippet: 20, nofollow, otherbot: follow"],
+    ["follow", ["noarchive"], "follow, noarchive"], ["follow", ["max-snippet:-1", "index"], "follow, max-snippet:-1, index"],
+    ["index, follow", [], "index, follow"], ["index, follow", null, "index, follow"], ["", ["none"], "none"], [null, ["nofollow"], "nofollow"], [null, [], null],
+  ];
+  test("a general rule that the page contradicts is dropped, and never one for a single crawler; core agrees", () => {
+    for (const [own, directives, expected] of ROBOTS) {
+      const label = JSON.stringify([own, directives]);
+      assert.equal(mergeRobotsTag(own, directives), expected, label);
+      assert.equal(coreMergeRobotsTag(own, directives), expected, `core: ${label}`);
+    }
+    for (const [own, directives, expected] of [
+      ["index, follow", ["NoFollow"], "index, NoFollow"], ["index, follow, googlebot: follow", ["NONE"], "NONE, googlebot: follow"], ["all, follow", ["NoIndex"], "follow, NoIndex"],
+    ]) assert.equal(mergeRobotsTag(own, directives), expected, "in any case");
+  });
+
+  test("both reach the reader with Markdown, next to the page's canonical URL, and HTML keeps the site's header", async () => {
+    const canonical = '<link rel="canonical" href="https://docs.example.org/plans">';
+    const link = '<https://docs.example.org/plans>; rel="canonical"';
+    for (const [content, own, robots] of [
+      ["nofollow", "index, follow, googlebot: follow", "index, nofollow, googlebot: follow"], ["NONE", "all, follow, bingbot: index, follow", "none, bingbot: index, follow"],
+    ]) {
+      const head = `${canonical}<meta name="robots" content="${content}">`;
+      for (const page of [kestrelPage(head), cleanPage(head)]) {
+        for (const [ownLink, wantedLink] of [
+          [null, link], ['</a.css>; rel="preload"', `</a.css>; rel="preload", ${link}`], ['<https://a.example/>; rel="canonical"', '<https://a.example/>; rel="canonical"'],
+        ]) {
+          const respond = respondWith(page, { "x-robots-tag": own, link: ownLink });
+          const { get } = markdownHandler({ upstream: respond, siteOrigin: ORIGIN_URL });
+          const middleware = createMiddleware({ paths: ENROLLED_PATHS, markdown: true, htmlToMarkdown, siteOrigin: ORIGIN_URL, loadPage: respond });
+          for (const response of [await get(WANTS_MARKDOWN), await middleware(makeRequest({ path: "/pricing", ua: READER_UA, headers: WANTS_MARKDOWN }))]) {
+            assert.deepEqual([response.headers.get("content-type"), response.headers.get("x-robots-tag"), response.headers.get("link")], [MARKDOWN_TYPE, robots, wantedLink]);
+          }
+          const html = await get();
+          assert.deepEqual([html.headers.get("x-robots-tag"), html.headers.get("link")], [own, ownLink]);
+        }
+      }
+    }
+  });
+});
+
+describe("vercel middleware: opt-in Markdown and metrics", () => {
+  const request = (headers = {}, path = "/pricing") => new Request(ORIGIN_URL + path, { headers: { "user-agent": READER_UA, ...headers } });
+  function middlewareWith(options = {}) {
+    const events = [];
+    const middleware = createMiddleware({
+      paths: ENROLLED_PATHS, loadPage: () => kestrelPage(), htmlToMarkdown,
+      analytics: { onEvent: (event) => { events.push(event); }, now: () => EVENT_TS }, ...options,
+    });
+    return { events, get: (headers, path) => middleware(request(headers, path)) };
+  }
+  const continues = (response) => response.headers.get("x-middleware-next") === "1";
+  const SIZES = { htmlBytesBefore: Buffer.byteLength(kestrelPage()), htmlBytesAfter: Buffer.byteLength(core.optimizeHtml(kestrelPage())) };
+
+  test("off by default: compact HTML, Vary: User-Agent, 10-key events and no hook runs", async () => {
+    const hook = () => assert.fail("a hook ran");
+    for (const off of [{}, { markdown: false, metrics: false }]) {
+      const { events, get } = middlewareWith({ nowMs: hook, readRegion: hook, htmlToMarkdown: hook, prefersMarkdown: hook, ...off });
+      const response = await get(WANTS_MARKDOWN);
+      assert.deepEqual(Object.fromEntries(response.headers), { "content-type": HTML_TYPE, "cache-control": "private, no-store", vary: "User-Agent" });
+      assert.ok(continues(await get({ range: "bytes=0-9" })));
+      assert.deepEqual(events, [v1Event(SIZES), v1Event({ result: "original", reason: "unsafe_request_header" })]);
+      for (const event of events) assert.deepEqual(Object.keys(event), V1_KEYS);
+    }
+  });
+
+  test("Markdown and HTML both vary on Accept, whether loadPage gives a string or a Response", async () => {
+    const page = kestrelPage();
+    for (const loadPage of [() => page, respondWith(page, { vary: null })]) {
+      const { events, get } = middlewareWith({ markdown: true, loadPage });
+      for (const [accept, type, body] of [
+        ["text/html", HTML_TYPE, core.optimizeHtml(page)], ["text/markdown", MARKDOWN_TYPE, markdownOf(page)],
+        ["text/markdown, text/html", HTML_TYPE, core.optimizeHtml(page)], ["text/markdown, text/html;q=0.9", MARKDOWN_TYPE, markdownOf(page)],
+        ["*/*", HTML_TYPE, core.optimizeHtml(page)], ["text/*", HTML_TYPE, core.optimizeHtml(page)],
+      ]) {
+        assert.deepEqual(await textOf(await get({ accept })), { status: 200, type, vary: "User-Agent, Accept", body }, accept);
+        assert.deepEqual(events.pop(), v1Event(
+          { htmlBytesBefore: Buffer.byteLength(page), htmlBytesAfter: Buffer.byteLength(body) }, measured({ format: type === HTML_TYPE ? "html" : "markdown" }),
+        ), accept);
+      }
+    }
+  });
+
+  test("the site's responseHeaders apply first, and the page's canonical and robots rules join them", async () => {
+    const page = kestrelPage('<link rel="canonical" href="https://docs.example.org/plans"><meta name="robots" content="noindex, follow">');
+    const canonical = '<https://docs.example.org/plans>; rel="canonical"';
+    const { get } = middlewareWith({
+      markdown: true, siteOrigin: ORIGIN_URL, loadPage: () => page,
+      responseHeaders: { "Content-Security-Policy": "default-src 'none'", "X-Robots-Tag": "noarchive", Link: '</a.css>; rel="preload"' },
+    });
+    const markdown = await get(WANTS_MARKDOWN);
+    assert.deepEqual(Object.fromEntries(markdown.headers), {
+      "content-type": MARKDOWN_TYPE, "cache-control": "private, no-store", vary: "User-Agent, Accept", "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'", "x-robots-tag": "noarchive, noindex, follow", link: `</a.css>; rel="preload", ${canonical}`,
+    });
+    assert.equal(await markdown.text(), markdownOf(page, `${ORIGIN_URL}/pricing`));
+    assert.equal((await get()).headers.get("x-robots-tag"), "noarchive");
+
+    const plain = await middlewareWith({ markdown: true }).get(WANTS_MARKDOWN);
+    assert.deepEqual([plain.headers.get("x-robots-tag"), plain.headers.get("link")], [null, null], "an indexable page stays indexable");
+    const own = await middlewareWith({ markdown: true, siteOrigin: ORIGIN_URL, responseHeaders: { link: canonical } }).get(WANTS_MARKDOWN);
+    assert.equal(own.headers.get("link"), canonical, "the site's own canonical wins");
+  });
+
+  test("a converter that returns null, throws or saves nothing falls back to compact HTML", async () => {
+    const want = await bytesOf(await middlewareWith({ markdown: true }).get());
+    for (const converter of [() => null, () => { throw new Error("x"); }, async () => { throw new Error("x"); }, (html) => html, () => "a\0b"]) {
+      const { events, get } = middlewareWith({ markdown: true, htmlToMarkdown: converter });
+      assert.deepEqual(await bytesOf(await get(WANTS_MARKDOWN)), want);
+      assert.deepEqual(events, [v1Event(SIZES, measured({ format: "html" }))]);
+    }
+  });
+
+  test("exact microseconds without the wait for loadPage, its body or the sink", async () => {
+    const clock = virtualClock();
+    const events = [];
+    const { get } = middlewareWith({
+      markdown: true, metrics: true, nowMs: clock.nowMs, readRegion: () => "sfo1",
+      loadPage: async () => {
+        clock.wait(50);
+        return new Response(slowBody(kestrelPage(), async () => { clock.wait(50); }), { headers: { "content-type": HTML_TYPE, "cache-control": "public, max-age=60" } });
+      },
+      prefersMarkdown: (accept) => { clock.wait(0.25); return accept === "text/markdown"; },
+      htmlToMarkdown: (html, options) => { clock.wait(1.5); return htmlToMarkdown(html, options); },
+      analytics: { onEvent: (event) => { clock.wait(1000); events.push(event); }, now: () => EVENT_TS },
+    });
+    for (const headers of [{}, WANTS_MARKDOWN]) {
+      const response = await get(headers);
+      for (const name of ["server-timing", "x-marque-region"]) assert.equal(response.headers.has(name), false, name);
+    }
+    assert.deepEqual(events.map((e) => e.metrics), [
+      measured({ format: "html", processingUs: 250, region: "sfo1" }), measured({ format: "markdown", processingUs: 1750, region: "sfo1" }),
+    ]);
+  });
+
+  test("continuing to the static file says a format only for a page it has seen; errors say none", async (t) => {
+    setRegion(t, "iad1");
+    const plain = `<!doctype html><html><head><title>Kestrel</title></head><body><p>Starter is $19 per seat per month.</p></body></html>`;
+    for (const [label, loadPage, headers, fields, format] of [
+      ["bypass", () => assert.fail("loaded"), { "cf-access-other": "x" }, { result: "original", reason: "unsafe_request_header" }, null],
+      ["no page", () => null, {}, { result: "original", reason: "variant_unavailable" }, null],
+      ["unchanged page", () => plain, { accept: "text/html" }, { result: "original", reason: "no_change", htmlBytesBefore: plain.length, htmlBytesAfter: plain.length }, "html"],
+      ["JSON", respondWith("{}", { "content-type": "application/json" }), {}, { result: "original", reason: "not_html" }, null],
+      ["404", respondWith("gone", { status: 404 }), {}, { result: "error", reason: "upstream_4xx" }, null],
+      ["loadPage throws", () => { throw new Error("x"); }, {}, { result: "error", reason: "adapter_error" }, null],
+      ["loadPage gives a number", () => 42, {}, { result: "error", reason: "adapter_error" }, null],
+    ]) {
+      for (const markdown of [true, false]) {
+        const { events, get } = middlewareWith({ markdown, metrics: true, nowMs: () => 7, loadPage });
+        assert.ok(continues(await get({ ...WANTS_MARKDOWN, ...headers })), label);
+        assert.deepEqual(events, [v1Event(fields, measured({ format, processingUs: 0, region: "iad1" }))], label);
+        assert.deepEqual(validateEvent(events[0]), { ok: true }, label);
+      }
+      const { events, get } = middlewareWith({ metrics: true, nowMs: () => NaN, readRegion: () => "nowhere", loadPage });
+      await get(headers);
+      assert.deepEqual(events, [v1Event(fields, measured({ format }))], label);
+    }
   });
 });

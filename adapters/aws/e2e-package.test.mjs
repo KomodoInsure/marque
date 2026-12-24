@@ -86,7 +86,7 @@ const BROWSER_UA = NON_READER_USER_AGENTS.Chrome;
 const SPDX = "AGPL-3.0-only";
 const EXPECTED_BUNDLE = [
   "LICENSE", "analytics/aws.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-  "core/html.mjs", "core/index.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+  "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
   "handler.mjs", "package.json",
 ];
 /** The consumer never sees HTML, so it has no page optimizer. */
@@ -686,6 +686,62 @@ describe("3. rendered template.yaml structure", () => {
     assert.equal(extracted.configFromEnv({ MARQUE_ANALYTICS_JSON: "false", MARQUE_ANALYTICS_ENV: "production", MARQUE_ANALYTICS_PAGE_ALIASES: "" }).analyticsEnv.jsonLog, false);
   });
 
+  test("Markdown and Metrics: optional, off by default, wired to the handler's env vars", () => {
+    const fn = resource("ReaderFunction");
+    for (const [name, env, option] of [["Markdown", "MARQUE_MARKDOWN", "markdown"], ["Metrics", "MARQUE_METRICS", "metrics"]]) {
+      assert.match(fn, new RegExp(`^          ${env}: !Ref ${name}$`, "m"));
+      const b = parameter(name);
+      assert.deepEqual([scalar(b, "Type"), scalar(b, "Default")], ["String", "'false'"], `${name} stays a quoted YAML string`);
+      assert.deepEqual(listValues(b, /^\s*AllowedValues:\s*$/), ["'false'", "'true'"]);
+      for (const value of ["true", "false"]) {
+        assert.equal(parameterProblem(templateText, name, value), null);
+        assert.equal(extracted.configFromEnv({ [env]: value })[option], value === "true");
+      }
+      assert.notEqual(parameterProblem(templateText, name, "yes"), null);
+      assert.equal(templateText.split(`!Ref ${name}\n`).length - 1, 1, `${name} changes nothing but the variable`);
+    }
+    // Besides that, Markdown only appears in the rule that asks for the public origin.
+    assert.equal(templateText.split("!Ref Markdown").length - 1, 2);
+    assert.doesNotMatch(fn, /AWS_REGION:/, "Lambda reserves it and sets it itself");
+  });
+
+  test("PublicSiteOrigin: empty by default, an exact https origin the handler accepts, and required with Markdown=true", () => {
+    const b = parameter("PublicSiteOrigin");
+    assert.deepEqual([scalar(b, "Type"), scalar(b, "Default")], ["String", "''"]);
+    assert.match(b, /^    ConstraintDescription: /m);
+    assert.match(b, /Required when Markdown=true/);
+    assert.match(b, /SiteOriginDomain is never sent to readers/);
+    assert.match(resource("ReaderFunction"), /^          MARQUE_SITE_ORIGIN: !Ref PublicSiteOrigin$/m);
+    assert.equal(stripComments(resource("ReaderFunction")).split("SiteOriginDomain").length - 1, 1, "the backend host is only in the fetch URL");
+
+    const accepts = (value) => {
+      const env = { MARQUE_ORIGIN_BASE_URL: "https://origin.example.com", MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_MARKDOWN: "true", MARQUE_SITE_ORIGIN: value };
+      return extracted.validateLambdaUrlConfig(extracted.configFromEnv(env)).siteOrigin;
+    };
+    assert.equal(parameterProblem(templateText, "PublicSiteOrigin", ""), null);
+    assert.throws(() => accepts(""), /siteOrigin is required when markdown is true/);
+    for (const value of ["https://www.example.com", "https://example.com", "https://a-b.docs.example.co.uk", "https://xn--bcher-kva.example", "https://www.example.com:8443", "https://www.example.com:4430"]) {
+      assert.equal(parameterProblem(templateText, "PublicSiteOrigin", value), null, value);
+      assert.equal(accepts(value), value);
+    }
+    for (const value of [
+      "http://www.example.com", "www.example.com", "https://www.example.com/path", "https://www.example.com?a=1", "https://www.example.com#x",
+      "https://user:pw@www.example.com", "https://localhost", "https://127.0.0.1", "https://[::1]",
+      "https://WWW.example.com", "https://www.example.com:443", "https://www.example.com:", " https://www.example.com", "https://www.example.com ", " ",
+    ]) {
+      assert.notEqual(parameterProblem(templateText, "PublicSiteOrigin", value), null, value);
+      assert.throws(() => accepts(value), TypeError, value);
+    }
+    // URLs, but not usable site addresses: the stack is refused before the handler ever sees them.
+    for (const value of ["https://*.example.com", "https://-a.example.com", "https://www.example.com:0"]) {
+      assert.notEqual(parameterProblem(templateText, "PublicSiteOrigin", value), null, value);
+    }
+
+    const rule = block(block(templateText, /^Rules:\s*$/), /^  MarkdownNeedsPublicSiteOrigin:\s*$/);
+    assert.match(rule, /^    RuleCondition: !Equals \[!Ref Markdown, 'true'\]$/m);
+    assert.deepEqual([...rule.matchAll(/^      - Assert: (.+)$/gm)].map((m) => m[1]), ["!Not [!Equals [!Ref PublicSiteOrigin, '']]"]);
+  });
+
   test("durable analytics parameters: off and SQS by default, bounded, with only a reference to the token", () => {
     const shape = (name) => {
       const b = parameter(name);
@@ -964,7 +1020,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     const root = pathToFileURL(extractDir + path.sep).href;
     const fileUrls = out.seen.map((s) => s.url).filter((u) => u.startsWith("file:"));
     const modules = new Set(fileUrls);
-    assert.equal(modules.size, 9, `expected handler + 5 core + 3 analytics modules, saw ${[...modules].join(", ")}`);
+    assert.equal(modules.size, 11, `expected handler + 7 core + 3 analytics modules, saw ${[...modules].join(", ")}`);
     for (const u of fileUrls) assert.ok(u.startsWith(root), `module resolved outside the extract dir: ${u}`);
     for (const u of out.seen.map((s) => s.url)) assert.ok(u.startsWith("file:") || u.startsWith("node:"), u);
     assert.ok(!JSON.stringify(out.seen).includes(REPO_ROOT), "no reference back into the checkout");
@@ -1038,7 +1094,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     return { statusCode, sent };`;
 
   test("the reader loads the queue modules only with durable analytics on, and then from inside the zip", () => {
-    assert.equal(READER_COLD_START.length, 9);
+    assert.equal(READER_COLD_START.length, 11);
     const off = runExtracted(extractDir, serve("undefined"));
     assert.deepEqual([off.result, off.files], [{ statusCode: 200, sent: [] }, READER_COLD_START]);
 
@@ -1088,6 +1144,42 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.equal(run.status, 0, run.stdout.slice(-3000) + run.stderr);
     assert.match(run.stdout, /^# fail 0$/m);
     assert.match(run.stdout, /^# pass [1-9]\d*$/m);
+  });
+
+  test("the extracted handler serves the real core's Markdown with the public origin, never the backend or the Function URL", async () => {
+    const PUBLIC = "https://www.kestrel.example";
+    const BACKEND = "https://origin.kestrel.example";
+    // Kestrel names its canonical URL. Without it, the source line is the handler's own URL for the page.
+    const kestrel = createOriginHandlerFetch(async (request) => {
+      const response = await fetchOrigin(new Request(request.url.replace(BACKEND, ORIGIN_URL), request));
+      const html = await response.text();
+      const body = html.replace(/<link rel="canonical"[^>]*>/, "");
+      assert.notEqual(body, html);
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      return new Response(body, { status: response.status, headers });
+    });
+    const handler = extracted.createHandler({ originBaseUrl: BACKEND, siteOrigin: PUBLIC, paths: ENROLLED_PATHS, markdown: true, fetch: kestrel });
+    const LINKS = { "/pricing": `[migration guide](${PUBLIC}/guides/migration)`, "/guides/migration": `[pricing page](${PUBLIC}/pricing)` };
+    for (const rawPath of ENROLLED_PATHS) {
+      const ask = async (accept) => assertValidLambdaUrlV2Response(await handler(createOacSignedEvent({ rawPath, userAgent: READER_UA, headers: { accept, "x-forwarded-host": "evil.example" } })));
+      const varies = (res) => { for (const name of ["User-Agent", "Accept"]) assert.ok(res.headers.vary.split(", ").includes(name), res.headers.vary); };
+      const res = await ask("text/markdown");
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers["content-type"], "text/markdown; charset=utf-8");
+      assert.equal(res.headers["cache-control"], "private, no-store");
+      varies(res);
+      assert.ok(res.body.startsWith(`Source: ${PUBLIC}${rawPath}\n\n# `), res.body);
+      assert.ok(res.body.includes(LINKS[rawPath]), res.body);
+      assert.doesNotMatch(JSON.stringify(res), /origin\.kestrel\.example|lambda-url|evil\.example/);
+      assertCleanOriginFetch(kestrel.calls.at(-1), { expectedUrl: `${BACKEND}${rawPath}` });
+
+      const html = await ask("text/html");
+      assert.match(html.headers["content-type"], /^text\/html/);
+      varies(html);
+      assert.ok(res.body.length < html.body.length);
+    }
+    assert.throws(() => extracted.createHandler({ originBaseUrl: BACKEND, paths: ENROLLED_PATHS, markdown: true }), /siteOrigin is required when markdown is true/);
   });
 
   test("handler(event) configured through env vars optimizes Kestrel and refuses calls without IAM identity", async () => {
@@ -1190,6 +1282,18 @@ describe("4b. response analytics from the extracted zip", () => {
     assert.equal(invokeExtracted({ MARQUE_ANALYTICS_JSON: "false", MARQUE_ANALYTICS_ENV: "production", MARQUE_ANALYTICS_PAGE_ALIASES: "" }), "");
   });
 
+  test("MARQUE_METRICS=true adds the runtime's region and a measured time to those lines, and nothing alone", () => {
+    assert.equal(invokeExtracted({ MARQUE_METRICS: "true", AWS_REGION: "eu-central-1" }), "");
+    const stdout = invokeExtracted({ MARQUE_METRICS: "true", MARQUE_ANALYTICS_JSON: "true", AWS_REGION: "eu-central-1" });
+    const metrics = stdout.trim().split("\n").map((line) => parseEventLine(line).metrics);
+    assert.equal(metrics.length, 7);
+    assert.deepEqual([...new Set(metrics.map((m) => m.region))], ["eu-central-1"]);
+    assert.deepEqual(metrics.map((m) => m.format), ["html", "html", null, null, null, null, null]);
+    // The last page is over core's size limit, so core stopped reading it and did no work on it.
+    assert.deepEqual(metrics.map((m) => m.processingUs > 0), [true, true, false, false, false, false, false]);
+    assert.deepEqual(metrics.slice(2).map((m) => m.processingUs), [null, null, null, null, null]);
+  });
+
   test("MARQUE_ANALYTICS_JSON=true: stdout is bare marque.response.v1 JSONL that marque report aggregates", () => {
     const stdout = invokeExtracted({ MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_PAGE_ALIASES: '{"/guides/migration":"migration-guide"}' });
     assert.ok(stdout.endsWith("\n"));
@@ -1229,8 +1333,8 @@ async function coreOptimized(route, headers = {}) {
   return res.text();
 }
 
-async function kestrelDirect(route, init = {}) {
-  const res = await fetchOrigin(new Request(ORIGIN_URL + route, init));
+async function kestrelDirect(route, init = {}, site = fetchOrigin) {
+  const res = await site(new Request(ORIGIN_URL + route, init));
   const headers = {};
   for (const [k, v] of res.headers) headers[k] = v;
   return { status: res.status, headers, body: await res.text() };
@@ -1283,9 +1387,10 @@ function toLambdaUrlEvent(invocation) {
  * @param {object} [options]
  * @param {object} [options.enrolledPolicy] override (e.g. PARTITIONED_CACHE_BEHAVIOR_POLICY)
  * @param {object} [options.core] core override for the extracted Lambda (fault injection)
+ * @param {(request: Request) => Promise<Response>} [options.site] the site origin, by default Kestrel
  * @param {Function} [options.wrapRouter] negative-control wrapper around the generated router
  */
-function createDistribution({ enrolledPolicy, core, wrapRouter } = {}) {
+function createDistribution({ enrolledPolicy, core, wrapRouter, site } = {}) {
   const run = compileCloudFrontViewerRequest(readFileSync(p("cloudfront-viewer-request.js"), "utf8"));
   const router = (event, cf) => run(event, cf);
   const enrolled = templatePathPatterns(templateText);
@@ -1298,7 +1403,7 @@ function createDistribution({ enrolledPolicy, core, wrapRouter } = {}) {
     const qs = canonicalQuery(originRequest.querystring);
     siteCalls.push({ method: originRequest.method, uri: originRequest.uri, query: qs, headers: { ...headers } });
     const { host, ...forward } = headers;
-    return kestrelDirect(originRequest.uri + (qs ? `?${qs}` : ""), { method: originRequest.method, headers: forward });
+    return kestrelDirect(originRequest.uri + (qs ? `?${qs}` : ""), { method: originRequest.method, headers: forward }, site);
   }
 
   const kestrel = createOriginHandlerFetch(fetchOrigin);
@@ -1436,6 +1541,38 @@ describe("5. viewer -> cloudfront-js-2.0 -> template policies -> OAC -> extracte
         });
       }
     }
+  });
+
+  test("a conditional reader request goes straight to the site, which answers 304 or 412 without the Lambda", async () => {
+    // Kestrel's origin has validators but ignores them, so this site answers for it (RFC 9110 section 13).
+    const { headers: page } = await kestrelDirect("/pricing");
+    const { etag, "last-modified": modified } = page;
+    assert.ok(etag && modified);
+    const site = async (request) => {
+      const { headers } = request;
+      const since = (name) => Date.parse(headers.get(name));
+      const failed = (headers.has("if-match") && headers.get("if-match") !== etag) || since("if-unmodified-since") < Date.parse(modified);
+      const unchanged = headers.get("if-none-match") === etag || since("if-modified-since") >= Date.parse(modified);
+      return failed || unchanged ? new Response(null, { status: failed ? 412 : 304, headers: { etag } }) : fetchOrigin(request);
+    };
+    for (const [name, value, status] of [
+      ["if-none-match", etag, 304], ["if-modified-since", modified, 304],
+      ["if-match", '"stale"', 412], ["if-unmodified-since", "Thu, 01 Jan 2026 00:00:00 GMT", 412],
+    ]) {
+      for (const accept of ["text/html", "text/markdown"]) {
+        const dist = createDistribution({ site });
+        const entry = await dist.request({ uri: "/pricing", userAgent: READER_UA, headers: { accept, [name]: value } });
+        const label = `${name} ${accept}`;
+        assert.deepEqual([entry.behavior, entry.variant, entry.servedBy], ["enrolled", "origin", DEFAULT_SITE_ORIGIN_ID], label);
+        assert.deepEqual([entry.response.status, entry.response.body, entry.response.headers.etag], [status, "", etag], label);
+        assert.deepEqual([dist.lambdaEvents.length, dist.kestrel.calls.length, dist.siteCalls.length], [0, 0, 1], label);
+        assert.equal(dist.siteCalls[0].headers[name], value, label);
+      }
+    }
+    // The same page without a validator still goes to the Lambda.
+    const dist = createDistribution({ site });
+    assertReaderResponse(await dist.request({ uri: "/pricing", userAgent: READER_UA }), await coreOptimized("/pricing"), "control");
+    assert.equal(dist.lambdaEvents.length, 1);
   });
 
   for (const route of EXCLUDED_PATHS) {

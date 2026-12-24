@@ -54,6 +54,39 @@ A queue item is the JSON text of exactly these four fields, at most 4096 bytes:
 It never holds the collector's URL, a token, a header, an IP address or a raw
 `User-Agent`. An item with any other field is refused, so do not add your own.
 
+### Events with metrics
+
+`event` is any valid `marque.response.v1` event: the 10 base fields above, or those plus the
+optional [`metrics`](./README.md#serving-metrics) object. Both kinds are still
+`marque.queue.v1` items, fit in the same 4096 bytes and can share one queue. Retries, dead
+letters and replays keep `metrics` unchanged.
+
+**Postgres needs no migration.** The table's `schema_version` stays `marque.response.v1`, and
+the whole event, `metrics` included, is in the existing `canonical_event` column.
+
+**Versions of Marque from before `metrics` refuse such an event.** An older ingress answers
+`400`, which `createHttpSink` does not retry, so the event is lost. An older worker, or a
+newer one in front of an older collector, dead-letters it with `poison` set. So the order
+matters:
+
+| | Order |
+|---|---|
+| **Turn metrics on** | 1. Upgrade the collector. 2. Upgrade every worker, forwarder and Lambda consumer, with its sink. 3. Upgrade the ingress. 4. Turn on metrics or Markdown at the sites |
+| **Roll back** | 1. Turn both off at the sites, and wait until no older deployment serves traffic. 2. Let the queue drain, including pending, leased and waiting items. 3. Drain the dead letters that have `metrics` too: replay or remove them **before** you downgrade a worker. 4. Downgrade the ingress, then the workers. 5. Stop a self-hosted collector, archive its files, then downgrade it |
+
+Markdown is in the table because it adds `metrics` too, for the `format`.
+
+**Archive the collector's files before you downgrade it.** Stop the self-hosted collector
+([`examples/analytics-collector/`](../examples/analytics-collector/README.md)) and move
+`journal.jsonl` and `events.jsonl` away together. A collector from before `metrics` stops with
+`corrupt_journal` on files that contain such events. The archive also takes the remembered keys
+with it, so empty the queue and the dead letters first, or a redelivery counts twice.
+
+If an older worker already dead-lettered such events, the stored items are intact. Upgrade the
+worker, then enqueue each stored `body` again, or in Postgres call `replayDeadLetters()` with
+`includePoison: true`. `poison` normally means that a replay fails again. It does not here,
+because the item was fine and the reader was too old.
+
 ## Producer
 
 ```js
@@ -291,7 +324,7 @@ A dead letter holds the original item in `body`, plus:
 | Field | Meaning |
 |---|---|
 | `reason`, `status`, `deliveryCount` | Why and when it was given up |
-| `poison` | `1`: the item itself was refused. Replaying it unchanged fails again |
+| `poison` | `1`: the item itself was refused. Replaying it unchanged fails again, unless [an older version](#events-with-metrics) refused it |
 | `exhausted` | `1`: a temporary failure reached `maxDeliveries`. Safe to replay |
 | `truncated` | `1`: the body was over 16 KiB and is incomplete. Never replay it |
 | `idempotencyKey` | The stored key, empty when the item was unreadable |

@@ -15,7 +15,7 @@ By default nothing runs continuously. The stack deploys one `cloudfront-js-2.0` 
 
 Before enrolling a page, run the raw-response check in [`core/README.md`](../../core/README.md#checking-a-page-before-enrolling) to verify its facts exist in pre-hydration HTML without CSS-hidden price conflicts.
 
-Each enrolled path gets one exact-path CloudFront behavior configured with all 7 HTTP methods, `Managed-CachingDisabled`, `Managed-AllViewerExceptHostHeader`, and the Marque `viewer-request` function. That function sends only eligible reader `GET` requests to the Lambda. Every other request on that path reaches your site origin with cookies, `Authorization`, query string, Next.js/RSC headers, CORS `OPTIONS`, and `POST` intact, with nothing shared-cached on enrolled paths.
+Each enrolled path gets one exact-path CloudFront behavior configured with all 7 HTTP methods, `Managed-CachingDisabled`, `Managed-AllViewerExceptHostHeader`, and the Marque `viewer-request` function. That function sends only eligible reader `GET` requests to the Lambda. Every other request on that path reaches your site origin with cookies, `Authorization`, query string, conditional headers such as `If-None-Match`, Next.js/RSC headers, CORS `OPTIONS`, and `POST` intact, with nothing shared-cached on enrolled paths.
 
 On enrolled paths, `Host` is always set to the origin's own domain (never the viewer's domain).
 
@@ -29,7 +29,7 @@ CloudFront binds origin request policies to the behavior (never per origin), and
 | [`template.yaml`](template.yaml) | SAM/CloudFormation source template with placeholders rendered by the build |
 | [`parameters.example.json`](parameters.example.json) | Sample parameters for a standalone test stack (no secrets or real hosts) |
 | [`scripts/build.mjs`](scripts/build.mjs) | Local build and packager using Node 22+ and `/usr/bin/zip` only |
-| [`cloudfront-viewer-request.mjs`](cloudfront-viewer-request.mjs) | Generates viewer-request code with reader regex and unsafe headers read from core |
+| [`cloudfront-viewer-request.mjs`](cloudfront-viewer-request.mjs) | Generates viewer-request code with reader regex and unsafe headers read from core, plus the conditional request headers |
 | [`handler.mjs`](handler.mjs) | Lambda Function URL payload 2.0 handler (see [`lambda-url-v2.contract.md`](lambda-url-v2.contract.md)) |
 | [`consumer.mjs`](consumer.mjs) | Optional second Lambda that delivers queued analytics events from SQS to your collector |
 | `*.fixtures.mjs`, `*.test.mjs` | Contract suites and package end-to-end suite ([`e2e-package.test.mjs`](e2e-package.test.mjs)) |
@@ -127,6 +127,20 @@ curl -s -o /dev/null -w '%{http_code}\n' "$(aws cloudformation describe-stacks -
   --query "Stacks[0].Outputs[?OutputKey=='ReaderFunctionUrl'].OutputValue" --output text)pricing"   # 403 unsigned direct call
 ```
 
+## Opt-in Markdown
+
+Set the stack parameter `Markdown=true` (Lambda variable `MARQUE_MARKDOWN`, default `false`) to answer readers whose `Accept` prefers Markdown with `Content-Type: text/markdown; charset=utf-8`. Readers that do not ask for Markdown, and pages core cannot safely convert, still get compact HTML.
+
+`Markdown=true` also needs `PublicSiteOrigin` (Lambda variable `MARQUE_SITE_ORIGIN`), your site's exact public `https` origin:
+
+```sh
+sam deploy ... --parameter-overrides 'SiteOriginDomain=origin.example.com' 'Markdown=true' 'PublicSiteOrigin=https://www.example.com'
+```
+
+Markdown names its source and resolves links with that origin. It never uses `SiteOriginDomain`, the Function URL, or a `Host` header, so your backend's address does not reach readers. The stack is refused without it. A Lambda configured by hand with `MARQUE_MARKDOWN=true` and a missing or invalid `MARQUE_SITE_ORIGIN` answers `500 config-invalid`.
+
+CloudFront needs no change: enrolled behaviors already forward `Accept` and cache nothing. Generated copies in either format carry `Cache-Control: private, no-store`, with `User-Agent` and `Accept` in `Vary`.
+
 ## Opt-in response analytics
 
 Analytics answers one question: when an assistant fetched an enrolled page for a person, did it get the compact copy? It is off by default. Turn it on with a stack parameter:
@@ -146,8 +160,20 @@ The Lambda then writes one `marque.response.v1` JSON line per counted request to
 | `AnalyticsJson` | `MARQUE_ANALYTICS_JSON` | `true` writes the JSON lines. Default `false`. |
 | `AnalyticsEnv` | `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Use `test` on staging, because smoke tests send real reader requests. |
 | `AnalyticsPageAliases` | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID, such as `{"/pricing":"pricing"}`. Invalid JSON and invalid aliases are ignored. |
+| `Metrics` | `MARQUE_METRICS` | `true` adds the serving metrics below to each event. Default `false`. It does nothing without analytics. |
 
 Setting `MARQUE_ANALYTICS_ENABLED=false` on the function also turns the lines off.
+
+With `Metrics=true`, each event also carries a `metrics` object:
+
+```json
+{"schema":"marque.metrics.v1","format":"html","processingUs":3512,"region":"us-east-1","compression":null,"compressedBytesBefore":null,"compressedBytesAfter":null}
+```
+
+- **`format`** is `html` or `markdown` for a compact page, and `null` for an original or an error. `Markdown=true` adds it even without `Metrics`.
+- **`processingUs`** is how long Marque worked on the page, in microseconds of elapsed time. Timing starts in core's `onProcessingStart`, once your origin's whole response body has been read, so it includes neither the wait for the response headers nor the body download. It is `null` when that hook did not run (a bypassed request, an ineligible, unreadable, empty, or oversized page, or a custom core without the hook) or `optimize()` did not finish in time.
+- **`region`** is the Lambda's own `AWS_REGION`, never a viewer or edge location from a header.
+- **The compression fields** are always `null`, because the Lambda does not compress.
 
 ### What is counted
 
@@ -157,7 +183,7 @@ Setting `MARQUE_ANALYTICS_ENABLED=false` on the function also turns the lines of
 | `original` | The reader got your origin's response unoptimized. `reason` says why, for example `no_change` or `cache_control_forbidden`. |
 | `error` | Your origin answered `4xx` or `5xx`, the fetch to it failed or timed out, or the response was over a [size limit](#architecture-and-request-rules) (`too_large`). |
 
-**Only requests that reach the Lambda are counted.** The CloudFront function sends browsers, crawlers, `HEAD`, and any reader request with cookies, credentials, a query string, or another bypass header straight to your site, so none of those appear. Compact share, `compact / (compact + original)`, therefore covers eligible reader requests, not all reader traffic. Requests the Lambda rejects before contacting your origin, such as an unsigned call, are not counted either.
+**Only requests that reach the Lambda are counted.** The CloudFront function sends browsers, crawlers, `HEAD`, and any reader request with cookies, credentials, a query string, a conditional header, or another bypass header straight to your site, so none of those appear. Compact share, `compact / (compact + original)`, therefore covers eligible reader requests, not all reader traffic. Requests the Lambda rejects before contacting your origin, such as an unsigned call, are not counted either.
 
 A path containing `<`, `>`, `"`, a backtick, or non-ASCII characters is not a safe page ID, so its requests are not counted even with an alias.
 
@@ -381,8 +407,9 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 
 - **Regional Lambda for body access.** CloudFront Functions and Lambda@Edge response triggers cannot read origin response bodies. A regional Lambda fetches the approved origin itself and scales to zero while idle.
 - **No shared cache on enrolled paths.** `Managed-CachingDisabled` prevents browser and reader responses from mixing in either order. Every OAC Lambda response also returns `Cache-Control: private, no-store`, including unoptimized fallbacks, so even a custom cache policy partitioned by `x-marque-variant` keeps the reader partition empty.
-- **Reader eligibility.** The viewer-request function routes to `reader` only when the request is a `GET` on an exact case-sensitive enrolled path, carries an empty query string (bare `?` counts as empty in both layers), matches `core.isReader`, has no cookies, no `Authorization` or `Proxy-Authorization`, none of `core.UNSAFE_REQUEST_HEADERS` (including preview, bypass, and the 7 Next.js/RSC headers read from core at build time), no `x-marque-origin-fetch` loop guard, and a well-formed `Cache-Control` without a `no-transform` directive. Any exception or malformed header falls back to `origin`.
-- **Credential isolation.** Because OAC (`always`) replaces viewer `Authorization` with SigV4, the viewer-request function routes every credentialed request to your site origin before signing. For `AWS_IAM` Function URLs, Lambda validates SigV4, strips `Authorization`, and populates `requestContext.authorizer.iam`. `handler.mjs` accepts service auth only when `authorizer.iam` carries an identity and `Authorization` is absent (or `AWS4-HMAC-SHA256 ...` from a local proxy). Outbound origin fetches copy only `accept` and `accept-language`, set `user-agent: Marque-Origin-Fetch/1`, `accept-encoding: identity`, and `x-marque-origin-fetch: 1`, and strip all cookies, credentials, and `x-amz-*` headers.
+- **Reader eligibility.** The viewer-request function routes to `reader` only when the request is a `GET` on an exact case-sensitive enrolled path, carries an empty query string (bare `?` counts as empty in both layers), matches `core.isReader`, has no cookies, no `Authorization` or `Proxy-Authorization`, none of `core.UNSAFE_REQUEST_HEADERS` (including preview, bypass, and the 7 Next.js/RSC headers read from core at build time), none of the conditional headers below, no `x-marque-origin-fetch` loop guard, and a well-formed `Cache-Control` without a `no-transform` directive. Any exception or malformed header falls back to `origin`.
+- **Conditional requests.** A request with `If-Match`, `If-None-Match`, `If-Modified-Since`, or `If-Unmodified-Since` is never optimized, because a compact copy has no `ETag` or `Last-Modified` of its own. The viewer-request function sends it straight to your site origin, which answers `304`, `412`, or the full page. If one reaches the Lambda anyway, the Lambda passes it through with those four headers and returns your origin's answer. It never sends them on a request it may optimize.
+- **Credential isolation.** Because OAC (`always`) replaces viewer `Authorization` with SigV4, the viewer-request function routes every credentialed request to your site origin before signing. For `AWS_IAM` Function URLs, Lambda validates SigV4, strips `Authorization`, and populates `requestContext.authorizer.iam`. `handler.mjs` accepts service auth only when `authorizer.iam` carries an identity and `Authorization` is absent (or `AWS4-HMAC-SHA256 ...` from a local proxy). Outbound origin fetches copy only `accept` and `accept-language` (plus the conditional headers on a pass-through), set `user-agent: Marque-Origin-Fetch/1`, `accept-encoding: identity`, and `x-marque-origin-fetch: 1`, and strip all cookies, credentials, and `x-amz-*` headers.
 - **Fixed origin and loop guard.** The Lambda fetches `MARQUE_ORIGIN_BASE_URL` plus the enrolled path, rejecting loopback addresses, IP literals, and its own Function URL host. `x-marque-origin-fetch` forces `origin` if requests ever loop back through CloudFront.
 - **Compressed origins.** `fetch()` decodes gzip, deflate, br, and zstd. Decoded or rewritten bodies drop `Content-Encoding`, while raw undecoded pass-through bodies keep `Content-Encoding` and return base64-encoded bytes untouched.
 - **Size limits.** `MaxResponseBytes` caps at 4,500,000 (`MAX_RESPONSE_BYTES_LIMIT`), and `handler.mjs` caps the serialized JSON Function URL envelope at 6,000,000 bytes. Ineligible responses or HTML between core's 1 MiB limit and `MaxResponseBytes` return the untouched origin body marked `private, no-store` behind OAC. Larger bodies or envelopes return `502 response-too-large` (`private, no-store`). Config errors, timeouts, and upstream failures return `private, no-store` errors documented in [`lambda-url-v2.contract.md`](lambda-url-v2.contract.md).

@@ -6,7 +6,8 @@
 // (RFC 9111), and everything fails closed: anything ambiguous is served but not
 // stored. Entries read back from an external store are not trusted either: see
 // validateStoredEntry().
-import { CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, parseDirectives } from "../core/policy.mjs";
+import { prefersMarkdown } from "../core/negotiation.mjs";
+import { CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, parseDirectives, parseHtmlContentType } from "../core/policy.mjs";
 
 /** The shape of an entry record. A store drops, or never returns, entries of another version. */
 export const CACHE_FORMAT_VERSION = 1;
@@ -84,7 +85,7 @@ const OPTION_RANGES = Object.freeze({
 const OPTION_NAMES = new Set([
   ...Object.keys(DEFAULT_CACHE_OPTIONS),
   "now", "allowedOrigins", "allowedVaryHeaders", "absentOnlyVaryHeaders", "extraReplayHeaders",
-  "namespace", "version", "store", "frontCache", "onStoreError",
+  "namespace", "version", "store", "frontCache", "onStoreError", "markdown",
 ]);
 
 // Credentials and per-client values. Never a variant key, and never worth
@@ -419,6 +420,12 @@ export function originConsistent(headers, url) {
 export const isUtf8Html = value =>
   /^[ \t]*text\/html[ \t]*(?:;[ \t]*(?:charset=("?)(?:utf-?8|(?:us-)?ascii)\1[ \t]*)?)?$/i.test(value);
 
+/** True when Content-Type is HTML core accepts: its charset is absent, UTF-8 or US-ASCII. */
+export function isCompactHtmlType(value) {
+  const type = parseHtmlContentType(value);
+  return type !== null && type.charset !== "unsupported";
+}
+
 /**
  * True when a policy or preload holds a nonce. It was made for one response, so
  * it cannot be repeated, and dropping it would weaken the page: do not store.
@@ -434,6 +441,13 @@ export const captureCdnHeaders = headers =>
 export function ensureVaryUserAgent(value) {
   const tokens = (value ?? "").split(",").map(trimOws).filter(Boolean);
   if (!tokens.some(t => t.toLowerCase() === "user-agent")) tokens.push("User-Agent");
+  return tokens.join(", ");
+}
+
+/** A `Vary` value that covers Accept: unchanged when it already does, or when it is "*". */
+export function ensureVaryAccept(value) {
+  const tokens = (value ?? "").split(",").map(trimOws).filter(Boolean);
+  if (!tokens.some(t => t === "*" || t.toLowerCase() === "accept")) tokens.push("Accept");
   return tokens.join(", ");
 }
 
@@ -544,9 +558,11 @@ export function normalizeCacheOptions(options, { validateStore = isCacheStore, v
     store,
     frontCache = false,
     onStoreError,
+    markdown = false,
   } = options;
   if (typeof coalesce !== "boolean") throw new TypeError("marque: cache coalesce must be a boolean");
   if (typeof requestIdentityEncoding !== "boolean") throw new TypeError("marque: cache requestIdentityEncoding must be a boolean");
+  if (typeof markdown !== "boolean") throw new TypeError("marque: cache markdown must be a boolean");
   if (typeof now !== "function") throw new TypeError("marque: cache now must be a function");
   if (allowedOrigins !== undefined && (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0)) {
     throw new TypeError("marque: cache allowedOrigins must be a non-empty array");
@@ -566,6 +582,7 @@ export function normalizeCacheOptions(options, { validateStore = isCacheStore, v
     ...normalizeScope({ namespace: options.namespace, version: options.version }),
     coalesce,
     requestIdentityEncoding,
+    markdown,
     now,
     store,
     frontCache: frontCache ?? false,
@@ -678,6 +695,12 @@ export function isCacheStore(value) {
 // --- Requests and variants -------------------------------------------------------
 
 /**
+ * True when a request may be answered with Markdown, which this cache of HTML
+ * pages neither holds nor stores. Core alone reads Accept.
+ */
+const mayWantMarkdown = headers => prefersMarkdown(headers.get("accept")) === true;
+
+/**
  * What the cache needs to know about a request, or null when the request must
  * not touch it: its answer may be private, and says nothing about the public
  * page. Checked before any lookup, store or wait.
@@ -698,6 +721,7 @@ export function inspectRequest(request, canonicalUrl, config) {
     if (config.allowedOrigins && !config.allowedOrigins.has(url.origin)) return null;
 
     const { headers } = request;
+    if (config.markdown === true && mayWantMarkdown(headers)) return null;
     if (!originConsistent(headers, url)) return null;
     if ([...UNSAFE_REQUEST_HEADERS, ...config.absentOnlyVaryHeaders].some(h => headers.has(h))) return null;
     if ([...headers.keys()].some(h => h.startsWith("cf-access-"))) return null;
@@ -1041,7 +1065,8 @@ export function validateStoredEntry(entry, config, expectedCanonicalUrl) {
       record.splitting.every(name => config.allowedVaryHeaders.includes(name)) &&
       record.absent.every(name => config.absentOnlyVaryHeaders.includes(name)) &&
       record.compactVary.split(",").some(name => trimOws(name).toLowerCase() === "user-agent") &&
-      record.replayHeaders.every(([name]) => config.replayHeaders.includes(name)) &&
+      record.replayHeaders.every(([name, value]) =>
+        config.replayHeaders.includes(name) && (name !== "content-type" || isCompactHtmlType(value))) &&
       record.cdnHeaders.every(([name]) => CDN_CACHE_HEADERS.includes(name)) &&
       inspectCdnHeaders(new Headers(record.cdnHeaders)).reason === null &&
       !hasNonReplayablePolicy(new Headers(record.replayHeaders));

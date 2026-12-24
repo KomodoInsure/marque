@@ -10,11 +10,22 @@ Serving, compact-page cache storage and analytics are three independent choices.
 
 `core/` decides which requests and responses are eligible and rewrites the HTML. It runs offline on standard Web APIs such as `Request`, `Response` and `ReadableStream`, with no dependencies, `node:*` imports, cache storage, network calls or telemetry.
 
+Markdown lives in `core/` under the same rules. `core/negotiation.mjs` decides whether an `Accept` header prefers Markdown, following RFC 9110 strictly: a missing, malformed or tied header means HTML. It imports nothing, not even another core module, so a small runtime can load it alone. `core/markdown.mjs` converts the page, and returns nothing when in doubt so the reader gets compact HTML.
+
 `cache/` is the place for portable compact-page caching: the HTTP caching policy, an in-memory store, and an optional local cache that stays coherent with a shared store, all on Web APIs. Each shared backend, such as the Redis and Valkey store in `marque/cache/redis`, gets its own opt-in entry point. None of it depends on a host adapter, an analytics module or an npm package; a shared store accepts a client the operator passes in. The Vercel adapter's `cache` option uses these modules. [`cache/README.md`](cache/README.md) documents the store contract and the Redis and Valkey setup, and [`adapters/vercel/CACHE.md`](adapters/vercel/CACHE.md) documents the caching rules. The site's own static and origin caching stays unchanged, and compact responses always carry `Cache-Control: private, no-store` and `User-Agent` in `Vary`.
+
+The cache holds compact HTML only. With `markdown: true`, a request that prefers Markdown, as judged by `core/negotiation.mjs`, bypasses it completely. Every entry stored or replayed must be UTF-8 HTML, so a store filled before Markdown was turned on, or shared with a deployment that has it off, never serves one format as the other.
 
 `adapters/` connects each kind of host to core. An adapter owns routing, shared-cache isolation and the translation to and from the provider's request and response formats. Eligibility and rewriting logic for every adapter stays in the `core/` modules, which include `core/index.mjs` and the internal helpers alongside it. An adapter may wire in a cache and analytics, but its default serving path runs without Redis, Valkey, Postgres, SQS, SNS or any third-party package. An adapter that builds its pages ahead of time may serve those verified bytes directly. The npm package ships one piece of adapter code, the build-only `marque/vercel/overlay`, limited to an exact list of five files under `adapters/vercel/`. `core/`, `cache/` and `analytics/` never import it.
 
+Two adapter options are off by default:
+
+- **`markdown: true`** uses core's negotiation and conversion. Never write a second `Accept` parser, least of all in proxy config. nginx and Caddy serve compact HTML only, and their guide says so. When the option is on, every rewritten response, HTML or Markdown, has both `User-Agent` and `Accept` in `Vary`.
+- **`metrics: true`** reports only what the host can really measure. Take time from a monotonic clock, and record `null`, never `0`, when it did not advance. Take `region` from the runtime's own metadata, never from a request header.
+
 `analytics/` records which version of a page each reader was served. It stays off until an operator configures a destination, and they can replace that destination at any time. If it throws, rejects or times out, the reader still gets the same response. HTTP delivery, durable backends and vendor destinations each get their own opt-in entry point, so a transport nobody uses is never loaded. The durable backends are Redis or Valkey, Postgres (`marque/analytics/postgres`, with the HTTP intake `marque/analytics/ingress`), and AWS SQS with optional SNS fan-out. PostHog (`marque/analytics/posthog`) is a destination.
+
+A `marque.response.v1` event has ten keys, and may carry one more, `metrics`, holding a `marque.metrics.v1` object: `format`, `processingUs`, `region`, `compression`, `compressedBytesBefore` and `compressedBytesAfter`. Unknown values are `null`. Events without `metrics` stay valid everywhere. Neither form ever records raw request headers or private data.
 
 ## Adding an adapter
 
@@ -24,7 +35,7 @@ Every adapter follows this checklist.
 
 - Route the exact enrolled paths only.
 - Pass browsers, crawlers, non-`GET` requests, query strings, unsafe headers and ineligible responses through unchanged.
-- Send compact pages with `Cache-Control: private, no-store` and `User-Agent` in `Vary`, so shared caches store only the original.
+- Send compact pages with `Cache-Control: private, no-store` and `User-Agent` in `Vary`, plus `Accept` when Markdown is on, so shared caches store only the original.
 - Create analytics with `createAnalyticsCollector`, off by default. Pass `waitUntil` along when the host has one, and skip internal subrequests.
 - Add the name to `EVENT_ADAPTERS` in `analytics/schema.mjs`, or its events will be labeled `custom`.
 - Run `registerAcceptanceSuite` from `integration/acceptance/harness.mjs` in the adapter's own tests if it takes a Web `Request`.

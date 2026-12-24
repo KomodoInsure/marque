@@ -173,6 +173,62 @@ explains the limits.
 **Vercel Cron runs on production deployments only.** On a preview, call the forwarder yourself, with
 the preview's `CRON_SECRET` and whatever your Deployment Protection asks for.
 
+## Serving metrics
+
+An event can carry an optional, closed `metrics` object (`marque.metrics.v1`). It is still a
+`marque.response.v1` event:
+
+| Field | Meaning |
+|---|---|
+| `format` | What was served: `html` or `markdown` |
+| `processingUs` | Marque's own time in microseconds, as the adapter measures it |
+| `region` | The region that the host's runtime reports |
+| `compression`, `compressedBytesBefore`, `compressedBytesAfter` | An estimate made at build time: the original HTML and the version served, both compressed with the same codec, `br` or `gzip`. **Not bytes on the wire** |
+
+A field that was not measured is `null`, never `0`.
+
+**No migration is needed.** `schema.sql` and `roles.sql` are the same as before. The whole event,
+`metrics` included, is in `canonical_event`, and `payload_sha256` covers all of it. `schema_version`
+stays `marque.response.v1`. Rows with and without `metrics` share the table.
+
+Two columns have a wider meaning than their names, with or without `metrics`:
+
+- `html_bytes_before` is the decoded size of the original HTML.
+- `html_bytes_after` is the decoded size of what was served, **HTML or Markdown**.
+
+### Turn them on
+
+1. **First deploy the receivers**: `ingress-handler.mjs`, and `forwarder.mjs` with its PostHog sink, on a
+   Marque version that knows `metrics`. An older ingress answers `400`, and the event is lost.
+2. Then turn on metrics or Markdown where the events are made: `--metrics` or `--markdown` for the
+   overlay, or the same setting of another adapter. Markdown alone also adds `metrics`, for the `format`.
+
+### Turn them off, or roll back
+
+Turning both off again takes effect with the deployment that does it: new events are the base 10 fields.
+The rows already stored stay valid and need no change.
+
+**Before you go back to an older ingress or forwarder, empty the outbox:**
+
+1. Turn off metrics and Markdown on every producer, and wait until no older deployment serves traffic.
+2. Let the forwarder deliver what is pending or leased. Replay the dead letters, or delete those you do
+   not need.
+3. Check that this returns no rows, with the reader role:
+
+```sql
+SELECT delivery_state, count(*)
+FROM "marque_analytics"."events"
+WHERE delivery_state <> 'delivered' AND canonical_event::jsonb->'metrics' IS NOT NULL
+GROUP BY delivery_state;
+```
+
+4. Then roll back the ingress first, and the forwarder after it. The other way round, the ingress could
+   still store an event that the older forwarder cannot read.
+
+An older forwarder cannot read an event with `metrics`, and dead-letters it as `poison`. If that
+happened, the rows are still intact: upgrade again, then run `replay --include-poison`. Delivered rows
+are never read again, so they can stay.
+
 ## Who can do what
 
 | Role | Can | Cannot | `statement_timeout` |
@@ -281,8 +337,24 @@ first time keeps its PostHog `uuid`.
 
 ### Query the events
 
-Use the reader role. `report-sql` prints four queries: compact share, bytes saved, readers and top
-reasons. For your own, always filter on `environment`, count errors apart from the compact share, and
+Use the reader role. `report-sql` prints seven queries. The first four work on every event: compact share,
+decoded bytes saved, readers and top reasons. The other three read `metrics` from `canonical_event`:
+
+- **Processing latency**: exact p50 and p95, in microseconds and milliseconds, by adapter, result, format
+  and region. Each is the exact order statistic at index `floor(p * n)`, counted from 0: a value that was
+  measured, and the upper median when `n` is even. ClickHouse's `quantileExact` in PostHog and
+  `marque report` do the same, so all three agree on the same events. `percentile_disc` would not: it
+  takes the lower median.
+  `measured_requests` is the sample size. `zero_us_samples` counts the times too short for the host's
+  clock: if there are many, the percentiles can be too low.
+- **Estimated compressed bytes saved, by encoding and format.** A model from the build, not bytes on the
+  wire.
+- **The same by page**, with `unestimated_requests`: the compact visits without an estimate, which the sums
+  leave out.
+
+An event without `metrics`, or with a `null` there, is left out of a figure and never counted as 0.
+
+For your own, always filter on `environment`, count errors apart from the compact share, and
 sum bytes only where both sizes are known. The table holds no visitor data: only the event's own
 fields, its key and its delivery state.
 
@@ -291,9 +363,9 @@ fields, its key and its delivery state.
 | Scope | How |
 |---|---|
 | The ingress, queue, forwarder and PostHog sink, with fakes for Postgres and PostHog | Offline: `npm test` |
-| The generated schema and grants, role limits, concurrent requests and workers, leases, replay and prune on a real local PostgreSQL 17 | `node --test examples/analytics-postgres/postgres.live.mjs`. It starts a temporary server of its own |
-| `schema.sql` and the grants in `roles.sql` | They are the generators' output. **The logins and timeouts in `roles.sql` are not run by either suite** |
-| `ingress-handler.mjs`, `forwarder.mjs`, `maintenance.mjs` | Neither suite imports them. Try them on a preview first |
+| The generated schema and grants, role limits, concurrent requests and workers, leases, replay and prune on a real local PostgreSQL 17. Also events with and without `metrics` together, on a table made by `schema.sql` and `roles.sql` as they are, and every query of `report-sql` | `node --test examples/analytics-postgres/postgres.live.mjs`. It starts a temporary server of its own |
+| `schema.sql` and the grants in `roles.sql` | `npm test` compares them with the generators' output, and the PostgreSQL suite runs both files. **It logs in without passwords, and does not check the timeouts** |
+| `ingress-handler.mjs`, `forwarder.mjs`, the commands of `maintenance.mjs` | Neither suite calls them. Try them on a preview first |
 
 **Only a live deployment can show the rest.** Check on a preview, then again in production:
 

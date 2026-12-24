@@ -3,9 +3,10 @@
 //
 // It has no credentials of its own: hog holds the login, and this never asks for,
 // reads or prints a key. Every read and every guard runs before the first write,
-// it only ever changes objects that carry Marque's exact name and tags, and it
-// never deletes anything. Text that hog returns is not printed, apart from its
-// fixed error codes and what HogQL says about our own queries.
+// it only ever changes objects that carry Marque's exact name, or a name an
+// earlier version gave them, and all of Marque's tags, and it never deletes
+// anything. Text that hog returns is not printed, apart from its fixed error
+// codes and what HogQL says about our own queries.
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -487,17 +488,27 @@ const listInsights = (hog, tools) => listAll(hog, tools.listInsights, { include_
 const DASHBOARD_LABEL = "a dashboard with this title";
 const insightLabel = ({ key }) => `the ${key} insight`;
 
+const hasManagedTags = (row, tags) => Array.isArray(row.tags) && tags.every(tag => row.tags.includes(tag));
+
 /**
  * The one object Marque manages under this name, or null when there is none and
- * the name is free. Anything else is refused.
+ * the name is free. Anything else is refused. Once the managed object has the name,
+ * something of yours with the same one is no conflict: the tags tell them apart.
+ *
+ * An insight may still have one of its `legacyNames`. It is then the same insight,
+ * to be renamed in place: its ID, short ID, dashboards and tile stay. Any other
+ * name, such as that of a copy, is not a match whatever its tags.
  */
-function matchManaged(kind, rows, { name, tags }, label) {
+function matchManaged(kind, rows, { name, tags, legacyNames = [] }, label) {
   const sameName = rows.filter(row => row.name === name);
-  const managed = sameName.filter(row => Array.isArray(row.tags) && tags.every(tag => row.tags.includes(tag)));
+  const managedExact = sameName.filter(row => hasManagedTags(row, tags));
+  const managedLegacy = rows.filter(row => legacyNames.includes(row.name) && hasManagedTags(row, tags));
+  const managed = [...managedExact, ...managedLegacy];
   if (managed.length > 1) {
     throw new ProvisionError(`ambiguous_${kind}_match`, `${managed.length} managed ${kind}s match ${label}. Rename or delete all but one in PostHog`);
   }
-  if (managed.length === 0 && sameName.length > 0) {
+  // Neither a new object nor a rename may land on a name that something of yours already has.
+  if (managedExact.length === 0 && sameName.length > 0) {
     throw new ProvisionError(`unmanaged_${kind}_conflict`, `${label} already exists without Marque's tags, and is left alone. Rename it in PostHog`);
   }
   return managed[0] ?? null;

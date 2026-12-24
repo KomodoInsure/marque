@@ -1,18 +1,27 @@
 # PostHog dashboard for reader delivery
 
-One command creates, and later updates, a PostHog dashboard with seven insights for the events
+One command creates, and later updates, a PostHog dashboard with twelve insights for the events
 that [`marque/analytics/posthog`](../../analytics/POSTHOG.md) sends. It works through `hog`,
 the PostHog CLI, and holds no credentials of its own.
 
 | Panel | Shows |
 |---|---|
 | Reader Requests Over Time | Daily requests by assistant |
-| Top Enrolled Pages | Requests, compact rate, errors and bytes saved per page |
+| Top Enrolled Pages | Requests, compact rate, errors, decoded bytes saved, formats and latency coverage per page |
 | Compact Share Over Time | `compact / (compact + original)`. Errors are left out |
 | Original Responses & Reasons | Why the original page was served |
-| Decoded HTML Bytes Saved | Decoded HTML, not bytes on the wire. Unmeasured responses are counted apart |
+| Decoded Representation Bytes Saved | Decoded original HTML minus the HTML or Markdown served, not bytes on the wire. Unmeasured responses are counted apart |
 | Reader Serving Errors by Reason | Page requests that failed |
 | Outbox Worker Health & Delivery Issues | What each worker last reported. [Not enough on its own](#monitor-delivery-from-outside) |
+| Processing Time Over Time | Daily p50 and p95 of the adapter's processing time, measured events only |
+| Processing Time by Adapter, Result, Format & Region | The same, split up |
+| Telemetry Coverage by Event Version | How many events are `base_v1` or `v1+metrics`, and what they measured |
+| Estimated Compressed Savings by Encoding | Modeled `br` and `gzip` savings, not bytes on the wire. Responses without an estimate are apart |
+| Estimated Compressed Savings by Page | The same per page, only where there is an estimate |
+
+The last five need events with [metrics](../../analytics/POSTHOG.md#with-metrics). Without them the
+coverage panel shows only `base_v1`, the encoding panel only `(unestimated)`, and the other three
+stay empty. [How to read them](#reading-the-metrics-panels) is below.
 
 - `provision-dashboard.mjs`: the command
 - `dashboard-template.json`, `queries.sql`: its output for the example site `site.example`
@@ -45,7 +54,7 @@ and `<PROJECT_ID>` with the number in your PostHog URL.
 node examples/analytics-posthog/provision-dashboard.mjs --site site.example --plan
 ```
 
-**2. Dry run.** Checks the project, all seven queries and every API input with `hog`, and
+**2. Dry run.** Checks the project, all twelve queries and every API input with `hog`, and
 changes nothing.
 
 ```sh
@@ -86,6 +95,30 @@ node examples/analytics-posthog/provision-dashboard.mjs --site site.example |
   HOG_PROJECT_ID=<PROJECT_ID> hog query run -
 ```
 
+### Upgrade an earlier dashboard
+
+The same `--apply` upgrades a dashboard with seven insights in place. Do the dry run first.
+
+- The dashboard and its seven insights are updated. They keep their IDs, short IDs and links.
+- "Decoded HTML Bytes Saved" is **renamed** to "Decoded Representation Bytes Saved", because it now
+  covers Markdown too. It stays the same insight, found by its old name and its tags.
+- Five insights are created and added.
+- Tile layouts, your own tags, and the notes, widgets and insights you added are not touched.
+  Nothing is deleted or duplicated.
+
+If you had renamed one of Marque's insights yourself, it is no longer recognized and a new one is
+created. Give it back its name first. If something of yours already has the new name, the run stops
+before the first write.
+
+**Once upgraded, do not run an older `provision-dashboard.mjs` against this dashboard.** It does not
+recognize the renamed "Decoded Representation Bytes Saved" and creates a second insight, "Decoded
+HTML Bytes Saved". The next run of this version then stops with `ambiguous_insight_match` until you
+remove that duplicate.
+
+Update the HTTP ingress and the workers that send to PostHog before you turn metrics on, in
+[this order](../../analytics/POSTHOG.md#upgrade-in-this-order). The dashboard can come before or
+after that: it reads both kinds of event.
+
 ### Options
 
 | Option | Default |
@@ -110,15 +143,15 @@ All reads and guards run before the first write.
   with `project_id_mismatch`. Each project has its own `hog` login. If you have several, choose
   one with `HOG_PROJECT_ID` or a `posthog.json`. `--host` must match too.
 - **Save a broken query.** One query that HogQL refuses stops the run.
-- **Take over your work.** It changes an object only if the name is exact and all of Marque's tags
-  are there: `marque:managed`, `marque:dashboard:reader-delivery:v1`, `marque:site:<site>`,
+- **Take over your work.** It changes an object only if the name is exact, or is the one an earlier
+  version of Marque gave that insight, and all of Marque's tags are there: `marque:managed`, `marque:dashboard:reader-delivery:v1`, `marque:site:<site>`,
   `marque:env:<environment>`, and `marque:panel:<key>` on insights.
 - **Delete anything**, or take an insight off another dashboard.
 
 | Refusal | What to do |
 |---|---|
-| `unmanaged_dashboard_conflict`, `unmanaged_insight_conflict` | Something without the tags has that name. Rename it |
-| `ambiguous_dashboard_match`, `ambiguous_insight_match` | Two managed copies, such as a duplicate made by hand. Rename or delete one |
+| `unmanaged_dashboard_conflict`, `unmanaged_insight_conflict` | Something without all the tags has a name that Marque needs for a new or renamed object. Rename it. Beside a managed object that already has the name it is no conflict, and is left alone |
+| `ambiguous_dashboard_match`, `ambiguous_insight_match` | Two managed copies, such as a duplicate made by hand, or one with the old and one with the new name after [an older version ran](#upgrade-an-earlier-dashboard). Rename or delete one |
 | `insight_dashboards_unknown` | `hog` does not say where the insight is used. Add it to the dashboard by hand, then run again |
 | `list_incomplete` | PostHog did not return every object, so a conflict could be missed |
 | `tool_unavailable`, `tool_schema_unsupported` | Update `hog`, or run `hog api refresh` |
@@ -130,6 +163,39 @@ changed insight, duplicate it, rename the copy and remove its `marque:` tags. If
 
 **If a run stops halfway**, it says how many writes PostHog confirmed. Fix the cause and run it
 again. Do not run two at once: both could create the dashboard.
+
+## Reading the metrics panels
+
+**A missing value is never `0`.** Events without a processing time are left out of the latency
+panels, and counted as `latency_unmeasured` in the coverage and page panels. Responses without an
+estimate are `compressed_unestimated`, or have the encoding `(unestimated)`. Their byte sums show
+`0` because nothing was added up, not because nothing was saved. A format or region that was not
+reported is `(unreported)`, in parentheses so that it cannot be mistaken for a region's own name.
+
+In the coverage and page panels `latency_measured + latency_unmeasured` is always `requests`. In the
+coverage panel `compressed_estimated + compressed_unestimated` is always the delivered responses. An
+event that claims a time but has none, or a negative one, is unmeasured.
+
+- **p50 and p95 are exact samples.** They come from ClickHouse's `quantileExact`, which takes the
+  one at index `floor(p * n)`. With an even number of samples, p50 is the upper of the two middle
+  ones.
+- **`zero_us_samples`** counts times of `0 µs`: measured, but shorter than the timer can show. Many
+  of them mean that the true p50 is somewhere below the timer's resolution.
+- **Compare within one adapter.** Each times its own span. On Cloudflare the clock only advances on
+  I/O, so its times show waits rather than CPU work, and are often unmeasured. The daily chart
+  mixes all adapters of the site: use the split table if you have more than one.
+- **Compressed savings are a model.** Both sizes are worked out during the build with one codec, the
+  one the request's `Accept-Encoding` prefers. Your host may compress differently, and PostHog
+  never sees the bytes that were sent. An adapter that makes no estimate is `(unestimated)`.
+- **Decoded savings are another number.** They compare text sizes before compression, so do not add
+  the two up.
+
+To look at one kind of event in a query of your own, inside the site and environment filters:
+
+```sql
+AND properties.marque_metrics_schema = 'marque.metrics.v1'  -- with metrics
+AND properties.marque_metrics_schema IS NULL                -- base v1, from before or without metrics
+```
 
 ## Keep it apart from product metrics
 

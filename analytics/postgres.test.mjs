@@ -402,6 +402,17 @@ test("grants are column-scoped, and only for private roles", () => {
   for (const name of ["ingressRole", "workerRole", "readerRole"]) for (const role of ["", 's3cr3t"', 7, "public", "anon", "authenticated"]) refuse(() => createPostgresGrantsSql({ [name]: role }));
 });
 
+test("the example's SQL files are what the generators print", () => {
+  const read = name => readFileSync(new URL(`../examples/analytics-postgres/${name}`, import.meta.url), "utf8");
+  const holdsOnce = (text, sql, label) => assert.equal(text.split(sql).length, 2, label);
+  holdsOnce(read("schema.sql"), createPostgresSchemaSql(), "schema.sql");
+  const roles = read("roles.sql");
+  holdsOnce(roles, createPostgresGrantsSql({ readerRole: "marque_analytics_reader" }), "production grants");
+  holdsOnce(roles, createPostgresGrantsSql({
+    schema: "marque_analytics_test", ingressRole: "marque_analytics_test_ingress", workerRole: "marque_analytics_test_worker",
+  }), "test grants");
+});
+
 // --- Errors --------------------------------------------------------------------
 
 test("errors become fixed reasons, by code and name alone", async () => {
@@ -1332,4 +1343,237 @@ test("createPostgresForwarder cancels a slow createHttpSink cleanly and keeps se
   assert.equal(aborted3, true);
   assert.deepEqual(db.states(), { 1: "delivered", 2: "delivered", 3: "pending" });
   assert.equal(db.row(3).delivery_count, 0);
+});
+
+// --- Events with metrics -------------------------------------------------------------------
+
+const metrics = (overrides = {}) => ({
+  schema: "marque.metrics.v1", format: "markdown", processingUs: 412, region: "us-east-1", compression: "br",
+  compressedBytesBefore: 1800, compressedBytesAfter: 640, ...overrides,
+});
+const UNCOMPRESSED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+/** One event of each kind that adapters send: without metrics, and with all or some of them. */
+const MIXED = [
+  {},
+  { page: "/html", metrics: metrics({ format: "html", processingUs: 0, compression: "gzip" }) },
+  { page: "/markdown", metrics: metrics() },
+  { page: "/bypass", result: "original", reason: "query_string", htmlBytesBefore: null, htmlBytesAfter: null, metrics: metrics({ format: null, ...UNCOMPRESSED }) },
+  { page: "/error", result: "error", reason: "upstream_timeout", htmlBytesBefore: null, htmlBytesAfter: null, metrics: metrics({ format: null, processingUs: 9_000_000, ...UNCOMPRESSED }) },
+  { page: "/unmeasured", metrics: metrics({ format: "html", processingUs: null, region: null, ...UNCOMPRESSED }) },
+];
+const mixedKey = i => `mixed-key-${i + 1}`;
+const backwards = object => Object.fromEntries(Object.entries(object).reverse());
+
+/** Each message carries exactly what was stored under its ID, in its event and its body, and is frozen. */
+function assertIntact(messages, ids = MIXED.map((_, i) => String(i + 1))) {
+  assert.deepEqual(messages.map(({ id }) => id).sort(), ids);
+  for (const { id, event: received, body, idempotencyKey } of messages) {
+    const want = MIXED[id - 1];
+    assert.equal(JSON.stringify(received), line(want));
+    assert.equal(JSON.stringify(parseQueueEnvelope(body).envelope.event), line(want), "the body is what a worker delivers");
+    assert.equal(idempotencyKey, mixedKey(id - 1));
+    assert.ok(Object.isFrozen(received));
+    assert.equal(Object.hasOwn(received, "metrics"), want.metrics !== undefined);
+    if (want.metrics) assert.ok(Object.isFrozen(received.metrics));
+  }
+}
+
+/** A queue that holds MIXED. */
+async function storeMixed(options) {
+  const { db, queue } = setup({ environment: "production", ...options });
+  for (const [i, overrides] of MIXED.entries()) assert.equal((await commit(queue, mixedKey(i), overrides)).status, "created");
+  return { db, queue };
+}
+
+test("an event without metrics is stored in the same bytes as ever", async () => {
+  const { db, queue } = setup();
+  const legacy = '{"schema":"marque.response.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"cloudflare","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":6412,"htmlBytesAfter":2345}';
+  await queue.commit(KEY, null, event());
+  await queue.enqueue({ envelope: envelope({}, "event-key-2") });
+  for (const [i, key] of [KEY, "event-key-2"].entries()) {
+    assert.deepEqual(db.log[i].params, [
+      key, "0045ed555c1428152abae6063a641c1d1f3a79dcd17551b9c0092b5bc4724d7c", "marque.response.v1", "2026-12-21T17:51:16Z", "production", "cloudflare", "/pricing", "Claude-User",
+      "compact", "optimized", 6412, 2345, legacy,
+    ]);
+  }
+});
+
+test("metrics are stored in the event and its digest, and in no column of their own", async () => {
+  for (const store of [
+    (queue, overrides) => commit(queue, KEY, overrides),
+    (queue, overrides) => queue.enqueue({ envelope: envelope(overrides) }),
+    (queue, overrides) => queue.enqueue({ body: JSON.stringify(envelope(overrides)) }),
+    (queue, overrides) => createQueueSink({ queue })(event(overrides), { idempotencyKey: KEY }),
+  ]) {
+    for (const overrides of MIXED) {
+      const { db, queue } = setup();
+      const base = setup();
+      const { status, ok } = await store(queue, overrides);
+      assert.ok(status === "created" || ok === true);
+      const { metrics: _, ...withoutMetrics } = overrides;
+      await store(base.queue, withoutMetrics);
+
+      const [sent, sentBase] = [db.log[0], base.db.log[0]];
+      assert.equal(sent.text, sentBase.text, "the same statement and columns");
+      const differs = overrides.metrics ? [1, 12] : [];
+      assert.deepEqual(sent.params.flatMap((value, i) => (value === sentBase.params[i] ? [] : [i])), differs, "only the digest and the event differ");
+      const { canonical_event, payload_sha256, schema_version, html_bytes_before, html_bytes_after } = db.row(1);
+      const stored = event(overrides);
+      assert.deepEqual(
+        [canonical_event, payload_sha256, schema_version, html_bytes_before, html_bytes_after],
+        [line(overrides), sha256(line(overrides)), "marque.response.v1", stored.htmlBytesBefore, stored.htmlBytesAfter],
+      );
+      assert.ok(Buffer.byteLength(canonical_event) <= 4096);
+    }
+  }
+});
+
+test("the longest event with metrics fits its column", async () => {
+  const { db, queue } = setup();
+  const most = Number.MAX_SAFE_INTEGER;
+  const { status } = await commit(queue, KEY, {
+    page: `/${"p".repeat(254)}`, reader: "Perplexity-User", result: "original", reason: "request_cache_control_malformed", htmlBytesBefore: most, htmlBytesAfter: most,
+    metrics: metrics({ format: "html", processingUs: 3_600_000_000, region: "r".repeat(32), compression: "gzip", compressedBytesBefore: most, compressedBytesAfter: most }),
+  });
+  assert.equal(status, "created");
+  assert.ok(Buffer.byteLength(db.row(1).canonical_event) < 1024);
+});
+
+test("reordered metrics are a repeat, and different ones are a conflict", async () => {
+  const { db, queue } = setup();
+  const given = { metrics: metrics() };
+  assert.deepEqual(await commit(queue, KEY, given), { status: "created", id: "1" });
+  const row = db.row(1);
+
+  for (const again of [event({ metrics: backwards(metrics()) }), backwards(event(given)), backwards(event({ metrics: backwards(metrics()) }))]) {
+    assert.notEqual(JSON.stringify(again), line(given));
+    for (const text of [undefined, line(given), JSON.stringify(again)]) assert.deepEqual(await queue.commit(KEY, text, again), { status: "duplicate", id: "1" });
+    assert.deepEqual(await queue.enqueue({ envelope: { ...envelope(), event: again } }), { ok: true, messageId: "1", duplicate: true });
+  }
+  for (const other of [
+    {}, ...[{ format: "html" }, { processingUs: 413 }, { processingUs: 0 }, { processingUs: null }, { region: "us-east-2" }, { region: null }, { compression: "gzip" }, { compressedBytesBefore: 1801 }, { compressedBytesAfter: 641 }, UNCOMPRESSED]
+      .map(changed => ({ metrics: metrics(changed) })),
+  ]) {
+    assert.deepEqual(await commit(queue, KEY, other), { status: "conflict" }, inspect(other));
+    assert.deepEqual(await queue.enqueue({ envelope: envelope(other) }), refusal("queue_rejected"));
+  }
+  assert.deepEqual([db.table.size, db.row(1)], [1, row], "the stored row did not change");
+
+  // Nor can an event gain metrics under the key of one without them.
+  await commit(queue, "event-key-2");
+  assert.deepEqual(await commit(queue, "event-key-2", given), { status: "conflict" });
+
+  // A full queue still tells them apart.
+  const full = createPostgresQueue({ query: db.query, maxPending: 1 });
+  assert.equal((await full.commit(KEY, null, event({ metrics: backwards(metrics()) }))).status, "duplicate");
+  assert.equal((await commit(full, KEY, { metrics: metrics({ processingUs: 1 }) })).status, "conflict");
+});
+
+test("malformed metrics are refused before anything is sent", async () => {
+  const { db, queue } = setup();
+  const { region, ...incomplete } = metrics();
+  const malformed = [
+    null, undefined, "s3cr3t", 7, [], {}, incomplete, { ...metrics(), extra: SECRET },
+    ...[
+      { schema: "marque.metrics.v2" }, { format: "pdf" }, { processingUs: -1 }, { processingUs: 1.5 }, { processingUs: "412" }, { processingUs: 3_600_000_001 },
+      { region: SECRET }, { region: "US-EAST-1" }, { region: "" }, { compression: "zstd" }, { compression: null }, { compressedBytesBefore: null }, { compressedBytesAfter: -1 },
+    ].map(changed => metrics(changed)),
+  ].map(value => ({ metrics: value }));
+  const errorFields = { result: "error", reason: "upstream_5xx", htmlBytesBefore: null, htmlBytesAfter: null };
+  malformed.push(
+    { ...errorFields, metrics: metrics() }, { ...errorFields, metrics: metrics({ format: "html", ...UNCOMPRESSED }) },
+    { result: "original", reason: "no_change", metrics: metrics({ format: "markdown", ...UNCOMPRESSED }) },
+  );
+  for (const overrides of malformed) {
+    assert.deepEqual(await queue.commit(KEY, null, event(overrides)), failure("invalid_event"), inspect(overrides));
+    assert.deepEqual(await queue.commit(KEY, line(overrides), event(overrides)), failure("invalid_event"), inspect(overrides));
+    assert.deepEqual(await queue.enqueue({ envelope: envelope(overrides) }), refusal("invalid_event"), inspect(overrides));
+  }
+  // A line and an event that differ only in their metrics are not the same event.
+  for (const [text, value] of [[line(), event({ metrics: metrics() })], [line({ metrics: metrics() }), event()], [line({ metrics: metrics({ processingUs: 1 }) }), event({ metrics: metrics() })]]) {
+    assert.deepEqual(await queue.commit(KEY, text, value), failure("invalid_event"));
+  }
+  assert.deepEqual(await queue.commit(KEY, null, event({ metrics: new Proxy(metrics(), { get: boom }) })), failure("invalid_event"));
+  assert.equal(db.log.length, 0);
+
+  // One that is in the table all the same is dead-lettered, and the rest of the batch goes on.
+  const stored = await storeMixed();
+  stored.db.seed("broken-key-1", { metrics: metrics({ region: "NOT A REGION" }) });
+  const seen = [];
+  const summary = await createPostgresForwarder({
+    queue: stored.queue, environment: "production", sink: async (value, options) => { seen.push(value.page); return acked(value, options); },
+  }).runOnce();
+  assert.deepEqual([summary.delivered, summary.deadLettered, seen.length], [MIXED.length, 1, MIXED.length]);
+  assert.deepEqual([stored.db.row(7).delivery_state, stored.db.row(7).dead_letter_poison], ["dead_letter", true]);
+});
+
+test("metrics survive every way through the queue", async () => {
+  const { db, queue } = await storeMixed();
+  const before = [...db.table.values()].map(({ canonical_event, payload_sha256 }) => [canonical_event, payload_sha256]);
+  const settleAll = async (messages, settle) => { for (const message of messages) assert.equal((await settle(message)).ok, true); };
+
+  const received = await queue.receive();
+  assertIntact(received);
+  assert.throws(() => { received.find(({ id }) => id === "3").event.metrics.processingUs = 1; }, TypeError);
+
+  await settleAll(received, message => queue.release(message));
+  const released = await queue.receive();
+  assertIntact(released);
+
+  await settleAll(released, message => queue.nack(message, { delayMs: 1_000, reason: "server_error", status: 503 }));
+  db.advance(1_000);
+  const retried = await queue.claimPending();
+  assertIntact(retried);
+
+  db.advance(30_000); // the worker crashed
+  const reclaimed = await queue.claimPending();
+  assertIntact(reclaimed);
+  assert.ok(reclaimed.every(message => message.reclaimed && message.deliveryCount === 3));
+
+  await settleAll(reclaimed, message => queue.deadLetter(message, { reason: "client_error", status: 400, poison: Number(message.id) % 2 === 0, exhausted: Number(message.id) % 2 === 1 }));
+  assert.deepEqual((await queue.replayDeadLetters()).replayedIds, ["1", "3", "5"]);
+  assertIntact(await queue.receive(), ["1", "3", "5"]);
+  assert.deepEqual((await queue.replayDeadLetters({ includePoison: true })).replayedIds, ["2", "4", "6"]);
+  const last = await queue.receive();
+  assertIntact(last, ["2", "4", "6"]);
+  await settleAll(last, message => queue.ack(message));
+
+  assert.deepEqual([...db.table.values()].map(({ canonical_event, payload_sha256 }) => [canonical_event, payload_sha256]), before, "what was stored never changed");
+  assert.equal((await queue.commit(mixedKey(3), null, event({ ...MIXED[3], metrics: backwards(MIXED[3].metrics) }))).status, "duplicate", "also after delivery");
+});
+
+test("the forwarder delivers metrics, also after retries and a replay", async () => {
+  const { db, queue } = await storeMixed();
+  const seen = [];
+  let respond = answer({ reason: "server_error", status: 503, retryable: true });
+  const forwarder = createPostgresForwarder({
+    queue, environment: "production", maxDeliveries: 2, defaultRetryDelayMs: 1_000, maxRetryDelayMs: 1_000,
+    sink: async (value, options) => { seen.push([options.idempotencyKey, JSON.stringify(value)]); return respond(value, options); },
+  });
+  const all = MIXED.map((overrides, i) => [mixedKey(i), line(overrides)]);
+  const run = async expected => {
+    seen.length = 0;
+    const summary = await forwarder.runOnce();
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map(name => [name, summary[name]])), expected);
+    assert.deepEqual(seen.sort(([a], [b]) => (a < b ? -1 : 1)), all);
+  };
+  await run({ ok: true, received: 6, retried: 6 });
+  db.advance(1_000);
+  await run({ ok: true, reclaimed: 6, deadLettered: 6 });
+  assert.equal((await queue.replayDeadLetters()).replayedCount, 6);
+  respond = acked;
+  await run({ ok: true, received: 6, delivered: 6 });
+
+  // The HTTP sink sends the stored bytes.
+  const bodies = [];
+  const http = await storeMixed();
+  const sink = createHttpSink({
+    url: "https://collector.example/", token: "s3cr3t",
+    fetch: async (_url, init) => {
+      bodies.push(init.body);
+      return new Response(null, { status: 201, headers: { "Idempotency-Key": new Headers(init.headers).get("idempotency-key") } });
+    },
+  });
+  assert.equal((await createPostgresForwarder({ queue: http.queue, sink, environment: "production" }).runOnce()).delivered, 6);
+  assert.deepEqual(bodies.sort(), [...http.db.table.values()].map(row => row.canonical_event).sort());
 });

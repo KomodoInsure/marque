@@ -6,7 +6,7 @@
 // The sink never throws and its promise never rejects. No host, token, header,
 // body or error text reaches an error or diagnostic.
 import { isValidBearerToken, isValidIdempotencyKey, parseRetryAfter } from "./http.mjs";
-import { EVENT_ENVIRONMENTS, EVENT_KEYS, formatTimestamp, normalizeEnvironment, validateEvent } from "./schema.mjs";
+import { EVENT_ENVIRONMENTS, canonicalizeEvent, formatTimestamp, normalizeEnvironment } from "./schema.mjs";
 
 export const POSTHOG_HOSTS = Object.freeze({ us: "https://us.i.posthog.com", eu: "https://eu.i.posthog.com" });
 
@@ -194,17 +194,6 @@ function randomIdempotencyKey() {
 
 // --- Event mapping -------------------------------------------------------------
 
-/** A copy in EVENT_KEYS order, or null. The copy is what was checked, whatever a getter returns next. */
-function cloneEvent(event) {
-  if (!validateEvent(event).ok) return null;
-  try {
-    const clone = Object.fromEntries(EVENT_KEYS.map(key => [key, event[key]]));
-    return validateEvent(clone).ok ? clone : null;
-  } catch {
-    return null;
-  }
-}
-
 /** Whether an event of this environment can carry this test run ID. Only test events can. */
 const isUsableTestRunId = (testRunId, environment) =>
   isUnset(testRunId) || (environment === "test" && isValidTestRunId(testRunId));
@@ -229,10 +218,44 @@ const buildCapture = ({ event, source, timestamp, uuid, schema, site, environmen
 });
 
 /**
+ * The properties an event's `metrics` add. A value that was not measured is left
+ * out, never sent as 0: only the two booleans say that it is missing. A time
+ * that was measured as 0, below the clock's resolution, is sent as 0.
+ *
+ * The compressed sizes are estimates for one codec, not bytes seen on the wire.
+ * Saved is before minus after, negative when the representation served is larger.
+ */
+function metricsProperties({ schema, format, processingUs, region, compression, compressedBytesBefore: before, compressedBytesAfter: after }) {
+  const estimated = compression !== null && before !== null && after !== null;
+  return {
+    marque_metrics_schema: schema,
+    ...(format === null ? {} : { marque_format: format }),
+    marque_processing_measured: processingUs !== null,
+    ...(processingUs === null ? {} : { marque_processing_us: processingUs }),
+    ...(region === null ? {} : { marque_region: region }),
+    marque_compressed_bytes_estimated: estimated,
+    ...(estimated
+      ? {
+        marque_compression: compression,
+        marque_compressed_bytes_before: before,
+        marque_compressed_bytes_after: after,
+        marque_compressed_bytes_saved: before - after,
+      }
+      : {}),
+  };
+}
+
+/**
  * The PostHog event for one marque.response.v1 event, without `api_key`. Its
- * distinct_id names a site, environment and assistant, never a person. Byte
- * properties are left out unless both counts were measured;
- * `marque_html_bytes_saved` is negative when the HTML grew.
+ * distinct_id names a site, environment and assistant, never a person.
+ *
+ * The `marque_html_bytes_*` properties keep their first names, and count decoded
+ * UTF-8 bytes. `marque_html_bytes_before` is the original HTML.
+ * `marque_html_bytes_after` is the representation served, which is Markdown when
+ * `marque_format` says so. They are left out unless both counts were measured;
+ * `marque_html_bytes_saved` is negative when the served one is larger.
+ *
+ * An event without `metrics` gets none of the properties metrics add.
  * @param {unknown} event
  * @param {object} options
  * @param {string} options.siteId
@@ -241,13 +264,13 @@ const buildCapture = ({ event, source, timestamp, uuid, schema, site, environmen
  * @returns {Promise<object | null>} null when any part is not valid
  */
 export async function toPostHogEvent(event, options) {
-  const clone = cloneEvent(event);
+  const clone = canonicalizeEvent(event);
   const site = read(options, "siteId");
   const testRunId = read(options, "testRunId");
   if (clone === null || !isValidSiteId(site) || !isUsableTestRunId(testRunId, clone.environment)) return null;
   const uuid = await derivePostHogEventUuid(read(options, "idempotencyKey"));
   if (uuid === null) return null;
-  const { schema, ts, environment, adapter, page, reader, result, reason, htmlBytesBefore: before, htmlBytesAfter: after } = clone;
+  const { schema, ts, environment, adapter, page, reader, result, reason, htmlBytesBefore: before, htmlBytesAfter: after, metrics } = clone;
   const measured = before !== null && after !== null;
   return buildCapture({
     event: POSTHOG_EVENTS.response,
@@ -271,6 +294,7 @@ export async function toPostHogEvent(event, options) {
       ...(measured
         ? { marque_html_bytes_before: before, marque_html_bytes_after: after, marque_html_bytes_saved: before - after }
         : {}),
+      ...(metrics === undefined ? {} : metricsProperties(metrics)),
     },
   });
 }
@@ -853,7 +877,7 @@ export function createPostHogSink(options) {
 
   async function deliver(event, callOptions) {
     const startedAt = safeNow();
-    const clone = cloneEvent(event);
+    const clone = canonicalizeEvent(event);
     const site = clone === null ? {} : resolveSite(read(callOptions, "siteId"));
     const prepared = await prepare(callOptions, clone?.environment ?? null, site, details => toPostHogEvent(clone, details));
     return send(prepared, callOptions, startedAt);

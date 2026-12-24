@@ -8,11 +8,14 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
 import { optimize } from "../../core/index.mjs";
+import { assertSiteOrigin } from "./contracts.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, compilePage } from "./prebuilt-runtime.mjs";
-import { HANDLER_ONLY_HEADERS, MISSING_HEADERS, READER_UA_VALUE, assertExactPath } from "./rewrites.mjs";
+import {
+  HANDLER_ONLY_HEADERS, MISSING_HEADERS, READER_UA_VALUE, assertExactPath, extractHtmlMarkdownMetadata,
+} from "./rewrites.mjs";
 
 /** Vercel's Edge function limit on the Hobby plan, after gzip. Paid plans allow more. */
 export const EDGE_BUNDLE_LIMIT_BYTES = 1_048_576;
@@ -49,6 +52,7 @@ export const PACKAGE_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const RUNTIME_ENTRY = "adapters/vercel/prebuilt-runtime.mjs";
 const ANALYTICS_ENTRY = "analytics/index.mjs";
 const HTTP_ANALYTICS_ENTRY = "analytics/http.mjs";
+const NEGOTIATION_ENTRY = "core/negotiation.mjs";
 const PAGES_FILE = "pages.js";
 const INDEX_FILE = "index.js";
 
@@ -177,6 +181,50 @@ const staticPageResponse = (html) => new Response(html, {
   headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" },
 });
 
+/** The settings of every size estimate, fixed so that the same page always gets the same numbers. */
+export const ESTIMATE_BROTLI_QUALITY = 4;
+export const ESTIMATE_GZIP_LEVEL = 6;
+
+/**
+ * About how large a response body is once compressed. It is worked out during the build, with the settings
+ * above. Vercel compresses responses itself, with settings of its own, so these are not bytes on the wire.
+ * @param {Uint8Array} bytes
+ * @returns {{ br: number, gzip: number }}
+ */
+export function estimateCompressedBytes(bytes) {
+  const params = {
+    [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+    [zlibConstants.BROTLI_PARAM_QUALITY]: ESTIMATE_BROTLI_QUALITY,
+  };
+  return { br: brotliCompressSync(bytes, { params }).length, gzip: gzipSync(bytes, { level: ESTIMATE_GZIP_LEVEL }).length };
+}
+
+/**
+ * A compact page's Markdown and its UTF-8 bytes, or null when it is not worth serving: core has none for
+ * the page, or it is not smaller than the HTML. The page keeps its compact HTML either way.
+ */
+async function convertToMarkdown(compactHtml, htmlToMarkdown, { url, maxBytes }) {
+  // Loaded only here, so a build without Markdown never reads the converter.
+  const convert = htmlToMarkdown ?? (await import("../../core/markdown.mjs")).htmlToMarkdown;
+  let text;
+  try {
+    text = await convert(compactHtml, { url });
+  } catch {
+    return null;
+  }
+  if (typeof text !== "string" || text.trim() === "" || text.includes("\0") || !text.isWellFormed()) return null;
+  const bytes = Buffer.from(text, "utf8");
+  return bytes.length < maxBytes ? { text, bytes } : null;
+}
+
+/**
+ * Whether a build has metrics. Only analytics events carry them, so with both kinds of analytics off there
+ * is nothing to measure: no sizes are estimated, and the function has none and reads neither clock nor region.
+ * @param {{ metrics?: boolean, analytics?: boolean, analyticsHttp?: boolean }} options
+ * @returns {boolean}
+ */
+export const hasActiveMetrics = ({ metrics, analytics, analyticsHttp }) => metrics === true && (analytics === true || analyticsHttp === true);
+
 /**
  * Optimize one enrolled page. The function serves these exact bytes for the life of the build, so
  * they are checked here: core's own sizes, a lossless trip through the string written to pages.js,
@@ -184,8 +232,19 @@ const staticPageResponse = (html) => new Response(html, {
  * @param {Uint8Array} bytes the page's file
  * @param {string} enrolledPath
  * @param {string} sourceLabel the file's name, for the summary and errors
+ * @param {object} [options]
+ * @param {boolean} [options.markdown] make a Markdown version too, where that is smaller than the HTML
+ * @param {boolean} [options.metrics] estimate each version's compressed size. The builders ask for it only
+ *   when hasActiveMetrics() says that something will report it
+ * @param {string | null} [options.siteOrigin] the site's public origin, for the page's absolute URL
+ * @param {(html: string, options: { url?: string }) => string | null} [options.htmlToMarkdown] instead of core's converter, for tests
+ * @returns {Promise<{ page: object, summary: object, markdownMetadata: object | null }>} the entry for
+ *   pages.js, its line of the build summary, and with `markdown` what extractHtmlMarkdownMetadata() found
  */
-export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel) {
+export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
+  markdown = false, metrics = false, siteOrigin = null, htmlToMarkdown,
+} = {}) {
+  const origin = assertSiteOrigin(siteOrigin);
   let html;
   try {
     html = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -203,11 +262,66 @@ export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel) {
   const { bytesBefore, bytesAfter } = decision;
   const compactBytes = new Uint8Array(await result.arrayBuffer());
   const compiled = { html: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(compactBytes), bytesBefore, bytesAfter };
-  const ready = compilePage(() => compiled);
-  if (bytesBefore !== bytes.length || ready.state !== "ready" || !Buffer.from(compactBytes).equals(ready.bytes)) {
-    throw new Error(`marque: the compact page for ${enrolledPath} did not pass verification`);
+  const converted = markdown
+    ? await convertToMarkdown(compiled.html, htmlToMarkdown, {
+      url: origin === null ? undefined : new URL(enrolledPath, origin).href, maxBytes: Math.min(bytesBefore, bytesAfter),
+    })
+    : null;
+  if (converted) Object.assign(compiled, { markdown: converted.text, markdownBytesAfter: converted.bytes.length });
+  if (metrics) {
+    compiled.compressed = {
+      raw: estimateCompressedBytes(bytes),
+      html: estimateCompressedBytes(compactBytes),
+      ...(converted && { markdown: estimateCompressedBytes(converted.bytes) }),
+    };
   }
-  return { page: compiled, summary: { path: enrolledPath, source: sourceLabel, rawBytes: bytesBefore, compactBytes: bytesAfter } };
+
+  const ready = compilePage(() => compiled);
+  const isVerified = bytesBefore === bytes.length && ready.state === "ready" && Buffer.from(compactBytes).equals(ready.bytes) &&
+    (!converted || (ready.markdownState === "ready" && converted.bytes.equals(ready.markdownBytes)));
+  if (!isVerified) throw new Error(`marque: the compact page for ${enrolledPath} did not pass verification`);
+  return {
+    page: compiled,
+    summary: {
+      path: enrolledPath, source: sourceLabel, rawBytes: bytesBefore, compactBytes: bytesAfter,
+      ...(markdown && { markdownBytes: converted?.bytes.length ?? null }),
+      ...(metrics && { compressed: compiled.compressed }),
+    },
+    markdownMetadata: markdown ? extractHtmlMarkdownMetadata(html, { enrolledPath, siteOrigin: origin }) : null,
+  };
+}
+
+/**
+ * The lines about the enrolled pages in a build's report.
+ * @param {object[]} enrolledSummary
+ * @returns {string[]}
+ */
+export function describePages(enrolledSummary) {
+  return enrolledSummary.flatMap(({ path: enrolledPath, rawBytes, compactBytes, markdownBytes, compressed }) => {
+    const { raw, ...versions } = compressed ?? {};
+    const inMarkdown = markdownBytes === undefined ? "" : markdownBytes === null ? ", no Markdown for this page" : `, ${markdownBytes} as Markdown`;
+    return [
+      `  enrolled      ${enrolledPath}  ${rawBytes} -> ${compactBytes} bytes of HTML for readers${inMarkdown}`,
+      ...Object.entries(versions).map(([version, { br, gzip }]) =>
+        `  compressed    ${enrolledPath}  ${version === "html" ? "HTML" : "Markdown"}: br ${raw.br} -> ${br}, gzip ${raw.gzip} -> ${gzip} bytes, estimated by this build`),
+    ];
+  });
+}
+
+/**
+ * The lines about Markdown and metrics in a build's report.
+ * @param {{ enabled: boolean, markdown: boolean, metrics: boolean, siteOrigin: string | null }} summary `metrics`
+ *   as hasActiveMetrics() gives it
+ * @param {{ metricsRequested?: boolean }} [options] whether metrics were asked for, to say when that did nothing
+ * @returns {string[]}
+ */
+export function describeExtras({ enabled, markdown, metrics, siteOrigin }, { metricsRequested = false } = {}) {
+  const isIgnored = enabled && metricsRequested && !metrics;
+  return [
+    ...(markdown ? [`  markdown      on, for readers whose Accept header prefers it. Site origin ${siteOrigin ?? "not given"}`] : []),
+    ...(metrics ? ["  metrics       on, in analytics events only"] : []),
+    ...(isIgnored ? ["  metrics       no effect: analytics is off, and only its events carry them"] : []),
+  ];
 }
 
 // ---------------------------------------------------------------- Edge function bundle
@@ -219,9 +333,9 @@ const NOT_WEB_API = ['"node:', "'node:", "process.", "Buffer", "require(", "impo
 const importsOf = (source) => [...source.matchAll(IMPORT_RE)].map((match) => match[2]);
 const jsName = (name) => name.replace(/\.mjs$/, ".js");
 
-/** Never needed to serve a prebuilt page: the HTML optimizer, and the adapters that call it per request. */
+/** Never needed to serve a prebuilt page: the HTML optimizer, the Markdown converter, and the adapters that call them per request. */
 const BUILD_ONLY_FILES = [
-  "core/html.js", "core/optimize.js", "core/index.js",
+  "core/html.js", "core/optimize.js", "core/index.js", "core/markdown.js",
   "adapters/vercel/rewrites.js", "adapters/vercel/handler.js", "adapters/vercel/middleware.js",
 ];
 
@@ -251,12 +365,14 @@ function runtimeFiles(entries) {
  * when an event is sent. Any other use of `process` is refused.
  */
 const ANALYTICS_ENV_READ = /(?<![\w$.])process\.env\.MARQUE_ANALYTICS_(?:URL|TOKEN)(?![\w$])(?!\s*=(?!=))/g;
-/** The one setting the generated index.js of a profiled build may read, spelled exactly so. */
+/** The one setting the generated index.js of a build that is profiled, or that counts metrics, may read, spelled exactly so. */
 const PROFILE_ENV_READ = /(?<![\w$.])process\.env\.VERCEL_REGION(?![\w$])(?!\s*=(?!=))/g;
 /** The two settings the generated index.js of a preview self-access build may also read, spelled exactly so. */
 const PREVIEW_ENV_READ = /(?<![\w$.])process\.env\.VERCEL_(?:ENV|URL)(?![\w$])(?!\s*=(?!=))/g;
 /** Traces of preview self-access, which no other build may hold. A function path is not one. */
 const PREVIEW_REFERENCE = /(?<!"\/[\w-]*)(?:\bVERCEL_(?:ENV|URL)\b|x-vercel-(?:trusted-oidc-idp|oidc)-token)/i;
+/** The response headers of a profiled build, which no other build may send. A function path is not one. */
+const PROFILE_HEADER = /(?<!"\/[\w-]*)\b(?:Server-Timing|X-Marque-Region)\b/i;
 /** `process` in code. A function path such as "/process" is a string the generated file may hold. */
 const PROCESS_REFERENCE = /(?<!"\/[\w-]*)\bprocess\b/;
 
@@ -264,13 +380,17 @@ const PROCESS_REFERENCE = /(?<!"\/[\w-]*)\bprocess\b/;
  * Throws unless every file is .js or .json, every module resolves inside the bundle and uses Web APIs
  * only, and no module is there that the function does not need. Exported for tests.
  * @param {Map<string, string>} files
- * @param {{ analytics?: boolean, analyticsHttp?: boolean, profile?: boolean, previewOidcSelfAccess?: boolean }} [options]
+ * @param {{ analytics?: boolean, analyticsHttp?: boolean, profile?: boolean, previewOidcSelfAccess?: boolean, markdown?: boolean, metrics?: boolean }} [options]
  */
-export function assertPortableBundle(files, { analytics = false, analyticsHttp = false, profile = false, previewOidcSelfAccess = false } = {}) {
+export function assertPortableBundle(files, {
+  analytics = false, analyticsHttp = false, profile = false, previewOidcSelfAccess = false, markdown = false, metrics = false,
+} = {}) {
   if (previewOidcSelfAccess === true && analyticsHttp !== true) throw new TypeError("marque: previewOidcSelfAccess needs analyticsHttp");
   const isUnwanted = (name) => BUILD_ONLY_FILES.includes(name) ||
     (!analytics && !analyticsHttp && name.startsWith("analytics/")) ||
-    (!analyticsHttp && name === jsName(HTTP_ANALYTICS_ENTRY));
+    (!analyticsHttp && name === jsName(HTTP_ANALYTICS_ENTRY)) ||
+    (!markdown && name === jsName(NEGOTIATION_ENTRY));
+  const readsRegion = profile === true || hasActiveMetrics({ metrics, analytics, analyticsHttp });
   for (const [name, source] of files) {
     if (isUnwanted(name)) throw new Error(`marque: ${name} must not be in the function bundle`);
     if (name.endsWith(".json")) continue;
@@ -284,12 +404,14 @@ export function assertPortableBundle(files, { analytics = false, analyticsHttp =
     if (name === PAGES_FILE) continue;
     let code = source;
     if (name === INDEX_FILE && analyticsHttp) code = code.replace(ANALYTICS_ENV_READ, "undefined");
-    if (name === INDEX_FILE && profile === true) code = code.replace(PROFILE_ENV_READ, "undefined");
+    if (name === INDEX_FILE && readsRegion) code = code.replace(PROFILE_ENV_READ, "undefined");
     if (name === INDEX_FILE && previewOidcSelfAccess === true) code = code.replace(PREVIEW_ENV_READ, "undefined");
     const found = NOT_WEB_API.find((token) => code.includes(token)) ?? PROCESS_REFERENCE.exec(code)?.[0];
     if (found) throw new Error(`marque: ${name} uses ${found}, which the Edge runtime does not support`);
     const preview = name === INDEX_FILE && previewOidcSelfAccess !== true ? PREVIEW_REFERENCE.exec(code)?.[0] : undefined;
     if (preview) throw new Error(`marque: ${name} uses ${preview}, which only a previewOidcSelfAccess build may`);
+    const profiled = name === INDEX_FILE && profile !== true ? PROFILE_HEADER.exec(code)?.[0] : undefined;
+    if (profiled) throw new Error(`marque: ${name} uses ${profiled}, which only a profiled build may`);
   }
 }
 
@@ -394,14 +516,17 @@ const HANDLER_SOURCE = `export default async function middleware(request, contex
 }
 `;
 
-// The handler of a profiled build. It adds two headers to compact pages only: the time the function
-// took, appended so a site's own Server-Timing value stays, and the region it ran in, read from the
-// deployment's environment for each request and never by this build. A missing clock or setting leaves
-// its header out, and any failure sends the page as it was.
-const PROFILED_HANDLER_SOURCE = `const now = () => { try { return performance.now(); } catch { return undefined; } };
+// The clock and the region, for a build with metrics or --profile. The region is read from the
+// deployment's environment for each request and never by this build. A missing one is undefined.
+const MEASURING_SOURCE = `const now = () => { try { return performance.now(); } catch { return undefined; } };
 const functionRegion = () => { try { return process.env.VERCEL_REGION; } catch { return undefined; } };
 
-export default async function middleware(request, context) {
+`;
+
+// The handler of a profiled build. It adds two headers to compact pages only: the time the function
+// took, appended so a site's own Server-Timing value stays, and the region it ran in. A missing clock
+// or setting leaves its header out, and any failure sends the page as it was.
+const PROFILED_HANDLER_SOURCE = `export default async function middleware(request, context) {
   const started = now();
   const response = await handle(request, context);
   const ended = now();
@@ -435,53 +560,74 @@ function analyticsOption({ analytics, analyticsHttp, analyticsEnv, previewOidcSe
   return `analytics: ${analytics ? JSON.stringify({ jsonLog: true, environment: analyticsEnv }) : "false"}`;
 }
 
-function indexSource({ analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, middlewarePath, generator }) {
+function indexSource({
+  analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
+}) {
   const counted = analytics || analyticsHttp;
   return `// Generated by ${generator}. Marque is free software: GNU AGPL, version 3 only.
-import { createPrebuiltMiddleware } from "./${jsName(RUNTIME_ENTRY)}";${counted ? `
+import { createPrebuiltMiddleware } from "./${jsName(RUNTIME_ENTRY)}";${markdown ? `
+import { prefersMarkdown } from "./${jsName(NEGOTIATION_ENTRY)}";` : ""}${counted ? `
 import { createAnalyticsCollector, isInternalSubrequest } from "./${jsName(ANALYTICS_ENTRY)}";` : ""}${analyticsHttp ? `
 import { createHttpSink } from "./${jsName(HTTP_ANALYTICS_ENTRY)}";` : ""}
-import { PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
+import { ${markdown ? "MARKDOWN_HEADERS, " : ""}PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
 
 ${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SINK_SOURCE}
-` : ""}const handle = createPrebuiltMiddleware({
+` : ""}${measured ? MEASURING_SOURCE : ""}const handle = createPrebuiltMiddleware({
   paths: Object.keys(PAGES),
   pages: PAGES,
   responseHeaders: (path) => RESPONSE_HEADERS[path],
   internalPath: ${JSON.stringify(`/${middlewarePath}`)},
   ${analyticsOption({ analytics, analyticsHttp, analyticsEnv, previewOidcSelfAccess })},${counted ? `
   createCollector: createAnalyticsCollector,
-  isInternalSubrequest,` : ""}
+  isInternalSubrequest,` : ""}${markdown ? `
+  markdown: true,
+  prefersMarkdown,
+  markdownHeaders: (path) => MARKDOWN_HEADERS[path],` : ""}${measured ? `
+  metrics: true,
+  nowMs: now,
+  readRegion: functionRegion,` : ""}
 });
 
-${profile ? PROFILED_HANDLER_SOURCE : HANDLER_SOURCE}`;
+${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOURCE : HANDLER_SOURCE}`;
 }
 
 /**
  * Every file of the Edge function, in memory, checked for portability and size.
  * @param {object} options
- * @param {Record<string, { html: string, bytesBefore: number, bytesAfter: number }>} options.pages by enrolled path
+ * @param {Record<string, { html: string, bytesBefore: number, bytesAfter: number }>} options.pages by enrolled
+ *   path, as optimizeEnrolledHtml() returns them
  * @param {Record<string, Record<string, string>>} options.responseHeaders by enrolled path
+ * @param {Record<string, Record<string, string>>} [options.markdownHeaders] for `markdown`, by enrolled path, of
+ *   the pages that have a Markdown version. Defaults to `responseHeaders`
  * @param {boolean} [options.analytics] log JSON lines
  * @param {boolean} [options.analyticsHttp] POST events to a collector
  * @param {string} [options.analyticsEnv] "production" or "test"
  * @param {boolean} [options.profile]
  * @param {boolean} [options.previewOidcSelfAccess] let the HTTP sink reach a collector in the same protected
  *   preview deployment. Needs `analyticsHttp` and the "test" environment
+ * @param {boolean} [options.markdown] answer readers that prefer Markdown with it
+ * @param {boolean} [options.metrics] add serving time, region and estimated compressed sizes to events. Without
+ *   analytics it does nothing, and the pages' estimates are left out. It never changes a response
  * @param {string} options.middlewarePath
  * @param {string} [options.generator] named in the generated files
  * @returns {{ files: Map<string, string>, bytes: number, gzipBytes: number }}
  */
 export function createFunctionBundle({
-  pages, responseHeaders, analytics = false, analyticsHttp = false, analyticsEnv, profile = false, previewOidcSelfAccess = false,
-  middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
+  pages, responseHeaders, markdownHeaders = responseHeaders, analytics = false, analyticsHttp = false, analyticsEnv, profile = false,
+  previewOidcSelfAccess = false, markdown = false, metrics = false, middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
 }) {
+  for (const [name, value] of Object.entries({ markdown, metrics })) {
+    if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
+  }
   if (typeof previewOidcSelfAccess !== "boolean") throw new TypeError("marque: previewOidcSelfAccess must be true or false");
   if (previewOidcSelfAccess && !(analyticsHttp === true && analyticsEnv === "test")) {
     throw new TypeError('marque: previewOidcSelfAccess needs analyticsHttp and analyticsEnv "test"');
   }
+  const measured = hasActiveMetrics({ metrics, analytics, analyticsHttp });
+  const writtenPage = ({ compressed, ...page }) => (measured && compressed ? { ...page, compressed } : page);
   const entries = [
     RUNTIME_ENTRY,
+    ...(markdown ? [NEGOTIATION_ENTRY] : []),
     ...(analytics || analyticsHttp ? [ANALYTICS_ENTRY] : []),
     ...(analyticsHttp ? [HTTP_ANALYTICS_ENTRY] : []),
   ];
@@ -492,13 +638,17 @@ export function createFunctionBundle({
     [PAGES_FILE, `// Generated by ${generator}: each enrolled page's compact HTML, its original and
 // compact size in bytes, and its header rules.
 export const PAGES = Object.freeze({
-${Object.entries(pages).map(([enrolledPath, page]) => `  ${JSON.stringify(enrolledPath)}: Object.freeze(${JSON.stringify(page)}),`).join("\n")}
+${Object.entries(pages).map(([enrolledPath, page]) => `  ${JSON.stringify(enrolledPath)}: Object.freeze(${JSON.stringify(writtenPage(page))}),`).join("\n")}
 });
 export const RESPONSE_HEADERS = Object.freeze(${json(responseHeaders)});
-`],
-    [INDEX_FILE, indexSource({ analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, middlewarePath, generator })],
+${markdown ? `// The headers of each Markdown version, which also say what its page's <head> does.
+export const MARKDOWN_HEADERS = Object.freeze(${json(markdownHeaders)});
+` : ""}`],
+    [INDEX_FILE, indexSource({
+      analytics, analyticsHttp, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, middlewarePath, generator,
+    })],
   ]);
-  assertPortableBundle(files, { analytics, analyticsHttp, profile, previewOidcSelfAccess });
+  assertPortableBundle(files, { analytics, analyticsHttp, profile, previewOidcSelfAccess, markdown, metrics });
   const bytes = Buffer.from([...files.values()].join(""));
   const gzipBytes = gzipSync(bytes).length;
   if (gzipBytes > EDGE_BUNDLE_LIMIT_BYTES) {

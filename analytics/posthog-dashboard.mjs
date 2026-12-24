@@ -1,5 +1,5 @@
 // A PostHog dashboard for the events ./posthog.mjs sends, as plain data: one
-// dashboard and seven SQL insights for one site and environment. Pure functions
+// dashboard and twelve SQL insights for one site and environment. Pure functions
 // on standard Web APIs. Nothing here talks to PostHog;
 // examples/analytics-posthog/provision-dashboard.mjs does that.
 import { EVENT_ENVIRONMENTS, READER_FAMILIES } from "./schema.mjs";
@@ -15,6 +15,11 @@ export const POSTHOG_DASHBOARD_PANEL_KEYS = Object.freeze([
   "bytes_saved",
   "serving_errors",
   "delivery_health",
+  "serving_latency_over_time",
+  "serving_latency_by_scope",
+  "telemetry_coverage_by_version",
+  "estimated_compressed_savings_totals",
+  "estimated_compressed_savings_by_page",
 ]);
 
 const DEFAULT_DAYS = 14;
@@ -77,6 +82,27 @@ const latestGauge = property => `argMax(tuple(${gauge(property)}), timestamp).1`
 const IS_MEASURED = "coalesce(toString(properties.marque_bytes_measured), 'false') = 'true'";
 const IS_DELIVERED = "properties.marque_result IN ('compact', 'original')";
 const sumMeasured = property => `sumIf(${count(property)}, ${IS_MEASURED})`;
+const HAS_LATENCY = "coalesce(toString(properties.marque_processing_measured), 'false') = 'true'";
+const IS_COMPRESSED_ESTIMATED = "coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true'";
+const NOT_COMPRESSED_ESTIMATED = "coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') != 'true'";
+const sumEstimated = property => `sumIf(${count(property)}, ${IS_COMPRESSED_ESTIMATED})`;
+/** A property that not every event has. The label for a missing one is in parentheses, which no region or format can have. */
+const orElse = (property, missing) => `coalesce(nullIf(toString(properties.${property}), ''), '(${missing})')`;
+const PROCESSING_US = gauge("marque_processing_us");
+// The flag alone is not enough: another sender's event could have it without a usable time.
+const LATENCY_CONDITIONS = [HAS_LATENCY, `${PROCESSING_US} IS NOT NULL`, `${PROCESSING_US} >= 0`];
+const IS_LATENCY_MEASURED = LATENCY_CONDITIONS.join(" AND ");
+const COUNT_LATENCY_MEASURED = `countIf(${IS_LATENCY_MEASURED}) AS latency_measured`;
+// The rest, by subtraction, so that the two always add up to the requests.
+const COUNT_LATENCY_UNMEASURED = `count() - countIf(${IS_LATENCY_MEASURED}) AS latency_unmeasured`;
+// HogQL has quantileExact, but not its -If, Low or Inclusive forms. So this belongs in WHERE: a quantile must never see
+// an event without a measurement, and must never take a missing one for 0.
+const WHERE_LATENCY = LATENCY_CONDITIONS.join("\n  AND ");
+// ClickHouse takes the sample at index floor(level * n). For p50 of an even count that is the upper of the two middle ones.
+const latency = level => `quantileExact(${level})(${PROCESSING_US})`;
+const LATENCY_MS = [["0.5", "p50"], ["0.95", "p95"]].map(([level, name]) => `round(${latency(level)} / 1000.0, 2) AS ${name}_processing_ms`);
+const LATENCY_US = [["0.5", "p50"], ["0.95", "p95"]].map(([level, name]) => `${latency(level)} AS ${name}_processing_us`);
+const ZERO_US_SAMPLES = `countIf(${PROCESSING_US} = 0) AS zero_us_samples`;
 const countResult = result => `countIf(properties.marque_result = '${result}')`;
 /** Errors are in neither part of the ratio. */
 const COMPACT_RATE = `round(100.0 * ${countResult("compact")} / nullIf(countIf(${IS_DELIVERED}), 0), 1)`;
@@ -88,7 +114,11 @@ const readerColumn = reader => reader.toLowerCase().replaceAll("-", "_");
 const lineSettings = columns => ({ xAxis: { column: "day" }, yAxis: columns.map(column => ({ column })) });
 const daily = { groupBy: "day", orderBy: "day ASC", limit: MAX_DAY_ROWS };
 
-/** What each panel shows, without its site, environment and time range. Descriptions fit PostHog's 400 characters. */
+/**
+ * What each panel shows, without its site, environment and time range. Descriptions
+ * fit PostHog's 400 characters. A panel that gets a new title keeps the old one in
+ * `legacyTitles`, so that its insight is found and renamed instead of made again.
+ */
 const PANELS = Object.freeze({
   reader_requests_over_time: {
     title: "Reader Requests Over Time",
@@ -106,7 +136,8 @@ const PANELS = Object.freeze({
   top_pages: {
     title: "Top Enrolled Pages",
     description: "Enrolled pages by assistant requests. Delivered is compact plus original. Compact rate is compact / delivered, " +
-      "so errors are left out. Bytes saved counts only responses where both sizes were measured.",
+      "so errors are left out. Bytes saved are decoded UTF-8 bytes, original HTML minus the HTML or Markdown served, not wire " +
+      "bytes, and only where both sizes were measured. Events without metrics are in latency_unmeasured and in neither format.",
     display: "ActionsTable",
     columns: [
       "properties.marque_page AS page",
@@ -117,6 +148,10 @@ const PANELS = Object.freeze({
       `${countResult("error")} AS errors`,
       `${COMPACT_RATE} AS compact_rate_pct`,
       `${sumMeasured("marque_html_bytes_saved")} AS bytes_saved`,
+      "countIf(properties.marque_result = 'compact' AND properties.marque_format = 'html') AS compact_html",
+      "countIf(properties.marque_result = 'compact' AND properties.marque_format = 'markdown') AS compact_markdown",
+      COUNT_LATENCY_MEASURED,
+      COUNT_LATENCY_UNMEASURED,
     ],
     groupBy: "page",
     orderBy: "requests DESC, page ASC",
@@ -155,9 +190,11 @@ const PANELS = Object.freeze({
     limit: MAX_TABLE_ROWS,
   },
   bytes_saved: {
-    title: "Decoded HTML Bytes Saved",
-    description: "Daily decoded UTF-8 HTML bytes saved, not compressed bytes on the wire. Negative when the HTML grew. Responses " +
-      "without both sizes are counted in unmeasured_delivered and never guessed.",
+    title: "Decoded Representation Bytes Saved",
+    legacyTitles: ["Decoded HTML Bytes Saved"],
+    description: "Daily decoded UTF-8 bytes saved: the original HTML (bytes_before) minus the representation served (bytes_after, " +
+      "HTML or Markdown), not compressed bytes on the wire. Negative when the served one is larger. Responses without both " +
+      "sizes are counted in unmeasured_delivered and never guessed.",
     display: "ActionsBar",
     chartSettings: lineSettings(["bytes_saved"]),
     columns: [
@@ -215,6 +252,103 @@ const PANELS = Object.freeze({
     orderBy: "last_heartbeat DESC, worker_id ASC",
     limit: MAX_TABLE_ROWS,
   },
+  serving_latency_over_time: {
+    title: "Processing Time Over Time",
+    description: "Exact daily p50 and p95 of handler processing time (ClickHouse quantileExact, the upper median when the count is " +
+      "even), over measured events only. Missing or legacy values are left out, never 0. Excludes TTFB and analytics delivery. " +
+      "zero_us_samples counts 0 us readings, below the timer's resolution. Cloudflare's clock only advances on I/O.",
+    display: "ActionsLineGraph",
+    chartSettings: lineSettings(["p50_processing_ms", "p95_processing_ms"]),
+    columns: [DAY, ...LATENCY_MS, ...LATENCY_US, "count() AS measured_requests", ZERO_US_SAMPLES],
+    where: WHERE_LATENCY,
+    ...daily,
+  },
+  serving_latency_by_scope: {
+    title: "Processing Time by Adapter, Result, Format & Region",
+    description: "Exact p50 and p95 processing time by adapter, scope (compact, original or error), format and region, over measured " +
+      "events only (ClickHouse quantileExact, the upper median when the count is even). Compare within an adapter: each times its own " +
+      "span, and Cloudflare's clock only advances on I/O. zero_us_samples counts 0 us readings, below the timer's resolution.",
+    display: "ActionsTable",
+    columns: [
+      "properties.marque_adapter AS adapter",
+      "properties.marque_result AS scope",
+      `${orElse("marque_format", "unreported")} AS format`,
+      `${orElse("marque_region", "unreported")} AS region`,
+      "count() AS measured_requests",
+      ZERO_US_SAMPLES,
+      ...LATENCY_MS,
+      ...LATENCY_US,
+    ],
+    where: WHERE_LATENCY,
+    groupBy: "adapter, scope, format, region",
+    orderBy: "measured_requests DESC, adapter ASC, scope ASC, format ASC, region ASC",
+    limit: MAX_TABLE_ROWS,
+  },
+  telemetry_coverage_by_version: {
+    title: "Telemetry Coverage by Event Version",
+    description: "Which events carry metrics. Separates base_v1 events, sent without them, from v1+metrics events by adapter, scope, " +
+      "format and region, and counts latency_measured, latency_unmeasured, compressed_estimated and compressed_unestimated. " +
+      "Errors have no size to estimate. Missing telemetry is counted here and never treated as 0.",
+    display: "ActionsTable",
+    columns: [
+      "if(coalesce(toString(properties.marque_metrics_schema), '') = 'marque.metrics.v1', 'v1+metrics', 'base_v1') AS event_version",
+      "properties.marque_adapter AS adapter",
+      "properties.marque_result AS scope",
+      `${orElse("marque_format", "unreported")} AS format`,
+      `${orElse("marque_region", "unreported")} AS region`,
+      "count() AS requests",
+      COUNT_LATENCY_MEASURED,
+      COUNT_LATENCY_UNMEASURED,
+      `countIf(${IS_DELIVERED} AND ${IS_COMPRESSED_ESTIMATED}) AS compressed_estimated`,
+      `countIf(${IS_DELIVERED}) - countIf(${IS_DELIVERED} AND ${IS_COMPRESSED_ESTIMATED}) AS compressed_unestimated`,
+    ],
+    groupBy: "event_version, adapter, scope, format, region",
+    orderBy: "requests DESC, event_version ASC, adapter ASC, scope ASC, format ASC, region ASC",
+    limit: MAX_TABLE_ROWS,
+  },
+  estimated_compressed_savings_totals: {
+    title: "Estimated Compressed Savings by Encoding",
+    description: "Modeled savings by encoding (br or gzip) and format served (HTML or Markdown): both sizes estimated at build time " +
+      "with the same codec, NOT bytes observed on the wire. Delivered responses without an estimate (no supported " +
+      "Accept-Encoding, an adapter that makes none, or a legacy v1 event) are apart, as encoding (unestimated).",
+    display: "ActionsTable",
+    columns: [
+      `${orElse("marque_compression", "unestimated")} AS encoding`,
+      `${orElse("marque_format", "unreported")} AS format`,
+      "count() AS delivered_responses",
+      `countIf(${IS_COMPRESSED_ESTIMATED}) AS estimated_responses`,
+      `countIf(${NOT_COMPRESSED_ESTIMATED}) AS unestimated_responses`,
+      `${sumEstimated("marque_compressed_bytes_before")} AS est_compressed_bytes_before`,
+      `${sumEstimated("marque_compressed_bytes_after")} AS est_compressed_bytes_after`,
+      `${sumEstimated("marque_compressed_bytes_saved")} AS est_compressed_bytes_saved`,
+      `round(100.0 * ${sumEstimated("marque_compressed_bytes_saved")} / nullIf(${sumEstimated("marque_compressed_bytes_before")}, 0), 1) AS est_percent_saved`,
+    ],
+    where: IS_DELIVERED,
+    groupBy: "encoding, format",
+    orderBy: "est_compressed_bytes_saved DESC, encoding ASC, format ASC",
+    limit: MAX_TABLE_ROWS,
+  },
+  estimated_compressed_savings_by_page: {
+    title: "Estimated Compressed Savings by Page",
+    description: "Modeled savings per page by encoding (br or gzip) and format served (HTML or Markdown): both sizes estimated at " +
+      "build time with the same codec, NOT bytes observed on the wire. Only responses with both estimates are included. " +
+      "Negative when the representation served compresses to more bytes.",
+    display: "ActionsTable",
+    columns: [
+      "properties.marque_page AS page",
+      "properties.marque_compression AS encoding",
+      `${orElse("marque_format", "unreported")} AS format`,
+      "count() AS estimated_responses",
+      `sum(${count("marque_compressed_bytes_before")}) AS est_compressed_bytes_before`,
+      `sum(${count("marque_compressed_bytes_after")}) AS est_compressed_bytes_after`,
+      `sum(${count("marque_compressed_bytes_saved")}) AS est_compressed_bytes_saved`,
+      `round(100.0 * sum(${count("marque_compressed_bytes_saved")}) / nullIf(sum(${count("marque_compressed_bytes_before")}), 0), 1) AS est_percent_saved`,
+    ],
+    where: `${IS_COMPRESSED_ESTIMATED}\n  AND properties.marque_compression IN ('br', 'gzip')`,
+    groupBy: "page, encoding, format",
+    orderBy: "est_compressed_bytes_saved DESC, page ASC, encoding ASC, format ASC",
+    limit: MAX_TABLE_ROWS,
+  },
 });
 
 /** One panel's query. `timeFilter` is {filters}, which PostHog fills in, or a fixed interval. */
@@ -244,6 +378,8 @@ function renderSql({ event = POSTHOG_EVENTS.response, columns, where, groupBy, o
  * the same result. The names and tags identify what Marque manages, so that a
  * second run updates it instead of adding another. Each panel has its SQL twice:
  * in `query` with PostHog's {filters}, and as `standaloneSql` with a fixed range.
+ * `legacyNames` is only on a panel that was renamed: the names its insight may
+ * still have in PostHog.
  *
  * Invalid options throw a TypeError with a fixed message that never quotes them.
  * @param {object} options
@@ -254,7 +390,7 @@ function renderSql({ event = POSTHOG_EVENTS.response, columns, where, groupBy, o
  * @param {number | string | null} [options.projectId] the PostHog project this is meant for
  * @returns {{ schema: string, siteId: string, environment: string, days: number, projectId: string | null,
  *   dashboard: { name: string, description: string, tags: string[], filters: object },
- *   panels: { key: string, name: string, description: string, tags: string[], query: object, standaloneSql: string }[] }}
+ *   panels: { key: string, name: string, legacyNames?: string[], description: string, tags: string[], query: object, standaloneSql: string }[] }}
  */
 export function buildPostHogDashboardBlueprint(options) {
   if (options === null || typeof options !== "object") throw new TypeError("marque: PostHog dashboard options must be an object");
@@ -288,9 +424,11 @@ export function buildPostHogDashboardBlueprint(options) {
     },
     panels: POSTHOG_DASHBOARD_PANEL_KEYS.map(key => {
       const panel = PANELS[key];
+      const nameOf = panelTitle => `Marque [${siteId}/${environment}] ${panelTitle}`;
       return {
         key,
-        name: `Marque [${siteId}/${environment}] ${panel.title}`,
+        name: nameOf(panel.title),
+        ...(panel.legacyTitles ? { legacyNames: panel.legacyTitles.map(nameOf) } : {}),
         description: panel.description,
         tags: [...tags, `marque:panel:${key}`],
         query: {

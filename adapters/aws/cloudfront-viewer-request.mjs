@@ -26,6 +26,14 @@ export const VARIANTS = Object.freeze({ READER: "reader", ORIGIN: "origin" });
 /** Loop guard set by Lambda on its upstream fetch; forces the default origin. */
 export const LOOP_HEADER = "x-marque-origin-fetch";
 
+/**
+ * A generated copy has no validators of its own, so only the site can answer a
+ * conditional request with 304 or 412. AWS only: core does not refuse these.
+ */
+export const CONDITIONAL_REQUEST_HEADERS = Object.freeze([
+  "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
+]);
+
 /** Exact, case-sensitive enrolled public paths (Kestrel sample site). */
 export const DEFAULT_PUBLIC_PATHS = Object.freeze(["/pricing", "/guides/migration"]);
 
@@ -138,8 +146,8 @@ export function generateCloudFrontViewerRequestCode({
   if (typeof lambdaOriginId !== "string" || lambdaOriginId.trim().length === 0) throw new TypeError("lambdaOriginId must be a non-empty string");
 
   const policy = loadCoreRoutingPolicy();
-  // Single source of truth: core UNSAFE_REQUEST_HEADERS (incl. framework headers) + the loop guard.
-  const bypass = [...new Set([...policy.unsafeRequestHeaders, LOOP_HEADER])];
+  // Core UNSAFE_REQUEST_HEADERS (incl. framework headers) + conditional requests + the loop guard.
+  const bypass = [...new Set([...policy.unsafeRequestHeaders, ...CONDITIONAL_REQUEST_HEADERS, LOOP_HEADER])];
 
   const paths = {};
   for (const p of publicPaths) paths[p] = 1;

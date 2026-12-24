@@ -165,7 +165,7 @@ describe("cache: API surface and options", () => {
       "isCacheStore", "isCompactHtmlCache", "isLayeredCacheStore", "isMemoryCacheStore",
     ]);
 
-    const allowed = ["../core/policy.mjs", "./front.mjs", "./memory.mjs", "./policy.mjs"];
+    const allowed = ["../core/policy.mjs", "../core/negotiation.mjs", "./front.mjs", "./memory.mjs", "./policy.mjs"];
     for (const name of ["index", "policy", "memory", "front"]) {
       const source = await readSource(`../../cache/${name}.mjs`);
       const specifiers = [...source.matchAll(/^\s*(?:import\s*|(?:import|export)\b[^;'"()=]*?\bfrom\s*)["']([^"']+)["']/gm)].map(([, spec]) => spec);
@@ -1302,6 +1302,57 @@ describe("cache: loadPage", () => {
       file = page("file");
       assertCompact(await r.get(), "file", "a stored page never hides a loaded one");
     }
+  });
+
+  test("a conditional request skips loadPage: the origin answers it through the cache, and nothing is stored", async () => {
+    for (const [name, value, status] of [
+      ["if-none-match", '"v1"', 304], ["if-none-match", "", 304], ["if-modified-since", httpDate(T0), 304], ["if-modified-since", "", 304],
+      ["if-match", '"wrong"', 412], ["if-match", "", 412], ["if-unmodified-since", httpDate(0), 412], ["if-unmodified-since", "", 412],
+    ]) {
+      const label = `${name}: ${value}`;
+      let loads = 0;
+      const r = rig({ loadPage: () => { loads++; return page("file"); } });
+      r.script(new Response(null, { status, headers: { etag: '"v1"', "x-request-id": "raw" } }), page("v2"));
+      const raw = await r.get({ [name]: value });
+      assert.deepEqual([raw.status, raw.headers.get("etag"), raw.headers.get("x-request-id")], [status, '"v1"', "raw"], label);
+      assertCompact(await r.get({ [name]: value }), "v2", `${label}: a whole page is optimized`);
+      assert.deepEqual(r.calls.map((call) => call.headers.get(name)), [value, value], label);
+      assert.deepEqual([loads, r.cache.stats().entries], [0, 0], label);
+      assertCompact(await r.get(), "file", label);
+      assert.deepEqual([loads, r.calls.length], [1, 2], label);
+    }
+  });
+});
+
+describe("cache: a page with nothing to remove", () => {
+  test("its Markdown is made from the origin's page and never stored; its HTML is the original, and is not stored either", async () => {
+    const clean = core.optimizeHtml(pageHtml("v1"));
+    const r = rig({ markdown: true, respond: () => page("v1", {}, { body: clean }) });
+    for (const [i, accept] of ["text/markdown", "text/html", "text/markdown", "text/html"].entries()) {
+      const { headers, body } = await r.get({ accept });
+      const isMarkdown = accept === "text/markdown";
+      assert.deepEqual(
+        [headers.get("content-type"), headers.get("cache-control"), headers.get("etag")],
+        isMarkdown ? ["text/markdown; charset=utf-8", "private, no-store", null] : [HTML_TYPE, PUBLIC_60, '"v1"'],
+      );
+      assert.equal(body, isMarkdown ? core.htmlToMarkdown(clean) : clean);
+      assert.deepEqual([r.calls.length, r.cache.stats().entries], [i + 1, 0]);
+      const { result, reason, htmlBytesBefore, htmlBytesAfter, metrics } = r.events.at(-1);
+      assert.deepEqual([result, reason, htmlBytesBefore, htmlBytesAfter, metrics.format], isMarkdown
+        ? ["compact", "optimized", byteLength(clean), byteLength(body), "markdown"] : ["original", "no_change", byteLength(clean), byteLength(clean), "html"]);
+    }
+  });
+
+  test("a compact page stored before stays as it is when a Markdown request finds a clean one", async () => {
+    const r = rig({ markdown: true });
+    await warm(r);
+    const stats = r.cache.stats();
+    r.script(page("v2", {}, { body: core.optimizeHtml(pageHtml("v2")) }));
+    const markdown = await r.get({ accept: "text/markdown" });
+    assert.equal(markdown.headers.get("content-type"), "text/markdown; charset=utf-8");
+    assert.match(markdown.body, /^# Plans v2$/m);
+    assert.deepEqual(r.cache.stats(), stats);
+    await assertHit(r, "v1");
   });
 });
 

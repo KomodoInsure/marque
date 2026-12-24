@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { connect } from "node:net";
 import { inspect } from "node:util";
 import { createRedisQueue, MAX_DLQ_BODY_BYTES, REDIS_QUEUE_DEFAULTS } from "./redis.mjs";
-import { createQueueSink, createQueueWorker, parseQueueEnvelope } from "./queue.mjs";
+import { createQueueSink, createQueueWorker, MAX_QUEUE_ENVELOPE_BYTES, parseQueueEnvelope } from "./queue.mjs";
 import { createHttpSink } from "./http.mjs";
 
 const START = Date.UTC(2026, 11, 21, 17, 51, 16);
@@ -902,4 +902,93 @@ scenario("worker and collector: refusals, retries, poison and an outage lose not
     ["client_error", "0", keys["/poison"]], ["server_error", "1", keys["/down"]],
   ]);
   assert.equal(parseQueueEnvelope(field(dead[1], "body")).envelope.event.page, "/down", "a dead letter can be sent again");
+});
+
+// --- The metrics extension ---------------------------------------------------------
+
+/** The optional extension of an event, fully measured. */
+const metrics = (overrides = {}) => ({
+  schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+  compressedBytesBefore: 2101, compressedBytesAfter: 913, ...overrides,
+});
+/** The same object with its keys the other way round, nested ones too. */
+const reversed = value => (value === null || typeof value !== "object" ? value
+  : Object.fromEntries(Object.entries(value).reverse().map(([key, inner]) => [key, reversed(inner)])));
+
+const dlqField = (fields, name) => fields[fields.indexOf(name) + 1];
+
+scenario("base and extended events survive receive, nack, claim and dead letter byte for byte", async ({ redis, stream, make }) => {
+  assert.ok(MAX_DLQ_BODY_BYTES >= MAX_QUEUE_ENVELOPE_BYTES, "no valid envelope is ever cut");
+  const queue = make();
+  const produce = createQueueSink({ queue: make({ consumer: undefined }) });
+  const events = [event(), event({ metrics: metrics() }), event({ metrics: metrics({ format: "html", processingUs: 0, region: null, compression: "gzip" }) })];
+  const keys = [];
+  for (const each of events) keys.push((await produce(reversed(each))).idempotencyKey);
+  const check = messages => {
+    const parsed = messages.map(({ body }) => parseQueueEnvelope(body).envelope);
+    assert.deepEqual(parsed.map(({ idempotencyKey, event: given }) => [idempotencyKey, JSON.stringify(given)]), events.map((each, i) => [keys[i], JSON.stringify(each)]));
+    return messages;
+  };
+
+  const received = check(await queue.receive({ waitTimeMs: 0 }));
+  for (const message of received) assert.deepEqual(await queue.nack(message, { delayMs: LEASE }), { ok: true });
+  await redis.pass(LEASE + 5);
+  const retried = check(await queue.claimPending({ minIdleMs: 60_000 })); // due
+  await redis.pass(LEASE + 5);
+  const reclaimed = check(await make({ consumer: "w2" }).claimPending({ minIdleMs: LEASE })); // abandoned
+  assert.deepEqual([retried, reclaimed].map(list => list.map(m => m.deliveryCount)), [[2, 2, 2], [3, 3, 3]]);
+  assert.deepEqual(bodies(reclaimed), bodies(received));
+
+  assert.deepEqual(await queue.ack(reclaimed[0]), { ok: true, ackedCount: 1 });
+  const dead = reclaimed.slice(1);
+  for (const [i, message] of dead.entries()) {
+    assert.equal((await queue.deadLetter(message, { reason: "server_error", exhausted: true, idempotencyKey: keys[i + 1] })).ok, true);
+  }
+  const entries = (await redis.send(["XRANGE", `${stream}:dlq`, "-", "+"])).map(([, fields]) => fields);
+  assert.deepEqual(entries.map(fields => [dlqField(fields, "body"), dlqField(fields, "truncated"), dlqField(fields, "idempotencyKey")]),
+    dead.map(({ body }, i) => [body, "0", keys[i + 1]]));
+
+  // Replayed as the README describes, each is the same event under the same key.
+  for (const fields of entries) assert.equal((await queue.enqueue({ body: dlqField(fields, "body") })).ok, true);
+  assert.deepEqual(bodies(await queue.receive({ waitTimeMs: 0 })), bodies(dead));
+});
+
+test("an envelope without its text is serialized with metrics in canonical order", async () => {
+  const envelope = { schema: "marque.queue.v1", idempotencyKey: KEY, enqueuedAt: "2026-12-21T17:51:16Z", event: event({ metrics: metrics() }) };
+  const { queue, calls } = scripted([[1, "5-1"]]);
+  assert.equal((await queue.enqueue({ envelope: reversed(envelope) })).ok, true);
+  assert.equal(calls[0].at(-1), JSON.stringify(envelope));
+  const bad = { ...envelope, event: event({ metrics: metrics({ format: "s3cr3t" }) }) };
+  assert.deepEqual(await queue.enqueue({ envelope: bad }), { ok: false, reason: "invalid_event", retryable: false });
+  assert.equal(calls.length, 1);
+});
+
+scenario("worker and collector: metrics survive a failed delivery, and malformed ones are dead-lettered", async ({ redis, stream, make, add }) => {
+  const requests = [];
+  const sink = createHttpSink({
+    url: "https://collector.example/v1", token: "token-1", maxRetries: 0,
+    fetch: async (_, init) => {
+      const key = init.headers["Idempotency-Key"];
+      requests.push([key, init.body]);
+      return new Response(null, { status: requests.length <= 2 ? 503 : 201, headers: { "Idempotency-Key": key } });
+    },
+  });
+  const queue = make();
+  const produce = createQueueSink({ queue });
+  const events = [event(), event({ metrics: metrics() })];
+  const sent = [];
+  for (const each of events) sent.push([(await produce(each)).idempotencyKey, JSON.stringify(each)]);
+  const bad = JSON.stringify({ schema: "marque.queue.v1", idempotencyKey: KEY, enqueuedAt: "2026-12-21T17:51:16Z", event: event({ metrics: null }) });
+  await add(queue, bad);
+
+  const worker = createQueueWorker({ queue, sink, now: redis.now, waitTimeMs: 0, claimIdleMs: 60_000, defaultRetryDelayMs: LEASE, maxRetryDelayMs: LEASE });
+  const first = await worker.drainOnce();
+  assert.deepEqual([first.delivered, first.retried, first.deadLettered], [0, 2, 1]);
+  await redis.pass(LEASE + 5);
+  assert.equal((await worker.drainOnce()).delivered, 2);
+  assert.deepEqual(requests, [...sent, ...sent]);
+  const [[, fields]] = await redis.send(["XRANGE", `${stream}:dlq`, "-", "+"]);
+  assert.deepEqual(["body", "reason", "poison"].map(name => dlqField(fields, name)), [bad, "invalid_event", "1"]);
+  const { streamLength, pendingCount } = await queue.inspect();
+  assert.deepEqual([streamLength, pendingCount], [0, 0]);
 });

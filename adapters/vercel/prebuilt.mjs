@@ -8,8 +8,9 @@
 //   config.json                          routes: internal 404, headers, redirects, Marque, filesystem
 //   static/                              the site, byte for byte, never a compact page
 //   functions/_marque_middleware.func/   prebuilt-runtime.mjs and the policy files it imports, as .js,
-//                                        with the compact HTML of each enrolled page. The analytics
-//                                        files are there only with analytics on
+//                                        with the compact HTML of each enrolled page, and its Markdown
+//                                        with --markdown. The analytics files are there only with
+//                                        analytics on
 // and <out-dir>/.vercel/.marque-prebuilt.json, which marks that output as its own to replace.
 //
 // Also exports createOutputRouter(), an offline model of how Vercel serves that folder.
@@ -22,13 +23,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
+import { assertMarkdownHeadersKept, assertSiteOrigin } from "./contracts.mjs";
 import {
   EDGE_BUNDLE_LIMIT_BYTES, PACKAGE_ROOT, STATIC_ADAPTER_DIR, assertMiddlewarePath, assertPlainDirectory, checkPaths,
-  createFunctionBundle, createInternal404Route, createMiddlewareRoute, hasExactNames, listPublicFiles, lstatOrNull,
-  optimizeEnrolledHtml, realTarget, within,
+  createFunctionBundle, createInternal404Route, createMiddlewareRoute, describeExtras, describePages, hasActiveMetrics,
+  hasExactNames, listPublicFiles, lstatOrNull, optimizeEnrolledHtml, realTarget, within,
 } from "./prebuilt-bundle.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, checkResponseHeaders } from "./prebuilt-runtime.mjs";
-import { assertExactPath, conditionsMatch } from "./rewrites.mjs";
+import { assertExactPath, buildMarkdownResponseHeaders, conditionsMatch } from "./rewrites.mjs";
 
 export {
   EDGE_BUNDLE_LIMIT_BYTES, MIDDLEWARE_MAX_MISSING, MIDDLEWARE_MISSING_HEADERS, MIDDLEWARE_RUNTIME_ONLY_HEADERS, assertPortableBundle,
@@ -90,6 +92,18 @@ function checkHeaderRules(headerRules, enrolled) {
   });
 }
 
+/**
+ * Throws when a checked rule sets anything but nosniff as X-Content-Type-Options on a path that has a Markdown
+ * version. Vercel may put a rule's value over the function's own, and Markdown must never be sniffed as HTML.
+ */
+function assertMarkdownNosniff(rules, enrolledPath) {
+  for (const [index, rule] of rules.entries()) {
+    if ((new Headers(rule.headers).get("x-content-type-options") ?? "nosniff").toLowerCase() === "nosniff") continue;
+    if (!compileSrc(rule).test(enrolledPath)) continue;
+    throw new TypeError(`marque: header rule ${index}: matches enrolled path ${enrolledPath}: x-content-type-options must be nosniff for Markdown responses`);
+  }
+}
+
 /** The rule headers for one path. A later rule wins, as in Vercel's router. */
 function headersForPath(rules, enrolledPath) {
   const matching = rules.filter((rule) => compileSrc(rule).test(enrolledPath));
@@ -105,16 +119,21 @@ function headersForPath(rules, enrolledPath) {
  * @param {boolean} [options.trailingSlash] redirect /a to /a/, like `trailingSlash: true` in vercel.json
  * @param {boolean} [options.cleanUrls] redirect /a.html to /a, like `cleanUrls: true` in vercel.json
  * @param {{ src: string, headers: Record<string, string> }[]} [options.headerRules]
+ * @param {boolean} [options.markdown] also refuse header rules that Markdown responses cannot carry, as if every
+ *   enrolled page had a Markdown version. buildStaticOutput() knows which ones do, and checks only those
  * @returns {{ version: 3, routes: object[] }}
  */
 export function buildConfig({
   paths = [], enabled = true, middlewarePath = DEFAULT_MIDDLEWARE_PATH, trailingSlash = false, cleanUrls = false, headerRules = [],
+  markdown = false,
 } = {}) {
   assertMiddlewarePath(middlewarePath);
   const enrolled = enabled ? checkPaths(paths) : [];
   const routes = [];
   if (enabled) routes.push(createInternal404Route(middlewarePath));
-  for (const rule of checkHeaderRules(headerRules, enrolled)) routes.push({ ...rule, continue: true });
+  const rules = checkHeaderRules(headerRules, enrolled);
+  if (markdown) for (const enrolledPath of enrolled) assertMarkdownNosniff(rules, enrolledPath);
+  for (const rule of rules) routes.push({ ...rule, continue: true });
   // $1 is always plain path segments: no leading "/", no "\", no "//" and no control characters.
   // Otherwise a request for //other.example/index.html would redirect to another site, and so could
   // /<tab>/other.example/index.html, because browsers drop tabs and newlines from a URL.
@@ -235,7 +254,7 @@ export function findStaticSource(staticDir, enrolledPath) {
 }
 
 /** Find and optimize one enrolled page. */
-async function readEnrolledPage(source, files, enrolledPath, cleanUrls) {
+async function readEnrolledPage(source, files, enrolledPath, { cleanUrls, ...options }) {
   const file = findStaticSource(source, enrolledPath);
   const rel = file && toPosix(path.relative(source, file));
   // `files` is what this build publishes.
@@ -243,7 +262,7 @@ async function readEnrolledPage(source, files, enrolledPath, cleanUrls) {
   if (path.basename(rel) !== "index.html" && !cleanUrls) {
     throw new Error(`marque: ${enrolledPath} comes from ${rel}, which Vercel serves at that path only with clean URLs`);
   }
-  return optimizeEnrolledHtml(readFileSync(file), enrolledPath, rel);
+  return optimizeEnrolledHtml(readFileSync(file), enrolledPath, rel, options);
 }
 
 const json = (value) => JSON.stringify(value, null, 2);
@@ -294,6 +313,16 @@ function swapIntoPlace(vercelDir, stage) {
  * @param {string} [options.analyticsEnv] "production" (default) or "test"
  * @param {boolean} [options.profile] for measuring a preview: compact pages carry `Server-Timing` with the
  *   function's own time and `X-Marque-Region` with the region it ran in. No other response changes
+ * @param {boolean} [options.markdown] answer a reader whose Accept header prefers text/markdown with a Markdown
+ *   version of the page, where that is smaller than its compact HTML. Refused when a header rule for a page that
+ *   has one sets an X-Robots-Tag or Link that lacks what its `<head>` says, or an X-Content-Type-Options other
+ *   than nosniff, because Vercel may put that value over the function's
+ * @param {boolean} [options.metrics] add to each event the function's own time, the region it ran in, and the
+ *   page's compressed sizes as this build estimates them. No response changes. With `analytics` and
+ *   `analyticsHttp` both off nothing would carry them: no sizes are estimated or written, and the summary's
+ *   `metrics` is false
+ * @param {string | null} [options.siteOrigin] the site's public origin, such as "https://example.com". Markdown
+ *   uses it for absolute links, and for the canonical URL of a page that names none
  * @param {string} [options.middlewarePath]
  * @param {boolean} [options.trailingSlash]
  * @param {boolean} [options.cleanUrls]
@@ -302,10 +331,17 @@ function swapIntoPlace(vercelDir, stage) {
  */
 export async function buildStaticOutput({
   staticDir, outDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsEnv = "production",
-  profile = false, middlewarePath = DEFAULT_MIDDLEWARE_PATH, trailingSlash = false, cleanUrls = false, headerRules = [], quiet = false,
+  profile = false, markdown = false, metrics = false, siteOrigin = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH,
+  trailingSlash = false, cleanUrls = false, headerRules = [], quiet = false,
 } = {}) {
+  for (const [name, value] of Object.entries({ markdown, metrics })) {
+    if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
+  }
+  const origin = assertSiteOrigin(siteOrigin);
   if (!EVENT_ENVIRONMENTS.includes(analyticsEnv)) throw new TypeError(`marque: analyticsEnv must be one of ${EVENT_ENVIRONMENTS.join(", ")}`);
   if (enabled && (!Array.isArray(paths) || paths.length === 0)) throw new TypeError("marque: name at least one enrolled path, or turn Marque off");
+  const isMeasured = hasActiveMetrics({ metrics, analytics, analyticsHttp });
+  // Without `markdown`: which pages have a Markdown version is known only once they are optimized, below.
   const config = buildConfig({ paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules });
 
   const { source, vercelDir } = resolveOutput(staticDir, outDir);
@@ -328,14 +364,22 @@ export async function buildStaticOutput({
     const rules = config.routes.filter((route) => route.headers && route.continue);
     const pages = {};
     const responseHeaders = {};
+    const markdownHeaders = {};
     for (const enrolledPath of paths) {
-      const { page, summary } = await readEnrolledPage(source, files, enrolledPath, cleanUrls);
+      const { page, summary, markdownMetadata } = await readEnrolledPage(source, files, enrolledPath, { cleanUrls, markdown, metrics: isMeasured, siteOrigin: origin });
       pages[enrolledPath] = page;
       responseHeaders[enrolledPath] = headersForPath(rules, enrolledPath);
+      if (page.markdown !== undefined) { // a page without one is only ever HTML, whatever the reader prefers
+        assertMarkdownNosniff(rules, enrolledPath);
+        markdownHeaders[enrolledPath] = buildMarkdownResponseHeaders(responseHeaders[enrolledPath], markdownMetadata);
+        assertMarkdownHeadersKept(enrolledPath, responseHeaders[enrolledPath], markdownHeaders[enrolledPath]);
+        checkResponseHeaders(markdownHeaders[enrolledPath]);
+      }
       enrolledSummary.push(summary);
     }
     bundle = createFunctionBundle({
-      pages, responseHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsEnv, profile: profile === true, middlewarePath,
+      pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsEnv,
+      profile: profile === true, markdown, metrics: isMeasured, middlewarePath,
     });
   }
 
@@ -361,27 +405,32 @@ export async function buildStaticOutput({
     analyticsHttp: bundle !== null && analyticsHttp === true,
     analyticsEnv,
     profile: bundle !== null && profile === true,
+    markdown: bundle !== null && markdown,
+    metrics: bundle !== null && isMeasured,
+    siteOrigin: origin,
     staticFilesCount: files.length,
     funcBytes: bundle?.bytes ?? 0,
     funcGzipBytes: bundle?.gzipBytes ?? 0,
     edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
     enrolledSummary,
   };
-  if (!quiet) console.log(describeBuild(summary));
+  if (!quiet) console.log(describeBuild(summary, { metricsRequested: metrics }));
   return summary;
 }
 
-function describeBuild({
-  outputDir, enabled, analytics, analyticsHttp, analyticsEnv, profile, staticFilesCount, funcBytes, funcGzipBytes, edgeLimitBytes, enrolledSummary,
-}) {
+function describeBuild(summary, { metricsRequested }) {
+  const {
+    outputDir, enabled, analytics, analyticsHttp, analyticsEnv, profile, staticFilesCount, funcBytes, funcGzipBytes, edgeLimitBytes, enrolledSummary,
+  } = summary;
   const sinks = [...(analytics ? ["JSON lines"] : []), ...(analyticsHttp ? ["HTTP POST"] : [])];
   return [
     `marque: built ${outputDir}`,
     `  static files  ${staticFilesCount}, unchanged`,
     ...(enabled ? [
-      ...enrolledSummary.map((page) => `  enrolled      ${page.path}  ${page.rawBytes} -> ${page.compactBytes} bytes of HTML for readers`),
+      ...describePages(enrolledSummary),
       `  function      ${funcBytes} bytes, ${funcGzipBytes} after gzip (limit ${edgeLimitBytes})`,
       `  analytics     ${sinks.length > 0 ? `${sinks.join(" and ")}, environment ${analyticsEnv}` : "off"}`,
+      ...describeExtras(summary, { metricsRequested }),
       ...(profile ? ["  profile       on, for previews only: compact pages carry Server-Timing and X-Marque-Region"] : []),
     ] : ["  Marque        off: no function and no Marque routes"]),
   ].join("\n");
@@ -516,6 +565,14 @@ const USAGE = `usage: node adapters/vercel/prebuilt.mjs --static-dir <dir> --out
   --analytics-env <env>    production (default) or test, for both kinds of analytics
   --profile                for measuring a preview: add Server-Timing and X-Marque-Region to compact pages
                            (off by default)
+  --markdown               answer readers whose Accept header prefers text/markdown with a Markdown version of
+                           the page, where that is smaller (off by default)
+  --metrics                add the function's own time, its region and estimated compressed sizes to each
+                           analytics event (off by default). The sizes are worked out by this build, not
+                           measured on the wire. Without --analytics-json or --analytics-http this has no
+                           effect: no event would carry them, so no sizes are worked out
+  --site-origin <origin>   the site's public origin, such as https://example.com, for --markdown: absolute links,
+                           and the canonical URL of a page that names none
   --trailing-slash         redirect /a to /a/
   --clean-urls             redirect /a.html and /a/index.html to the page's own URL
   --headers-json <file>    JSON array of { "src": "<regex>", "headers": { ... } }
@@ -526,7 +583,8 @@ const USAGE = `usage: node adapters/vercel/prebuilt.mjs --static-dir <dir> --out
 const FLAGS = {
   "static-dir": { type: "string" }, "out-dir": { type: "string" }, paths: { type: "string" }, off: { type: "boolean" },
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" },
-  profile: { type: "boolean" }, "trailing-slash": { type: "boolean" },
+  profile: { type: "boolean" }, markdown: { type: "boolean" }, metrics: { type: "boolean" }, "site-origin": { type: "string" },
+  "trailing-slash": { type: "boolean" },
   "clean-urls": { type: "boolean" }, "headers-json": { type: "string" }, "middleware-path": { type: "string" },
   quiet: { type: "boolean" }, help: { type: "boolean", short: "h" },
 };
@@ -566,6 +624,9 @@ export async function main(argv = process.argv.slice(2), log = console) {
       analyticsHttp: flags["analytics-http"],
       analyticsEnv: flags["analytics-env"],
       profile: flags.profile,
+      markdown: flags.markdown,
+      metrics: flags.metrics,
+      siteOrigin: flags["site-origin"],
       middlewarePath: flags["middleware-path"],
       trailingSlash: flags["trailing-slash"],
       cleanUrls: flags["clean-urls"],

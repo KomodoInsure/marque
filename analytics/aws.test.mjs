@@ -758,3 +758,85 @@ describe("createSqsBatchHandler", () => {
     assert.deepEqual(failedIds(await handler(batchOf("down", "down"))), ["down"]);
   });
 });
+
+// --- The metrics extension -------------------------------------------------------------------------
+
+/** The optional extension of an event, fully measured. */
+const metrics = (overrides = {}) => ({
+  schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+  compressedBytesBefore: 2101, compressedBytesAfter: 913, ...overrides,
+});
+/** The same object with its keys the other way round, nested ones too. */
+const reversed = value => (value === null || typeof value !== "object" ? value
+  : Object.fromEntries(Object.entries(value).reverse().map(([key, inner]) => [key, reversed(inner)])));
+
+describe("extended events", () => {
+  const EVENTS = [
+    event(), event({ metrics: metrics() }),
+    event({ result: "error", reason: "upstream_timeout", htmlBytesBefore: null, htmlBytesAfter: null, metrics: metrics({
+      format: null, processingUs: 5_000_000, compression: null, compressedBytesBefore: null, compressedBytesAfter: null,
+    }) }),
+  ];
+
+  for (const [name, target] of [["sqs", { queueUrl: FIFO_URL }], ["sns", { topicArn: FIFO_ARN }]]) {
+    test(`${name}: metrics survive a retried send, FIFO deduplication, a failed batch and a redelivery`, async () => {
+      // A FIFO queue behind the transport: a repeated deduplication ID is accepted and not stored again.
+      const stored = new Map();
+      const sent = [];
+      const accept = async input => {
+        const body = input.MessageBody ?? input.Message;
+        sent.push([input.MessageDeduplicationId, body]);
+        if (!stored.has(input.MessageDeduplicationId)) stored.set(input.MessageDeduplicationId, body);
+        // The first answer to each is lost after the message was stored.
+        if (sent.filter(([id]) => id === input.MessageDeduplicationId).length === 1) throw Object.assign(new Error("CANARY"), { name: "TimeoutError" });
+        return { MessageId: `stored-${sent.length}` };
+      };
+      const queue = createAwsQueue({ transport: name, ...target, sendMessage: accept, publish: accept });
+      const produce = createQueueSink({ queue, maxRetries: 1, baseDelayMs: 0 });
+      const keys = [];
+      for (const each of EVENTS) {
+        const result = await produce(reversed(each));
+        assert.deepEqual([result.ok, result.attempts, result.driver], [true, 2, name]);
+        keys.push(result.idempotencyKey);
+      }
+      assert.deepEqual(sent.map(([id]) => id), keys.flatMap(key => [key, key]));
+      for (const [id, body] of sent) assert.equal(body, stored.get(id), "the retry sends the same bytes");
+      const want = EVENTS.map((each, i) => [keys[i], JSON.stringify(each)]);
+
+      // Raw delivery, and SNS's own wrapper.
+      for (const unwrapSnsEnvelope of name === "sns" ? [false, true] : [false]) {
+        const delivered = [];
+        let isDown = true;
+        const sink = async (given, { idempotencyKey }) => {
+          delivered.push([idempotencyKey, JSON.stringify(given)]);
+          return isDown ? unavailable(null) : ack(idempotencyKey);
+        };
+        const handler = createSqsBatchHandler({ sink, concurrency: 1, unwrapSnsEnvelope, expectedTopicArn: unwrapSnsEnvelope ? FIFO_ARN : undefined });
+        const batch = receives => batchOf(...[...stored.values()].map((body, i) => record(`m${i}`, {
+          body: unwrapSnsEnvelope ? JSON.stringify({ Type: "Notification", TopicArn: FIFO_ARN, Message: body }) : body,
+          attributes: { ApproximateReceiveCount: String(receives) },
+        })));
+        assert.deepEqual(failedIds(await handler(batch(1))), ["m0", "m1", "m2"]);
+        isDown = false;
+        assert.deepEqual(failedIds(await handler(batch(2))), []);
+        assert.deepEqual(delivered, [...want, ...want]);
+      }
+    });
+  }
+
+  test("malformed metrics fail only their own record, without a request or a leak", async () => {
+    const envelopeOf = (id, value) => JSON.stringify({ ...JSON.parse(bodyOf(id)), event: event({ metrics: value }) });
+    const { sink, calls } = scriptedSink();
+    const decisions = [];
+    const handler = createSqsBatchHandler({ sink, onDelivery: decision => decisions.push(decision) });
+    const response = await handler(batchOf(
+      "base", record("extended", { body: envelopeOf("extended", metrics()) }),
+      record("null", { body: envelopeOf("null", null) }), record("extra", { body: envelopeOf("extra", metrics({ email: "CANARY" })) }),
+      record("half", { body: envelopeOf("half", metrics({ compression: null })) }),
+    ));
+    assert.deepEqual(failedIds(response), ["null", "extra", "half"]);
+    assert.deepEqual(calls.map(call => call.event), [event(), event({ metrics: metrics() })]);
+    assert.deepEqual(decisions.filter(d => !d.ok).map(({ action, reason }) => [action, reason]), Array(3).fill(["dead_letter", "invalid_event"]));
+    assert.doesNotMatch(inspect([response, decisions], { depth: 9 }), /CANARY/);
+  });
+});

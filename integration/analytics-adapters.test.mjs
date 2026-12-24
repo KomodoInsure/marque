@@ -13,7 +13,7 @@ import { createOacSignedEvent } from "../adapters/aws/lambda-url-v2.fixtures.mjs
 import { createHandleRequest as createCloudflare } from "../adapters/cloudflare/index.mjs";
 import { createHandleRequest as createStatic } from "../adapters/static/index.mjs";
 import { createHandleRequest as createVercel } from "../adapters/vercel/index.mjs";
-import { READER_FAMILIES, validateEvent } from "../analytics/schema.mjs";
+import { EVENT_EXTENDED_KEYS, EVENT_KEYS, READER_FAMILIES, createEvent, serializeEvent, validateEvent } from "../analytics/schema.mjs";
 import { aggregateStream } from "../cli/report.mjs";
 import { optimize } from "../core/index.mjs";
 import { readerFamily } from "../core/reader.mjs";
@@ -35,13 +35,14 @@ const web = handle => async userAgent => {
 
 // Each entry sends one /pricing visit and resolves to the complete response, ready to compare.
 // This is the one place to register an adapter: every test below runs whatever it returns.
-async function buildAdapters(analytics, upstream = fetchOrigin) {
-  const options = { paths: ENROLLED_PATHS, upstream, analytics };
+async function buildAdapters(analytics, upstream = fetchOrigin, extra = {}) {
+  const options = { paths: ENROLLED_PATHS, upstream, analytics, ...extra };
   const aws = createAws({
     originBaseUrl: ORIGIN_URL,
     paths: ENROLLED_PATHS,
     fetch: (url, init) => upstream(new Request(url, init)),
     analytics,
+    ...extra,
   });
   return {
     static: web(await createStatic({ ...options, origin: ORIGIN_URL })),
@@ -265,4 +266,82 @@ test("every adapter strips presentation-only inline styles for readers and leave
     const bytes = PREBUILT_UNMEASURED.has(event.adapter) ? [null, null] : [Buffer.byteLength(original), Buffer.byteLength(expected)];
     assert.deepEqual([event.htmlBytesBefore, event.htmlBytesAfter], bytes, event.adapter);
   }
+});
+
+test("events have metrics only where a site opts in, neither kind changes a response, and one report reads both", { timeout: 10_000 }, async t => {
+  const fetches = trapFetch(t);
+  const unhandled = trackUnhandled(t);
+  clearAmbientEnv(t);
+  const optIn = { metrics: true, region: "us-east-1" }; // only `aws` has a `region` option
+  const off = await buildAdapters();
+  const adapters = Object.keys(off);
+  const assertUnchanged = async (label, enabled) => {
+    for (const adapter of adapters) {
+      for (const userAgent of [READER_UA, BROWSER_UA]) {
+        assert.deepEqual(await enabled[adapter](userAgent), await off[adapter](userAgent), `${label}: ${adapter} ${userAgent}`);
+      }
+    }
+  };
+  /** One reader visit to each adapter, as JSON lines, next to a sink that fails. */
+  const record = async (label, extra) => {
+    const lines = [];
+    let failures = 0;
+    const failing = () => { failures++; throw new Error("sink failure"); };
+    await assertUnchanged(label, await buildAdapters({ jsonLog: line => lines.push(line), sinks: [failing] }, undefined, extra));
+    assert.equal(failures, adapters.length, `${label}: the failing sink really ran`);
+    assert.equal(lines.length, adapters.length, label);
+    return lines;
+  };
+
+  // Base events are the default, and metrics add to them without changing any other field.
+  const baseLines = await record("default");
+  const extendedLines = await record("metrics", optIn);
+  const withoutTime = ({ ts, metrics, ...facts }) => facts;
+  for (const [i, adapter] of adapters.entries()) {
+    const [base, extended] = [baseLines[i], extendedLines[i]].map(line => JSON.parse(line));
+    assert.deepEqual([base.adapter, base.schema, validateEvent(base)], [adapter, "marque.response.v1", { ok: true }]);
+    assert.deepEqual(Object.keys(base), EVENT_KEYS, `${adapter} sends base events by default`);
+    assert.deepEqual(validateEvent(extended), { ok: true }, adapter);
+    assert.deepEqual(Object.keys(extended), EVENT_EXTENDED_KEYS, adapter);
+    assert.deepEqual(withoutTime(extended), withoutTime(base), adapter);
+    const { processingUs, ...metrics } = extended.metrics;
+    assert.ok(processingUs === null || Number.isSafeInteger(processingUs), adapter); // null on a clock that did not move
+    assert.deepEqual(metrics, {
+      schema: "marque.metrics.v1", format: "html", region: adapter === "aws" ? "us-east-1" : null,
+      compression: null, compressedBytesBefore: null, compressedBytesAfter: null,
+    }, adapter);
+  }
+
+  // Swap the destination, then lose it, with metrics on.
+  const received = [];
+  await assertUnchanged("callback", await buildAdapters({ onEvent: event => received.push(event) }, undefined, optIn));
+  assert.deepEqual(received.map(withoutTime), baseLines.map(line => withoutTime(JSON.parse(line))));
+  await assertUnchanged("unavailable", await buildAdapters({
+    sinks: [() => { throw new Error("destination down"); }, async () => { throw new Error("destination rejected"); }, () => new Promise(() => {})],
+  }, undefined, optIn));
+
+  // One log with every adapter's events, and one with every metric set, as the Vercel overlay sends it.
+  const full = serializeEvent(createEvent({
+    adapter: "vercel", page: "/pricing", reader: "Claude-User", result: "compact", reason: "prebuilt", htmlBytesBefore: 6_000, htmlBytesAfter: 1_500,
+    metrics: { format: "markdown", processingUs: 420, region: "sfo1", compression: "br", compressedBytesBefore: 1_800, compressedBytesAfter: 600 },
+  }));
+  const lines = [...baseLines, full, ...extendedLines];
+  const report = await aggregateStream([lines.map(line => `${line}\n`).join("")]);
+  const { validEvents, invalidLines, baseV1Events, extendedV1Events } = report.input;
+  assert.deepEqual({ validEvents, invalidLines, baseV1Events, extendedV1Events }, {
+    validEvents: lines.length, invalidLines: 0, baseV1Events: adapters.length, extendedV1Events: adapters.length + 1,
+  });
+  assert.deepEqual([report.totals.requests, report.totals.compact, report.totals.compactShare], [lines.length, lines.length, 1]);
+  assert.deepEqual(report.totals.formats, { html: adapters.length, markdown: 1, unreported: adapters.length });
+  assert.deepEqual(
+    Object.fromEntries(report.byRegion.map(row => [row.region, row.requests])),
+    { "us-east-1": 1, sfo1: 1, "(unreported)": lines.length - 2 },
+  );
+  const { br, gzip, unmeasured } = report.totals.estimatedCompressedBytes;
+  assert.deepEqual([br.before, br.after, br.measured, gzip.measured, unmeasured], [1_800, 600, 1, 0, lines.length - 1]);
+
+  await settle();
+  await settle();
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(fetches, [], "no implicit network calls");
 });

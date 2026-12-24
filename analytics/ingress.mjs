@@ -9,7 +9,7 @@
 // it is durable. The handlers never throw. No URL, credential, header, address,
 // body or error text reaches a response, an error or a log entry, except for the
 // Idempotency-Key that an ACK echoes.
-import { EVENT_ADAPTERS, EVENT_ENVIRONMENTS, EVENT_KEYS, isSafePageAlias, isSafeRoutePath, serializeEvent, validateEvent } from "./schema.mjs";
+import { canonicalizeEvent, EVENT_ADAPTERS, EVENT_ENVIRONMENTS, isSafePageAlias, isSafeRoutePath, serializeEvent, validateEvent } from "./schema.mjs";
 import { IDEMPOTENCY_KEY_HEADER, isValidBearerToken, isValidIdempotencyKey } from "./http.mjs";
 
 export const INGRESS_DEFAULTS = Object.freeze({ maxBodyBytes: 4096, requestTimeoutMs: 5_000, commitTimeoutMs: 2_000 });
@@ -429,8 +429,8 @@ function createIngress(options) {
     }
     const check = validateEvent(given);
     if (!check.ok) return reject(400, "invalid_event", { reason: check.reason });
-    // One key order, so that a store can compare lines: a retry may order its JSON differently.
-    const event = Object.fromEntries(EVENT_KEYS.map(name => [name, given[name]]));
+    // One key order, also inside `metrics`, so that a store can compare lines: a retry may order its JSON differently.
+    const event = canonicalizeEvent(given);
     const canonicalLine = serializeEvent(event);
     if (canonicalLine === null) return reject(400, "invalid_event", { reason: "invalid_event" });
     const forbidden = checkPolicy(event);
@@ -482,11 +482,12 @@ function render({ status, outcome, error, reason, headers, body }) {
  * Where the ingress puts its events.
  *
  * commit() gets a valid key, the event from serializeEvent() and the validated
- * event, both in EVENT_KEYS order, after every check has passed. It resolves to "created" or "duplicate"
- * only once the event is durable: these become the ACK, after which the sender
- * forgets the event. "conflict" means the key already belongs to another event.
- * Anything else is a 503, so the sender retries with the same key. That includes
- * a commit that takes longer than `timeoutMs`, which may still succeed later.
+ * event, both in canonical key order and with `metrics` if it was sent, after
+ * every check has passed. It resolves to "created" or "duplicate" only once the
+ * event is durable: these become the ACK, after which the sender forgets the
+ * event. "conflict" means the key already belongs to another event. Anything else
+ * is a 503, so the sender retries with the same key. That includes a commit that
+ * takes longer than `timeoutMs`, which may still succeed later.
  *
  * A failure can name a `reason`, a fixed lowercase code such as "db_timeout". It
  * is logged but never sent, so it must not be built from the event or an error.

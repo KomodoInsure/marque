@@ -4,3 +4,5 @@ export { isReader, READER_PATTERN_SOURCE, READER_PATTERN_FLAGS } from "./reader.
 export { shouldOptimize, DEFAULT_MAX_BYTES, UNSAFE_REQUEST_HEADERS } from "./policy.mjs";
 export { optimize } from "./optimize.mjs";
 export { optimizeHtml } from "./html.mjs";
+export { htmlToMarkdown } from "./markdown.mjs";
+export { prefersMarkdown } from "./negotiation.mjs";

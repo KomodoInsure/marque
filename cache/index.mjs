@@ -10,10 +10,11 @@
 import { LAYERED_STORE_INTERNAL, createLayeredCacheStore, isLayeredCacheStore } from "./front.mjs";
 import { MEMORY_STORE_SYNC, createMemoryCacheStore, isMemoryCacheStore } from "./memory.mjs";
 import {
-  URL_EPOCH_BUCKETS, cancelQuietly, captureReplayHeaders, copyList, createEntryRecord, ensureVaryUserAgent, hasBrand,
-  hasNonReplayablePolicy, inspectRequest, inspectUpstreamResponse, isCacheStore, isStoredEntryExpired, isStoredEntryStale,
-  isTimed, normalizeCacheOptions, normalizeScope, outdatedVariants, randomHex, readBody, renewEntryRecord, revokesUrl,
-  satisfiesRequest, selects, statusOf, urlBucket, validateStoredEntry, variantOf,
+  URL_EPOCH_BUCKETS, cancelQuietly, captureReplayHeaders, copyList, createEntryRecord, ensureVaryAccept,
+  ensureVaryUserAgent, hasBrand, hasNonReplayablePolicy, inspectRequest, inspectUpstreamResponse, isCacheStore,
+  isCompactHtmlType, isStoredEntryExpired, isStoredEntryStale, isTimed, normalizeCacheOptions, normalizeScope,
+  outdatedVariants, randomHex, readBody, renewEntryRecord, revokesUrl, satisfiesRequest, selects, statusOf,
+  urlBucket, validateStoredEntry, variantOf,
 } from "./policy.mjs";
 
 export { DEFAULT_CACHE_OPTIONS, isCacheStore } from "./policy.mjs";
@@ -149,6 +150,8 @@ function openStore(config) {
  * @param {string} [options.version] for example the deployment, so that a new one starts empty
  * @param {boolean | object | null} [options.frontCache] keep copies of the pages of a shared store in memory:
  *   true, memory store options or a memory store. The shared store still confirms every use.
+ * @param {boolean} [options.markdown] set it when `transform` may answer with Markdown. Requests that prefer
+ *   Markdown then bypass the cache, which only ever holds HTML, and replayed pages vary on Accept
  * @param {(failure: { op: string, reason: "error" | "timeout" | "invalid_entry" | "invalid_result" }) => void} [options.onStoreError]
  *   told about every store failure while a request was served; never gets a URL, header or message
  */
@@ -635,7 +638,8 @@ export function createCompactHtmlCache(options = {}) {
   function replay(entry, cacheStatus) {
     const headers = new Headers(entry.replayHeaders);
     headers.set("cache-control", "private, no-store");
-    headers.set("vary", entry.compactVary);
+    // The page may have been stored without `markdown`, and so without Accept.
+    headers.set("vary", config.markdown ? ensureVaryAccept(entry.compactVary) : entry.compactVary);
     return {
       response: new Response(entry.bodyBytes, { status: 200, statusText: "OK", headers }),
       rewritten: true,
@@ -674,6 +678,9 @@ export function createCompactHtmlCache(options = {}) {
       rewritten: false,
     }, cacheStatus);
   }
+
+  /** True for a rewritten page declared to be anything but the HTML this cache holds. */
+  const isOtherFormat = headers => headers.has("content-type") && !isCompactHtmlType(headers.get("content-type"));
 
   // --- Serving ---------------------------------------------------------------
 
@@ -913,6 +920,11 @@ export function createCompactHtmlCache(options = {}) {
       if (!storable || !result.rewritten || hasNonReplayablePolicy(result.response.headers)) {
         // The page is not (or no longer) a public compact page: forget every variant.
         yield* invalidateUrl(reader, flight, upstream.startToken);
+        return passOn(result, "miss");
+      }
+      if (isOtherFormat(result.response.headers)) {
+        // Another format, such as Markdown, is not stored. HTML of the same version stays; an older version goes.
+        yield* supersede({ vary: storable.vary, etag: storable.freshness.etag }, reader, upstream.order, flight, upstream.startToken);
         return passOn(result, "miss");
       }
       const { freshness, vary, cdnHeaders } = storable;

@@ -1484,6 +1484,176 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   });
 }
 
+// ---------------------------------------------------------------------------
+// Markdown output (core/markdown.mjs)
+//
+// This reads back only what that converter writes: "- " and "1. " markers,
+// backtick fences, "*" and "~~" emphasis, and link destinations without spaces
+// or parentheses. Any other Markdown syntax it writes is escaped page text.
+
+const MD_CONTAINER = /^(?:\s|>|- |\d{1,9}\. |\[\^[^\]\s]+\]: )*/;
+const MD_FENCE = /^(`{3,})[\w+-]*$/;
+const MD_RULE = /^(?:---|\|(?: :?---:? \|)+)$/; // thematic breaks and table delimiter rows
+const MD_ESCAPABLE = /[!-/:-@[-`{-~]/;
+const MD_URL = /https?:\/\/[^\s<>[\]\\`*|"&]+/iy;
+const MD_FOOTNOTE = /\[\^[^\]\s]+\]/y;
+const MD_DESTINATION = /\(([^()\s<>]*)\)/y;
+
+function matchAt(re, s, at) {
+  re.lastIndex = at;
+  return re.exec(s);
+}
+
+/** Visible text of one line of inline Markdown. Link destinations are added to `links`. */
+function inlineMarkdownText(s, links) {
+  const row = s[0] === "|"; // literal pipes at a line start are escaped
+  const out = [];
+  const open = []; // unclosed "[" or "![": { at: index in out, image }
+  const edge = (c) => c === undefined || /\s/.test(c);
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    const next = s[i + 1];
+    if (c === "\\" && next !== undefined && MD_ESCAPABLE.test(next)) {
+      out.push(next);
+      i += 2;
+      continue;
+    }
+    if (c === "`") {
+      let from = i;
+      while (s[from] === "`") from++;
+      const fence = s.slice(i, from);
+      let end = s.indexOf(fence, from);
+      while (end !== -1 && s[end + fence.length] === "`") {
+        while (s[end] === "`") end++;
+        end = s.indexOf(fence, end);
+      }
+      if (end !== -1) {
+        let code = s.slice(from, end);
+        if (code.startsWith(" ") && code.endsWith(" ") && code.trim() !== "") code = code.slice(1, -1);
+        out.push(row ? code.replaceAll("\\|", "|") : code);
+        i = end + fence.length;
+        continue;
+      }
+    }
+    if (c === "[") {
+      const footnote = matchAt(MD_FOOTNOTE, s, i);
+      if (footnote) {
+        i += footnote[0].length;
+        continue;
+      }
+    }
+    if (c === "[" || (c === "!" && next === "[")) {
+      const opener = c === "!" ? "![" : "[";
+      open.push({ at: out.length, image: c === "!" });
+      out.push(opener);
+      i += opener.length;
+      continue;
+    }
+    if (c === "]") {
+      const start = open.pop();
+      const destination = start && matchAt(MD_DESTINATION, s, i + 1);
+      if (destination) {
+        out[start.at] = "";
+        if (!start.image) links.push(destination[1]);
+        i += 1 + destination[0].length;
+        continue;
+      }
+    }
+    if (c === "*") {
+      let end = i;
+      while (s[end] === "*") end++;
+      if (edge(s[i - 1]) && edge(s[end])) out.push(s.slice(i, end)); // "5 * 3" is not emphasis
+      i = end;
+      continue;
+    }
+    if (c === "~" && next === "~") {
+      i += 2;
+      continue;
+    }
+    const url = c === "h" || c === "H" ? matchAt(MD_URL, s, i) : null;
+    out.push(url ? url[0] : row && c === "|" ? " " : c);
+    i += url ? url[0].length : 1;
+  }
+  return out.join("");
+}
+
+/** What a reader of core's Markdown sees: its text, its link destinations and its Canonical line. */
+function readMarkdown(markdown) {
+  const lines = markdown.split("\n");
+  // The Source/Canonical lines are the first block, or follow a title taken from <title>.
+  const provenance = /^(?:Source|Canonical): \S+$/;
+  let canonical = null;
+  for (let i = lines[0].startsWith("# ") ? 2 : 0; provenance.test(lines[i] ?? ""); i++) {
+    if (lines[i].startsWith("Canonical: ")) canonical = lines[i].slice("Canonical: ".length);
+    lines[i] = "";
+    if (canonical !== null) break;
+  }
+
+  const text = [];
+  const links = [];
+  let fence = null;
+  for (const line of lines) {
+    if (fence) {
+      let code = line;
+      for (let n = 0; n < fence.quotes; n++) code = code.replace(/^\s*> ?/, "");
+      if (code.trim() === fence.mark) fence = null;
+      else text.push(code);
+      continue;
+    }
+    const [prefix] = MD_CONTAINER.exec(line);
+    const rest = line.slice(prefix.length);
+    const mark = MD_FENCE.exec(rest)?.[1];
+    if (mark) fence = { mark, quotes: prefix.split(">").length - 1 };
+    else if (!MD_RULE.test(rest)) text.push(inlineMarkdownText(rest.replace(/^#{1,6} /, ""), links));
+  }
+  return { text: normalizeText(text.join("\n")), links, canonical };
+}
+
+/** resolveKey() that ignores whether a character core encodes in link destinations is encoded. */
+function destinationKey(raw, base) {
+  const key = resolveKey(raw, base);
+  return key === null ? null : key.replace(/%(?:22|28|29|3c|3e|5c|60|7c)/gi, decodeURIComponent);
+}
+
+/**
+ * Evaluate the text, link and canonical assertions against the Markdown core
+ * serves. Forms and tools do not exist in Markdown, so analyzeHtml() keeps
+ * those. Results have the same shape as analyzeHtml()'s `assertions`.
+ * @param {{ markdown: string, assertions?: object, baseUrl?: string }} input
+ */
+export function analyzeMarkdownAssertions({ markdown, assertions = {}, baseUrl = DEFAULT_BASE } = {}) {
+  const base = validBase(baseUrl);
+  const { text, links, canonical } = readMarkdown(String(markdown ?? ""));
+  const has = (t) => {
+    const needle = normalizeText(t);
+    return needle.length > 0 && text.includes(needle);
+  };
+  const results = [];
+  for (const t of list(assertions?.expectText)) {
+    const ok = has(t);
+    results.push({ kind: "expect-text", target: safeEcho(t), ok, reason: ok ? "found_in_markdown_text" : "not_in_markdown_text" });
+  }
+  for (const t of list(assertions?.forbidText)) {
+    const ok = !has(t);
+    results.push({ kind: "forbid-text", target: safeEcho(t), ok, reason: ok ? "absent_from_markdown_text" : "present_in_markdown_text" });
+  }
+  const linkKeys = new Set(links.filter((href) => !inertHref(href)).map((href) => destinationKey(href, base)));
+  for (const t of list(assertions?.expectLink)) {
+    const key = inertHref(t) ? null : destinationKey(t, base);
+    const ok = key !== null && linkKeys.has(key);
+    const reason = ok ? "markdown_link_found" : key === null ? "link_not_usable" : "no_markdown_link";
+    results.push({ kind: "expect-link", target: echoTarget("expect-link", t, base), ok, reason });
+  }
+  const canonicalKey = canonical === null ? null : resolveKey(canonical, base);
+  for (const t of list(assertions?.expectCanonical)) {
+    const ok = canonicalKey !== null && resolveKey(t, base) === canonicalKey;
+    const reason = ok ? "canonical_matches" : canonicalKey !== null ? "canonical_differs" : "no_canonical";
+    results.push({ kind: "expect-canonical", target: echoTarget("expect-canonical", t, base), ok, reason });
+  }
+  return results;
+}
+
 function echoTarget(kind, t, base) {
   if (kind === "expect-link" || kind === "expect-canonical") return redactUrlPath(t, base);
   if (kind === "expect-form") {

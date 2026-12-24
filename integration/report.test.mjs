@@ -10,7 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { EVENT_REASONS_BY_RESULT, EVENT_SCHEMA, READER_FAMILIES, createEvent, serializeEvent } from "../analytics/schema.mjs";
+import {
+  EVENT_REASONS_BY_RESULT, EVENT_SCHEMA, MAX_PROCESSING_US, READER_FAMILIES, createEvent, serializeEvent,
+} from "../analytics/schema.mjs";
 import { runCli } from "../cli/check.mjs";
 import {
   DEFAULT_LIMITS,
@@ -21,6 +23,7 @@ import {
   formatReportHuman,
   formatReportJson,
   parseReportArgs,
+  quantileExact,
   runReport,
   streamBoundedLines,
 } from "../cli/report.mjs";
@@ -162,7 +165,7 @@ describe("metrics", () => {
       failure("upstream_5xx"),
     ]);
     assert.deepEqual(r.totals.bytes, { before: 1500, after: 900, saved: 600, percentSaved: 40, measured: 3, unmeasured: 2 });
-    assert.match(formatReportHuman(r), /1,500 -> 900 \(40% saved\), 3 measured, 2 unmeasured/);
+    assert.match(formatReportHuman(r), /^ {2}decoded bytes +1,500 -> 900 \(40% saved\), 3 measured, 2 unmeasured$/m);
   });
 
   test("human output is a family table, then a page table with at most two reasons per row", async () => {
@@ -180,7 +183,7 @@ describe("metrics", () => {
     );
     assert.match(human, /^marque report \(environment: production\)\n/);
     assert.deepEqual(human.match(/^By .*$/gm), ["By family", "By page and family"]);
-    assert.match(human, /^ {2}page +family +compact +original +errors +share +html bytes +top reasons$/m);
+    assert.match(human, /^ {2}page +family +compact +original +errors +share +decoded bytes +top reasons$/m);
     assert.match(human, /^ {2}\/pricing .* upstream_5xx 3, no_change 2, \+2 more$/m);
     assert.match(human, /^ {2}pricing-page .* -$/m);
     assert.match(human, /^ {2}original +no_change 2, html_shell 1$/m);
@@ -217,6 +220,187 @@ describe("metrics", () => {
   });
 });
 
+describe("serving metrics", () => {
+  const timed = (processingUs, over) => compact({ processingUs, ...over });
+  const NO_COMPRESSION = { before: 0, after: 0, saved: 0, percentSaved: null, measured: 0 };
+
+  test("base events alone: metrics are unreported, never guessed, and the text stays short", async () => {
+    const r = await aggregate([compact(), original("no_change"), failure("upstream_5xx")]);
+    assert.deepEqual([r.input.baseV1Events, r.input.extendedV1Events], [3, 0]);
+    assert.deepEqual(r.totals.formats, { html: 0, markdown: 0, unreported: 3 });
+    assert.deepEqual(r.totals.latency, { measured: 0, unmeasured: 3, zeroUsSamples: 0, p50Us: null, p95Us: null, p50Ms: null, p95Ms: null });
+    assert.deepEqual(r.totals.estimatedCompressedBytes, { br: NO_COMPRESSION, gzip: NO_COMPRESSION, unmeasured: 2 });
+    assert.deepEqual(r.byFormat.map(x => [x.format, x.requests]), [["(unreported)", 3]]);
+    assert.deepEqual(r.byRegion.map(x => [x.region, x.overflow, x.requests]), [["(unreported)", false, 3]]);
+    const human = formatReportHuman(r);
+    assert.doesNotMatch(human, /formats|latency|compressed|By format|By region|html bytes/i);
+    assert.match(human, /^Decoded bytes: .*HTML or Markdown.*not wire bytes\.$/m);
+  });
+
+  test("a mixed log counts both kinds and keeps every base metric", async () => {
+    const extra = { processingUs: 900, region: "iad1" };
+    const base = [compact(), original("no_change"), compact(), failure("upstream_5xx")];
+    const mixed = [compact(), original("no_change"), compact({ ...extra, format: "markdown" }), failure("upstream_5xx", extra)];
+    const [plain, r] = [await aggregate(base), await aggregate(mixed)];
+    assert.deepEqual([r.input.baseV1Events, r.input.extendedV1Events, r.input.countedEvents, r.input.invalidLines], [2, 2, 4, 0]);
+    assert.equal(r.latencyPercentileMethod, "clickhouse_quantile_exact");
+    assert.deepEqual(r.totals.formats, { html: 0, markdown: 1, unreported: 3 });
+    for (const key of ["requests", "delivered", "compact", "original", "compactShare", "errors", "bytes", "reasons", "overflowReasons"]) {
+      assert.deepEqual(r.totals[key], plain.totals[key], key);
+    }
+    // Excluded events count in neither, and do not turn the metric lines on.
+    const excluded = await aggregate([compact(), compact({ ...extra, environment: "test" })]);
+    assert.deepEqual([excluded.input.baseV1Events, excluded.input.extendedV1Events, excluded.input.validEvents], [1, 0, 2]);
+    assert.deepEqual(excluded.byRegion.map(x => x.region), ["(unreported)"]);
+    assert.doesNotMatch(formatReportHuman(excluded), /latency/);
+  });
+
+  test("quantileExact picks sorted[floor(p * n)], as ClickHouse does", () => {
+    const cases = [
+      [[], null, null],
+      [[7], 7, 7],
+      [[1, 2], 2, 2],
+      [[1, 2, 3], 2, 3],
+      [[0, 100, 200, 800], 200, 800], // checked against live HogQL
+      [Array.from({ length: 20 }, (_, i) => i), 10, 19],
+      [Array.from({ length: 100 }, (_, i) => i), 50, 95],
+    ];
+    for (const [sorted, p50, p95] of cases) {
+      assert.deepEqual([quantileExact(sorted, 0.5), quantileExact(sorted, 0.95)], [p50, p95], `n = ${sorted.length}`);
+    }
+    assert.equal(quantileExact([1, 2], 1), 2);
+  });
+
+  test("latency: 0 us is a sample, null is not", async () => {
+    // Out of order, and 1000 before 200 would betray a text sort.
+    const r = await aggregate([timed(800), timed(null), timed(0), timed(200), timed(100)]);
+    assert.deepEqual(r.totals.latency, { measured: 4, unmeasured: 1, zeroUsSamples: 1, p50Us: 200, p95Us: 800, p50Ms: 0.2, p95Ms: 0.8 });
+    assert.match(formatReportHuman(r), /^ {2}latency +p50 0\.20 ms \(200 us\), p95 0\.80 ms \(800 us\), 4 measured \(1 at 0 us\), 1 unmeasured$/m);
+    const numeric = await aggregate([timed(1000), timed(9), timed(200)]);
+    assert.deepEqual([numeric.totals.latency.p50Us, numeric.totals.latency.p95Us], [200, 1000]);
+    const zeros = (await aggregate([timed(0), timed(0)])).totals.latency;
+    assert.deepEqual([zeros.measured, zeros.zeroUsSamples, zeros.p50Us, zeros.p50Ms], [2, 2, 0, 0]);
+    const none = await aggregate([timed(null), compact()]);
+    assert.deepEqual([none.totals.latency.unmeasured, none.totals.latency.p50Us, none.totals.latency.p95Ms], [2, null, null]);
+    assert.match(formatReportHuman(none), /^ {2}latency +p50 n\/a, p95 n\/a, 0 measured/m);
+  });
+
+  test("latency keeps the longest time exact, over many samples and repeated finalize()", () => {
+    const aggregator = createReportAggregator();
+    for (let i = 0; i < 1000; i++) aggregator.add(timed(MAX_PROCESSING_US - ((i * 7) % 1000)));
+    const first = aggregator.finalize();
+    assert.deepEqual([first.totals.latency.p50Us, first.totals.latency.p95Us], [MAX_PROCESSING_US - 499, MAX_PROCESSING_US - 49]);
+    assert.deepEqual([first.totals.latency.measured, first.totals.latency.p95Ms], [1000, 3_599_999.95]);
+    assert.deepEqual(aggregator.finalize(), first);
+    aggregator.add(timed(1));
+    assert.equal(aggregator.finalize().totals.latency.measured, 1001);
+  });
+
+  test("bypasses and errors count in latency and regions, without a format or sizes", async () => {
+    const r = await aggregate([
+      timed(100, { region: "iad1", format: "html" }),
+      original("query_string", { processingUs: 300, region: "iad1", htmlBytesBefore: null, htmlBytesAfter: null }),
+      failure("upstream_timeout", { processingUs: 9000, region: "iad1", format: "html", compression: "br", compressedBytesBefore: 2, compressedBytesAfter: 1 }),
+    ]);
+    assert.equal(r.input.invalidLines, 0);
+    const [iad1, ...otherRegions] = r.byRegion;
+    assert.deepEqual(otherRegions, []);
+    assert.deepEqual([iad1.region, iad1.requests, iad1.errors, iad1.latency.measured, iad1.latency.p50Us, iad1.latency.p95Us], ["iad1", 3, 1, 3, 300, 9000]);
+    assert.deepEqual(iad1.formats, { html: 1, markdown: 0, unreported: 2 });
+    assert.deepEqual(r.byScopeFormatRegion.map(x => [x.adapter, x.result, x.format, x.region, x.overflow, x.latency.p50Us]), [
+      ["cloudflare", "compact", "html", "iad1", false, 100],
+      ["cloudflare", "error", "(unreported)", "iad1", false, 9000],
+      ["cloudflare", "original", "(unreported)", "iad1", false, 300],
+    ]);
+    for (const row of r.byScopeFormatRegion.slice(1)) {
+      assert.deepEqual([row.bytes.measured, row.bytes.percentSaved], [0, null]);
+      assert.deepEqual([row.estimatedCompressedBytes.br, row.estimatedCompressedBytes.gzip], [NO_COMPRESSION, NO_COMPRESSION]);
+    }
+    assert.equal(r.totals.estimatedCompressedBytes.unmeasured, 2, "errors deliver nothing to estimate");
+  });
+
+  test("estimated compressed bytes are per codec, signed, and never guessed", async () => {
+    const compressed = (compression, compressedBytesBefore, compressedBytesAfter) =>
+      compact({ compression, compressedBytesBefore, compressedBytesAfter });
+    const r = await aggregate([
+      compressed("br", 1000, 300),
+      compressed("br", 2000, 900),
+      compressed("gzip", 100, 150), // grew
+      timed(5),
+      compact(),
+      failure("upstream_5xx"),
+    ]);
+    assert.deepEqual(r.totals.estimatedCompressedBytes, {
+      br: { before: 3000, after: 1200, saved: 1800, percentSaved: 60, measured: 2 },
+      gzip: { before: 100, after: 150, saved: -50, percentSaved: -50, measured: 1 },
+      unmeasured: 2,
+    });
+    const human = formatReportHuman(r);
+    assert.match(human, /^ {2}est\. compressed +br 3,000 -> 1,200 \(60% saved\), 2 estimated; gzip 100 -> 150 \(-50% saved\), 1 estimated; 2 unestimated$/m);
+    assert.match(human, /modeled at build time, per codec, not observed wire bytes/);
+    const none = await aggregate([timed(5)]);
+    assert.match(formatReportHuman(none), /^ {2}est\. compressed +n\/a; 1 unestimated$/m);
+    const empty = (await aggregate([compressed("br", 0, 0)])).totals.estimatedCompressedBytes.br;
+    assert.deepEqual([empty.measured, empty.percentSaved], [1, null]);
+  });
+
+  test("format, region and scope rows add up to the totals, in both outputs", async () => {
+    const r = await aggregate([
+      timed(1500, { format: "html", region: "iad1" }),
+      timed(2500, { format: "markdown", region: "iad1" }),
+      timed(3500, { format: "markdown", region: "sfo1", adapter: "vercel" }),
+      original("no_change", { region: "fra1" }),
+      compact(),
+      compact(),
+    ]);
+    assert.deepEqual(r.byFormat.map(x => [x.format, x.requests, x.latency.p50Us]), [["(unreported)", 3, null], ["markdown", 2, 3500], ["html", 1, 1500]]);
+    assert.deepEqual(r.byRegion.map(x => [x.region, x.requests]), [["(unreported)", 2], ["iad1", 2], ["fra1", 1], ["sfo1", 1]]);
+    assert.deepEqual(r.byScopeFormatRegion.map(x => [x.adapter, x.result, x.format, x.region, x.requests]), [
+      ["cloudflare", "compact", "(unreported)", "(unreported)", 2],
+      ["cloudflare", "compact", "html", "iad1", 1],
+      ["cloudflare", "compact", "markdown", "iad1", 1],
+      ["cloudflare", "original", "(unreported)", "fra1", 1],
+      ["vercel", "compact", "markdown", "sfo1", 1],
+    ]);
+    for (const rows of [r.byFormat, r.byRegion, r.byScopeFormatRegion]) {
+      assert.equal(rows.reduce((sum, x) => sum + x.requests, 0), r.totals.requests);
+      assert.equal(rows.reduce((sum, x) => sum + x.latency.measured, 0), r.totals.latency.measured);
+    }
+    const human = formatReportHuman(r);
+    assert.deepEqual(human.match(/^By .*$/gm), ["By family", "By format", "By region", "By page and family"]);
+    assert.match(human, /^ {2}formats +html 1, markdown 2, unreported 3$/m);
+    assert.match(human, /^ {2}format +compact +original +errors +decoded bytes +timed +p50 ms +p95 ms$/m);
+    assert.match(human, /^ {2}markdown +2 +0 +0 +2,000 -> 800 +2 +3\.50 +3\.50$/m);
+    assert.match(human, /^ {2}region +compact +original +errors +share +timed +p50 ms +p95 ms$/m);
+    assert.match(human, /^ {2}fra1 +0 +1 +0 +0\.00% +0 +n\/a +n\/a$/m);
+    assert.match(human, /without TTFB or delivery/);
+    assert.doesNotMatch(human, /html bytes/i);
+  });
+
+  test("a region named unreported is not merged with events that have none", async () => {
+    const r = await aggregate([
+      timed(10, { region: "unreported", format: "html" }),
+      timed(30, { region: "unreported", format: "html" }),
+      timed(500),
+      compact(),
+      compact(),
+    ]);
+    assert.equal(r.input.invalidLines, 0);
+    assert.deepEqual(r.byRegion.map(x => [x.region, x.overflow, x.requests, x.latency.measured, x.latency.p50Us]), [
+      ["(unreported)", false, 3, 1, 500],
+      ["unreported", false, 2, 2, 30],
+    ]);
+    assert.deepEqual(r.byScopeFormatRegion.map(x => [x.format, x.region, x.requests]), [["(unreported)", "(unreported)", 3], ["html", "unreported", 2]]);
+    assert.deepEqual(r.totals.formats, { html: 2, markdown: 0, unreported: 3 });
+    const human = formatReportHuman(r);
+    assert.match(human, /^ {2}\(unreported\) +3 +0 +0 +100\.00% +1 /m);
+    assert.match(human, /^ {2}unreported +2 +0 +0 +100\.00% +2 /m);
+    // The literal name takes a region slot like any other, and events without a region still take none.
+    const capped = await aggregate([compact({ region: "iad1" }), compact({ region: "unreported" }), compact()], { limits: { maxRegions: 1 } });
+    assert.deepEqual(capped.byRegion.map(x => [x.region, x.requests]), [["(unreported)", 1], ["iad1", 1], ["(other)", 1]]);
+  });
+});
+
 describe("time span", () => {
   const at = (ts, over) => compact({ ts, ...over });
   const FIRST = "2025-12-31T23:59:59Z";
@@ -228,7 +412,7 @@ describe("time span", () => {
     for (const input of [events, [...events].reverse()]) {
       const r = await aggregate(input);
       assert.deepEqual(jsonSpan(r), { first: FIRST, last: LAST });
-      assert.match(formatReportHuman(r), /^ {2}timestamps {2}2025-12-31T23:59:59Z \.\. 2026-12-01T10:00:00Z$/m);
+      assert.match(formatReportHuman(r), /^ {2}timestamps {7}2025-12-31T23:59:59Z \.\. 2026-12-01T10:00:00Z$/m);
     }
   });
 
@@ -259,7 +443,7 @@ describe("time span", () => {
   test("a single timestamp is printed once", async () => {
     const r = await aggregate([at(FIRST)]);
     assert.deepEqual(jsonSpan(r), { first: FIRST, last: FIRST });
-    assert.match(formatReportHuman(r), /^ {2}timestamps {2}2025-12-31T23:59:59Z$/m);
+    assert.match(formatReportHuman(r), /^ {2}timestamps {7}2025-12-31T23:59:59Z$/m);
   });
 });
 
@@ -402,6 +586,31 @@ describe("bounded cardinality", () => {
     assert.ok(!(human + formatReportJson(r)).includes("dropped-"));
   });
 
+  test("regions past maxRegions fold into (other), listed last; events without one take no slot", async () => {
+    const events = [compact(), compact({ region: "iad1" }), compact({ region: "sfo1" })];
+    for (let i = 0; i < 50; i++) events.push(compact({ region: `dropped-${i}`, processingUs: i }));
+    events.push(compact({ region: "iad1" }));
+    const r = await aggregate(events, { limits: { maxRegions: 2 } });
+    assert.deepEqual(r.byRegion.map(x => [x.region, x.overflow, x.requests]), [
+      ["iad1", false, 2],
+      ["(unreported)", false, 1],
+      ["sfo1", false, 1],
+      ["(other)", true, 50],
+    ]);
+    assert.equal(r.byRegion.at(-1).latency.p50Us, 25);
+    assert.deepEqual([r.byScopeFormatRegion.length, r.byScopeFormatRegion.at(-1).region, r.byScopeFormatRegion.at(-1).overflow], [4, "(other)", true]);
+    assert.deepEqual([r.input.regionsTruncated, r.input.overflowRegionEvents, r.totals.requests], [true, 50, 54]);
+    const human = formatReportHuman(r);
+    assert.match(human, /50 events in further regions are grouped as \(other\)/);
+    assert.ok(!(human + formatReportJson(r)).includes("dropped-"));
+
+    assert.equal(DEFAULT_LIMITS.maxRegions, 64);
+    const many = n => aggregate(Array.from({ length: n }, (_, i) => compact({ region: `r-${i}` })));
+    const [full, over] = [await many(64), await many(65)];
+    assert.deepEqual([full.input.regionsTruncated, full.byRegion.length], [false, 64]);
+    assert.deepEqual([over.input.overflowRegionEvents, over.byRegion.length], [1, 65]);
+  });
+
   test("reasons past maxReasons become a count, per result", async () => {
     const errorReasons = EVENT_REASONS_BY_RESULT.error;
     const events = errorReasons.map(reason => failure(reason));
@@ -419,6 +628,9 @@ describe("untrusted input", () => {
   const SECRET = "hunter2-secret";
   const forged = over => ({ ...compact(), ...over });
   const { reason: _, ...withoutReason } = compact();
+  const extended = compact({ format: "html", processingUs: 5, region: "iad1", compression: "br", compressedBytesBefore: 10, compressedBytesAfter: 5 });
+  const forgedMetrics = over => ({ ...extended, metrics: { ...extended.metrics, ...over } });
+  const { region: __, ...metricsWithoutRegion } = extended.metrics;
   const BAD_EVENTS = {
     "wrong schema": forged({ schema: `marque.response.v2-${SECRET}` }),
     "extra key": forged({ cookie: SECRET }),
@@ -452,6 +664,25 @@ describe("untrusted input", () => {
     "string bytes": forged({ htmlBytesAfter: "400" }),
     "too many bytes": forged({ htmlBytesBefore: 1_073_741_825 }),
     "error with bytes": { ...failure("upstream_5xx"), htmlBytesBefore: 1, htmlBytesAfter: 1 },
+    "null metrics": { ...extended, metrics: null },
+    "text metrics": { ...extended, metrics: SECRET },
+    "wrong metrics schema": forgedMetrics({ schema: `marque.metrics.v2-${SECRET}` }),
+    "extra metrics key": forgedMetrics({ cookie: SECRET }),
+    "missing metrics key": { ...extended, metrics: metricsWithoutRegion },
+    "unknown format": forgedMetrics({ format: SECRET }),
+    "Markdown original": { ...original("no_change", { format: "html" }), metrics: { ...extended.metrics, format: "markdown" } },
+    "negative processing time": forgedMetrics({ processingUs: -1 }),
+    "fractional processing time": forgedMetrics({ processingUs: 1.5 }),
+    "processing time over the limit": forgedMetrics({ processingUs: MAX_PROCESSING_US + 1 }),
+    "region that looks like overflow": forgedMetrics({ region: "(other)" }),
+    "uppercase region": forgedMetrics({ region: SECRET.toUpperCase() }),
+    "ANSI escape in region": forgedMetrics({ region: `\u001b[31m${SECRET}` }),
+    "unknown compression": forgedMetrics({ compression: SECRET }),
+    "sizes without a codec": forgedMetrics({ compression: null }),
+    "codec without a size": forgedMetrics({ compressedBytesAfter: null }),
+    "too many compressed bytes before": forgedMetrics({ compressedBytesBefore: 1_073_741_825 }),
+    "too many compressed bytes after": forgedMetrics({ compressedBytesAfter: 1_073_741_825 }),
+    "error with compressed bytes": { ...failure("upstream_5xx"), metrics: { ...extended.metrics, format: null } },
     null: null,
     array: [SECRET],
     string: SECRET,
@@ -466,9 +697,47 @@ describe("untrusted input", () => {
     const r = aggregator.finalize();
     assert.equal(r.input.validEvents, 0);
     assert.equal(r.totals.requests, 0);
-    assert.deepEqual([r.byPage, r.byFamily, r.byPageFamily], [[], [], []]);
+    assert.deepEqual([r.byPage, r.byFamily, r.byPageFamily, r.byFormat, r.byRegion, r.byScopeFormatRegion], [[], [], [], [], [], []]);
+    assert.deepEqual([r.input.baseV1Events, r.input.extendedV1Events, r.totals.latency.measured], [0, 0, 0]);
     for (const page of ["/", "/.well-known/a..b", "pricing", "Plans_v2.1"]) assert.equal(aggregator.add(compact({ page })), true, page);
     assert.equal(aggregator.add(compact({ htmlBytesBefore: 1_073_741_824, htmlBytesAfter: 0 })), true);
+    assert.equal(aggregator.add(extended), true);
+    assert.equal(aggregator.add(forgedMetrics({ compressedBytesBefore: 1_073_741_824, compressedBytesAfter: 1_073_741_824 })), true);
+    assert.equal(aggregator.finalize().totals.estimatedCompressedBytes.br.before, 1_073_741_834);
+  });
+
+  test("a getter that changes its answer after validation cannot change the counts", () => {
+    /** `source` with `key` read as each of `values` in turn, then as the last one. */
+    const shifting = (source, key, values) => {
+      let reads = 0;
+      return Object.defineProperty({ ...source }, key, { enumerable: true, get: () => values[Math.min(reads++, values.length - 1)] });
+    };
+    const inMetrics = (key, values) => ({ ...extended, metrics: shifting(extended.metrics, key, values) });
+    const aggregator = createReportAggregator();
+    assert.equal(aggregator.add(extended), true);
+    const before = aggregator.finalize();
+    for (const [name, event] of Object.entries({
+      processingUs: inMetrics("processingUs", [5, NaN]),
+      region: inMetrics("region", ["iad1", `(${SECRET})`]),
+      format: inMetrics("format", ["html", "__proto__"]),
+      compression: inMetrics("compression", ["br", null]),
+      compressedBytesAfter: inMetrics("compressedBytesAfter", [5, "5"]),
+      htmlBytesBefore: shifting(extended, "htmlBytesBefore", [1000, "1000"]),
+      result: shifting(extended, "result", ["compact", "constructor"]),
+      metrics: shifting(extended, "metrics", [extended.metrics, null]),
+    })) {
+      assert.equal(aggregator.add(event), false, name);
+      assert.deepEqual(aggregator.finalize(), before, name);
+    }
+
+    // Whenever the value turns bad, the event is either refused or counted with the good one.
+    for (let good = 1; good <= 12; good++) {
+      const fresh = createReportAggregator();
+      const added = fresh.add(inMetrics("processingUs", [...Array(good).fill(5), NaN]));
+      const { requests, latency } = fresh.finalize().totals;
+      assert.deepEqual([requests, latency.measured, latency.p50Us], added ? [1, 1, 5] : [0, 0, null], `${good} good reads`);
+      if (good === 12) assert.equal(added, true);
+    }
   });
 
   test("rejected lines are counted and never echoed", async () => {
@@ -514,6 +783,11 @@ test("output does not depend on input order", async () => {
   ];
   for (let i = 0; i < 60; i++) {
     const over = { ts: `2026-12-01T09:00:${String((i * 7) % 60).padStart(2, "0")}Z`, page: `/p${i % 7}`, reader: READER_FAMILIES[i % 3], environment: i % 11 === 0 ? "test" : "production" };
+    if (i % 5 > 1) {
+      // Repeated and distinct times, so ties and both quantiles are covered.
+      Object.assign(over, { processingUs: i % 5 === 2 ? null : (i * 37) % 23, region: ["iad1", "sfo1", null][i % 3], format: i % 2 ? "markdown" : "html" });
+      if (i % 4 === 0) Object.assign(over, { compression: i % 8 ? "br" : "gzip", compressedBytesBefore: 100 + i, compressedBytesAfter: 120 - i });
+    }
     lines.push(line(builders[(i % 4) % 3](over)));
   }
   lines.push("not json");
@@ -524,6 +798,8 @@ test("output does not depend on input order", async () => {
     assert.ok(reasons.length >= 4, `${result} has several distinct reasons`);
     for (const reason of reasons) assert.ok(EVENT_REASONS_BY_RESULT[result].includes(reason), `${result}/${reason}`);
   }
+  assert.ok(expected.input.baseV1Events > 0 && expected.input.extendedV1Events > 0 && expected.totals.latency.measured > 10);
+  assert.ok(expected.totals.estimatedCompressedBytes.br.measured > 0 && expected.totals.estimatedCompressedBytes.gzip.measured > 0);
   // Fixed permutations: reversed, and a stride coprime to the length.
   for (const shuffled of [[...lines].reverse(), lines.map((_, i) => lines[(i * 17) % lines.length])]) {
     const r = await aggregate(shuffled);

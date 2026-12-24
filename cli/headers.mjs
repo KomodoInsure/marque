@@ -139,9 +139,12 @@ function joinDistinct(tokens, hasOther, maxTokens) {
 const listItems = raw => raw.split(",").map(item => item.trim());
 
 function contentType(raw) {
-  const html = parseHtmlContentType(raw);
-  if (html) return html.charset === null ? "text/html" : `text/html; charset=${html.charset}`;
-  const essence = raw.split(";")[0].trim().toLowerCase();
+  const [type, ...params] = raw.split(";");
+  const essence = type.trim().toLowerCase();
+  if (essence === "text/html" || essence === "text/markdown") {
+    const { charset } = parseHtmlContentType(["text/html", ...params].join(";")); // same charset rules for both
+    return charset === null ? essence : `${essence}; charset=${charset}`;
+  }
   return MIME_TYPES.has(essence) ? essence : OTHER;
 }
 

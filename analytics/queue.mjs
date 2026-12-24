@@ -7,7 +7,7 @@
 // redelivery reuses, so the collector can drop repeats. An item leaves the queue
 // only after an explicit `{ ok: true }` for its delivery or its dead letter.
 // No URL, credential, header, body or error text reaches an error or diagnostic.
-import { EVENT_KEYS, formatTimestamp, validateEvent } from "./schema.mjs";
+import { canonicalizeEvent, formatTimestamp, validateEvent } from "./schema.mjs";
 
 export const QUEUE_ENVELOPE_SCHEMA = "marque.queue.v1";
 
@@ -230,17 +230,6 @@ function classifyThrown(error) {
 
 // --- Envelope ------------------------------------------------------------------
 
-/** A copy in EVENT_KEYS order, or null. The copy is what was checked, whatever a getter returns next. */
-function cloneEvent(event) {
-  if (!validateEvent(event).ok) return null;
-  try {
-    const clone = Object.fromEntries(EVENT_KEYS.map(key => [key, event[key]]));
-    return validateEvent(clone).ok ? clone : null;
-  } catch {
-    return null;
-  }
-}
-
 function buildEnvelope(event, idempotencyKey, enqueuedAt) {
   return { schema: QUEUE_ENVELOPE_SCHEMA, idempotencyKey, enqueuedAt: formatTimestamp(enqueuedAt), event };
 }
@@ -266,7 +255,7 @@ function resolveKey(options, generate) {
  * @returns {{ schema: string, idempotencyKey: string, enqueuedAt: string, event: object } | null}
  */
 export function createQueueEnvelope(event, options) {
-  const clone = cloneEvent(event);
+  const clone = canonicalizeEvent(event);
   if (clone === null) return null;
   const generate = read(options, "generateIdempotencyKey");
   const key = resolveKey(options, typeof generate === "function" ? generate : randomIdempotencyKey);
@@ -315,7 +304,7 @@ function canonicalEnvelope(value) {
   if (!check.ok) return check;
   try {
     const envelope = Object.fromEntries(QUEUE_ENVELOPE_KEYS.map(key => [key, value[key]]));
-    envelope.event = cloneEvent(envelope.event);
+    envelope.event = canonicalizeEvent(envelope.event);
     const recheck = validateQueueEnvelope(envelope);
     return recheck.ok ? { ok: true, envelope } : recheck;
   } catch {
@@ -499,12 +488,13 @@ export function createQueueSink(options) {
       return diagnostic;
     };
 
-    const clone = cloneEvent(event);
+    const clone = canonicalizeEvent(event);
     if (clone === null) return finish(failure("invalid_event"));
     const key = resolveKey(callOptions, generateKey);
     if (key === null) return finish(failure("idempotency_key_unavailable"));
     idempotencyKey = key;
-    // Built once and frozen: every attempt stores the same key and body.
+    // Built once and frozen, `metrics` too: every attempt stores the same key and body.
+    if (clone.metrics) Object.freeze(clone.metrics);
     const envelope = Object.freeze(buildEnvelope(Object.freeze(clone), key, startedAt));
     const item = Object.freeze({ envelope, body: JSON.stringify(envelope), idempotencyKey: key });
 

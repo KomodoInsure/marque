@@ -234,6 +234,21 @@ in `marque/analytics/queue` default to 5 deliveries and a cap of 60000 ms, so ra
 set `maxDeliveries: null`, in your own code.
 [More horizons](../../analytics/QUEUE.md#size-the-retry-horizon).
 
+## Turn on metrics safely
+
+Events may carry the optional `metrics` object of `marque.metrics.v1`. The ingress, the
+stream, the worker, retries and dead letters keep it unchanged, and events with and without
+it can share one stream. Older versions of these programs refuse such events: the ingress
+answers `400`, and the worker, or an older collector's `400`, sends them to the dead letters
+marked `poison`, which the [replay script](#dead-letters) refuses.
+
+- **Upgrade from the back**: the collector, then every worker, then the ingress. Only then
+  turn `metrics` on at the sites.
+- **Roll back from the front**: turn `metrics` off at the sites, wait until the stream and
+  its pending events are [empty](#watch-it), and replay or drop dead letters that hold
+  `metrics`. Only then roll back the ingress and the workers. For the collector, see
+  [its own notes](../analytics-collector/README.md#turning-metrics-on).
+
 ## Watch it
 
 ```sh

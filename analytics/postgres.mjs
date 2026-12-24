@@ -6,6 +6,10 @@
 // One row is both the stored event and its delivery state. An acknowledged row
 // stays, so its idempotency key keeps rejecting repeats until you prune it.
 //
+// The columns hold the fields that every event has. An event's optional `metrics` are only
+// in `canonical_event`, which is what the digest covers and what a worker gets back. Such an
+// event has the same `schema_version`, so a table made before `metrics` existed needs no change.
+//
 // A message's receipt names the consumer, lease token and delivery count that hold
 // it. Every ack, nack, release and dead letter checks all three in the statement that makes
 // the change, so a worker that stalled past its lease cannot touch the row once
@@ -13,8 +17,8 @@
 // A Postgres error is reduced to a fixed reason by its code and name. Its other
 // fields are never read: they can hold addresses, SQL and row data.
 import {
-  EVENT_ADAPTERS, EVENT_ENVIRONMENTS, EVENT_KEYS, EVENT_RESULTS, EVENT_SCHEMA, READER_FAMILIES,
-  formatTimestamp, parseEventLine, serializeEvent, validateEvent,
+  canonicalizeEvent, EVENT_ADAPTERS, EVENT_ENVIRONMENTS, EVENT_RESULTS, EVENT_SCHEMA, READER_FAMILIES,
+  formatTimestamp, parseEventLine, serializeEvent,
 } from "./schema.mjs";
 import {
   createQueueWorker, isValidIdempotencyKey, parseQueueEnvelope, QUEUE_ENVELOPE_SCHEMA, QUEUE_PRODUCER_REASONS, serializeQueueEnvelope,
@@ -126,16 +130,16 @@ function toEpochMs(value) {
   return typeof value === "number" ? new Date(value).getTime() : NaN;
 }
 
-/** An event with its keys in the contract's order, and its JSON line. Null when it is invalid. */
+/** An event, with any `metrics`, in the contract's key order, and its JSON line. Null when it is invalid. */
 function canonicalize(event) {
-  if (!validateEvent(event).ok) return null;
-  try {
-    const clone = Object.fromEntries(EVENT_KEYS.map(key => [key, event[key]]));
-    const line = serializeEvent(clone);
-    return line === null ? null : { event: clone, line };
-  } catch {
-    return null;
-  }
+  const canonical = canonicalizeEvent(event);
+  return canonical === null ? null : { event: canonical, line: JSON.stringify(canonical) };
+}
+
+/** Freeze an event of our own, and its `metrics` when it has them. */
+function freezeEvent(event) {
+  if (event.metrics) Object.freeze(event.metrics);
+  return Object.freeze(event);
 }
 
 const toHex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
@@ -583,7 +587,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
    * the same key: an event that was stored after all is then a duplicate.
    * @param {string} idempotencyKey
    * @param {string | null | undefined} canonicalLine the event as JSON; checked against `event` when given
-   * @param {object} event a valid marque.response.v1 event
+   * @param {object} event a valid marque.response.v1 event, with or without `metrics`
    * @param {{ signal?: AbortSignal }} [callOptions]
    * @returns {Promise<{ status: "created" | "duplicate", id: string } | { status: "conflict" } |
    *   { status: "failed", reason: string, retryable: boolean }>}
@@ -637,7 +641,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
     if (body === null || (environment !== null && event.environment !== environment)) {
       return Object.freeze({ id, body: stored ?? "", deliveryCount, receipt, reclaimed });
     }
-    return Object.freeze({ id, body, deliveryCount, receipt, reclaimed, idempotencyKey, enqueuedAt, event: Object.freeze(event) });
+    return Object.freeze({ id, body, deliveryCount, receipt, reclaimed, idempotencyKey, enqueuedAt, event: freezeEvent(event) });
   }
 
   /**

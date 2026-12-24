@@ -18,7 +18,7 @@ import { hostname } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IDEMPOTENCY_KEY_HEADER, isValidBearerToken, isValidIdempotencyKey } from "../../analytics/http.mjs";
-import { isSafeRoutePath, serializeEvent, validateEvent } from "../../analytics/schema.mjs";
+import { canonicalizeEvent, isSafeRoutePath, serializeEvent, validateEvent } from "../../analytics/schema.mjs";
 
 export const DEFAULT_COLLECTOR_OPTIONS = Object.freeze({
   host: "127.0.0.1",
@@ -273,6 +273,19 @@ function completeLines(bytes) {
   return { lines, end };
 }
 
+/**
+ * The event text in a journal line, exactly as commit() wrote it, or null when
+ * commit() cannot have written that line. Comparing bytes also rejects extra
+ * keys, spacing and a BOM. Collectors from before `metrics` kept the sender's
+ * key order, so a base event may have its keys in any order.
+ */
+function journaledLine(line, { k: key, e: event }, canonicalLine) {
+  if (encodeRecord(key, canonicalLine).equals(line)) return canonicalLine;
+  if (Object.hasOwn(event, "metrics")) return null;
+  const storedLine = JSON.stringify(event);
+  return encodeRecord(key, storedLine).equals(line) ? storedLine : null;
+}
+
 /** Rebuild the dedup index and the expected events. Any bad complete line, wherever it is, is corruption. */
 function parseJournal(bytes) {
   const committed = new Map(); // key -> digest
@@ -286,16 +299,16 @@ function parseJournal(bytes) {
       throw new CollectorError("corrupt_journal");
     }
     const canonicalLine = serializeEvent(record?.e);
-    // Comparing with the bytes commit() writes also rejects extra keys, spacing and a BOM.
-    if (canonicalLine === null || !isValidIdempotencyKey(record.k) || !encodeRecord(record.k, canonicalLine).equals(line)) {
-      throw new CollectorError("corrupt_journal");
-    }
+    if (canonicalLine === null || !isValidIdempotencyKey(record.k)) throw new CollectorError("corrupt_journal");
+    const storedLine = journaledLine(line, record, canonicalLine);
+    if (storedLine === null) throw new CollectorError("corrupt_journal");
+    // Always of the canonical order, so a retry is a duplicate whatever order either one has.
     const digest = sha256Hex(canonicalLine);
     const known = committed.get(record.k);
     if (known === digest) continue;
     if (known !== undefined) throw new CollectorError("corrupt_journal");
     committed.set(record.k, digest);
-    projectedEvents.push(canonicalLine);
+    projectedEvents.push(storedLine); // events.jsonl has the same bytes as the journal.
   }
   return { committed, projectedEvents, end };
 }
@@ -620,10 +633,10 @@ function resolveStore({ store, dataDir, fsOps }) {
  * Where a collector puts its events, when that is not a data directory.
  *
  * commit() gets a valid key, the event from serializeEvent() and the validated
- * event, after every request check has passed. It resolves to "created" or
- * "duplicate" only once the event is durable: these become the ACK, after which
- * the sender forgets the event. Anything else but "conflict" is a 503, so the
- * sender retries.
+ * event, both in canonical key order and with `metrics` if it was sent, after
+ * every request check has passed. It resolves to "created" or "duplicate" only
+ * once the event is durable: these become the ACK, after which the sender forgets
+ * the event. Anything else but "conflict" is a 503, so the sender retries.
  *
  * close() may run while a commit() is still pending, and should wait for it. An
  * open() that rejects cleans up after itself.
@@ -697,14 +710,16 @@ export function createCollectorServer(options) {
     if (body === null) return null;
     if (body.rejection) return body.rejection;
 
-    let event;
+    let given;
     try {
-      event = parseJsonBytes(body.bytes);
+      given = parseJsonBytes(body.bytes);
     } catch {
       return reject(400, "invalid_json");
     }
-    const check = validateEvent(event);
+    const check = validateEvent(given);
     if (!check.ok) return reject(400, "invalid_event", { reason: check.reason });
+    // One key order, also inside `metrics`: a retry may order its JSON differently.
+    const event = canonicalizeEvent(given);
 
     let status;
     try {

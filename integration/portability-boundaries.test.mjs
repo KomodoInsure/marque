@@ -3,8 +3,7 @@
 //
 // Package exports and adapter entrypoints are imported for real in a child process,
 // with every module Node resolves recorded. A short source scan then covers code that
-// importing alone does not run, such as lazy import() calls. Modules that have not
-// landed yet are skipped and picked up once they exist.
+// importing alone does not run, such as lazy import() calls.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -176,6 +175,11 @@ const ADAPTER_ENTRYPOINTS = [
 ];
 if (existsSync(path.join(ROOT, "adapters/aws/consumer.mjs"))) ADAPTER_ENTRYPOINTS.push("adapters/aws/consumer.mjs");
 
+/** The Markdown converter and the Accept rules. Every adapter gets both from core, so they must run wherever core does. */
+const CORE_REPRESENTATION_MODULES = ["core/markdown.mjs", "core/negotiation.mjs"];
+/** The measuring tool: packed with the CLI, but not a command that installing the package adds. */
+const MEASURE_CLI = ["cli/measure.mjs"];
+
 for (const file of ADAPTER_ENTRYPOINTS) {
   test(`${file} loads offline without a third-party package or another adapter`, () => {
     const linked = linkedBy(new URL(file, ROOT_URL).href);
@@ -211,7 +215,7 @@ test("runtime modules import no third-party package, except lazy AWS SDK clients
   const files = ["core", "cache", "analytics", "adapters", "cli"].filter((dir) => existsSync(path.join(ROOT, dir)))
     .flatMap((dir) => readdirSync(path.join(ROOT, dir), { recursive: true }).map((rel) => path.posix.join(dir, ...rel.split(path.sep))))
     .filter((file) => file.endsWith(".mjs") && !notRuntime.test(file));
-  for (const file of ["core/index.mjs", "analytics/http.mjs", "cli/check.mjs", ...ADAPTER_ENTRYPOINTS]) assert.ok(files.includes(file), `${file} is scanned`);
+  for (const file of ["core/index.mjs", "analytics/http.mjs", "cli/check.mjs", ...CORE_REPRESENTATION_MODULES, ...MEASURE_CLI, ...ADAPTER_ENTRYPOINTS]) assert.ok(files.includes(file), `${file} is scanned`);
   assert.deepEqual(files.flatMap((file) => forbiddenImports(file, readText(file)).map((spec) => `${file}: ${spec}`)), []);
 
   // The scan itself notices each kind of import.
@@ -220,3 +224,25 @@ test("runtime modules import no third-party package, except lazy AWS SDK clients
   assert.deepEqual(forbiddenImports("analytics/aws.mjs", `await import("${sqs}"); await import("redis");`), ["redis"]);
   assert.deepEqual(forbiddenImports("analytics/queue.mjs", `await import("${sqs}");`), [sqs]);
 });
+
+for (const file of CORE_REPRESENTATION_MODULES) {
+  test(`${file} loads alone and links only core modules`, () => {
+    const linked = linkedBy(new URL(file, ROOT_URL).href); // fails on a third-party module or a fetch
+    assert.ok(linked.includes(file));
+    assert.deepEqual(linked.filter((target) => !/^core\/[\w-]+\.mjs$/.test(target)), [], "no node:* module and no other layer");
+    assert.ok(isPacked(file), `package.json files packs ${file}`);
+
+    // Loading runs no function, so look for what a call could reach too.
+    const code = readText(file).replace(COMMENT_LINE, "");
+    assert.doesNotMatch(code, /\bfetch\s*\(|\bimport\s*\(|["']node:/, `${file} has no network call, lazy import or node:* module`);
+  });
+}
+
+for (const file of MEASURE_CLI) {
+  test(`${file} is packed, is not a bin command and imports no third-party package`, () => {
+    assert.ok(isPacked(file), `package.json files packs ${file}`);
+    assert.deepEqual(pkg.bin, { marque: "./cli/check.mjs" });
+    assert.ok(!EXPORTS.some(([, target]) => target === file), "not a package export");
+    assert.deepEqual(forbiddenImports(file, readText(file)), []);
+  });
+}

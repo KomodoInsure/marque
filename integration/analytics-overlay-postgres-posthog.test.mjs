@@ -14,12 +14,13 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { overlayBuildOutput } from "../adapters/vercel/overlay.mjs";
+import { estimateCompressedBytes } from "../adapters/vercel/prebuilt-bundle.mjs";
 import { createHttpSink } from "../analytics/http.mjs";
 import { createAnalyticsIngressHandler, createNodeIngressHandler } from "../analytics/ingress.mjs";
 import { createPostgresForwarder, createPostgresGrantsSql, createPostgresQueue, createPostgresSchemaSql } from "../analytics/postgres.mjs";
 import { createPostHogSink, derivePostHogEventUuid } from "../analytics/posthog.mjs";
-import { createEvent, serializeEvent } from "../analytics/schema.mjs";
-import { aggregateStream } from "../cli/report.mjs";
+import { EVENT_EXTENDED_KEYS, EVENT_KEYS, EVENT_METRICS_KEYS, createEvent, serializeEvent } from "../analytics/schema.mjs";
+import { aggregateStream, formatReportHuman, formatReportJson } from "../cli/report.mjs";
 
 const TIMEOUT = { timeout: 30_000 };
 const INGRESS_TOKEN = "canary-ingress-token-1";
@@ -72,13 +73,13 @@ function createFakePostgres() {
     const js = sql
       .replaceAll(" * interval '1 millisecond'", "").replaceAll("now()", "NOW").replace(/\be\./g, "")
       .replace(/\$(\d+)::bigint/g, "Number(P[$1 - 1])").replace(/\$(\d+)/g, "P[$1 - 1]")
-      .replaceAll(" AND ", " && ").replaceAll(" OR ", " || ").replaceAll(" = ", " === ")
+      .replace(/\bNOT /g, "!").replaceAll(" AND ", " && ").replaceAll(" OR ", " || ").replaceAll(" = ", " === ")
       .replace(/'[^']*'|\b[a-z][a-z0-9_]*\b/g, token => {
         if (token.startsWith("'")) return token;
         assert.ok(COLUMNS.has(token), `the table has no column ${token}`);
         return `R.${token}`;
       });
-    return new Function("R", "P", "NOW", "NULL", `return (${js});`)(row, params, Date.now(), null);
+    return new Function("R", "P", "NOW", "NULL", "FALSE", `return (${js});`)(row, params, Date.now(), null, false);
   };
   const where = (condition, params) => rows.filter(row => evaluate(condition, row, params));
   const update = (matched, assignments, params) => matched.map(row => {
@@ -109,6 +110,9 @@ function createFakePostgres() {
     [/^WITH candidates AS \(\s+SELECT id FROM (\S+) WHERE (.+)\s+ORDER BY .+ FOR UPDATE SKIP LOCKED LIMIT \$1\n\)\nUPDATE \1 AS e SET (.+)\nFROM candidates WHERE e\.id = candidates\.id\nRETURNING .+ AS received_at$/s,
       ([condition, assignments], params) => update(where(condition, params).slice(0, params[0]), assignments, params)
         .map(row => ({ ...row, id: String(row.id), received_at: `${new Date(row.received_at).toISOString().slice(0, 19)}Z` }))],
+    // replayDeadLetters
+    [/^WITH candidates AS \(\s+SELECT id FROM (\S+) WHERE (.+)\s+ORDER BY dead_lettered_at ASC, id ASC FOR UPDATE SKIP LOCKED LIMIT \$1\n\)\nUPDATE \1 AS e SET (.+)\nFROM candidates WHERE e\.id = candidates\.id\nRETURNING e\.id$/s,
+      ([condition, assignments], params) => update(where(condition, params).slice(0, params[0]), assignments, params).map(row => ({ id: String(row.id) }))],
     // ack, nack and deadLetter
     [/^UPDATE (\S+) SET (.+)\nWHERE (.+)\nRETURNING id$/s,
       ([assignments, condition], params) => update(where(condition, params), assignments, params).map(row => ({ id: String(row.id) }))],
@@ -166,8 +170,11 @@ function guardFetch(t, routes) {
 
 // --- The overlaid site -------------------------------------------------------------
 
-/** Overlay a small `vercel build` output and load the emitted function from a copy outside it. */
-async function deployPreview(t) {
+/**
+ * Overlay a small `vercel build` output and load the emitted function from a copy outside it.
+ * `options` are added to the overlay's own.
+ */
+async function deployPreview(t, options = {}) {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "marque-overlay-e2e-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const outputDir = path.join(root, "site", ".vercel", "output");
@@ -178,6 +185,7 @@ async function deployPreview(t) {
   writeFileSync(path.join(outputDir, "static", "pricing", "index.html"), PAGE_HTML);
   await overlayBuildOutput({
     outputDir, paths: ["/pricing/"], analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true, quiet: true,
+    ...options,
   });
 
   const isolated = path.join(root, "deployed.func");
@@ -206,9 +214,9 @@ async function deployPreview(t) {
   return { outputDir, configFile, functionDir, isRouted, invoke };
 }
 
-function assertCompact({ response, body }) {
+function assertCompact({ response, body }, vary = "User-Agent") {
   const headers = ["x-middleware-next", "cache-control", "vary", "x-site-header"].map(name => response.headers.get(name));
-  assert.deepEqual([response.status, ...headers], [200, null, "private, no-store", "User-Agent", "kept"]);
+  assert.deepEqual([response.status, ...headers], [200, null, "private, no-store", vary, "kept"]);
   assert.doesNotMatch(body, /<script|<style|canaryScript|rebeccapurple/);
   assert.ok(body.includes(PRICE));
 }
@@ -321,6 +329,283 @@ test("a reader visit goes from a Vercel overlay through ingress and Postgres to 
   assert.equal(readFileSync(site.configFile, "utf8"), CONFIG_TEXT);
   assert.deepEqual(readdirSync(site.outputDir).sort(), ["config.json", "static"]);
   assert.deepEqual(readdirSync(path.dirname(site.outputDir)), ["output"]);
+  await nextTurn(); // node:test fails a test with an unhandled rejection
+});
+
+// --- Markdown and metrics --------------------------------------------------------------
+
+const EXTENDED = { markdown: true, metrics: true, siteOrigin: "https://preview.site.example" };
+/** What a client or an edge could claim about where a request is. None of it may ever be stored. */
+const SPOOFED = {
+  "x-vercel-id": "cdg1::hnd1::canary-request-id", "cf-ray": "8f2canaryray-AMS", "x-vercel-region": "lhr1", "x-marque-region": "gru1",
+  "x-vercel-ip-city": "Canaryville", "x-forwarded-for": "203.0.113.77",
+};
+const SPOOFED_TEXT = /cdg1|hnd1|canary-request-id|8f2canaryray|lhr1|gru1|Canaryville|203\.0\.113\.77/i;
+/** A bypass hands off to Vercel's next route, which may answer with a redirect or something other than HTML, so its format is unknown. */
+const BYPASS_FORMAT = null;
+const NO_COMPRESSION = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+
+/** Set one environment variable, or unset it with undefined, until the test ends. */
+function setEnv(t, name, value) {
+  const saved = process.env[name];
+  const set = to => {
+    if (to === undefined) delete process.env[name];
+    else process.env[name] = to;
+  };
+  set(value);
+  t.after(() => set(saved));
+}
+
+test("Markdown and metrics survive ingress, Postgres, retries, a dead letter and a replay, next to a base event", TIMEOUT, async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  setEnv(t, "VERCEL_REGION", "sfo1");
+  const pg = createFakePostgres();
+  const queue = createQueue(pg);
+  const ingress = createAnalyticsIngressHandler(ingressOptions(queue));
+  const { requests } = guardFetch(t, { [COLLECTOR_URL]: ingress });
+  const site = await deployPreview(t, EXTENDED);
+
+  /** One visit, with the row and the event it became. */
+  const visit = async (headers, { isRouted = true } = {}) => {
+    const sent = { ...READER, ...SPOOFED, ...headers };
+    assert.equal(site.isRouted(sent), isRouted);
+    const count = pg.rows.length;
+    const startedMs = performance.now();
+    const visited = await site.invoke(sent);
+    const elapsedUs = Math.ceil((performance.now() - startedMs) * 1000);
+    await visited.settled;
+    assert.equal(pg.rows.length, count + 1);
+    const row = pg.rows.at(-1);
+    const event = JSON.parse(row.canonical_event);
+    assert.deepEqual(Object.keys(event), EVENT_EXTENDED_KEYS);
+    assert.deepEqual(Object.keys(event.metrics), EVENT_METRICS_KEYS);
+    const { processingUs } = event.metrics;
+    assert.ok(Number.isSafeInteger(processingUs) && processingUs >= 0 && processingUs <= elapsedUs, `${processingUs} of ${elapsedUs} us`);
+    return { ...visited, row, event };
+  };
+  /** Check an event's own facts, and its metrics except the time, which visit() checked. */
+  const assertEvent = ({ event }, facts, metrics) => {
+    const { schema, ts, metrics: { processingUs, ...measured }, ...rest } = event;
+    assert.equal(schema, "marque.response.v1");
+    assert.deepEqual(rest, { environment: "test", adapter: "vercel", page: "/pricing/", reader: "Claude-User", ...facts });
+    assert.deepEqual(measured, { schema: "marque.metrics.v1", region: "sfo1", ...metrics });
+  };
+  const compact = body => ({ result: "compact", reason: "prebuilt", htmlBytesBefore: Buffer.byteLength(PAGE_HTML), htmlBytesAfter: Buffer.byteLength(body) });
+  /** The build's estimates for the original page and for the bytes this reader got. */
+  const estimates = (codec, body) => ({
+    compression: codec,
+    compressedBytesBefore: estimateCompressedBytes(Buffer.from(PAGE_HTML))[codec],
+    compressedBytesAfter: estimateCompressedBytes(Buffer.from(body))[codec],
+  });
+
+  // Compact HTML, for a reader that takes Brotli.
+  const html = await visit({ "accept-encoding": "br" });
+  assertCompact(html, "User-Agent, Accept");
+  assert.equal(html.response.headers.get("content-type"), "text/html; charset=utf-8");
+  assertEvent(html, compact(html.body), { format: "html", ...estimates("br", html.body) });
+  assert.ok(html.event.metrics.compressedBytesBefore > html.event.metrics.compressedBytesAfter);
+
+  // Markdown, for one that prefers it and takes gzip.
+  const markdown = await visit({ accept: "text/markdown, text/html;q=0.5", "accept-encoding": "gzip" });
+  assertCompact(markdown, "User-Agent, Accept");
+  assert.equal(markdown.response.headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.match(markdown.body, /^# Pricing$/m);
+  assert.doesNotMatch(markdown.body, /<\/?[a-z]/i);
+  assert.ok(Buffer.byteLength(markdown.body) < Buffer.byteLength(html.body));
+  assertEvent(markdown, compact(markdown.body), { format: "markdown", ...estimates("gzip", markdown.body) });
+  assert.ok(markdown.event.metrics.compressedBytesBefore > markdown.event.metrics.compressedBytesAfter);
+
+  // Without a coding it can estimate, the sizes are unknown, never 0.
+  const uncompressed = [];
+  for (const headers of [{}, { "accept-encoding": "identity" }, { "accept-encoding": "br;q=0, gzip;q=0" }]) {
+    const plain = await visit(headers);
+    assert.equal(plain.body, html.body);
+    assertEvent(plain, compact(plain.body), { format: "html", ...NO_COMPRESSION });
+    uncompressed.push(plain);
+  }
+
+  // Routing keeps cookies off the function. One that gets there anyway is passed through, and still timed.
+  const bypass = await visit({ cookie: `session=${COOKIE_SECRET}`, "accept-encoding": "br" }, { isRouted: false });
+  assert.deepEqual([bypass.response.headers.get("x-middleware-next"), bypass.body], ["1", ""]);
+  assertEvent(bypass, { result: "original", reason: "unsafe_request_header", htmlBytesBefore: null, htmlBytesAfter: null }, {
+    format: BYPASS_FORMAT, ...NO_COMPRESSION,
+  });
+
+  // A site that has not turned metrics on sends base events to the same ingress and table.
+  const post = async (key, body) => {
+    const response = await ingress(new Request(COLLECTOR_URL, {
+      method: "POST", body, headers: { "Content-Type": "application/json", "Idempotency-Key": key, Authorization: `Bearer ${INGRESS_TOKEN}` },
+    }));
+    return { status: response.status, body: await response.json() };
+  };
+  const base = testEvent();
+  assert.deepEqual(Object.keys(base), EVENT_KEYS);
+  assert.deepEqual(await post("legacy-base-key-01", serializeEvent(base)), { status: 201, body: { ok: true, duplicate: false } });
+
+  // Every row holds its whole event, under one schema version.
+  const extended = [html, markdown, ...uncompressed, bypass];
+  const total = extended.length + 1;
+  assert.equal(pg.rows.length, total);
+  assert.equal(pg.rows.at(-1).canonical_event, serializeEvent(base));
+  for (const row of pg.rows) {
+    const event = JSON.parse(row.canonical_event);
+    assert.equal(row.schema_version, "marque.response.v1");
+    assert.equal(row.canonical_event, serializeEvent(event));
+    assert.equal(row.payload_sha256, sha256(row.canonical_event));
+    assert.deepEqual([row.result, row.html_bytes_before, row.html_bytes_after], [event.result, event.htmlBytesBefore, event.htmlBytesAfter]);
+  }
+  const stored = () => pg.rows.map(row => [row.idempotency_key, row.payload_sha256, row.canonical_event]);
+  const storedAtFirst = stored();
+
+  // A repeat is the same event in any key order. One changed metric makes it another event.
+  const { row: { idempotency_key: key }, event } = html;
+  const reversed = value => Object.fromEntries(Object.entries(value).reverse());
+  const reordered = JSON.stringify({ ...event, metrics: reversed(event.metrics) });
+  assert.notEqual(reordered, html.row.canonical_event);
+  assert.deepEqual(await post(key, reordered), { status: 200, body: { ok: true, duplicate: true } });
+  const changed = JSON.stringify({ ...event, metrics: { ...event.metrics, processingUs: event.metrics.processingUs + 1 } });
+  assert.deepEqual(await post(key, changed), { status: 409, body: { ok: false, error: "idempotency_conflict" } });
+  assert.deepEqual(stored(), storedAtFirst);
+
+  // PostHog is down for two runs, which is all the deliveries an event gets here.
+  let isDown = true;
+  const captures = [];
+  const sink = createPostHogSink({
+    host: "https://us.i.posthog.com", token: POSTHOG_TOKEN, siteId: "site.example", environment: "test", testRunId: "e2e-run-2", maxRetries: 0,
+    fetch: async (_url, init) => {
+      captures.push(JSON.parse(init.body));
+      return isDown ? new Response(null, { status: 503 }) : Response.json({ status: "Ok" });
+    },
+  });
+  const forwarder = createPostgresForwarder({
+    queue, sink, environment: "test", sinkMaxTotalMs: 5_000, maxDeliveries: 2, defaultRetryDelayMs: 0, maxRetryDelayMs: 0,
+  });
+  const run = async () => {
+    const { ok, received, reclaimed, retried, deadLettered, delivered } = await forwarder.runOnce();
+    return { ok, received, reclaimed, retried, deadLettered, delivered };
+  };
+  const nothing = { ok: true, received: 0, reclaimed: 0, retried: 0, deadLettered: 0, delivered: 0 };
+  const states = () => pg.rows.map(row => [row.delivery_state, row.delivery_count, row.last_error_reason, row.dead_letter_exhausted]);
+  const everyRow = state => pg.rows.map(() => state);
+  assert.deepEqual(await run(), { ...nothing, received: total, retried: total });
+  assert.deepEqual(states(), everyRow(["pending", 1, "server_error", false]));
+  assert.deepEqual(await run(), { ...nothing, reclaimed: total, deadLettered: total });
+  assert.deepEqual(states(), everyRow(["dead_letter", 2, "server_error", true]));
+
+  // It comes back. Nothing is sent again until an operator replays the dead letters.
+  isDown = false;
+  assert.deepEqual(await run(), nothing);
+  assert.equal(captures.length, 2 * total);
+  const replay = await queue.replayDeadLetters();
+  assert.deepEqual([replay.ok, replay.replayedCount], [true, total]);
+  assert.deepEqual(states(), everyRow(["pending", 0, null, false]));
+  assert.deepEqual(await run(), { ...nothing, received: total, delivered: total });
+  assert.deepEqual(states(), everyRow(["delivered", 1, null, false]));
+  assert.deepEqual(stored(), storedAtFirst, "delivery never changes what was stored");
+
+  // All three attempts of an event were the same capture, with the UUID of its key.
+  assert.equal(captures.length, 3 * total);
+  const captureOf = async row => {
+    const uuid = await derivePostHogEventUuid(row.idempotency_key);
+    const attempts = captures.filter(capture => capture.uuid === uuid);
+    assert.equal(attempts.length, 3);
+    for (const attempt of attempts) assert.deepEqual(attempt, attempts[0]);
+    return attempts[0];
+  };
+  /** The properties that only `metrics` adds. */
+  const metricsProperties = ({ properties }) =>
+    Object.fromEntries(Object.entries(properties).filter(([name]) => /^marque_(?:metrics|format|processing|region|compress)/.test(name)));
+  assert.deepEqual(metricsProperties(await captureOf(pg.rows.at(-1))), {}, "a base event gains nothing");
+  for (const { row, event: { htmlBytesBefore, htmlBytesAfter, metrics } } of extended) {
+    const capture = await captureOf(row);
+    const { format, processingUs, compression, compressedBytesBefore: before, compressedBytesAfter: after } = metrics;
+    assert.deepEqual(metricsProperties(capture), {
+      marque_metrics_schema: "marque.metrics.v1",
+      ...(format === null ? {} : { marque_format: format }),
+      marque_processing_measured: true, marque_processing_us: processingUs, marque_region: "sfo1",
+      marque_compressed_bytes_estimated: compression !== null,
+      ...(compression === null ? {} : {
+        marque_compression: compression,
+        marque_compressed_bytes_before: before, marque_compressed_bytes_after: after, marque_compressed_bytes_saved: before - after,
+      }),
+    });
+    assert.equal(capture.properties.marque_schema, "marque.response.v1");
+    assert.equal(capture.properties.marque_html_bytes_before, htmlBytesBefore ?? undefined);
+    assert.equal(capture.properties.marque_html_bytes_after, htmlBytesAfter ?? undefined);
+  }
+  const kinds = extended.map(({ event: { metrics } }) => [metrics.format, metrics.compression]);
+  assert.deepEqual(kinds, [["html", "br"], ["markdown", "gzip"], ["html", null], ["html", null], ["html", null], [null, null]], "every kind of capture was checked");
+  // An unknown format is left out of the capture. The rest of what was measured is still there.
+  const bypassCapture = await captureOf(bypass.row);
+  assert.ok(!Object.hasOwn(bypassCapture.properties, "marque_format"));
+  assert.deepEqual(metricsProperties(bypassCapture), {
+    marque_metrics_schema: "marque.metrics.v1", marque_processing_measured: true, marque_processing_us: bypass.event.metrics.processingUs,
+    marque_region: "sfo1", marque_compressed_bytes_estimated: false,
+  });
+
+  // The report reads both kinds of event from the table, and never takes a missing value for 0.
+  const report = await aggregateStream(Readable.from(pg.rows.map(row => `${row.canonical_event}\n`)), { environment: "test" });
+  const { input, totals } = report;
+  assert.deepEqual([input.validEvents, input.invalidLines, input.baseV1Events, input.extendedV1Events], [total, 0, 1, extended.length]);
+  assert.deepEqual([totals.compact, totals.original, totals.errors], [total - 1, 1, 0]);
+  // Unreported: the base event, which has no metrics, and the bypass, whose format is unknown.
+  assert.deepEqual(totals.formats, { html: 4, markdown: 1, unreported: 2 });
+  const requestsBy = (rows, name) => Object.fromEntries(rows.map(row => [row[name], row.requests]));
+  assert.deepEqual(requestsBy(report.byFormat, "format"), { html: 4, markdown: 1, "(unreported)": 2 });
+  assert.deepEqual(requestsBy(report.byRegion, "region"), { sfo1: extended.length, "(unreported)": 1 });
+  const times = extended.map(({ event: { metrics } }) => metrics.processingUs).sort((a, b) => a - b);
+  const { measured, unmeasured, p50Us, p95Us } = totals.latency;
+  assert.deepEqual({ measured, unmeasured, p50Us, p95Us }, { measured: 6, unmeasured: 1, p50Us: times[3], p95Us: times[5] });
+  const { br, gzip, unmeasured: unestimated } = totals.estimatedCompressedBytes;
+  for (const [sum, { event: { metrics } }] of [[br, html], [gzip, markdown]]) {
+    const { compressedBytesBefore: before, compressedBytesAfter: after } = metrics;
+    assert.deepEqual([sum.before, sum.after, sum.saved, sum.measured], [before, after, before - after, 1], metrics.compression);
+  }
+  assert.equal(unestimated, total - 2);
+
+  // No credential, cookie or header value got any further than the function.
+  const kept = {
+    rows: pg.rows, bodies: requests.map(request => request.body), captures: captures.map(({ api_key: apiKey, ...capture }) => capture),
+    report: [formatReportJson(report), formatReportHuman(report)],
+  };
+  for (const [name, value] of Object.entries(kept)) {
+    assertNoSecrets(value, name);
+    assert.doesNotMatch(JSON.stringify(value), SPOOFED_TEXT, name);
+  }
+  assert.equal(requests.length, extended.length);
+  for (const { headers } of requests) {
+    for (const name of ["cookie", ...Object.keys(SPOOFED)]) assert.equal(headers[name], undefined, name);
+  }
+  assert.equal(logged.mock.callCount(), 0);
+
+  // Rollback leaves the build exactly as it was.
+  assert.notEqual(readFileSync(site.configFile, "utf8"), CONFIG_TEXT);
+  await overlayBuildOutput({ outputDir: site.outputDir, enabled: false, quiet: true });
+  assert.equal(existsSync(site.functionDir), false);
+  assert.equal(readFileSync(site.configFile, "utf8"), CONFIG_TEXT);
+  assert.deepEqual(readdirSync(site.outputDir).sort(), ["config.json", "static"]);
+  assert.deepEqual(readdirSync(path.dirname(site.outputDir)), ["output"]);
+  await nextTurn(); // node:test fails a test with an unhandled rejection
+});
+
+test("the region in an event is the runtime's own, and unknown without one, whatever the headers say", TIMEOUT, async t => {
+  setEnv(t, "VERCEL_REGION", undefined);
+  const pg = createFakePostgres();
+  guardFetch(t, { [COLLECTOR_URL]: createAnalyticsIngressHandler(ingressOptions(createQueue(pg))) });
+  const site = await deployPreview(t, EXTENDED);
+  const bodies = new Set();
+  // Read for each request: the build never saw any of these.
+  for (const [setting, region] of [[undefined, null], ["", null], ["cdg1::iad1", null], ["iad1", "iad1"], ["sfo1", "sfo1"]]) {
+    if (setting !== undefined) process.env.VERCEL_REGION = setting;
+    const visit = await site.invoke({ ...READER, ...SPOOFED });
+    await visit.settled;
+    bodies.add(visit.body);
+    const { metrics } = JSON.parse(pg.rows.at(-1).canonical_event);
+    assert.deepEqual([metrics.region, metrics.format], [region, "html"], String(setting));
+  }
+  assert.equal(pg.rows.length, 5);
+  assert.equal(bodies.size, 1, "the region never changes the page");
+  assert.doesNotMatch(JSON.stringify(pg.rows), SPOOFED_TEXT);
   await nextTurn(); // node:test fails a test with an unhandled rejection
 });
 

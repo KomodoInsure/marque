@@ -160,26 +160,35 @@ const removedItems = x => counted([
 
 const isRewritten = d => d?.outcome === "optimized" && d.reason !== "not_smaller";
 
+/** Whether `marque check --markdown` found that the reader gets Markdown. */
+const servesMarkdown = r => r.markdown?.requested === true && r.markdown.served === true;
+
 function resultSection(r, headers, verbose) {
   const d = r.decision;
   const removed = r.removedAssets ?? {};
   const { visibleCharsBefore: before, visibleCharsAfter: after } = r.stats ?? {};
   const rewritten = isRewritten(d);
+  const markdown = servesMarkdown(r);
   const pairs = [];
   // By default, Next alone explains a skip in plain language.
   if (d && !rewritten && (verbose || !r.nextAction)) pairs.push(["Outcome", `${clean(d.outcome)} (${clean(d.reason)})`]);
+  if (rewritten && r.markdown?.requested) pairs.push(["Format", markdown ? "text/markdown" : "text/html (Markdown fallback)"]);
   if (isNum(d?.bytesBefore)) {
     const saved = rewritten && isNum(d.bytesSaved) ? ` (${d.percentSaved}% smaller, saved ${fmtInt(d.bytesSaved)})` : "";
-    pairs.push(["HTML bytes", isNum(d.bytesAfter) ? change(d.bytesBefore, d.bytesAfter) + saved : fmtInt(d.bytesBefore)]);
+    pairs.push([markdown ? "Markdown bytes" : "HTML bytes", isNum(d.bytesAfter) ? change(d.bytesBefore, d.bytesAfter) + saved : fmtInt(d.bytesBefore)]);
+  }
+  if (markdown && isNum(r.markdown.htmlBytesAfter)) {
+    pairs.push(["Compact HTML", `${fmtInt(r.markdown.htmlBytesAfter)} (${r.markdown.htmlPercentSaved}% smaller)`]);
   }
   if (rewritten) {
-    if (isNum(before)) pairs.push(["Text length", before === after ? `${fmtInt(after)} chars (unchanged)` : `${change(before, after)} chars`]);
-    pairs.push(["Kept", commaList(keptItems(r.actions ?? {}))], ["Removed", commaList(removedItems(removed))]);
+    // Text, kept and removed items describe the compact HTML that Markdown is made from.
+    if (isNum(before)) pairs.push([markdown ? "HTML text" : "Text length", before === after ? `${fmtInt(after)} chars (unchanged)` : `${change(before, after)} chars`]);
+    pairs.push([markdown ? "Kept in HTML" : "Kept", commaList(keptItems(r.actions ?? {}))], ["Removed", commaList(removedItems(removed))]);
     const labels = items => commaList(list(items).map(clean));
     if (verbose) pairs.push(["Scripts", labels(removed.scripts)], ["Stylesheets", labels(removed.stylesheetLinks)]);
   }
   if (r.preview) pairs.push(["Preview", clean(r.preview)]);
-  const title = !rewritten ? "Result" : encodingOf(headers) ? "Rewrite (decoded HTML)" : "Rewrite";
+  const title = !rewritten ? "Result" : markdown ? "Rewrite (Markdown)" : encodingOf(headers) ? "Rewrite (decoded HTML)" : "Rewrite";
   return table(title, pairs);
 }
 
@@ -233,6 +242,9 @@ function reviewText(f, r) {
     const rest = equivalentVerified(r) ? "but a plain HTML equivalent is verified" : "so confirm a plain HTML form or link works";
     return `Removed scripts appear to register in-page tools, ${rest}.`;
   }
+  if (f.code === "markdown_fallback_to_html") {
+    return `Markdown conversion fell back to compact HTML (${clean(r.markdown?.fallbackReason ?? "unknown").replaceAll("_", " ")}).`;
+  }
   if (f.code === "visible_text_reduced" && isNum(r.stats?.visibleCharsBefore)) {
     return `Visible text shrank (${change(r.stats.visibleCharsBefore, r.stats.visibleCharsAfter)} chars).`;
   }
@@ -268,9 +280,13 @@ function reviewNext(r) {
     has("js_action_registration_hint") && !equivalentVerified(r) &&
       "test a plain HTML equivalent and pass --expect-tool <name> --verified-equivalent <name>",
     has("visible_text_reduced") && "find the missing text",
+    has("markdown_fallback_to_html") && "confirm readers can use compact HTML instead of Markdown",
   ].filter(Boolean));
   const saved = String(r.preview ?? "").startsWith("written to");
-  const inspect = saved ? "Read the saved compact HTML." : "Inspect with --preview-out page.html.";
+  const markdown = servesMarkdown(r);
+  const inspect = saved
+    ? `Read the saved ${markdown ? "Markdown" : "compact HTML"}.`
+    : `Inspect with --preview-out page.${markdown ? "md" : "html"}.`;
   return actions ? `${inspect} ${actions[0].toUpperCase()}${actions.slice(1)}.` : inspect;
 }
 

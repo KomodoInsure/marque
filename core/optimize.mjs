@@ -1,5 +1,7 @@
 import { CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, inspectResponseEligibility, requestEligibility } from "./policy.mjs";
 import { commentEnd, inspectHtml, parseTag } from "./html.mjs";
+import { inspectMarkdown } from "./markdown.mjs";
+import { prefersMarkdown } from "./negotiation.mjs";
 
 // Validators, digests, encodings, shared-cache lifetimes and cache-status
 // metadata that no longer describe the rewritten body. CF-Cache-Status reports
@@ -165,11 +167,116 @@ function declaredMetaCharset(html) {
   return ascii ? "us-ascii" : null;
 }
 
-function mergeVary(value) {
+/** Vary with User-Agent added, and Accept too when the body also depends on it. */
+function mergeVary(value, includeAccept) {
   const tokens = (value || "").split(",").map(t => t.trim()).filter(Boolean);
-  if (tokens.some(t => t === "*" || t.toLowerCase() === "user-agent")) return tokens.join(", ");
-  tokens.push("User-Agent");
+  if (tokens.includes("*")) return tokens.join(", ");
+  for (const name of includeAccept ? ["Accept", "User-Agent"] : ["User-Agent"]) {
+    if (!tokens.some(t => t.toLowerCase() === name.toLowerCase())) tokens.push(name);
+  }
   return tokens.join(", ");
+}
+
+// The robots and Link rules below match adapters/vercel/contracts.mjs, which
+// applies them to pages built ahead of time. Core cannot import an adapter.
+// Exported for adapters in this repository; not part of core/index.mjs.
+
+/** The host names RFC 2606 sets aside so that they never resolve. */
+const INVALID_HOST_RE = /(?:^|\.)invalid\.?$/;
+const isWebUrl = ({ protocol, hostname }) =>
+  (protocol === "http:" || protocol === "https:") && !INVALID_HOST_RE.test(hostname);
+
+/** A Link header in parts: a target in <>, a quoted string, a separator, or the text between them. */
+const LINK_PART_RE = /<[^>]*>|"(?:[^"\\]|\\.)*"|[^<",;]+|[<",;]/gs;
+
+/**
+ * Whether a Link header already names a canonical URL. As in RFC 8288, only
+ * the first `rel` of an entry counts.
+ * @param {unknown} linkValue
+ * @returns {boolean}
+ */
+export function hasCanonicalLinkHeader(linkValue) {
+  if (typeof linkValue !== "string") return false;
+  let text = ""; // the target or parameter being read
+  let hasTarget = false;
+  let rel = null; // the current entry's first rel
+  for (const [part] of `${linkValue},`.matchAll(LINK_PART_RE)) {
+    if (part !== "," && part !== ";") {
+      text += part;
+      continue;
+    }
+    if (!hasTarget) hasTarget = /^\s*<[^>]*>\s*$/.test(text);
+    else rel ??= /^\s*rel\s*=(.*)$/is.exec(text)?.[1] ?? null;
+    text = "";
+    if (part === ";") continue;
+    const relations = (rel ?? "").trim().replace(/^"(.*)"$/s, "$1").replace(/\\(.)/gs, "$1");
+    if (relations.toLowerCase().split(/\s+/).includes("canonical")) return true;
+    hasTarget = false;
+    rel = null;
+  }
+  return false;
+}
+
+/**
+ * @param {unknown} canonicalUrl an absolute http or https URL
+ * @returns {string | null} the Link header entry for it, or null when it cannot be one
+ */
+export function formatCanonicalLink(canonicalUrl) {
+  if (typeof canonicalUrl !== "string") return null;
+  let url;
+  try {
+    url = new URL(canonicalUrl);
+  } catch {
+    return null;
+  }
+  if (!isWebUrl(url) || url.username !== "" || url.password !== "" || /[\s\x00-\x1f\x7f<>"]/.test(url.href)) return null;
+  return `<${url.href}>; rel="canonical"`;
+}
+
+/** Robots rules that take a value after a colon. Any other name before a colon is a crawler's. */
+const VALUED_ROBOTS_RULE_RE = /^(?:max-snippet|max-image-preview|max-video-preview|unavailable_after)\s*:/i;
+const isCrawlerRule = rule => /^[\w.-]+\s*:/.test(rule) && !VALUED_ROBOTS_RULE_RE.test(rule);
+const robotsRuleKey = rule => rule.toLowerCase().replace(/\s*:\s*/, ":");
+
+/**
+ * X-Robots-Tag with the page's own <meta name="robots"> rules added, since
+ * Markdown has no place for them. Rules after "googlebot:" are for that crawler
+ * alone, so the page's go in front of the first crawler name. General rules
+ * that the page contradicts are dropped.
+ * @param {string | null | undefined} existingHeader
+ * @param {string[] | null | undefined} metaDirectives lowercase
+ * @returns {string | null} null for no header at all
+ */
+export function mergeRobotsTag(existingHeader, metaDirectives) {
+  if (!metaDirectives || metaDirectives.length === 0) return existingHeader || null;
+  const rules = (existingHeader || "").split(",").map(rule => rule.trim()).filter(Boolean);
+  const crawlerAt = rules.findIndex(isCrawlerRule);
+  const forCrawlers = crawlerAt === -1 ? [] : rules.splice(crawlerAt);
+  const contradicted = new Set();
+  const none = metaDirectives.includes("none");
+  if (none || metaDirectives.includes("noindex")) contradicted.add("index").add("all");
+  if (none || metaDirectives.includes("nofollow")) contradicted.add("follow");
+  const general = rules.filter(rule => !contradicted.has(rule.toLowerCase()));
+  const present = new Set(general.map(robotsRuleKey));
+  for (const directive of metaDirectives) {
+    const key = robotsRuleKey(directive);
+    if (present.has(key)) continue;
+    present.add(key);
+    general.push(directive);
+  }
+  return [...general, ...forCrawlers].join(", ");
+}
+
+/** Headers that carry what the page said in its <head> and Markdown cannot. */
+function setHeadHeaders(headers, md) {
+  const directives = md.robotsDirectives ?? (md.robots ?? "").split(",").map(t => t.trim()).filter(Boolean);
+  const robotsTag = mergeRobotsTag(headers.get("x-robots-tag"), directives);
+  if (robotsTag !== null) headers.set("x-robots-tag", robotsTag);
+
+  const existingLink = headers.get("link");
+  if (md.ambiguousCanonical || !md.canonical || hasCanonicalLinkHeader(existingLink)) return;
+  const link = formatCanonicalLink(md.canonical);
+  if (link !== null) headers.set("link", existingLink ? `${existingLink}, ${link}` : link);
 }
 
 /**
@@ -183,20 +290,38 @@ function mergeVary(value) {
  * "unchanged", "bypass" or "fallback" and reason is a short snake_case code.
  * The snapshot never carries body text, URLs, headers or error messages. A
  * throwing callback, or a rejected promise it returns, never affects serving.
+ *
+ * `options.markdown === true` serves Markdown instead of compact HTML when the
+ * request's Accept header prefers it and the Markdown is smaller. Eligibility
+ * is unchanged. Every rewrite then varies on Accept as well, and the snapshot
+ * gains `format`: "markdown", "html" or, when nothing was rewritten, null.
+ *
+ * `options.url` is the page's public URL, used only for Markdown: it is named
+ * as the source and resolves relative links. It defaults to `request.url`. An
+ * adapter whose request names a private origin passes the public URL, or null
+ * for no source line and root-relative links. An invalid value acts like null.
+ *
+ * `options.onProcessingStart`, when a function, is called without arguments at
+ * most once, after the whole body has been read and before any work on it, so
+ * a caller can time that work without the download. It is not called on a
+ * bypass, a failed read or an empty body. Its errors never affect serving.
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null }) => void }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
   let onDecision = null;
   let reported = false;
-  const report = (outcome, reason, bytesBefore = null, bytesAfter = null) => {
+  let markdownEnabled = false;
+  const report = (outcome, reason, bytesBefore = null, bytesAfter = null, format = null) => {
     if (reported || !onDecision) return;
     reported = true;
     try {
-      const ret = onDecision({ outcome, reason, bytesBefore, bytesAfter });
+      const decision = { outcome, reason, bytesBefore, bytesAfter };
+      if (markdownEnabled) decision.format = format;
+      const ret = onDecision(decision);
       if (ret != null && typeof ret.then === "function") ret.then(undefined, () => {});
     } catch {
       // Callback errors and rejected promises never affect serving.
@@ -205,6 +330,8 @@ export async function optimize(request, response, paths, options = {}) {
 
   try {
     onDecision = typeof options?.onDecision === "function" ? options.onDecision : null;
+    const onProcessingStart = typeof options?.onProcessingStart === "function" ? options.onProcessingStart : null;
+    markdownEnabled = options?.markdown === true;
     const maxBytes =
       Number.isSafeInteger(options?.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_BYTES;
 
@@ -230,6 +357,14 @@ export async function optimize(request, response, paths, options = {}) {
       report("fallback", "empty_body", 0, 0);
       return response;
     }
+    if (onProcessingStart) {
+      try {
+        const ret = onProcessingStart();
+        if (ret != null && typeof ret.then === "function") ret.then(undefined, () => {});
+      } catch {
+        // Callback errors and rejected promises never affect serving.
+      }
+    }
     const fallback = reason => {
       report("fallback", reason, size, size);
       return response;
@@ -252,22 +387,45 @@ export async function optimize(request, response, paths, options = {}) {
     // onToken observer (or any other option) through to the tokenizer.
     const inspected = inspectHtml(html, { maxBytes, minTextLength: options?.minTextLength });
     if (inspected.html === null) return fallback(inspected.reason);
-    if (!inspected.changed || inspected.html === html) {
+    const compactBytes =
+      inspected.changed && inspected.html !== html ? new TextEncoder().encode(inspected.html) : null;
+
+    // Build the rewrite first, so that anything that throws leaves the original
+    // unread, then release the original's buffered tee branch.
+    const rewrite = (body, format, md = null) => {
+      const headers = new Headers(response.headers);
+      for (const name of STALE_HEADERS) headers.delete(name);
+      headers.set("cache-control", "private, no-store");
+      headers.set("vary", mergeVary(response.headers.get("vary"), markdownEnabled));
+      if (format === "markdown") {
+        headers.set("content-type", "text/markdown; charset=utf-8");
+        // Markdown can quote markup as text; it must never be sniffed as HTML.
+        headers.set("x-content-type-options", "nosniff");
+        setHeadHeaders(headers, md);
+      }
+      const result = new Response(body, { status: 200, statusText: response.statusText, headers });
+      response.body?.cancel().catch(() => {});
+      report("optimized", "optimized", size, body.byteLength, format);
+      return result;
+    };
+
+    if (markdownEnabled && prefersMarkdown(request.headers.get("accept"))) {
+      const pageUrl = options?.url;
+      const url = pageUrl === undefined ? request.url : (pageUrl ?? undefined);
+      const md = inspectMarkdown(inspected.html, { url, maxBytes, minTextLength: options?.minTextLength });
+      if (md.markdown !== null) {
+        const mdBytes = new TextEncoder().encode(md.markdown);
+        // Markdown is served only when it is the smallest version of the page.
+        const limit = compactBytes !== null ? Math.min(size, compactBytes.byteLength) : size;
+        if (mdBytes.byteLength < limit) return rewrite(mdBytes, "markdown", md);
+      }
+    }
+
+    if (compactBytes === null) {
       report("unchanged", "no_change", size, size);
       return response;
     }
-
-    const headers = new Headers(response.headers);
-    for (const name of STALE_HEADERS) headers.delete(name);
-    headers.set("cache-control", "private, no-store");
-    headers.set("vary", mergeVary(response.headers.get("vary")));
-
-    const rewrittenBytes = new TextEncoder().encode(inspected.html);
-    const result = new Response(rewrittenBytes, { status: 200, statusText: response.statusText, headers });
-    // Release the original's buffered tee branch; the caller receives the rewrite.
-    response.body?.cancel().catch(() => {});
-    report("optimized", "optimized", size, rewrittenBytes.byteLength);
-    return result;
+    return rewrite(compactBytes, "html");
   } catch {
     report("fallback", "runtime_error");
     return response;

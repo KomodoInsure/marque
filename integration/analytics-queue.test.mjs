@@ -734,6 +734,70 @@ describe("ingress, queue, worker and collector", () => {
     assert.equal(out.stderr.match(/"action":"dead_letter"/g).length, 7);
   });
 
+  test("base and extended events cross every hop whole, through retries, a crash and a replayed dead letter", TIMEOUT, async t => {
+    const metrics = {
+      schema: "marque.metrics.v1", format: "markdown", processingUs: 1834, region: "us-east-1", compression: "br",
+      compressedBytesBefore: 420, compressedBytesAfter: 170,
+    };
+    const unknown = { format: null, compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+    const events = [
+      event(), event("/pricing", { metrics }), event("/guides/migration"),
+      event("/pricing", { result: "error", reason: "upstream_5xx", metrics: { ...metrics, ...unknown, processingUs: 0 } }),
+      event("/refused", { metrics: { ...metrics, format: "html", compression: "gzip" } }),
+    ];
+    const refused = events.length - 1;
+
+    const redis = createFakeRedis();
+    const collector = await startCollector(t);
+    const front = await startFront(t, collector.url);
+    const { url } = await startIngressServer(t, redis.queue());
+    const reversed = value => Object.fromEntries(Object.entries(value).reverse());
+    const keys = [];
+    for (const [i, each] of events.entries()) {
+      keys.push(`mixed-key-${i}`);
+      const body = reversed(each.metrics ? { ...each, metrics: reversed(each.metrics) } : each);
+      assert.deepEqual(await post(url, TOKEN_A, { key: keys[i], body }), [201, keys[i]]);
+    }
+    const bad = { ...events[1], metrics: { ...metrics, region: "canary region" } };
+    assert.deepEqual(await post(url, TOKEN_A, { key: "malformed-key", body: bad }), [400, null], "never queued without its metrics");
+    const stored = redis.read(STREAM).map(entry => parseQueueEnvelope(entry.body).envelope);
+    assert.deepEqual(stored.map(each => [each.idempotencyKey, JSON.stringify(each.event)]), events.map((each, i) => [keys[i], JSON.stringify(each)]));
+
+    // Each delivery: an outage, then a lost ACK, then the ACK. One event is refused for good.
+    const sent = [];
+    const logs = [];
+    front.decide = ({ key, attempt, event: given }) => {
+      sent.push([key, JSON.stringify(given)]);
+      if (attempt === 1) return [503];
+      if (given.page === "/refused") return [400];
+      return attempt === 2 ? "lose-ack" : "forward";
+    };
+    const worker = drainWorker(redis, { url: front.url, onLog: entry => { logs.push(entry); } });
+    assert.deepEqual(counts(await worker.drainOnce()), { delivered: 0, retried: 5, deferred: 0, deadLettered: 0 });
+    redis.advance(1_000);
+    assert.deepEqual(counts(await worker.drainOnce()), { delivered: 0, retried: 4, deferred: 0, deadLettered: 1 });
+    // A worker that takes the events and dies: the next one claims them after the lease.
+    redis.advance(2_000);
+    assert.equal((await redis.queue({ consumer: "crashed" }).claimPending({ minIdleMs: LEASE_MS })).length, 4);
+    redis.advance(LEASE_MS);
+    assert.deepEqual(counts(await drainWorker(redis, { url: front.url, consumer: "worker-2" }).drainOnce()), { delivered: 4, retried: 0, deferred: 0, deadLettered: 0 });
+
+    const order = [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3];
+    assert.deepEqual(sent, order.map(i => [keys[i], JSON.stringify(events[i])]), "every attempt carries the same bytes and key");
+    const [dead] = redis.read(DLQ);
+    assert.deepEqual([dead.idempotencyKey, dead.status, dead.truncated], [keys[refused], "400", "0"]);
+    assert.deepEqual(parseQueueEnvelope(dead.body).envelope.event, events[refused]);
+
+    // Once the collector is upgraded, the dead letter is replayed.
+    front.decide = () => "forward";
+    assert.equal((await redis.queue().enqueue({ body: dead.body })).ok, true);
+    assert.equal((await worker.drainOnce()).delivered, 1);
+    assert.deepEqual([collector.keys(), collector.events()], [keys, events]);
+    const { input, totals } = await collector.report();
+    assert.deepEqual([input.validEvents, input.invalidLines, totals.compact, totals.errors], [5, 0, 4, 1]);
+    assertNoSecrets(JSON.stringify(logs), ["us-east-1", "mixed-key"]);
+  });
+
   test("a dead letter that cannot be stored stays in the queue", TIMEOUT, async () => {
     const redis = createFakeRedis();
     const logs = [];

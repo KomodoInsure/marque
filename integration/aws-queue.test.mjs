@@ -464,6 +464,60 @@ describe("durable analytics on AWS, through the packaged Lambdas", () => {
     assertCleanLogs();
   });
 
+  for (const transport of ["sqs", "sns"]) {
+    test(`base and extended events survive an outage, a lost ACK and a redrive with their metrics (${transport})`, LIMIT, async t => {
+      const { sqs, sns, queue, deadLetter, collector } = await deploy(t, { transport, maxReceiveCount: 2 });
+      if (transport === "sns") sns.subscribe(queue, null);
+      const { AWS_REGION } = process.env;
+      t.after(() => { if (AWS_REGION === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = AWS_REGION; });
+      process.env.AWS_REGION = "us-east-1"; // as the Lambda runtime does
+
+      // One stack during its rollout: some events were queued before metrics were turned on.
+      for (const isOn of ["false", "true"]) {
+        process.env.MARQUE_METRICS = isOn;
+        await visit();
+        await visit(GUIDE, { rawQueryString: "email=CANARY%40x.example" }); // a bypass
+      }
+      const envelopes = queue.messages.map(({ body }) => parseQueueEnvelope(body).envelope);
+      const [base, bypass, extended, extendedBypass] = envelopes.map(({ event }) => event);
+      assert.deepEqual([base.metrics, bypass.metrics], [undefined, undefined]);
+      assert.deepEqual([extended.metrics.schema, extended.metrics.format, extended.metrics.region], ["marque.metrics.v1", "html", "us-east-1"]);
+      assert.ok(Number.isSafeInteger(extended.metrics.processingUs));
+      assert.deepEqual([extendedBypass.result, extendedBypass.metrics.format, extendedBypass.metrics.region], ["original", null, "us-east-1"]);
+
+      const sent = [];
+      let answer = () => new Response(`CANARY ${COLLECTOR_URL}`, { status: 503 });
+      collector.gateway = forward => answer(forward);
+      const deliver = globalThis.fetch;
+      globalThis.fetch = (url, init) => {
+        if (String(url) === COLLECTOR_URL) sent.push([init.headers["Idempotency-Key"], init.body]);
+        return deliver(url, init);
+      };
+      assert.equal(await poll(), 4);
+      nextAttempt();
+      answer = async forward => { await forward(); throw new TypeError("CANARY connection reset"); }; // stored, but never confirmed
+      assert.equal(await poll(), 4);
+      nextAttempt();
+      await drain();
+      assert.equal(deadLetter.messages.length, 4, "out of deliveries");
+
+      answer = forward => forward();
+      sqs.redrive(deadLetter, queue);
+      await drain();
+      assert.deepEqual([queue.messages.length, deadLetter.messages.length], [0, 0]);
+
+      const pairs = envelopes.map(({ idempotencyKey, event }) => `${idempotencyKey} ${JSON.stringify(event)}`).sort();
+      assert.equal(sent.length, 12);
+      for (const start of [0, 4, 8]) assert.deepEqual(sent.slice(start, start + 4).map(pair => pair.join(" ")).sort(), pairs, "the same keys and bytes each time");
+      const stored = collector.events().trimEnd().split("\n");
+      assert.deepEqual(stored.map((line, i) => `${collector.keys()[i]} ${line}`).sort(), pairs, "each stored once");
+      const { input, totals } = report(collector.events());
+      assert.deepEqual([input.validEvents, input.invalidLines, totals.compact, totals.original], [4, 0, 2, 2]);
+      assert.doesNotMatch([...stored, ...world.logs].join("\n"), /CANARY/);
+      assertCleanLogs();
+    });
+  }
+
   test("poison next to valid events: the valid ones are stored at once, the poison is dead-lettered", LIMIT, async t => {
     const { sqs, queue, deadLetter, collector } = await deploy(t, { maxReceiveCount: 3 });
     await visit();

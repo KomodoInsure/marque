@@ -1,4 +1,4 @@
-// Release engineering contract for Marque 0.1.0: package metadata, the npm
+// Release engineering contract for Marque 0.2.0: package metadata, the npm
 // core + cache + analytics + CLI + Vercel overlay tarball (from npm pack and from the reproducible release:package),
 // the curated reproducible source archive and the CI workflow.
 //
@@ -53,7 +53,7 @@ import {
 import { createEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
 const PACKAGE = `marque-${VERSION}.tgz`;
@@ -64,6 +64,7 @@ const EXTRACTED_RUN = process.env.MARQUE_RELEASE_EXTRACTED === "1";
 const EXECUTABLES = [
   "cli/check.mjs",
   "cli/report.mjs",
+  "cli/measure.mjs",
   "adapters/cloudflare/verify.mjs",
   "adapters/static/access-log.mjs",
   "adapters/static/build.mjs",
@@ -97,7 +98,8 @@ const ANALYTICS_DEV_FILES = ["analytics/posthog-dashboard.mjs"];
 /** The exact contents of the two example folders, in the order an archive lists them. */
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
-const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/transport.mjs", "cli/README.md"];
+const CORE_FILES = ["index", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
+const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
@@ -105,6 +107,11 @@ const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
 const SHIPPED = [
   "CONTRIBUTING.md",
   ...HOST_ASSETS,
+  "core/markdown.mjs",
+  "core/negotiation.mjs",
+  "core/markdown.test.mjs",
+  "core/negotiation.test.mjs",
+  "core/optimize-markdown.test.mjs",
   ...CLI_FILES,
   ...CACHE_FILES,
   ...CACHE_DEV_FILES,
@@ -132,6 +139,7 @@ const SHIPPED = [
   "adapters/vercel/cache.mjs",
   "adapters/vercel/cache.test.mjs",
   "adapters/vercel/contracts.mjs",
+  "adapters/vercel/markdown-metrics.test.mjs",
   "adapters/vercel/middleware.mjs",
   "adapters/vercel/overlay.mjs",
   "adapters/vercel/overlay.test.mjs",
@@ -146,6 +154,7 @@ const SHIPPED = [
   "integration/check.test.mjs",
   "integration/check-content.test.mjs",
   "integration/check-headers.test.mjs",
+  "integration/check-markdown.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
@@ -156,6 +165,7 @@ const SHIPPED = [
   "integration/analytics-queue-redis.live.mjs",
   "integration/analytics-overlay-postgres-posthog.test.mjs",
   "integration/aws-queue.test.mjs",
+  "integration/measure.test.mjs",
   "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
   "examples/analytics-collector/collector.mjs",
@@ -173,9 +183,11 @@ const CORE_EXPORTS = [
   "READER_PATTERN_FLAGS",
   "READER_PATTERN_SOURCE",
   "UNSAFE_REQUEST_HEADERS",
+  "htmlToMarkdown",
   "isReader",
   "optimize",
   "optimizeHtml",
+  "prefersMarkdown",
   "shouldOptimize",
 ];
 const HTTP_EXPORTS = [
@@ -342,17 +354,21 @@ async function checkInstalledPackage(t, consumer) {
     JSON.parse(ok(run(process.execPath, ["--input-type=module", "-e", script], { cwd, env }), what).stdout);
 
   await t.test("marque and marque/core load the Web-API core without cli/, cache/, analytics/ or adapters/", () => {
-    const script = `
+    const script = `${OFFLINE}
       const out = {};
       for (const spec of ["marque", "marque/core"]) out[spec] = Object.keys(await import(spec)).sort();
-      const { optimizeHtml } = await import("marque");
+      const { htmlToMarkdown, optimizeHtml, prefersMarkdown } = await import("marque");
       out.html = optimizeHtml(${JSON.stringify(FIXTURE_HTML)});
+      out.prefers = ["text/markdown", "text/html"].map(prefersMarkdown);
+      out.markdown = htmlToMarkdown(out.html, { url: "https://site.example/pricing" });
       console.log(JSON.stringify(out));`;
     const out = withHidden(["cli", "cache", "analytics", "adapters"], () => evaluate(script, "consumer import"));
     assert.deepEqual(out.marque, CORE_EXPORTS);
     assert.deepEqual(out["marque/core"], CORE_EXPORTS);
     assert.ok(!out.html.includes("<script") && !out.html.includes("<style") && !out.html.includes("site.css"), out.html);
     assert.ok(out.html.includes("$15 per seat per month"), out.html);
+    assert.deepEqual(out.prefers, [true, false], "prefersMarkdown picks Markdown only when Accept asks for it");
+    for (const text of ["$15 per seat per month", "https://site.example/contact"]) assert.ok(out.markdown?.includes(text), `Markdown has ${text}:\n${out.markdown}`);
   });
 
   await t.test("marque/cache loads without cli/, analytics/, adapters/ or the Redis store and answers a second reader from memory", () => {
@@ -689,6 +705,15 @@ async function checkInstalledPackage(t, consumer) {
     assert.ok(help.stdout.includes("marque report"), help.stdout);
   });
 
+  await t.test("marque bin runs measure --help", () => {
+    const installedMeasure = path.join(installed, "cli", "measure.mjs");
+    assert.ok(readFileSync(installedMeasure, "utf8").startsWith("#!/usr/bin/env node\n"), "installed cli/measure.mjs starts with a node shebang");
+    assert.notEqual(statSync(installedMeasure).mode & 0o111, 0, "installed cli/measure.mjs is executable");
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const help = ok(run(bin, ["measure", "--help"], { cwd: consumer }), "marque measure --help");
+    assert.ok(help.stdout.includes("marque measure"), help.stdout);
+  });
+
   await t.test("marque bin reports piped marque.response.v1 lines", () => {
     const bin = path.join(consumer, "node_modules", ".bin", "marque");
     const r = ok(run(bin, ["report", "--json"], { cwd: consumer, input: REPORT_JSONL }), "marque report --json");
@@ -724,7 +749,7 @@ test("package.json and package-lock.json release invariants", () => {
 
   assert.equal(pkg.name, "marque");
   assert.equal(pkg.version, VERSION);
-  assert.equal(pkg.private, true, "0.1.0 is a private self-hosted release: never publish to npm");
+  assert.equal(pkg.private, true, "0.2.0 is a private self-hosted release: never publish to npm");
   assert.equal(pkg.license, "AGPL-3.0-only");
   assert.equal(pkg.type, "module");
   assert.match(pkg.engines.node, /^>=\s*(\d+)/);
@@ -764,6 +789,7 @@ test("package.json and package-lock.json release invariants", () => {
   assert.ok(pkg.files.includes("cli/*.mjs"));
   assert.ok(pkg.files.includes("!cli/*.test.mjs"));
   assert.ok(pkg.files.includes("cli/README.md"));
+  assert.ok(pkg.files.includes("cli/MEASURE.md"));
   for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) assert.ok(pkg.files.includes(f), `package.json files lists ${f}`);
   assert.ok(HOST_ASSET_FILES.length > 0, "HOST_ASSET_FILES is not empty");
   assert.deepEqual(pkg.files.filter((f) => /^!?assets\b/.test(f)).sort(), [...HOST_ASSETS].sort(), "package.json files lists exactly the host assets");
@@ -807,7 +833,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
     assert.equal(info.filename, `marque-${VERSION}.tgz`);
     const files = info.files.map((f) => f.path).sort();
 
-    for (const f of ["LICENSE", "README.md", "package.json", "core/index.mjs", "core/README.md", "core/html.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", "CONTRIBUTING.md", ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
+    for (const f of ["LICENSE", "README.md", "package.json", "core/README.md", ...CORE_FILES, "CONTRIBUTING.md", ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
       assert.ok(files.includes(f), `tarball missing ${f}`);
     }
     assert.ok(!files.some((f) => f.startsWith("core/scripts/")), "tarball must not ship core/scripts/");
@@ -817,7 +843,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
       assert.doesNotMatch(f, /^core\/scripts\//, `tarball must not ship ${f}`);
       if (HOST_ASSETS.includes(f) || VERCEL_OVERLAY_PACKAGE_FILES.includes(f)) continue;
       assert.doesNotMatch(f, /^adapters\//, `tarball must not ship ${f}`);
-      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE|POSTHOG)\.md|cli\/[^/]+\.mjs|cli\/README\.md)$/, `unexpected tarball file ${f}`);
+      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE|POSTHOG)\.md|cli\/[^/]+\.mjs|cli\/(?:README|MEASURE)\.md)$/, `unexpected tarball file ${f}`);
     }
 
     // The store conformance suite, the live-server harness and the dashboard blueprint ship as source, never in the tarball.
@@ -826,6 +852,10 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
       assert.ok(sources.includes(f), `the source archive ships ${f}`);
       assert.ok(!files.includes(f), `tarball must not ship ${f}`);
     }
+
+    // npm keeps the working tree's modes, so the checkout and release:package must agree on what is executable.
+    const executables = readTar(gunzipSync(readFileSync(tgz))).filter((e) => e.type === "0" && (e.mode & 0o111) !== 0);
+    assert.deepEqual(executables.map((e) => e.name.slice("package/".length)).sort(), [...PACKAGE_EXECUTABLE_FILES].sort(), "npm pack and release:package mark the same files executable");
 
     const extracted = path.join(dir, "extracted");
     mkdirSync(extracted);
@@ -1336,7 +1366,7 @@ test("release:package is byte-for-byte reproducible and holds exactly what npm p
       assert.deepEqual([e.magic, e.mtime, e.uid, e.gid, e.uname, e.gname], ["ustar", FIXED_MTIME, 0, 0, "", ""], e.name);
       assert.ok(e.type === "0" || e.type === "5", e.name);
       const rel = e.name.slice("package/".length);
-      const executable = e.type === "5" || rel === "cli/check.mjs" || rel === "cli/report.mjs";
+      const executable = e.type === "5" || PACKAGE_EXECUTABLE_FILES.has(rel);
       assert.equal(e.mode, executable ? 0o755 : 0o644, e.name);
       if (e.type === "0") assert.ok(e.data.equals(readFileSync(path.join(ROOT, ...rel.split("/")))), `${rel} bytes match the working tree`);
     }
@@ -1353,8 +1383,8 @@ test("release:package is byte-for-byte reproducible and holds exactly what npm p
     assert.deepEqual(files, packed);
 
     assert.ok(Object.isFrozen(PACKAGE_REQUIRED_FILES) && Object.isFrozen(PACKAGE_EXECUTABLE_FILES));
-    assert.deepEqual([...PACKAGE_EXECUTABLE_FILES].sort(), ["cli/check.mjs", "cli/report.mjs"]);
-    for (const f of ["LICENSE", "README.md", "CONTRIBUTING.md", "package.json", "core/README.md", ...["index", "html", "optimize", "policy", "reader"].map((m) => `core/${m}.mjs`), ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
+    assert.deepEqual([...PACKAGE_EXECUTABLE_FILES].sort(), ["cli/check.mjs", "cli/measure.mjs", "cli/report.mjs"]);
+    for (const f of ["LICENSE", "README.md", "CONTRIBUTING.md", "package.json", "core/README.md", ...CORE_FILES, ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
       assert.ok(PACKAGE_REQUIRED_FILES.includes(f), `PACKAGE_REQUIRED_FILES lists ${f}`);
     }
     assert.equal(new Set(PACKAGE_REQUIRED_FILES).size, PACKAGE_REQUIRED_FILES.length, "no duplicates");
@@ -1968,6 +1998,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "#!/usr/bin/env node",
     "test -x node_modules/.bin/marque",
     "marque --help",
+    "marque measure --help",
     "marque report --json",
     "npm run release:package",
     "npm run release:source",
@@ -2014,7 +2045,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   assert.ok(pack.includes("HOST_ASSET_FILES"), "pack smoke test derives host assets from the manifest");
   assert.ok(pack.includes("package/CONTRIBUTING.md"), "pack smoke test checks CONTRIBUTING.md");
   assert.ok(pack.includes("package/assets/"), "pack smoke test checks package/assets/");
-  for (const f of [...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
+  for (const f of ["core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
 
   // The reproducible package is built twice, holds what npm pack holds, and installs from a vendored, pinned copy.
   const vendored = code.slice(code.indexOf("Reproducible npm package release"), code.indexOf("Reproducible source release"));

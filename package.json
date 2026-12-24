@@ -1,6 +1,6 @@
 {
   "name": "marque",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Portable optimizer that removes page weight from approved public HTML pages for user-initiated AI readers.",
@@ -50,6 +50,7 @@
     "cli/*.mjs",
     "!cli/*.test.mjs",
     "cli/README.md",
+    "cli/MEASURE.md",
     "CONTRIBUTING.md",
     "assets/hosts/README.md",
     "assets/hosts/aws.svg",

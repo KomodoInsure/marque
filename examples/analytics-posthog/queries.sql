@@ -30,7 +30,11 @@ SELECT
   countIf(properties.marque_result = 'original') AS original,
   countIf(properties.marque_result = 'error') AS errors,
   round(100.0 * countIf(properties.marque_result = 'compact') / nullIf(countIf(properties.marque_result IN ('compact', 'original')), 0), 1) AS compact_rate_pct,
-  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved
+  sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved,
+  countIf(properties.marque_result = 'compact' AND properties.marque_format = 'html') AS compact_html,
+  countIf(properties.marque_result = 'compact' AND properties.marque_format = 'markdown') AS compact_markdown,
+  countIf(coalesce(toString(properties.marque_processing_measured), 'false') = 'true' AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL AND toInt64OrNull(toString(properties.marque_processing_us)) >= 0) AS latency_measured,
+  count() - countIf(coalesce(toString(properties.marque_processing_measured), 'false') = 'true' AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL AND toInt64OrNull(toString(properties.marque_processing_us)) >= 0) AS latency_unmeasured
 FROM events
 WHERE event = 'marque_reader_response'
   AND properties.marque_site = 'site.example'
@@ -76,7 +80,7 @@ ORDER BY requests DESC, reason ASC
 LIMIT 50;
 
 -- bytes_saved
--- Marque [site.example/production] Decoded HTML Bytes Saved
+-- Marque [site.example/production] Decoded Representation Bytes Saved
 SELECT
   toStartOfDay(timestamp) AS day,
   sumIf(toInt64OrZero(toString(properties.marque_html_bytes_saved)), coalesce(toString(properties.marque_bytes_measured), 'false') = 'true') AS bytes_saved,
@@ -135,4 +139,117 @@ WHERE event = 'marque_worker_heartbeat'
   AND timestamp >= now() - INTERVAL 14 DAY
 GROUP BY worker_id
 ORDER BY last_heartbeat DESC, worker_id ASC
+LIMIT 50;
+
+-- serving_latency_over_time
+-- Marque [site.example/production] Processing Time Over Time
+SELECT
+  toStartOfDay(timestamp) AS day,
+  round(quantileExact(0.5)(toInt64OrNull(toString(properties.marque_processing_us))) / 1000.0, 2) AS p50_processing_ms,
+  round(quantileExact(0.95)(toInt64OrNull(toString(properties.marque_processing_us))) / 1000.0, 2) AS p95_processing_ms,
+  quantileExact(0.5)(toInt64OrNull(toString(properties.marque_processing_us))) AS p50_processing_us,
+  quantileExact(0.95)(toInt64OrNull(toString(properties.marque_processing_us))) AS p95_processing_us,
+  count() AS measured_requests,
+  countIf(toInt64OrNull(toString(properties.marque_processing_us)) = 0) AS zero_us_samples
+FROM events
+WHERE event = 'marque_reader_response'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND coalesce(toString(properties.marque_processing_measured), 'false') = 'true'
+  AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL
+  AND toInt64OrNull(toString(properties.marque_processing_us)) >= 0
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY day
+ORDER BY day ASC
+LIMIT 1000;
+
+-- serving_latency_by_scope
+-- Marque [site.example/production] Processing Time by Adapter, Result, Format & Region
+SELECT
+  properties.marque_adapter AS adapter,
+  properties.marque_result AS scope,
+  coalesce(nullIf(toString(properties.marque_format), ''), '(unreported)') AS format,
+  coalesce(nullIf(toString(properties.marque_region), ''), '(unreported)') AS region,
+  count() AS measured_requests,
+  countIf(toInt64OrNull(toString(properties.marque_processing_us)) = 0) AS zero_us_samples,
+  round(quantileExact(0.5)(toInt64OrNull(toString(properties.marque_processing_us))) / 1000.0, 2) AS p50_processing_ms,
+  round(quantileExact(0.95)(toInt64OrNull(toString(properties.marque_processing_us))) / 1000.0, 2) AS p95_processing_ms,
+  quantileExact(0.5)(toInt64OrNull(toString(properties.marque_processing_us))) AS p50_processing_us,
+  quantileExact(0.95)(toInt64OrNull(toString(properties.marque_processing_us))) AS p95_processing_us
+FROM events
+WHERE event = 'marque_reader_response'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND coalesce(toString(properties.marque_processing_measured), 'false') = 'true'
+  AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL
+  AND toInt64OrNull(toString(properties.marque_processing_us)) >= 0
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY adapter, scope, format, region
+ORDER BY measured_requests DESC, adapter ASC, scope ASC, format ASC, region ASC
+LIMIT 50;
+
+-- telemetry_coverage_by_version
+-- Marque [site.example/production] Telemetry Coverage by Event Version
+SELECT
+  if(coalesce(toString(properties.marque_metrics_schema), '') = 'marque.metrics.v1', 'v1+metrics', 'base_v1') AS event_version,
+  properties.marque_adapter AS adapter,
+  properties.marque_result AS scope,
+  coalesce(nullIf(toString(properties.marque_format), ''), '(unreported)') AS format,
+  coalesce(nullIf(toString(properties.marque_region), ''), '(unreported)') AS region,
+  count() AS requests,
+  countIf(coalesce(toString(properties.marque_processing_measured), 'false') = 'true' AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL AND toInt64OrNull(toString(properties.marque_processing_us)) >= 0) AS latency_measured,
+  count() - countIf(coalesce(toString(properties.marque_processing_measured), 'false') = 'true' AND toInt64OrNull(toString(properties.marque_processing_us)) IS NOT NULL AND toInt64OrNull(toString(properties.marque_processing_us)) >= 0) AS latency_unmeasured,
+  countIf(properties.marque_result IN ('compact', 'original') AND coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true') AS compressed_estimated,
+  countIf(properties.marque_result IN ('compact', 'original')) - countIf(properties.marque_result IN ('compact', 'original') AND coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true') AS compressed_unestimated
+FROM events
+WHERE event = 'marque_reader_response'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY event_version, adapter, scope, format, region
+ORDER BY requests DESC, event_version ASC, adapter ASC, scope ASC, format ASC, region ASC
+LIMIT 50;
+
+-- estimated_compressed_savings_totals
+-- Marque [site.example/production] Estimated Compressed Savings by Encoding
+SELECT
+  coalesce(nullIf(toString(properties.marque_compression), ''), '(unestimated)') AS encoding,
+  coalesce(nullIf(toString(properties.marque_format), ''), '(unreported)') AS format,
+  count() AS delivered_responses,
+  countIf(coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true') AS estimated_responses,
+  countIf(coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') != 'true') AS unestimated_responses,
+  sumIf(toInt64OrZero(toString(properties.marque_compressed_bytes_before)), coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true') AS est_compressed_bytes_before,
+  sumIf(toInt64OrZero(toString(properties.marque_compressed_bytes_after)), coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true') AS est_compressed_bytes_after,
+  sumIf(toInt64OrZero(toString(properties.marque_compressed_bytes_saved)), coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true') AS est_compressed_bytes_saved,
+  round(100.0 * sumIf(toInt64OrZero(toString(properties.marque_compressed_bytes_saved)), coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true') / nullIf(sumIf(toInt64OrZero(toString(properties.marque_compressed_bytes_before)), coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true'), 0), 1) AS est_percent_saved
+FROM events
+WHERE event = 'marque_reader_response'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND properties.marque_result IN ('compact', 'original')
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY encoding, format
+ORDER BY est_compressed_bytes_saved DESC, encoding ASC, format ASC
+LIMIT 50;
+
+-- estimated_compressed_savings_by_page
+-- Marque [site.example/production] Estimated Compressed Savings by Page
+SELECT
+  properties.marque_page AS page,
+  properties.marque_compression AS encoding,
+  coalesce(nullIf(toString(properties.marque_format), ''), '(unreported)') AS format,
+  count() AS estimated_responses,
+  sum(toInt64OrZero(toString(properties.marque_compressed_bytes_before))) AS est_compressed_bytes_before,
+  sum(toInt64OrZero(toString(properties.marque_compressed_bytes_after))) AS est_compressed_bytes_after,
+  sum(toInt64OrZero(toString(properties.marque_compressed_bytes_saved))) AS est_compressed_bytes_saved,
+  round(100.0 * sum(toInt64OrZero(toString(properties.marque_compressed_bytes_saved))) / nullIf(sum(toInt64OrZero(toString(properties.marque_compressed_bytes_before))), 0), 1) AS est_percent_saved
+FROM events
+WHERE event = 'marque_reader_response'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true'
+  AND properties.marque_compression IN ('br', 'gzip')
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY page, encoding, format
+ORDER BY est_compressed_bytes_saved DESC, page ASC, encoding ASC, format ASC
 LIMIT 50;

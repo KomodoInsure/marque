@@ -7,10 +7,11 @@ import * as schema from "./schema.mjs";
 import * as sinks from "./sinks.mjs";
 
 const {
-  buildPageTable, classifyErrorReason, createAnalyticsCollector, createAnalyticsEngineSink, createCallbackSink,
-  createCompositeSink, createEvent, createJsonLineSink, dispatchToSink, EVENT_KEYS, EVENT_REASONS, EVENT_REASONS_BY_RESULT,
-  formatTimestamp, isInternalSubrequest, isReasonForResult, isSafePageAlias, isSafeRoutePath, normalizeAdapter,
-  normalizeEnvironment, normalizeReason,
+  buildPageTable, canonicalizeEvent, classifyErrorReason, createAnalyticsCollector, createAnalyticsEngineSink, createCallbackSink,
+  createCompositeSink, createEvent, createJsonLineSink, dispatchToSink, EVENT_EXTENDED_KEYS, EVENT_KEYS,
+  EVENT_METRICS_KEYS, EVENT_REASONS, EVENT_REASONS_BY_RESULT,
+  formatTimestamp, isInternalSubrequest, isReasonForResult, isSafePageAlias, isSafeRoutePath, isValidProcessingUs,
+  isValidRegion, MAX_PROCESSING_US, normalizeAdapter, normalizeEnvironment, normalizeReason, normalizeRegion,
   parseEventLine, READER_FAMILIES, resolvePageId, serializeEvent, toAnalyticsEngineDataPoint, validateEvent,
 } = analytics;
 
@@ -44,6 +45,27 @@ const event = (overrides = {}) => ({
   schema: "marque.response.v1", ts: TS, environment: "production", adapter: "cloudflare", page: "/pricing",
   reader: "Claude-User", result: "compact", reason: "optimized", htmlBytesBefore: 6412, htmlBytesAfter: 2345, ...overrides,
 });
+
+/** The metrics fields as an adapter passes them. */
+const MEASURED = Object.freeze({
+  format: "markdown", processingUs: 1840, region: "iad1", compression: "br", compressedBytesBefore: 2100, compressedBytesAfter: 700,
+});
+const UNMEASURED = Object.freeze({
+  format: null, processingUs: null, region: null, compression: null, compressedBytesBefore: null, compressedBytesAfter: null,
+});
+const NO_COMPRESSION = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
+
+/** A metrics object with every value null; overrides are applied verbatim, valid or not. */
+const metrics = (overrides = {}) => ({ schema: "marque.metrics.v1", ...UNMEASURED, ...overrides });
+
+/** An event of each result that is valid without metrics. */
+const BASES = {
+  compact: event(),
+  original: event({ result: "original", reason: "no_change", htmlBytesAfter: 6412 }),
+  error: event({ result: "error", reason: "upstream_5xx", htmlBytesBefore: null, htmlBytesAfter: null }),
+};
+
+const throwing = key => Object.defineProperty({}, key, { enumerable: true, get() { throw new Error("getter boom"); } });
 
 function setup(options = {}) {
   const events = [];
@@ -318,6 +340,242 @@ test("validate, serialize and parse reject everything else, with a fixed reason"
   }
 });
 
+// --- Metrics extension ---------------------------------------------------------
+
+test("the metrics contract is frozen and extends the base keys", () => {
+  assert.equal(schema.EVENT_METRICS_SCHEMA, "marque.metrics.v1");
+  assert.deepEqual(EVENT_METRICS_KEYS, [
+    "schema", "format", "processingUs", "region", "compression", "compressedBytesBefore", "compressedBytesAfter",
+  ]);
+  assert.deepEqual(EVENT_EXTENDED_KEYS, [...EVENT_KEYS, "metrics"]);
+  assert.deepEqual(schema.EVENT_FORMATS, ["html", "markdown"]);
+  assert.deepEqual(schema.EVENT_COMPRESSIONS, ["br", "gzip"]);
+  for (const list of [EVENT_METRICS_KEYS, EVENT_EXTENDED_KEYS, schema.EVENT_FORMATS, schema.EVENT_COMPRESSIONS]) assert.ok(Object.isFrozen(list));
+  assert.equal(MAX_PROCESSING_US, 3_600_000_000);
+  assert.ok(Number.isSafeInteger(MAX_PROCESSING_US * 1_000_000));
+});
+
+test("region codes are short lowercase ASCII, normalized by trimming and lowercasing only", () => {
+  for (const ok of ["iad1", "sfo1", "us-east-1", "ap-southeast-2", "europe-west4", "lhr", "weur", "ab", "a".repeat(32)]) {
+    assert.equal(isValidRegion(ok), true, ok);
+    assert.equal(normalizeRegion(ok), ok);
+    assert.equal(normalizeRegion(` \t${ok.toUpperCase()}\t `), ok);
+  }
+  for (const almost of ["IAD", "Us-East-1", " iad1", "iad1 ", "iad1\t"]) {
+    assert.equal(isValidRegion(almost), false, JSON.stringify(almost));
+    assert.ok(isValidRegion(normalizeRegion(almost)), JSON.stringify(almost));
+  }
+  for (const bad of [
+    "", " ", "a", "1", "a".repeat(33), "us--east", "-iad", "iad-", "1iad", "us east", "us_east_1", "iad1\n", "\niad1", "iad1\r", "iad1\u0000",
+    "\u00a0iad1", "https://iad1.example/", "iad1.example.com", "10.0.0.1", "2001:db8::1", "iad1::abcde-1700000000000-0123456789ab",
+    "iad1:sfo1", "/iad1", "x-vercel-id: iad1", "iad1,sfo1", "iad1;", "iad1'--", '"iad1"', "iad1%20", "iàd1", "\u212aix1", "ｉad1",
+    `iad1${" ".repeat(100_000)}x`,
+    null, undefined, 7, true, {}, ["iad1"], new String("iad1"), { toString: () => "iad1" },
+  ]) {
+    const label = String(bad).slice(0, 40);
+    assert.equal(isValidRegion(bad), false, label);
+    assert.equal(normalizeRegion(bad), null, label);
+  }
+});
+
+const BAD_PROCESSING_US = [-1, 1.5, NaN, Infinity, -Infinity, MAX_PROCESSING_US + 1, 2 ** 53, "12", 12n, true, {}, [5]];
+
+test("processing time is whole microseconds up to an hour", () => {
+  for (const ok of [0, 1, 1840, MAX_PROCESSING_US]) assert.equal(isValidProcessingUs(ok), true, String(ok));
+  for (const bad of [...BAD_PROCESSING_US, null, undefined]) assert.equal(isValidProcessingUs(bad), false, String(bad));
+});
+
+test("createEvent without a metrics field gives the unchanged base event", () => {
+  const unset = Object.fromEntries([...Object.keys(MEASURED), "metrics"].map(key => [key, undefined]));
+  for (const base of Object.values(BASES)) {
+    for (const input of [base, { ...base, ...unset }, { ...base, metrics: null }, { ...base, ...unset, metrics: null }]) {
+      const made = createEvent(input);
+      assert.deepEqual(Object.keys(made), EVENT_KEYS);
+      assert.equal(JSON.stringify(made), JSON.stringify(base));
+    }
+    // An object opts in, even an empty one. In a finished event a null is still refused.
+    const extended = createEvent({ ...base, metrics: {} });
+    assert.deepEqual(Object.keys(extended), EVENT_EXTENDED_KEYS);
+    assert.deepEqual(extended, { ...base, metrics: metrics() });
+    assert.deepEqual(validateEvent({ ...base, metrics: null }), { ok: false, reason: "invalid_metrics" });
+  }
+});
+
+test("createEvent takes metrics fields directly, nested or both, in contract order", () => {
+  const want = event({ metrics: metrics(MEASURED) });
+  const reversed = Object.fromEntries(Object.entries(MEASURED).reverse());
+  for (const input of [event(MEASURED), event({ metrics: MEASURED }), event({ metrics: { ...reversed, url: "dropped" } }), want]) {
+    const made = createEvent(input);
+    assert.deepEqual(Object.keys(made), EVENT_EXTENDED_KEYS);
+    assert.deepEqual(Object.keys(made.metrics), EVENT_METRICS_KEYS);
+    assert.deepEqual(made, want);
+    assert.notEqual(made.metrics, input.metrics);
+    assert.deepEqual(validateEvent(made), { ok: true });
+  }
+  // A direct field wins, even a null or invalid one; an undefined one does not.
+  const both = createEvent(event({ region: "sfo1", format: null, processingUs: undefined, metrics: MEASURED }));
+  assert.deepEqual(both.metrics, metrics({ ...MEASURED, region: "sfo1", format: null }));
+});
+
+test("any single metrics field adds the whole extension, with null for what was not measured", () => {
+  for (const [key, value] of Object.entries({ format: "html", processingUs: 0, region: "iad1" })) {
+    assert.deepEqual(createEvent(event({ [key]: value })).metrics, metrics({ [key]: value }), key);
+    assert.deepEqual(createEvent(event({ [key]: value, metrics: null })).metrics, metrics({ [key]: value }), key);
+  }
+  for (const key of Object.keys(MEASURED)) assert.deepEqual(createEvent(event({ [key]: null })).metrics, metrics(), key);
+  for (const nested of [{}, "x", 7, []]) assert.deepEqual(createEvent(event({ metrics: nested })).metrics, metrics(), String(nested));
+});
+
+test("createEvent keeps only the format each result can have", () => {
+  for (const [result, allowed] of [["compact", ["html", "markdown"]], ["original", ["html"]], ["error", []]]) {
+    for (const format of ["html", "markdown", null, "HTML", "text/html", 1, ["html"]]) {
+      const made = createEvent({ ...BASES[result], format });
+      assert.equal(made.metrics.format, allowed.includes(format) ? format : null, `${result}/${format}`);
+      assert.deepEqual(validateEvent(made), { ok: true });
+    }
+  }
+});
+
+test("an error keeps its processing time and region and nothing else", () => {
+  const made = createEvent({ ...BASES.error, ...MEASURED, htmlBytesBefore: 9, htmlBytesAfter: 3 });
+  assert.deepEqual(made, { ...BASES.error, metrics: metrics({ processingUs: 1840, region: "iad1" }) });
+});
+
+test("compression is kept only as a complete, valid triple", () => {
+  const triple = { compression: "gzip", compressedBytesBefore: 0, compressedBytesAfter: 12 };
+  for (const compression of ["br", "gzip"]) {
+    for (const result of ["compact", "original"]) {
+      assert.deepEqual(createEvent({ ...BASES[result], ...triple, compression }).metrics, metrics({ ...triple, compression }));
+    }
+  }
+  const bytes = ["compressedBytesBefore", "compressedBytesAfter"].flatMap(key =>
+    [undefined, null, -1, 1.5, NaN, Infinity, 2 ** 53, "12"].map(value => ({ [key]: value })));
+  for (const bad of [...bytes, ...[undefined, null, "zstd", "BR", "identity", "", 1].map(compression => ({ compression }))]) {
+    const made = createEvent(event({ region: "iad1", ...triple, ...bad }));
+    assert.deepEqual(made.metrics, metrics({ region: "iad1" }), JSON.stringify(bad));
+  }
+});
+
+test("bad metrics never lose the event", () => {
+  for (const processingUs of BAD_PROCESSING_US) {
+    assert.deepEqual(createEvent(event({ processingUs, region: "iad1" })), event({ metrics: metrics({ region: "iad1" }) }), String(processingUs));
+  }
+  const junk = Object.fromEntries(Object.keys(MEASURED).map(key => [key, { s3cr3t: key }]));
+  assert.deepEqual(createEvent(event(junk)), event({ metrics: metrics() }));
+  assert.deepEqual(createEvent(event({ metrics: junk })), event({ metrics: metrics() }));
+  for (const key of Object.keys(MEASURED)) {
+    const hostile = throwing(key);
+    assert.deepEqual(createEvent(event({ metrics: hostile })), event({ metrics: metrics() }), key);
+    assert.deepEqual(createEvent(Object.defineProperties(event(), Object.getOwnPropertyDescriptors(hostile))), event(), key);
+  }
+});
+
+test("extended events round-trip, in canonical order whatever order they came in", () => {
+  const reverse = value => Object.fromEntries(Object.entries(value).reverse());
+  for (const valid of [
+    event({ metrics: metrics(MEASURED) }),
+    event({ metrics: metrics() }),
+    event({ metrics: metrics({ format: "html", processingUs: 0 }) }),
+    event({ metrics: metrics({ processingUs: MAX_PROCESSING_US, compression: "gzip", compressedBytesBefore: 0, compressedBytesAfter: 0 }) }),
+    { ...BASES.original, metrics: metrics({ ...MEASURED, format: "html" }) },
+    { ...BASES.original, metrics: metrics() },
+    { ...BASES.error, metrics: metrics({ processingUs: 7, region: "us-east-1" }) },
+    ...Object.values(BASES),
+  ]) {
+    const line = JSON.stringify(valid);
+    const shuffled = reverse(valid);
+    if (valid.metrics) shuffled.metrics = reverse(valid.metrics);
+    assert.notEqual(JSON.stringify(shuffled), line);
+    for (const given of [valid, Object.freeze(shuffled)]) {
+      assert.deepEqual(validateEvent(given), { ok: true });
+      assert.equal(serializeEvent(given), line);
+      const canonical = canonicalizeEvent(given);
+      assert.equal(JSON.stringify(canonical), line);
+      assert.notEqual(canonical, given);
+      if (given.metrics) assert.notEqual(canonical.metrics, given.metrics);
+      assert.deepEqual(parseEventLine(JSON.stringify(given)), valid);
+    }
+  }
+});
+
+test("validateEvent rejects every other metrics value with a fixed reason", () => {
+  const { region: _, ...missing } = metrics();
+  const triple = { compression: "br", compressedBytesBefore: 9, compressedBytesAfter: 3 };
+  const cases = [
+    ...[null, undefined, "x", 7, [], new Map(), Object.create(null), Object.assign(Object.create({}), metrics())]
+      .map(value => ["compact", value, "invalid_metrics"]),
+    ["compact", {}, "invalid_metrics_keys"],
+    ["compact", missing, "invalid_metrics_keys"],
+    ["compact", { ...missing, url: "x" }, "invalid_metrics_keys"],
+    ["compact", metrics({ extra: null }), "invalid_metrics_keys"],
+    ["compact", { ...metrics(), [Symbol("x")]: 1 }, "invalid_metrics_keys"],
+    ["compact", Object.defineProperty(metrics(), "region", { enumerable: false }), "invalid_metrics_keys"],
+    ...["marque.metrics.v2", "marque.response.v1", null].map(value => ["compact", metrics({ schema: value }), "invalid_metrics_schema"]),
+    ...["HTML", "json", "", undefined, 1].map(format => ["compact", metrics({ format }), "invalid_format"]),
+    ["original", metrics({ format: "markdown" }), "invalid_format"],
+    ["error", metrics({ format: "html" }), "invalid_format"],
+    ["error", metrics({ format: "markdown" }), "invalid_format"],
+    ...[...BAD_PROCESSING_US, undefined].map(processingUs => ["compact", metrics({ processingUs }), "invalid_processing_us"]),
+    ...["IAD1", " iad1", "iad1\n", "10.0.0.1", "https://x.example", "iad1::abc-123", "x-vercel-id: iad1", "a", "us--east", "", undefined, 1]
+      .map(region => ["error", metrics({ region }), "invalid_region"]),
+    ...["zstd", "BR", "", undefined, 1].map(compression => ["compact", metrics({ ...triple, compression }), "invalid_compression"]),
+    ...[-1, 1.5, "9", undefined].flatMap(n => [
+      ["compact", metrics({ ...triple, compressedBytesBefore: n }), "invalid_compressed_bytes_before"],
+      ["original", metrics({ ...triple, compressedBytesAfter: n }), "invalid_compressed_bytes_after"],
+    ]),
+    // Every way to half-fill the triple.
+    ["compact", metrics({ ...triple, compression: null }), "invalid_compression"],
+    ["compact", metrics({ compressedBytesBefore: 9 }), "invalid_compression"],
+    ["compact", metrics({ compressedBytesAfter: 3 }), "invalid_compression"],
+    ["compact", metrics({ ...triple, compressedBytesBefore: null }), "invalid_compressed_bytes_before"],
+    ["compact", metrics({ ...triple, compressedBytesAfter: null }), "invalid_compressed_bytes_after"],
+    ["compact", metrics({ compression: "br" }), "invalid_compressed_bytes_before"],
+    // Nothing was delivered, so nothing was compressed.
+    ["error", metrics(triple), "invalid_compression"],
+    ["error", metrics({ compressedBytesBefore: 9 }), "invalid_compressed_bytes_before"],
+    ["error", metrics({ compressedBytesAfter: 3 }), "invalid_compressed_bytes_after"],
+  ];
+  for (const [result, value, reason] of cases) {
+    const bad = { ...BASES[result], metrics: value };
+    assert.deepEqual(validateEvent(bad), { ok: false, reason }, `${result} ${String(JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? `${v}n` : v)))}`);
+    assert.equal(canonicalizeEvent(bad), null);
+    assert.equal(serializeEvent(bad), null);
+    assert.equal(toAnalyticsEngineDataPoint(bad), null);
+  }
+  const extended = event({ metrics: metrics() });
+  assert.deepEqual(validateEvent({ ...extended, extra: 1 }), { ok: false, reason: "invalid_keys" });
+  assert.deepEqual(validateEvent({ ...event(), region: "iad1" }), { ok: false, reason: "invalid_keys" });
+  assert.deepEqual(validateEvent({ ...extended, schema: "marque.response.v2" }), { ok: false, reason: "invalid_schema" });
+  assert.equal(parseEventLine(JSON.stringify({ ...event(), metrics: null })), null);
+  assert.equal(parseEventLine(serializeEvent(extended).replace('"metrics":{', '"metrics":{"__proto__":{},')), null);
+});
+
+test("a getter that changes or throws after validation never reaches the copy", () => {
+  /** `target` with `key` giving `first` for `reads` reads, then `then()`. */
+  const shifting = (target, key, first, then, reads) => {
+    let count = 0;
+    return Object.defineProperty(target, key, { enumerable: true, get: () => (count++ < reads ? first : then()) });
+  };
+  let caught = 0;
+  for (const then of [() => "https://s3cr3t.example", () => { throw new Error("s3cr3t"); }]) {
+    for (let reads = 0; reads < 8; reads += 1) {
+      for (const make of [
+        () => shifting(event(), "page", "/pricing", then, reads),
+        () => event({ metrics: shifting(metrics(), "region", "iad1", then, reads) }),
+        () => shifting(event({ metrics: null }), "metrics", metrics({ region: "iad1" }), then, reads),
+      ]) {
+        const canonical = canonicalizeEvent(make());
+        const line = serializeEvent(make());
+        if (canonical === null) caught += 1;
+        else assert.deepEqual(validateEvent(canonical), { ok: true });
+        assert.ok(line === null || (parseEventLine(line) && !line.includes("s3cr3t")));
+      }
+    }
+  }
+  assert.ok(caught > 0);
+  for (const junk of [null, undefined, "x", 1, [], {}, event({ extra: 1 })]) assert.equal(canonicalizeEvent(junk), null);
+});
+
 // --- Workers Analytics Engine --------------------------------------------------
 
 test("data points have the documented index, blob and double order", () => {
@@ -339,6 +597,14 @@ test("data points have the documented index, blob and double order", () => {
   assert.deepEqual(doubles({ result: "error", reason: "upstream_5xx", htmlBytesBefore: null, htmlBytesAfter: null }), [1, 0, 0, 1, 0, 0, 0, 0]);
   assert.deepEqual(doubles({ htmlBytesAfter: null }), [1, 1, 0, 0, 0, 0, 0, 0], "a half-measured event adds no bytes");
   assert.deepEqual(doubles({ htmlBytesBefore: 10, htmlBytesAfter: 12 }), [1, 1, 0, 0, 1, 10, 12, -2], "savings are signed, not clamped to 0");
+});
+
+test("metrics leave the data point layout as it was", () => {
+  for (const base of Object.values(BASES)) {
+    const point = toAnalyticsEngineDataPoint(createEvent({ ...base, ...MEASURED }));
+    assert.deepEqual(point, toAnalyticsEngineDataPoint(base));
+    assert.deepEqual([point.blobs.length, point.doubles.length], [7, 8]);
+  }
 });
 
 test("sample-weighted sums give the compact share and measured byte totals", () => {
@@ -519,6 +785,25 @@ test("one failing composite child never starves or corrupts its siblings", () =>
   createCallbackSink(e => { e.page = "/hacked"; })(original);
   assert.deepEqual(original, event());
 }));
+
+test("no sink can change the metrics the caller or a sibling sees", async () => {
+  const extended = () => event({ metrics: metrics(MEASURED) });
+  const seen = [];
+  const mutate = e => { seen.push(structuredClone(e)); e.metrics.region = "hacked"; e.metrics.extra = 1; };
+  const nested = createCompositeSink([mutate, createCallbackSink(mutate)]);
+  for (const [sink, calls] of [
+    [createCallbackSink(mutate), 1], [createCompositeSink([mutate]), 1], [createCompositeSink([mutate, createCallbackSink(mutate), nested]), 4],
+  ]) {
+    seen.length = 0;
+    const original = extended();
+    await sink(original);
+    assert.deepEqual(seen, Array(calls).fill(extended()));
+    assert.deepEqual(original, extended());
+  }
+  const lines = [];
+  createJsonLineSink(line => { lines.push(line); })(extended());
+  assert.deepEqual(lines, [JSON.stringify(extended())]);
+});
 
 test("the JSON sink writes one line per valid event, to console.log by default", t => {
   const lines = [];
@@ -911,4 +1196,101 @@ test("no request, response or error text reaches any sink", async () => {
   assert.ok(!JSON.stringify(out).includes(CANARY));
   for (const e of out.events) assert.deepEqual(validateEvent(e), { ok: true });
   for (const line of out.lines) assert.ok(parseEventLine(line));
+});
+
+// --- Collector metrics ---------------------------------------------------------
+
+/** Record one response, bypass or error with this meta, through a fresh tracker. */
+const RECORDERS = {
+  response: (tracker, meta, response = page()) => tracker.recordResponse(response, meta),
+  bypass: (tracker, meta, response = page()) => tracker.recordBypassResponse(response, request({ path: "/pricing?a=1" }), PATHS, meta),
+  error: (tracker, meta) => tracker.recordError(new Error("x"), meta),
+};
+
+test("events stay base events unless an adapter sets a metrics field", () => {
+  for (const [name, record] of Object.entries(RECORDERS)) {
+    for (const meta of [undefined, null, {}, { region: undefined, format: undefined }, { metrics: MEASURED }]) {
+      const { collector, events } = setup();
+      const emitted = record(collector.startRequest(request()), meta);
+      assert.deepEqual(Object.keys(emitted), EVENT_KEYS, name);
+      assert.deepEqual(events, [emitted]);
+    }
+  }
+});
+
+test("every record method carries the metrics fields its result allows", () => {
+  const delivered = metrics({ ...MEASURED, format: "html" });
+  const failed = metrics({ processingUs: 1840, region: "iad1" });
+  const { collector, events } = setup();
+  const start = () => collector.startRequest(request());
+  const meta = { ...MEASURED, format: "html", region: " IAD1 " };
+  RECORDERS.response(start(), { ...meta, rewritten: true, format: "markdown", htmlBytesBefore: 900, htmlBytesAfter: 300 });
+  RECORDERS.response(start(), { ...meta, rewritten: false });
+  RECORDERS.bypass(start(), meta);
+  RECORDERS.bypass(start(), { ...meta, reason: "request_bypass", format: "markdown" });
+  RECORDERS.error(start(), { ...meta, reason: "adapter_error" });
+  assert.deepEqual(events.map(e => [...pick(e), e.metrics]), [
+    ["compact", "optimized", 900, 300, metrics(MEASURED)],
+    ["original", "not_optimized", null, null, delivered],
+    ["original", "query_string", null, null, delivered],
+    ["original", "request_bypass", null, null, { ...delivered, format: null }],
+    ["error", "adapter_error", null, null, failed],
+  ]);
+  for (const e of events) assert.deepEqual(validateEvent(e), { ok: true });
+});
+
+test("failed and unusable responses keep processing time and region only", () => {
+  const meta = { ...MEASURED, rewritten: true, htmlBytesBefore: 9, htmlBytesAfter: 3 };
+  for (const [response, reason] of [
+    [page({ status: 404 }), "upstream_4xx"], [page({ status: 503 }), "upstream_5xx"], [Response.error(), "invalid_response"],
+    [null, "invalid_response"], [{ status: 0 }, "invalid_response"],
+  ]) {
+    for (const record of [RECORDERS.response, RECORDERS.bypass]) {
+      const tracker = setup().collector.startRequest(request());
+      tracker.observeDecision({ outcome: "optimized", reason: "optimized", bytesBefore: 10, bytesAfter: 4, format: "markdown" });
+      const emitted = record(tracker, meta, response);
+      assert.deepEqual([...pick(emitted), emitted.metrics], ["error", reason, null, null, metrics({ processingUs: 1840, region: "iad1" })]);
+    }
+  }
+});
+
+test("the observed format describes the page only if it was served", () => {
+  const record = (decision, meta, response = page()) => {
+    const tracker = setup().collector.startRequest(request());
+    tracker.observeDecision({ reason: decision.outcome === "optimized" ? "optimized" : "no_change", bytesBefore: 10, bytesAfter: 4, ...decision });
+    return tracker.recordResponse(response, meta);
+  };
+  for (const format of ["html", "markdown"]) {
+    const served = record({ outcome: "optimized", format });
+    assert.deepEqual([...pick(served), served.metrics], ["compact", "optimized", 10, 4, metrics({ format })]);
+    const discarded = record({ outcome: "optimized", format }, { rewritten: false });
+    assert.deepEqual([...pick(discarded), Object.keys(discarded)], ["original", "not_optimized", null, null, EVENT_KEYS]);
+    assert.deepEqual(record({ outcome: "optimized", format }, { rewritten: false, region: "iad1" }).metrics, metrics({ region: "iad1" }));
+    assert.equal("metrics" in record({ outcome: "optimized", format }, undefined, page({ status: 500 })), false);
+  }
+  assert.equal(record({ outcome: "optimized", format: "html" }, { format: "markdown" }).metrics.format, "markdown", "meta wins");
+  assert.equal(record({ outcome: "unchanged", format: "html" }).metrics.format, "html");
+  assert.equal("metrics" in record({ outcome: "optimized" }), false);
+  // An unreadable format costs the format, not the decision.
+  const tracker = setup().collector.startRequest(request());
+  tracker.observeDecision(Object.assign(throwing("format"), { outcome: "optimized", reason: "optimized", bytesBefore: 10, bytesAfter: 4 }));
+  assert.deepEqual(pick(tracker.recordResponse(page())), ["compact", "optimized", 10, 4]);
+});
+
+test("bad metrics from an adapter never throw, leak or lose the event", () => {
+  const CANARY = "c4n4ry";
+  const fields = Object.keys(MEASURED);
+  for (const [name, record] of Object.entries(RECORDERS)) {
+    for (const junk of [`https://${CANARY}.example/`, -1, NaN, { CANARY }, [CANARY], Symbol(CANARY), () => CANARY]) {
+      const { collector, events } = setup();
+      record(collector.startRequest(request()), Object.fromEntries(fields.map(key => [key, junk])));
+      assert.deepEqual(events.map(e => e.metrics), [metrics()], name);
+      assert.ok(!JSON.stringify(events).includes(CANARY));
+    }
+    for (const key of fields) {
+      const { collector, events } = setup();
+      record(collector.startRequest(request()), Object.assign(throwing(key), key === "processingUs" ? { region: "iad1" } : { processingUs: 5 }));
+      assert.deepEqual(events.map(e => e.metrics), [metrics(key === "processingUs" ? { region: "iad1" } : { processingUs: 5 })], `${name} ${key}`);
+    }
+  }
 });

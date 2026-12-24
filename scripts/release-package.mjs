@@ -51,6 +51,8 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "package.json",
   "core/index.mjs",
   "core/html.mjs",
+  "core/markdown.mjs",
+  "core/negotiation.mjs",
   "core/optimize.mjs",
   "core/policy.mjs",
   "core/reader.mjs",
@@ -79,14 +81,16 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "cli/analyze.mjs",
   "cli/format.mjs",
   "cli/headers.mjs",
+  "cli/measure.mjs",
   "cli/transport.mjs",
   "cli/README.md",
+  "cli/MEASURE.md",
   ...VERCEL_OVERLAY_PACKAGE_FILES,
   ...HOST_ASSETS,
 ]);
 
 /** Files packed with mode 0755 and required to start with a node shebang. Other package.json bin targets join them at build time. */
-export const PACKAGE_EXECUTABLE_FILES = Object.freeze(new Set(["cli/check.mjs", "cli/report.mjs"]));
+export const PACKAGE_EXECUTABLE_FILES = Object.freeze(new Set(["cli/check.mjs", "cli/report.mjs", "cli/measure.mjs"]));
 
 /** npm packs these whatever "files" says. */
 const ALWAYS_PACKED = ["LICENSE", "README.md", "package.json"];
@@ -98,7 +102,7 @@ const SHEBANG = "#!/usr/bin/env node\n";
 const SOURCE_ONLY = /^(?:adapters|examples|integration|scripts|release|core\/scripts)(?:\/|$)/i;
 /** Development modules that sit beside runtime ones. */
 const DEV_ONLY = /\.test\.mjs$|^cache\/(?:conformance|redis-live)\.mjs$|^analytics\/posthog-dashboard\.mjs$/i;
-const LAYOUT = /^(?:LICENSE|README\.md|CONTRIBUTING\.md|package\.json|(?:core|cache|analytics|cli)\/(?:[^/]+\.mjs|README\.md)|analytics\/(?:QUEUE|POSTHOG)\.md)$/;
+const LAYOUT = /^(?:LICENSE|README\.md|CONTRIBUTING\.md|package\.json|(?:core|cache|analytics|cli)\/(?:[^/]+\.mjs|README\.md)|analytics\/(?:QUEUE|POSTHOG)\.md|cli\/MEASURE\.md)$/;
 
 function assertNoDependencies(manifest, label) {
   for (const field of DEPENDENCY_FIELDS) {

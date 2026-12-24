@@ -1,13 +1,17 @@
 // Marque static adapter: build-time variants for prebuilt public pages.
 //
-// The HTML transform and every eligibility rule come from core/index.mjs. This
-// file only decides which files to write, which to prune, and which file a
-// request should be served, and optionally reports what it served (analytics/;
-// request time only, never during a build). Node 22+, no dependencies, no network.
+// The HTML transform, the Markdown conversion and every eligibility rule come
+// from core/. This file only decides which files to write, which to prune, and
+// which file a request should be served, and optionally reports what it served
+// (analytics/; request time only, never during a build). Node 22+, no dependencies, no network.
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createAnalyticsCollector } from "../../analytics/index.mjs";
-import { isReader, optimize, optimizeHtml, shouldOptimize } from "../../core/index.mjs";
+import { inspectHtml } from "../../core/html.mjs";
+import { isReader, optimize, shouldOptimize } from "../../core/index.mjs";
+import { htmlToMarkdown as coreHtmlToMarkdown, inspectMarkdown } from "../../core/markdown.mjs";
+import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
+import { formatCanonicalLink, mergeRobotsTag } from "../../core/optimize.mjs";
 
 export const DEFAULT_OUT_DIR = "_marque";
 
@@ -36,6 +40,13 @@ const VARIANT_HEADERS = Object.freeze({
   "x-content-type-options": "nosniff",
 });
 
+// With Markdown on, one URL has two variants, so Accept picks between them too.
+const NEGOTIATED_HTML_HEADERS = Object.freeze({ ...VARIANT_HEADERS, vary: "Accept-Encoding, User-Agent, Accept" });
+const MARKDOWN_HEADERS = Object.freeze({ ...NEGOTIATED_HTML_HEADERS, "content-type": "text/markdown; charset=utf-8" });
+
+// The only headers a page's own <head> can add to its Markdown.
+const PAGE_HEADER_NAMES = Object.freeze(["x-robots-tag", "link"]);
+
 // Synthetic request used only to ask core whether a fetched page may be rewritten.
 const PROBE_UA = "Claude-User/1.0 (marque-static-build)";
 const BUILD_UA = "Marque-Static-Build/1.0";
@@ -62,17 +73,28 @@ export function variantPath(p, outDir = DEFAULT_OUT_DIR) {
   return p === "/" ? `/${outDir}/index.html` : `/${outDir}${p}/index.html`;
 }
 
+/** "/pricing" -> "/_marque/pricing/index.md"; "/" -> "/_marque/index.md". */
+export function markdownVariantPath(p, outDir = DEFAULT_OUT_DIR) {
+  return p === "/" ? `/${outDir}/index.md` : `/${outDir}${p}/index.md`;
+}
+
 /**
- * Which prebuilt file to serve for this request, or null for the original page.
- * core.shouldOptimize owns method, exact path, query, unsafe headers (including
- * the framework/RSC headers), no-transform and the reader user-agent; this adds
- * the coarse Cache-Control and conditional-request rules the server snippets
- * use. Never throws.
- * @param {Request} request
- * @param {string[]} paths
- * @returns {string | null}
+ * Whether this request asks for Markdown. Core owns the Accept rules. When an
+ * override is not a function, throws or gives no clear yes, the answer is HTML.
  */
-export function selectVariant(request, paths) {
+function wantsMarkdown(request, options) {
+  if (options?.markdown !== true) return false;
+  const prefers = options.prefersMarkdown ?? corePrefersMarkdown;
+  if (typeof prefers !== "function") return false;
+  try {
+    return prefers(request.headers.get("accept")) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The enrolled path and preferred format of a request a variant may answer, or null. Never throws. */
+function negotiate(request, paths, options) {
   try {
     if (!shouldOptimize(request, paths)) return null;
     const headers = request.headers;
@@ -80,15 +102,58 @@ export function selectVariant(request, paths) {
     if (CONDITIONAL_HEADERS.some(h => headers.has(h))) return null;
     const { pathname } = new URL(request.url);
     if (!isEnrollablePath(pathname)) return null;
-    return variantPath(pathname);
+    return { pathname, format: wantsMarkdown(request, options) ? "markdown" : "html" };
   } catch {
     return null;
   }
 }
 
-/** The response a server sends for a prebuilt variant. */
-export function variantResponse(html, method = "GET") {
-  return new Response(method === "HEAD" ? null : html, { status: 200, headers: VARIANT_HEADERS });
+/**
+ * Which prebuilt file to serve for this request, or null for the original page.
+ * core.shouldOptimize owns method, exact path, query, unsafe headers (including
+ * the framework/RSC headers), no-transform and the reader user-agent; this adds
+ * the coarse Cache-Control and conditional-request rules the server snippets
+ * use. Never throws.
+ *
+ * With `markdown: true`, a request that prefers Markdown gets the index.md path.
+ * That file may not exist, because not every page converts: serve variantPath()
+ * instead when it is missing.
+ * @param {Request} request
+ * @param {string[]} paths
+ * @param {{ markdown?: boolean, prefersMarkdown?: (accept: string | null) => boolean }} [options]
+ *   prefersMarkdown defaults to core's
+ * @returns {string | null}
+ */
+export function selectVariant(request, paths, options = {}) {
+  const selected = negotiate(request, paths, options);
+  if (selected === null) return null;
+  return selected.format === "markdown" ? markdownVariantPath(selected.pathname) : variantPath(selected.pathname);
+}
+
+/** MARKDOWN_HEADERS with one page's own robots rules and canonical link. Every variant stays noindex. */
+function markdownHeadersWith(pageHeaders) {
+  const headers = { ...MARKDOWN_HEADERS };
+  for (const name of PAGE_HEADER_NAMES) {
+    const value = pageHeaders?.[name];
+    if (typeof value !== "string" || value === "") continue;
+    headers[name] = name === "x-robots-tag" ? mergeRobotsTag(value, ["noindex"]) : value;
+  }
+  return headers;
+}
+
+/**
+ * The response a server sends for a prebuilt variant.
+ * @param {BodyInit} body
+ * @param {string} [method]
+ * @param {{ markdown?: boolean, format?: "html" | "markdown", headers?: Record<string, string> }} [options]
+ *   `format` is what `body` holds; `markdown` says this URL also has a Markdown variant. `headers` is
+ *   the page's entry in buildVariants' `markdownHeaders`: only "x-robots-tag" and "link", only on Markdown
+ */
+export function variantResponse(body, method = "GET", options = {}) {
+  let headers = VARIANT_HEADERS;
+  if (options?.format === "markdown") headers = markdownHeadersWith(options.headers);
+  else if (options?.markdown === true) headers = NEGOTIATED_HTML_HEADERS;
+  return new Response(method === "HEAD" ? null : body, { status: 200, headers });
 }
 
 function isResponseLike(value) {
@@ -96,22 +161,30 @@ function isResponseLike(value) {
 }
 
 /**
- * Turn whatever `read` produced into optimized HTML, or throw with a reason.
+ * Turn whatever `read` produced into HTML core has checked and the UTF-8 size of
+ * the page it came from, or throw with a reason.
  * - string: a prebuilt file's contents. It must be non-empty and core must be
- *   able to rewrite it (optimizeHtml returns the input unchanged when it can't).
+ *   able to rewrite it.
  * - Response: a page fetched at build time. core.optimize applies the full
  *   response policy (200, text/html, public, no Set-Cookie...) and must rewrite it.
  * - null/undefined: missing.
+ *
+ * `allowUnchanged` also accepts a page that passed every one of those checks and
+ * simply had nothing to remove (core's "no_change"). It comes back as it was, with
+ * `changed: false`, and is only good for making Markdown.
+ * @returns {Promise<{ html: string, rawBytes: number, changed: boolean }>}
  */
-async function toVariant(p, source) {
+async function toVariant(p, source, { allowUnchanged = false } = {}) {
   if (source == null) throw new Error("source page is missing");
   if (typeof source === "string") {
     if (source.length === 0) throw new Error("source page is empty");
-    const out = optimizeHtml(source);
-    if (typeof out !== "string" || out.length === 0 || out === source) {
+    const { html, changed, reason } = inspectHtml(source);
+    const isUnchanged = html !== null && !changed && reason === "no_change";
+    // A null html is a page core refuses (a shell, malformed...), never a clean one.
+    if (!html || (!changed && !(allowUnchanged && isUnchanged))) {
       throw new Error("core could not optimize this page (unsupported or nothing to remove)");
     }
-    return out;
+    return { html, rawBytes: Buffer.byteLength(source, "utf8"), changed };
   }
   if (isResponseLike(source)) {
     if (source.status !== 200) {
@@ -119,20 +192,101 @@ async function toVariant(p, source) {
       throw new Error(`source responded ${source.status}, not 200`);
     }
     const probe = new Request(PROBE_ORIGIN + p, { headers: { "user-agent": PROBE_UA } });
-    const result = await optimize(probe, source, [p]);
-    if (result === source) {
+    let decision = null;
+    const result = await optimize(probe, source, [p], { onDecision: d => { decision = d; } });
+    const changed = result !== source;
+    // Core reports "no_change" only after every response and HTML check has passed.
+    if (!changed && !(allowUnchanged && decision?.outcome === "unchanged" && decision.reason === "no_change")) {
       source.body?.cancel?.().catch(() => {});
       throw new Error("source response is not eligible (needs public text/html without Set-Cookie) or could not be optimized");
     }
-    const out = await result.text();
-    if (out.length === 0) throw new Error("optimized page is empty");
-    return out;
+    const html = await result.text();
+    if (html.length === 0) throw new Error(changed ? "optimized page is empty" : "source page is empty");
+    return { html, rawBytes: decision?.bytesBefore ?? Buffer.byteLength(html, "utf8"), changed };
   }
   throw new Error("read() must return a string, a Response or null");
 }
 
 /**
+ * True for the exact public http or https origin of a site, with or without a final
+ * slash. The exact match leaves no room for credentials, a path, a query, a fragment
+ * or spaces.
+ * @param {unknown} value
+ */
+export function isSiteOrigin(value) {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (/(?:^|\.)invalid\.?$/i.test(url.hostname)) return false;
+    return value === url.origin || value === `${url.origin}/`;
+  } catch {
+    return false;
+  }
+}
+
+/** The `siteOrigin` option of `caller` without a final slash, or null when it was not given. */
+function assertSiteOrigin(siteOrigin, caller) {
+  if (siteOrigin === undefined || siteOrigin === null) return null;
+  // The value is not repeated in the message, because it may hold a password.
+  if (!isSiteOrigin(siteOrigin)) {
+    throw new TypeError(`${caller}: siteOrigin must be an exact http(s) origin without a path, query, fragment or credentials`);
+  }
+  return new URL(siteOrigin).origin;
+}
+
+const withoutTrailingSlashes = origin => String(origin).replace(/\/+$/, "");
+
+/** Why inspectMarkdown can decline a page after it has read all of the page's <head>. */
+const HEAD_WAS_READ = new Set(["ok", "poor_conversion", "output_too_large", "ambiguous_price_superscript"]);
+
+/** The headers that carry what a page says in its <head> and Markdown cannot. Empty for most pages. */
+function pageHeaders({ robotsDirectives, canonical, ambiguousCanonical }) {
+  const headers = {};
+  const robotsTag = mergeRobotsTag("noindex", robotsDirectives);
+  if (robotsTag && robotsTag !== "noindex") headers["x-robots-tag"] = robotsTag;
+  const link = ambiguousCanonical ? null : formatCanonicalLink(canonical);
+  if (link !== null) headers.link = link;
+  return headers;
+}
+
+/**
+ * Convert a compact page with core's converter or an override. Throws a reason when there is no
+ * Markdown to serve. Without a siteOrigin the converter gets no URL, so nothing is made absolute.
+ * Core reads the page's robots rules and canonical URL whichever converter wrote the text.
+ * @returns {Promise<{ markdown: string, headers: Record<string, string> }>}
+ */
+async function toMarkdown(p, { html, rawBytes }, convert, siteOrigin) {
+  if (typeof convert !== "function") throw new Error("no HTML to Markdown converter is available");
+  const options = siteOrigin === null ? {} : { url: siteOrigin + p };
+  const inspected = inspectMarkdown(html, options);
+  const markdown = convert === coreHtmlToMarkdown ? inspected.markdown : await convert(html, options);
+  if (typeof markdown !== "string" || markdown.trim() === "") throw new Error("this page could not be converted to Markdown");
+  if (!HEAD_WAS_READ.has(inspected.reason)) throw new Error("this page's robots rules could not be read");
+  if (Buffer.byteLength(markdown, "utf8") >= Math.min(rawBytes, Buffer.byteLength(html, "utf8"))) {
+    throw new Error("the Markdown is not smaller than the compact HTML");
+  }
+  return { markdown, headers: pageHeaders(inspected) };
+}
+
+/**
  * Generate variants and prune every variant that must not be served any more.
+ *
+ * With `markdown: true`, each compact page is also converted to Markdown. A page
+ * that does not convert, or whose Markdown is not smaller than both the original
+ * and the compact HTML, keeps its compact HTML, loses any earlier Markdown and is
+ * listed in `markdownSkipped`, not in `errors`. The Markdown hooks prune whether
+ * or not `markdown` is on, so turning it off leaves nothing stale behind.
+ *
+ * A clean page, one core accepts but has nothing to remove from, is an error
+ * without `markdown`. With it, the page gets Markdown only: it is in
+ * `markdownVariants` but not in `variants` or `generated`, so other readers get the
+ * original. When it gets no Markdown either, it has no variant at all, and that is
+ * an error rather than a skip.
+ *
+ * `markdownHeaders` has an entry for each page whose <head> restricts robots or
+ * names one canonical URL. Store it with the Markdown and pass it to
+ * variantResponse() as `headers`, or the Markdown loses those rules.
  *
  * @param {object} options
  * @param {string[]} options.paths exact enrolled paths
@@ -140,17 +294,39 @@ async function toVariant(p, source) {
  * @param {(path: string, html: string) => unknown} [options.write]
  * @param {(path: string) => unknown} [options.remove] delete the variant for a path; must not throw for a missing one
  * @param {() => Iterable<string> | Promise<Iterable<string>>} [options.listExisting] paths that currently have a variant
- * @returns {Promise<{ variants: Map<string, string>, generated: string[], pruned: string[], errors: { path: string, reason: string }[] }>}
+ * @param {boolean} [options.markdown] also build Markdown variants
+ * @param {string | null} [options.siteOrigin] the site's exact public origin, such as "https://example.com".
+ *   Markdown names its source and resolves links with it. Without it, links stay as written
+ * @param {(html: string, options: { url?: string }) => string | null} [options.htmlToMarkdown] defaults to core's
+ * @param {(path: string, markdown: string) => unknown} [options.writeMarkdown]
+ * @param {(path: string) => unknown} [options.removeMarkdown] like remove, for the Markdown variant
+ * @param {() => Iterable<string> | Promise<Iterable<string>>} [options.listExistingMarkdown]
+ * @param {(path: string, headers: Record<string, string>) => unknown} [options.writeMarkdownHeaders] called
+ *   before writeMarkdown, and only for a page with an entry in `markdownHeaders`
+ * @param {(path: string) => unknown} [options.removeMarkdownHeaders] like remove, for those headers
+ * @param {() => Iterable<string> | Promise<Iterable<string>>} [options.listExistingMarkdownHeaders]
+ * @returns {Promise<{ variants: Map<string, string>, markdownVariants: Map<string, string>, markdownHeaders: Map<string, Record<string, string>>, generated: string[], pruned: string[], errors: { path: string, reason: string }[], markdownSkipped: { path: string, reason: string }[] }>}
  */
-export async function buildVariants({ read, write, remove, listExisting, paths }) {
+export async function buildVariants({
+  read, write, remove, listExisting, paths,
+  markdown = false, siteOrigin = null, htmlToMarkdown, writeMarkdown, removeMarkdown, listExistingMarkdown,
+  writeMarkdownHeaders, removeMarkdownHeaders, listExistingMarkdownHeaders,
+}) {
   if (typeof read !== "function") throw new TypeError("buildVariants: read is required");
   if (!Array.isArray(paths)) throw new TypeError("buildVariants: paths must be an array");
+  const publicOrigin = assertSiteOrigin(siteOrigin, "buildVariants");
+  const convert = htmlToMarkdown ?? coreHtmlToMarkdown;
 
   const variants = new Map();
+  const markdownVariants = new Map();
+  const markdownHeaders = new Map();
   const generated = [];
   const pruned = [];
   const errors = [];
+  const markdownSkipped = [];
   const removed = new Set();
+  const removedMarkdown = new Set();
+  const removedMarkdownHeaders = new Set();
 
   const drop = async (p, why) => {
     if (!remove || removed.has(p)) return;
@@ -163,6 +339,54 @@ export async function buildVariants({ read, write, remove, listExisting, paths }
     }
   };
 
+  const dropMarkdownHeaders = async p => {
+    if (!removeMarkdownHeaders || removedMarkdownHeaders.has(p)) return;
+    try {
+      await removeMarkdownHeaders(p);
+      removedMarkdownHeaders.add(p);
+    } catch (error) {
+      errors.push({ path: p, reason: `could not remove stale Markdown headers: ${error?.message ?? error}` });
+    }
+  };
+
+  // The headers go last, and stay when the Markdown does: it must never be served without them.
+  const dropMarkdown = async p => {
+    if (removeMarkdown && !removedMarkdown.has(p)) {
+      try {
+        await removeMarkdown(p);
+        removedMarkdown.add(p);
+      } catch (error) {
+        errors.push({ path: p, reason: `could not remove stale Markdown variant: ${error?.message ?? error}` });
+        return;
+      }
+    }
+    await dropMarkdownHeaders(p);
+  };
+
+  // Runs after the compact HTML is stored, which stays whatever happens here. A clean page has none.
+  const buildMarkdown = async (p, page) => {
+    let built;
+    try {
+      built = await toMarkdown(p, page, convert, publicOrigin);
+    } catch (error) {
+      markdownSkipped.push({ path: p, reason: error?.message ?? String(error) });
+      await dropMarkdown(p);
+      return;
+    }
+    const hasHeaders = Object.keys(built.headers).length > 0;
+    try {
+      if (hasHeaders && writeMarkdownHeaders) await writeMarkdownHeaders(p, built.headers);
+      if (writeMarkdown) await writeMarkdown(p, built.markdown);
+    } catch (error) {
+      errors.push({ path: p, reason: `could not write Markdown variant: ${error?.message ?? error}` });
+      await dropMarkdown(p);
+      return;
+    }
+    markdownVariants.set(p, built.markdown);
+    if (hasHeaders) markdownHeaders.set(p, built.headers);
+    else await dropMarkdownHeaders(p);
+  };
+
   const seen = new Set();
   for (const p of paths) {
     if (!isEnrollablePath(p)) {
@@ -172,36 +396,52 @@ export async function buildVariants({ read, write, remove, listExisting, paths }
     if (seen.has(p)) continue;
     seen.add(p);
 
-    let html;
+    let page;
     try {
-      html = await toVariant(p, await read(p));
+      page = await toVariant(p, await read(p), { allowUnchanged: markdown === true });
     } catch (error) {
       errors.push({ path: p, reason: error?.message ?? String(error) });
       await drop(p, "failed"); // never leave the previous build's variant behind
+      await dropMarkdown(p);
+      continue;
+    }
+    if (!page.changed) {
+      // Markdown or nothing: a copy of the original would not be a compact page.
+      await drop(p, "failed");
+      await buildMarkdown(p, page);
+      if (markdownSkipped.at(-1)?.path === p) errors.push(markdownSkipped.pop());
       continue;
     }
     try {
-      if (write) await write(p, html);
+      if (write) await write(p, page.html);
     } catch (error) {
       errors.push({ path: p, reason: `could not write variant: ${error?.message ?? error}` });
       await drop(p, "failed");
+      await dropMarkdown(p);
       continue;
     }
-    variants.set(p, html);
+    variants.set(p, page.html);
     generated.push(p);
+    if (markdown === true) await buildMarkdown(p, page);
   }
 
-  if (listExisting) {
-    let existing = [];
+  const list = async (hook, what) => {
+    if (!hook) return [];
     try {
-      existing = [...(await listExisting())];
+      return [...(await hook())];
     } catch (error) {
-      errors.push({ path: "*", reason: `could not list existing variants: ${error?.message ?? error}` });
+      errors.push({ path: "*", reason: `could not list existing ${what}: ${error?.message ?? error}` });
+      return [];
     }
-    for (const p of existing) if (!variants.has(p)) await drop(p, "prune");
+  };
+  for (const p of await list(listExisting, "variants")) if (!variants.has(p)) await drop(p, "prune");
+  for (const p of await list(listExistingMarkdown, "Markdown variants")) if (!markdownVariants.has(p)) await dropMarkdown(p);
+  for (const p of await list(listExistingMarkdownHeaders, "Markdown headers")) {
+    if (!markdownVariants.has(p)) await dropMarkdown(p);
+    else if (!markdownHeaders.has(p)) await dropMarkdownHeaders(p);
   }
 
-  return { variants, generated, pruned, errors };
+  return { variants, markdownVariants, markdownHeaders, generated, pruned, errors, markdownSkipped };
 }
 
 // ---------------------------------------------------------------------------
@@ -232,8 +472,34 @@ export async function findSource(distDir, p) {
   return null;
 }
 
-function variantFile(distDir, outDir, p) {
-  return path.join(distDir, ...variantPath(p, outDir).slice(1).split("/"));
+function variantFile(distDir, outDir, p, format = "html") {
+  const url = format === "markdown" ? markdownVariantPath(p, outDir) : variantPath(p, outDir);
+  return path.join(distDir, ...url.slice(1).split("/"));
+}
+
+/** The file beside index.md that holds a page's own Markdown headers. A page with nothing to say has no such file. */
+const headersFile = markdownFile => `${markdownFile}.json`;
+
+/** True for exactly what the build writes: one or both page headers, each a non-empty line of printable ASCII. */
+function isPageHeaders(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  return entries.length > 0 &&
+    entries.every(([name, text]) => PAGE_HEADER_NAMES.includes(name) && typeof text === "string" && /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(text));
+}
+
+/** A page's own headers for its index.md, or {} when it has none. Throws when they are there but unusable. */
+async function readPageHeaders(markdownFile) {
+  let text;
+  try {
+    text = await readFile(headersFile(markdownFile), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return {};
+    throw error;
+  }
+  const headers = JSON.parse(text);
+  if (!isPageHeaders(headers)) throw new Error("not a page's Markdown headers");
+  return headers;
 }
 
 async function walk(dir) {
@@ -275,13 +541,20 @@ async function pruneEmptyDirs(dir) {
  * Writes are atomic (temp file + rename). Variants for removed paths, missing
  * sources and failed builds are deleted, as are stray files and empty folders
  * under outDir, so nothing stale is left to serve.
- * @param {{ distDir: string, outDir?: string, paths: string[] }} options
+ *
+ * With `markdown: true`, a page that converts also gets an index.md beside its
+ * index.html, and an index.md.json when its <head> restricts robots or names one
+ * canonical URL. A page with nothing to remove gets its Markdown without an
+ * index.html. A build without `markdown` removes both kinds of file. `siteOrigin`,
+ * `htmlToMarkdown` and `markdownSkipped` are as in buildVariants.
+ * @param {{ distDir: string, outDir?: string, paths: string[], markdown?: boolean, siteOrigin?: string | null, htmlToMarkdown?: (html: string, options: { url?: string }) => string | null }} options
  */
-export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, paths }) {
+export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, paths, markdown = false, siteOrigin = null, htmlToMarkdown }) {
   if (typeof distDir !== "string" || distDir === "") throw new TypeError("generateStaticDir: distDir is required");
   if (typeof outDir !== "string" || !/^[A-Za-z0-9._-]+$/.test(outDir) || outDir === "." || outDir === "..") {
     throw new TypeError("generateStaticDir: outDir must be a single folder name inside distDir");
   }
+  const publicOrigin = assertSiteOrigin(siteOrigin, "generateStaticDir");
   const dist = path.resolve(distDir);
   if (!(await stat(dist).then(s => s.isDirectory(), () => false))) {
     throw new Error(`generateStaticDir: ${dist} is not a directory`);
@@ -289,14 +562,37 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
   const outRoot = path.join(dist, outDir);
   const tmpTag = `.marque-tmp-${process.pid}-${Date.now()}`;
 
-  const fileFor = p => {
-    const file = variantFile(dist, outDir, p);
+  const fileFor = (p, format) => {
+    const file = variantFile(dist, outDir, p, format);
     if (!inside(outRoot, file)) throw new Error(`variant for ${p} escapes ${outRoot}`);
     return file;
+  };
+  const writeAtomically = async (file, text) => {
+    await mkdir(path.dirname(file), { recursive: true });
+    const tmp = file + tmpTag;
+    try {
+      await writeFile(tmp, text, "utf8");
+      await rename(tmp, file);
+    } catch (error) {
+      await rm(tmp, { force: true });
+      throw error;
+    }
+  };
+  /** The paths that have a file called `name` under outRoot. */
+  const listPaths = async name => {
+    const found = [];
+    for (const file of await walk(outRoot)) {
+      const rel = path.relative(outRoot, file).split(path.sep);
+      if (rel.at(-1) === name) found.push("/" + rel.slice(0, -1).join("/"));
+    }
+    return found;
   };
 
   const result = await buildVariants({
     paths,
+    markdown,
+    siteOrigin: publicOrigin,
+    htmlToMarkdown,
     async read(p) {
       const file = await findSource(dist, p);
       if (!file) return null;
@@ -308,35 +604,23 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
         throw new Error(`${path.relative(dist, file)} is not valid UTF-8`);
       }
     },
-    async write(p, html) {
-      const file = fileFor(p);
-      await mkdir(path.dirname(file), { recursive: true });
-      const tmp = file + tmpTag;
-      try {
-        await writeFile(tmp, html, "utf8");
-        await rename(tmp, file);
-      } catch (error) {
-        await rm(tmp, { force: true });
-        throw error;
-      }
-    },
-    async remove(p) {
-      await rm(fileFor(p), { force: true });
-    },
-    async listExisting() {
-      const found = [];
-      for (const file of await walk(outRoot)) {
-        const rel = path.relative(outRoot, file).split(path.sep);
-        if (rel.at(-1) !== "index.html") continue;
-        found.push("/" + rel.slice(0, -1).join("/"));
-      }
-      return found;
-    },
+    write: (p, html) => writeAtomically(fileFor(p), html),
+    remove: p => rm(fileFor(p), { force: true }),
+    listExisting: () => listPaths("index.html"),
+    writeMarkdown: (p, text) => writeAtomically(fileFor(p, "markdown"), text),
+    removeMarkdown: p => rm(fileFor(p, "markdown"), { force: true }),
+    listExistingMarkdown: () => listPaths("index.md"),
+    writeMarkdownHeaders: (p, headers) => writeAtomically(headersFile(fileFor(p, "markdown")), `${JSON.stringify(headers)}\n`),
+    removeMarkdownHeaders: p => rm(headersFile(fileFor(p, "markdown")), { force: true }),
+    listExistingMarkdownHeaders: () => listPaths(headersFile("index.md")),
   });
 
   // Anything left in outDir that is not a current variant is stale by definition:
   // temp files from an interrupted build, hand-copied files, renamed outputs.
-  const keep = new Set([...result.variants.keys()].map(fileFor));
+  const files = Object.fromEntries([...result.variants.keys()].map(p => [p, fileFor(p)]));
+  const markdownFiles = Object.fromEntries([...result.markdownVariants.keys()].map(p => [p, fileFor(p, "markdown")]));
+  const headerFiles = [...result.markdownHeaders.keys()].map(p => headersFile(markdownFiles[p]));
+  const keep = new Set([...Object.values(files), ...Object.values(markdownFiles), ...headerFiles]);
   for (const file of await walk(outRoot)) {
     if (keep.has(file)) continue;
     await rm(file, { force: true });
@@ -352,7 +636,9 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
     generated: result.generated,
     pruned: result.pruned,
     errors: result.errors,
-    files: Object.fromEntries([...result.variants.keys()].map(p => [p, fileFor(p)])),
+    files,
+    markdownFiles,
+    markdownSkipped: result.markdownSkipped,
   };
 }
 
@@ -372,17 +658,55 @@ function createCollector(analytics, paths) {
   return createAnalyticsCollector({ ...options, paths: enrollable, adapter: "static" });
 }
 
+// What a static server cannot know. Every key is set, so an event with metrics
+// always says "not measured" rather than leaving a field out.
+const UNMEASURED = Object.freeze({
+  format: null,
+  processingUs: null,
+  region: null,
+  compression: null,
+  compressedBytesBefore: null,
+  compressedBytesAfter: null,
+});
+
+const originalMetrics = metrics => (metrics === true ? UNMEASURED : {});
+
 /**
  * Record an original page. When selectVariant accepted the request, only the
  * variant itself was missing or unreadable. Otherwise core names the reason, and
  * the fallback covers COARSE_HEADERS and CONDITIONAL_HEADERS.
  */
-function recordOriginal(tracker, response, request, paths, selected) {
-  if (selected) tracker?.recordResponse(response, { rewritten: false, reason: "variant_unavailable" });
-  else tracker?.recordBypassResponse(response, request, paths, { fallbackReason: "request_bypass" });
+function recordOriginal(tracker, response, request, paths, selected, metrics) {
+  const measured = originalMetrics(metrics);
+  if (selected) tracker?.recordResponse(response, { rewritten: false, reason: "variant_unavailable", ...measured });
+  else tracker?.recordBypassResponse(response, request, paths, { fallbackReason: "request_bypass", ...measured });
 }
 
-const recordVariant = (tracker, response) => tracker?.recordResponse(response, { rewritten: true, reason: "prebuilt" });
+/** The monotonic start of Marque's own work, or null when nothing will report it. */
+const startClock = (tracker, metrics) => (metrics === true && tracker ? process.hrtime.bigint() : null);
+
+/** Whole microseconds since `startedNs`, at least 1. Null when the clock did not move: never a measured 0. */
+function elapsedUs(startedNs) {
+  if (startedNs === null) return null;
+  const elapsedNs = process.hrtime.bigint() - startedNs;
+  if (elapsedNs <= 0n) return null;
+  return Number(elapsedNs >= 500n ? (elapsedNs + 500n) / 1000n : 1n);
+}
+
+/** Build and record the response for a variant that was found. */
+function serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs }) {
+  const response = variantResponse(body, request.method, { markdown, format, headers });
+  tracker?.recordResponse(response, {
+    rewritten: true,
+    reason: "prebuilt",
+    ...(metrics === true ? { ...UNMEASURED, processingUs: elapsedUs(startedNs) } : {}),
+    ...(markdown === true || metrics === true ? { format } : {}),
+  });
+  return response;
+}
+
+/** Formats to look for, best first. Most pages without Markdown still have compact HTML. */
+const formatsFor = selected => (selected?.format === "markdown" ? ["markdown", "html"] : selected ? ["html"] : []);
 
 function buildRequest(origin, p) {
   return new Request(origin + p, {
@@ -396,14 +720,28 @@ function buildRequest(origin, p) {
  * request, keeps only the ones that pass core's checks, then serves a variant
  * only to a request selectVariant accepts. Everything else, and anything that
  * goes wrong, goes to `upstream` unchanged.
- * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, analytics?: ((event: object) => unknown) | object | null | false }} options
+ *
+ * `origin` is only where the build fetches pages from. It can be a private backend, so it is
+ * never written into a page.
+ *
+ * `markdown: true` also serves Markdown to readers whose Accept header prefers it.
+ * `siteOrigin` is as in buildVariants.
+ * `metrics: true` adds the format and Marque's processing time to each analytics
+ * event, and does nothing without `analytics`. Both are off by default.
+ * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, metrics?: boolean, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string }) => string | null }} options
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
-export async function createHandleRequest({ paths, upstream, origin = PROBE_ORIGIN, analytics }) {
+export async function createHandleRequest({
+  paths, upstream, origin, siteOrigin = null, analytics, markdown = false, metrics = false, prefersMarkdown, htmlToMarkdown,
+}) {
   if (typeof upstream !== "function") throw new TypeError("createHandleRequest: upstream is required");
-  const base = String(origin).replace(/\/+$/, "");
-  const { variants, errors } = await buildVariants({
+  const publicOrigin = assertSiteOrigin(siteOrigin, "createHandleRequest");
+  const base = withoutTrailingSlashes(origin === undefined ? PROBE_ORIGIN : origin);
+  const { variants, markdownVariants, markdownHeaders, errors, markdownSkipped } = await buildVariants({
     paths,
+    markdown,
+    siteOrigin: publicOrigin, // never `origin` or `base`: a backend or placeholder host must not reach a reader
+    htmlToMarkdown,
     read: p => upstream(buildRequest(base, p)),
   });
   // Every configured path, not only the built ones: a page whose build failed is still counted.
@@ -413,25 +751,29 @@ export async function createHandleRequest({ paths, upstream, origin = PROBE_ORIG
 
   async function handleRequest(request) {
     const tracker = collector ? collector.startRequest(request) : null;
-    const selected = selectVariant(request, configured) !== null; // implies a parseable URL
-    const html = selected ? variants.get(new URL(request.url).pathname) : undefined;
-    if (typeof html === "string") {
-      const response = variantResponse(html, request.method);
-      recordVariant(tracker, response);
-      return response;
+    const startedNs = startClock(tracker, metrics);
+    const selected = negotiate(request, configured, { markdown, prefersMarkdown });
+    for (const format of formatsFor(selected)) {
+      const body = (format === "markdown" ? markdownVariants : variants).get(selected.pathname);
+      if (typeof body !== "string") continue;
+      const headers = markdownHeaders.get(selected.pathname);
+      return serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
     }
     let response;
     try {
       response = await upstream(request);
     } catch (error) {
-      tracker?.recordError(error);
+      tracker?.recordError(error, originalMetrics(metrics));
       throw error;
     }
-    recordOriginal(tracker, response, request, configured, selected);
+    recordOriginal(tracker, response, request, configured, selected, metrics);
     return response;
   }
   handleRequest.errors = errors;
   handleRequest.variants = variants;
+  handleRequest.markdownVariants = markdownVariants;
+  handleRequest.markdownHeaders = markdownHeaders;
+  handleRequest.markdownSkipped = markdownSkipped;
   return handleRequest;
 }
 
@@ -441,10 +783,15 @@ const CONTENT_TYPE = "text/html; charset=utf-8";
  * Serve a static dist folder the way nginx.conf and Caddyfile do: the variant
  * when selectVariant matches and the file exists, otherwise the original page.
  * A reference for node:http servers and for tests. HTML pages only.
- * @param {{ distDir: string, outDir?: string, paths: string[], analytics?: ((event: object) => unknown) | object | null | false }} options
+ *
+ * `markdown` and `metrics` are as in createHandleRequest. Markdown needs a folder
+ * built with `markdown: true`, and the server snippets do not offer it.
+ * @param {{ distDir: string, outDir?: string, paths: string[], analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, metrics?: boolean, prefersMarkdown?: (accept: string | null) => boolean }} options
  * @returns {(request: Request) => Promise<Response>}
  */
-export function createDirHandler({ distDir, outDir = DEFAULT_OUT_DIR, paths, analytics }) {
+export function createDirHandler({
+  distDir, outDir = DEFAULT_OUT_DIR, paths, analytics, markdown = false, metrics = false, prefersMarkdown,
+}) {
   const dist = path.resolve(distDir);
   const outRoot = path.join(dist, outDir);
   const collector = createCollector(analytics, paths);
@@ -458,37 +805,41 @@ export function createDirHandler({ distDir, outDir = DEFAULT_OUT_DIR, paths, ana
       return new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     const tracker = collector ? collector.startRequest(request) : null;
-    const selected = selectVariant(request, paths) !== null;
-    if (selected) {
-      const file = variantFile(dist, outDir, pathname);
-      if (inside(outRoot, file) && (await isFile(file))) {
-        try {
-          const response = variantResponse(await readFile(file, "utf8"), request.method);
-          recordVariant(tracker, response);
-          return response;
-        } catch {
-          // fall through to the original page
-        }
+    const startedNs = startClock(tracker, metrics);
+    const selected = negotiate(request, paths, { markdown, prefersMarkdown });
+    for (const format of formatsFor(selected)) {
+      const file = variantFile(dist, outDir, pathname, format);
+      if (!inside(outRoot, file) || !(await isFile(file))) continue;
+      let body;
+      let headers;
+      try {
+        body = await readFile(file, "utf8");
+        if (format === "markdown") headers = await readPageHeaders(file);
+      } catch {
+        // The next format, then the original page. That includes a bad index.md.json: the compact
+        // HTML still carries the page's own robots rules, so they are never dropped.
+        continue;
       }
+      return serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
     }
     const source = isEnrollablePath(pathname) ? await findSource(dist, pathname) : null;
     if (!source || inside(outRoot, source)) {
       const missing = new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
-      tracker?.recordResponse(missing);
+      tracker?.recordResponse(missing, originalMetrics(metrics));
       return missing;
     }
     let body;
     try {
       body = await readFile(source);
     } catch (error) {
-      tracker?.recordError(error, { reason: "adapter_error" });
+      tracker?.recordError(error, { reason: "adapter_error", ...originalMetrics(metrics) });
       throw error;
     }
     const response = new Response(request.method === "HEAD" ? null : body, {
       status: 200,
       headers: { "content-type": CONTENT_TYPE, "cache-control": "public, max-age=300" },
     });
-    recordOriginal(tracker, response, request, paths, selected);
+    recordOriginal(tracker, response, request, paths, selected, metrics);
     return response;
   };
 }

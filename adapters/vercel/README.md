@@ -1,28 +1,33 @@
 # Marque on Vercel and Next.js
 
-Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static pages use a small one, added to an [existing Vercel build](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or to a [static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static pages.
+Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. Browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static pages use a small one, added to an [existing Vercel build](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or to a [static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static pages. Two more options are off by default: [Markdown](#opt-in-markdown) for readers that ask for it, and [serving metrics](#serving-metrics) in analytics events.
 
 ```
 adapters/vercel/
   rewrites.mjs     marqueRewrites(paths) exact beforeFiles rules (16-header missing clause),
                    marqueHeaders(paths, headers) guard for existing headers() rules,
-                   matchRewrite / compileHasValue offline model of Next's matcher
-  handler.mjs      createHandler({ paths, upstream?, loadPage?, analytics?, waitUntil?, cache? }) -> { GET, HEAD, ... }
+                   matchRewrite / compileHasValue offline model of Next's matcher, and the canonical URL
+                   and robots rules a page's Markdown carries as headers
+  handler.mjs      createHandler({ paths, upstream?, loadPage?, analytics?, waitUntil?, cache?, markdown?,
+                   siteOrigin?, metrics? }) -> { GET, HEAD, ... }
   cache.mjs        re-exports ../../cache/index.mjs, the optional compact page cache, for existing imports
   CACHE.md         guide to the compact page cache
-  contracts.mjs    path check and header names shared by every entry point
-  index.mjs        re-exports plus createHandleRequest test hook
+  contracts.mjs    path and site origin checks, header names, and the Vary, Link, X-Robots-Tag, region and
+                   Accept-Encoding rules shared by every entry point
+  index.mjs        re-exports plus createHandleRequest test hook, which takes createHandler's options
   vercel.json      identical rules for non-Next deployments
   overlay.mjs      CLI and marque/vercel/overlay API that add Marque to an existing .vercel/output,
                    take it out again, or build one from static files (buildNativeStaticOutput)
-  prebuilt.mjs     CLI that optimizes enrolled pages and builds .vercel/output for a static site,
-                   plus an offline model of its routing
+  prebuilt.mjs     CLI and buildStaticOutput, which optimize enrolled pages and build .vercel/output for a
+                   static site, plus an offline model of its routing
   prebuilt-bundle.mjs    function bundle, page optimization and routes shared by overlay.mjs and prebuilt.mjs
-  prebuilt-runtime.mjs   createPrebuiltMiddleware, the Edge runtime that serves those compact pages
-  middleware.mjs   createMiddleware({ paths, loadPage, analytics?, responseHeaders? }) for custom Edge
-                   middleware that loads and optimizes original HTML per request
+  prebuilt-runtime.mjs   createPrebuiltMiddleware({ paths, pages, responseHeaders?, analytics?, markdown?,
+                   markdownHeaders?, metrics? }), the Edge runtime that serves those compact pages
+  middleware.mjs   createMiddleware({ paths, loadPage, analytics?, responseHeaders?, markdown?, siteOrigin?,
+                   metrics? }) for custom Edge middleware that loads and optimizes original HTML per request
   verify-pilot.mjs preview verifier for one enrolled path and one control path, with an offline rehearsal
-  vercel.test.mjs, cache.test.mjs, overlay.test.mjs, prebuilt.test.mjs, verify-pilot.test.mjs   offline test suites
+  vercel.test.mjs, cache.test.mjs, overlay.test.mjs, prebuilt.test.mjs, markdown-metrics.test.mjs,
+  verify-pilot.test.mjs   offline test suites
 ```
 
 Before enrolling a Next.js or React route, run the raw-response check in [`core/README.md`](../../core/README.md#checking-a-page-before-enrolling) to confirm prices and caveats exist in pre-hydration HTML and are free of streamed Suspense fallbacks or CSS-hidden conflicts.
@@ -33,8 +38,8 @@ Before enrolling a Next.js or React route, run the raw-response check in [`core/
 
    Vercel's route schema (`@vercel/routing-utils`) sets `maxItems: 16` on `has`/`missing` in both `vercel.json` `rewrites` and Next's compiled Build Output API routes, so a 17th entry fails deployment. Core's `UNSAFE_REQUEST_HEADERS` contains 23 headers. The 15 highest-priority unsafe headers sit in the rewrite `missing` clause alongside `x-marque-bypass` so credentials, sessions, previews, and RSC navigation never invoke Marque. The remaining 8 (`range`, `if-range`, `x-prerender-revalidate-if-generated`, `cf-access-jwt-assertion`, `cf-access-client-id`, `cf-access-client-secret`, `x-nextjs-data`, `x-middleware-subrequest`, exported as `HANDLER_ONLY_HEADERS`) are enforced by the handler and `core.shouldOptimize`, returning the app's page unchanged without forwarding credentials.
 2. Matching requests route to `/api/marque/<path>` (the homepage `/` routes to `/api/marque/__root` so it reaches a catch-all route, and `/__root` itself cannot be enrolled). Any path outside `paths` returns `404` (`/api/marque/account`, `/api/marque/..%2faccount`).
-3. The handler fetches the original URL on its own deployment with `x-marque-bypass: 1` and `cache: "no-store"`, stripping credentials, preview tokens, and Vercel/Next internal routing headers (`x-matched-path`, `x-invoke-*`, `x-vercel-id`, `x-nextjs-rewrite`, `x-middleware-invoke`). The rewrite's `missing` clause sends that subrequest to the real page to prevent loops. Alternatively, passing `loadPage(path, request)` reads prebuilt HTML directly without a self-fetch. `loadPage` runs only when `core.shouldOptimize` accepts the original request and no `cf-access-*` header is present, while `HEAD`, `POST`, query strings, `Cookie`, `RSC`, `Range`, and `no-transform` always self-fetch the real app. With the optional [`cache: true`](#optional-compact-page-cache-cache-true), a fresh cached compact page also needs no self-fetch.
-4. The handler returns `optimize(originalRequest, page, paths)`. Rewritten responses carry `Cache-Control: private, no-store` and `Vary` including `User-Agent`, with `Vercel-CDN-Cache-Control`, `CDN-Cache-Control`, `ETag`, Next/Vercel cache-status headers, and other stale headers removed. Ineligible responses return unchanged.
+3. The handler fetches the original URL on its own deployment with `x-marque-bypass: 1` and `cache: "no-store"`, stripping credentials, preview tokens, and Vercel/Next internal routing headers (`x-matched-path`, `x-invoke-*`, `x-vercel-id`, `x-nextjs-rewrite`, `x-middleware-invoke`). The rewrite's `missing` clause sends that subrequest to the real page to prevent loops. Alternatively, passing `loadPage(path, request)` reads prebuilt HTML directly without a self-fetch. `loadPage` runs only when `core.shouldOptimize` accepts the original request and no `cf-access-*` header is present, while `HEAD`, `POST`, query strings, `Cookie`, `RSC`, `Range`, `no-transform`, and [conditional requests](#conditional-requests) always self-fetch the real app. With the optional [`cache: true`](#optional-compact-page-cache-cache-true), a fresh cached compact page also needs no self-fetch.
+4. The handler returns `optimize(originalRequest, page, paths)`. Rewritten responses carry `Cache-Control: private, no-store` and `Vary` including `User-Agent`, with `Vercel-CDN-Cache-Control`, `CDN-Cache-Control`, `ETag`, Next/Vercel cache-status headers, and other stale headers removed. With [`markdown: true`](#opt-in-markdown), `Vary` includes `Accept` too, and a reader that prefers Markdown can get that instead. Ineligible responses return unchanged.
 
 Safety checks enforced in tests cover recursion blocking (`x-marque-bypass` returns `404` with `x-marque: loop-blocked` if routing loops), zero credential forwarding on self-fetches, and harmless spoofing because `User-Agent` is an unverified format hint on public pages only (see [`core/README.md`](../../core/README.md#user-agents)).
 
@@ -163,6 +168,7 @@ export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
 - **Freshness.** A stored page is reused for the upstream lifetime that remains, up to 5 minutes. After that, a page with an `ETag` is revalidated with `If-None-Match`, and a `304` renews it. Cacheable fetches request `Accept-Encoding: identity` when the reader permits it, because a compressed `200` and an uncompressed `304` can carry different `ETag`s, and [`CACHE.md`](./CACHE.md#uncompressed-fetches) explains the `requestIdentityEncoding` option (default `true`) that controls this. A page without an `ETag` is fetched again. Upstream errors reach the reader as they are.
 - **Public headers.** Compact responses keep `Cache-Control: private, no-store`, `User-Agent` in `Vary`, and no CDN cache or cache-status headers, so shared caches never store them. A reused page repeats a fixed list of safe headers, including `Content-Security-Policy`, `Strict-Transport-Security`, and `X-Robots-Tag`. It omits custom headers outside that list.
 - **Scope.** Memory belongs to one instance and is lost when Vercel recycles it or you redeploy. The cache never stores pages returned by `loadPage` in `createHandler` or pages served by a custom `createMiddleware({ loadPage })`. If `loadPage` returns `null`, the handler self-fetches the page and may cache it. Sites built with [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) have their compact bytes compiled at build time and do not use this option.
+- **Markdown.** With [`markdown: true`](#opt-in-markdown), the cache still holds compact HTML only. A request that prefers Markdown never reads, stores, or invalidates a cached page, so each one loads the page again. Cached HTML is sent with `Accept` in `Vary`, including pages stored before you turned Markdown on.
 
 `cache` also accepts an options object, or a cache made with `createCompactHtmlCache()`, which `handler.mjs` exports. Create that cache once at module scope to call its `stats()`, `invalidate(url)`, `invalidatePath(pathname)`, or `clear()`. In memory, each call returns at once and affects only the instance that runs it.
 
@@ -237,6 +243,9 @@ node .../adapters/vercel/overlay.mjs --output-dir .vercel/output (--paths /a/,/b
 | `--analytics-env <env>` | `production` (default) or `test`, for both kinds of analytics |
 | `--preview-oidc-self-access` | For a [collector in the same protected preview](#a-collector-in-the-same-protected-preview---preview-oidc-self-access). Needs `--analytics-http` and `--analytics-env test` |
 | `--profile` | Add `Server-Timing` and `X-Marque-Region` to compact pages, for [measuring a preview](#function-region-optional-experiment). Off by default |
+| `--markdown` | Answer readers whose `Accept` prefers Markdown with a [Markdown version](#opt-in-markdown) of the page, where that is smaller. Off by default |
+| `--site-origin <origin>` | The site's public origin, such as `https://example.com`, for `--markdown`. Used for absolute links and canonical URLs |
+| `--metrics` | Add [serving metrics](#serving-metrics) to each analytics event. Off by default. Does nothing without `--analytics-json` or `--analytics-http` |
 | `--middleware-path <name>` | Function name, one plain path segment. Default `_marque_middleware` |
 | `--quiet` | Print nothing on success |
 | `--help`, `-h` | Show the usage text |
@@ -244,7 +253,7 @@ node .../adapters/vercel/overlay.mjs --output-dir .vercel/output (--paths /a/,/b
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Done, including when there was nothing to change |
-| `1` | Refused or failed. This includes a flag value the build rejects, such as an invalid path or `--analytics-env` |
+| `1` | Refused or failed. This includes a flag value the build rejects, such as an invalid path, `--analytics-env`, or `--site-origin` |
 | `2` | Bad arguments: an unknown flag, no `--output-dir`, no paths without `--off`, or both `--paths` and `--paths-file` |
 
 [Analytics](#analytics) under the static site setup describes both analytics switches and how to roll out a collector. They work the same way here.
@@ -269,7 +278,7 @@ const summary = await overlayBuildOutput({
 });
 ```
 
-- **`overlayBuildOutput(options)`** adds or removes the overlay and resolves to a summary. It throws when it refuses. The options are `outputDir`, `paths`, `enabled` (default `true`, and `false` is `--off`), `analytics` (`--analytics-json`), `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `middlewarePath`, and `quiet`. It prints a report unless `quiet` is `true`.
+- **`overlayBuildOutput(options)`** adds or removes the overlay and resolves to a summary. It throws when it refuses. The options are `outputDir`, `paths`, `enabled` (default `true`, and `false` is `--off`), `analytics` (`--analytics-json`), `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `siteOrigin`, `metrics`, `middlewarePath`, and `quiet`. It prints a report unless `quiet` is `true`.
 - **`buildNativeStaticOutput(options)`** builds a whole `.vercel/output` from static files. It has [its own section](#building-the-output-from-static-files-buildnativestaticoutput).
 - **`findOutputStaticSource(outputDir, config, enrolledPath)`** returns the static file Vercel serves for a path as `{ file, rel, contentType }`, or `null`. `config` is the parsed `config.json`, whose `overrides` are applied. It throws if the file is ambiguous, behind a symlink, or not UTF-8 HTML.
 - **`stateFileForOutput(outputDir)`** returns the path of the [state file](#running-it-again-and-the-state-file).
@@ -285,11 +294,12 @@ The `overlayBuildOutput` summary has these fields.
 | `staleState` | Whether the state file was left from before the site was built again |
 | `middlewarePath` | The function's name. After a rollback, the name of the one removed |
 | `paths` | Enrolled paths, empty for a rollback |
-| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile` | The settings in effect. All but `analyticsEnv` are `false` for a rollback |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `metrics` | The settings in effect. All but `analyticsEnv` are `false` for a rollback. `metrics` is also `false` when both kinds of analytics are off |
+| `siteOrigin` | The checked site origin, or `null` |
 | `routesBefore`, `routesAfter` | Number of routes in `config.json` before and after this run. `routesBefore` includes Marque's own when an earlier overlay is still in place |
 | `funcBytes`, `funcGzipBytes` | Size of the function, `0` for a rollback |
 | `edgeLimitBytes` | The limit on `funcGzipBytes`, `1048576` |
-| `enrolledSummary` | One entry per page with `path`, `source` (file under `static/`), `rawBytes`, `compactBytes`, and `responseHeaders` (the site's own headers its compact page carries). Empty for a rollback |
+| `enrolledSummary` | One entry per page with `path`, `source` (file under `static/`), `rawBytes`, `compactBytes`, and `responseHeaders` (the site's own headers its compact page carries). With `markdown`, also `markdownBytes`, which is `null` for a page that keeps its compact HTML. With `metrics` in effect, also `compressed`, the [estimated sizes](#serving-metrics). Empty for a rollback |
 
 ### What it keeps, and where its routes go
 
@@ -307,6 +317,7 @@ The routes end up in this order.
 The overlay checks everything before it writes, so a refused run changes nothing. It refuses:
 
 - **Headers a compact page must not carry.** These are the same ones [`--headers-json`](#keeping-your-sites-headers---headers-json) refuses, such as `Cache-Control`, `Vary`, `Set-Cookie`, and `ETag`. Limit the rule to other paths. Header values that use `$` captures, such as `$1`, are refused too.
+- **Headers that would override Markdown's own.** With `--markdown` only. See [header rules in static builds](#header-rules-in-static-builds).
 - **Paths Marque's route would never reach.** An earlier redirect, rewrite, or other route that ends routing for an enrolled path stops the build. Enroll the final URL of the page. The one exception is a route with `has` or `missing` conditions that sets a `status` and no `dest`, such as a redirect from `www` to the main host. It runs before Marque, and other requests go on. A conditional route that sets `dest`, with or without a `status`, is refused.
 - **Conditional header rules.** Marque cannot evaluate `has` or `missing` for the compact page, and leaving the header out would lose it silently. A header rule with such conditions is refused, before the filesystem step and in the `hit` phase, if it matches an enrolled path and could apply to an eligible reader. So is a conditional `hit` route without `continue: true`. Make the rule unconditional, or limit it to other paths. A rule that can never apply to an eligible reader, such as one that needs a cookie, is allowed.
 - **Routes it cannot read.** In the same two phases, a `src` that is invalid or uses PCRE-only syntax, such as `\A` or `[[:alpha:]]`, is refused on any path, because JavaScript would not match it as Vercel does. A route that matches an enrolled path and has a field the overlay does not know, such as `transforms`, `mitigate`, `locale`, or `check`, is refused too.
@@ -395,7 +406,7 @@ await buildNativeStaticOutput({
 | `staticDir` | Required. Absolute path of the built files, which are copied and never modified. It must not contain `.vercel` or be inside it |
 | `paths` | Exact enrolled paths. Ignored when `enabled` is `false` |
 | `enabled` | Default `true`. `false` [turns Marque off](#turning-it-off-and-what-it-will-replace) |
-| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `middlewarePath` | The same as for [`overlayBuildOutput`](#calling-it-from-a-build-script) |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `siteOrigin`, `metrics`, `middlewarePath` | The same as for [`overlayBuildOutput`](#calling-it-from-a-build-script) |
 | `headerRules` | The header rules in your `vercel.json`, derived from it by your script. Each is exactly `{ src, headers }`, with `src` a regular expression. Those that match an enrolled path are built into its compact page. None are written to `config.json`, because Vercel adds them from `vercel.json` itself |
 | `assetRoutes` | Header routes to write to `config.json`, each exactly `{ src, headers, continue: true }` |
 | `crons` | `{ path, schedule }` entries to write to `config.json`. `schedule` is a five-field cron expression that Vercel accepts: numbers only, without setting both day of month and day of week |
@@ -434,7 +445,8 @@ The new output is prepared beside the old one and swapped in when complete. A fa
 | `changed` | `true` if either happened. Every emitting run replaces the output, so this does not compare contents |
 | `enabled`, `middlewarePath` | As passed in, or the defaults |
 | `paths` | Enrolled paths, empty when off |
-| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile` | The settings in effect. All but `analyticsEnv` are `false` when off |
+| `analytics`, `analyticsHttp`, `analyticsEnv`, `previewOidcSelfAccess`, `profile`, `markdown`, `metrics` | The settings in effect. All but `analyticsEnv` are `false` when off. `metrics` is also `false` when both kinds of analytics are off |
+| `siteOrigin` | The checked site origin, or `null` |
 | `overrideCount`, `routesCount` | Number of clean-URL overrides, and of routes in the emitted `config.json` before Vercel merges its own |
 | `crons` | The checked `crons` |
 | `funcBytes`, `funcGzipBytes`, `edgeLimitBytes`, `enrolledSummary` | The same as in the [`overlayBuildOutput` summary](#calling-it-from-a-build-script) |
@@ -460,7 +472,7 @@ node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
 
 This writes `../site-vercel/.vercel/output`, which `vercel deploy --prebuilt --cwd ../site-vercel` uploads (set the project as described in [Output folder](#output-folder)). The static files are copied byte for byte to `.vercel/output/static/` and keep Vercel's normal CDN caching.
 
-The build also runs `core.optimize()` on each enrolled page, verifies the exact UTF-8 bytes and sizes of the result, and bundles the compact pages privately in one Edge function (`pages.js`). A page that core cannot optimize stops the build. On each request the function only checks eligibility and returns the prepared bytes. It never fetches your site or parses HTML, and the bundle leaves out core's HTML optimizer.
+The build also runs `core.optimize()` on each enrolled page, verifies the exact UTF-8 bytes and sizes of the result, and bundles the compact pages privately in one Edge function (`pages.js`). A page that core cannot optimize stops the build. On each request the function only checks eligibility and returns the prepared bytes. It never fetches your site or parses HTML, and the bundle leaves out core's HTML optimizer. With [`--markdown`](#opt-in-markdown), the build also converts each page, and the function only picks a format.
 
 **Refreshing pages.** Compact pages change only when you build. Rebuild and redeploy every time the site changes.
 
@@ -476,14 +488,14 @@ Headers from `vercel.json`, such as security headers, are not carried over eithe
 [{ "src": "^/(.*)$", "headers": { "X-Content-Type-Options": "nosniff" } }]
 ```
 
-`src` is a regular expression that must match the whole path. The headers go on every matching response, including the compact page. The build stops if a rule that matches an enrolled path sets a cache or cache-status header, `Vary`, `Set-Cookie`, a content digest, a signature, or another header Marque controls, such as `Content-Type` or `Location`. Limit such a rule to other paths.
+`src` is a regular expression that must match the whole path. The headers go on every matching response, including the compact page. The build stops if a rule that matches an enrolled path sets a cache or cache-status header, `Vary`, `Set-Cookie`, a content digest, a signature, or another header Marque controls, such as `Content-Type` or `Location`. Limit such a rule to other paths. `--markdown` adds [three more checks](#header-rules-in-static-builds).
 
 ### What runs where
 
 - **Exact paths only.** The route is case-sensitive and matches `GET` on the final URL of the page, such as `/pricing/`. Requests for `/pricing` and `/pricing/index.html` redirect there first. Browsers and crawlers never match it, so they get the static file with its usual caching and no function run.
 - **The route has 14 `missing` headers.** On Vercel, a deployed `middlewarePath` route with 16 `missing` entries failed validation with `invalid_routes` (`"should NOT have more than 16 items"`), and one with 14 was accepted. That leaves 2 entries of headroom under the 16-item cap. The loop guard and the primary credential, protection, and preview headers stay in routing. `next-router-segment-prefetch`, `next-action`, and `HANDLER_ONLY_HEADERS` are left to the function. If Vercel passes a request carrying one of them through to it, `core.shouldOptimize()` rejects the request and the reader gets the original page. Vercel may also reject the request or handle the header itself before any middleware runs.
-- **The function is an Edge function.** `middlewarePath` requires `runtime: "edge"`. The function holds `prebuilt-runtime.mjs`, core's request policy, the compact pages, and the analytics modules when analytics is on. All of it uses Web APIs. Vercel's Edge functions accept `.js`, `.json`, and `.wasm` files, so the build renames the `.mjs` modules to `.js`. The bundle must stay under 1 MB after gzip, the limit on the Hobby plan.
-- **Any doubt means the original page.** A request that reaches the function with a query string, credentials, `Range`, or `no-transform` continues to the static file. So does one with a `cf-access-*` header, and so does any request that meets a damaged page entry or an error. Compact responses always carry `Cache-Control: private, no-store` and `Vary: User-Agent`.
+- **The function is an Edge function.** `middlewarePath` requires `runtime: "edge"`. The function holds `prebuilt-runtime.mjs`, core's request policy, the compact pages, core's `Accept` parser with `--markdown`, and the analytics modules when analytics is on. All of it uses Web APIs. Vercel's Edge functions accept `.js`, `.json`, and `.wasm` files, so the build renames the `.mjs` modules to `.js`. The bundle must stay under 1 MB after gzip, the limit on the Hobby plan.
+- **Any doubt means the original page.** A request that reaches the function with a query string, credentials, `Range`, or `no-transform` continues to the static file. So does one with a `cf-access-*` header, a [conditional request](#conditional-requests), and any request that meets a damaged page entry or an error. Compact responses always carry `Cache-Control: private, no-store` and `Vary: User-Agent`, or `Vary: User-Agent, Accept` with `--markdown`.
 - **The function has no public URL.** `/_marque_middleware` and everything under it answers `404`.
 
 **Loading pages on demand.** `createMiddleware({ paths, loadPage })` in `middleware.mjs` is a separate API for your own Edge middleware. It calls `loadPage` for the original HTML and runs `core.optimize()` on each eligible request. `prebuilt.mjs` does not use it.
@@ -502,7 +514,7 @@ Treat this as an opt-in experiment. Choose a region based on where your real rea
 
 `x-vercel-id` shows where the request entered Vercel, not necessarily where the middleware ran. On previews with West-coast ingress, both `--regions sfo1` and `--regions iad1,sfo1` ran the middleware in `sfo1`.
 
-To see where yours runs, build a preview with `--profile`. It adds `Server-Timing: marque;dur=<ms>` and `X-Marque-Region` to compact pages only, and is off by default. Leave it out of normal and production builds.
+To see where yours runs, build a preview with `--profile`. It adds `Server-Timing: marque;dur=<ms>` and `X-Marque-Region` to compact pages only, and is off by default. Leave it out of normal and production builds. To record time and region in production, use [`--metrics`](#serving-metrics), which adds them to analytics events and never changes a response.
 
 ```sh
 node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
@@ -532,7 +544,7 @@ Off by default. Neither switch changes a response.
 - `--analytics-json` writes one `marque.response.v1` JSON line per counted visit with `console.log`. Vercel's live log stream may not show every line. Use a live tail for spot checks only, and see [Counting events](#counting-events) before trusting a total.
 - `--analytics-http` POSTs each event to an HTTPS collector you run. It works with or without `--analytics-json`. [HTTP delivery](#http-delivery-to-your-own-collector) explains what counts as delivered.
 
-Add `--analytics-env test` for previews (the default is `production`). Coverage is partial here too, because requests with one of the 14 `missing` headers never reach the function. Compact events carry the reason `prebuilt` and the sizes measured at build time.
+Add `--analytics-env test` for previews (the default is `production`). Coverage is partial here too, because requests with one of the 14 `missing` headers never reach the function. Compact events carry the reason `prebuilt` and the sizes measured at build time. Add `--metrics` for [serving metrics](#serving-metrics).
 
 To roll out `--analytics-http`, follow these steps.
 
@@ -567,6 +579,7 @@ The offline tests build real output folders and serve them through a model of Ve
 - Compact responses keep `private, no-store` and your own headers, and `x-vercel-cache` never shows `HIT` for them.
 - Reader requests carrying either deferred header (`next-router-segment-prefetch`, `next-action`) match the unmodified baseline deployment and never return compact HTML. The baseline can be the original static page or the platform's own rejection, so do not expect `200` every time. For example, a synthetic `GET` with `Next-Action` got the same platform `403` with and without Marque. An `--off` preview is a good baseline.
 - Browsers get the full page before and after a reader visit.
+- With `--markdown`, a reader that asks for Markdown gets it, and one that does not gets compact HTML, as in [Check it on a preview](#check-it-on-a-preview).
 - Analytics lines appear in Runtime Logs, if you turned them on. This is a spot check, because a live stream can miss lines that were emitted. Check totals as described in [Counting events](#counting-events).
 
 [`verify-pilot.mjs`](./verify-pilot.mjs) automates part of this. It takes one enrolled path and one control path that is not enrolled, and checks every page against the SHA-256 of your local static build, original or compact. It also checks cache isolation and bypasses, and lists the analytics events to look for in Runtime Logs.
@@ -579,9 +592,99 @@ node adapters/vercel/verify-pilot.mjs --static-dir dist --path /pricing/ --contr
   --base-url https://<deployment>.vercel.app --phase on --require-cache-hit
 ```
 
-The rehearsal models only the rewrite and handler setup, so a pass says nothing about this static route or a deployment. The live run does not read Runtime Logs or test the deferred headers or `/_marque_middleware`, so check those yourself.
+The rehearsal models only the rewrite and handler setup, so a pass says nothing about this static route or a deployment. The live run always sends `Accept: text/html`. It does not read Runtime Logs or test Markdown, the deferred headers, or `/_marque_middleware`, so check those yourself.
 
 **Protected previews.** Bundling the compact pages means the function has no internal fetch for Deployment Protection to block. You still need authorized access to reach the preview. Do not send `x-vercel-protection-bypass`, `Cookie`, or `Authorization` with reader requests. Marque treats them as unsafe and serves the original page. `verify-pilot.mjs --help` shows how to add your own access in memory.
+
+## Opt-in Markdown
+
+Off by default. With it on, an eligible reader whose `Accept` prefers `text/markdown` gets the page as `Content-Type: text/markdown; charset=utf-8`. Other readers still get compact HTML, and browsers and crawlers still get the original. It never makes another request or page eligible.
+
+```js
+// Next.js or function-based site
+createHandler({ paths: ["/pricing"], markdown: true, siteOrigin: "https://example.com" });
+```
+
+```sh
+# existing Vercel build
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+  --markdown --site-origin https://example.com
+# static site
+node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
+  --paths /pricing/ --trailing-slash --clean-urls --markdown --site-origin https://example.com
+```
+
+`buildNativeStaticOutput` and `createMiddleware` take the same `markdown` and `siteOrigin` options. The builders convert each page at build time. `createHandler` and `createMiddleware` convert it on each request.
+
+- **Who gets it.** `Accept` must name `text/markdown`. A tie with `text/html` means HTML, and so does a missing or malformed `Accept`, or one with only wildcards.
+- **Only when it is smaller.** Markdown is served only when it has fewer bytes than both the original and the compact HTML. A page that is not smaller, or does not convert, gets compact HTML. A failed conversion never costs a reader the page.
+- **Pages with nothing to strip.** `createHandler` and `createMiddleware` can still serve such a page as Markdown if that is smaller than its HTML. Otherwise the original answers, unchanged. A static build refuses the page, with or without `--markdown`.
+- **`siteOrigin`.** Your site's exact public `http` or `https` origin, with no path, query, or credentials. Anything else throws, and the CLIs exit `1`. Relative links and canonical URLs resolve against it, never against the request's host, which can be a preview's. It is optional: without it, relative links stay relative, there is no `Source:` line, and only an absolute canonical URL is used.
+
+### Response headers
+
+| Header | Compact HTML | Markdown |
+| --- | --- | --- |
+| `Cache-Control` | `private, no-store` | `private, no-store` |
+| `Vary`, Markdown off | Includes `User-Agent` | Not served |
+| `Vary`, Markdown on | Includes `User-Agent` and `Accept` | Includes `User-Agent` and `Accept` |
+| `X-Content-Type-Options` | As your site sends it | Always `nosniff` |
+| `Link` | As your site sends it | Your site's, plus the page's canonical URL |
+| `X-Robots-Tag` | As your site sends it | Your site's, plus the page's restrictive robots rules |
+
+`createHandler` and `createMiddleware` keep the page's own `Vary` values and add what is missing. `Vary: *` stays `*`.
+
+Markdown has no `<head>`, so two headers say what the page's `<head>` did.
+
+- **Canonical URL.** It comes from `<link rel="canonical">`. A page that names none gets its enrolled path on `siteOrigin`. Nothing is added when your `Link` already names a canonical URL, or when the page names several different ones.
+- **Robots rules.** Restrictive `<meta name="robots">` rules, such as `noindex` or `max-snippet:0`, go before any crawler-specific rule in your `X-Robots-Tag`. General rules they contradict are dropped: `index` and `all` for `noindex` or `none`, and `follow` for `nofollow` or `none`. An indexable page stays indexable.
+
+### Header rules in static builds
+
+Vercel may put a header rule's value over the function's own. With `--markdown`, a build therefore stops if your site's rules set one of these on an enrolled page that has a Markdown version:
+
+- `X-Content-Type-Options` with any value but `nosniff`.
+- `X-Robots-Tag` or `Link` with a value that differs from the merged one above. The error prints the exact value to set for that path.
+
+A header your site does not set is safe. The checks apply to `--headers-json`, `headerRules`, and the rules `overlay.mjs` reads from `config.json`.
+
+### Conditional requests
+
+`If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-Unmodified-Since` ask about one exact version of a page, and Marque's copies have no validators. These requests are left to your site, with or without Markdown. Static builds and `createMiddleware` continue to the static file, and `createHandler` sends the request to your app. `loadPage` is not called.
+
+### Options in code
+
+| Option | `createHandler`, `createMiddleware` | `overlayBuildOutput`, `buildNativeStaticOutput`, `buildStaticOutput` | `createPrebuiltMiddleware` |
+| --- | --- | --- | --- |
+| `markdown` | Default `false` | Default `false` | Default `false`. Needs `prefersMarkdown` |
+| `siteOrigin` | Default `null` | Default `null` | Not an option. The build has already used it |
+| `metrics` | Default `false` | Default `false` | Default `false` |
+| `nowMs` | Clock in milliseconds. Default `performance.now()` | Not an option | No default. Without it, `processingUs` is `null` |
+| `readRegion` | Returns a region code such as `iad1`, and anything else counts as `null`. Default `VERCEL_REGION` | Not an option | No default. Without it, `region` is `null` |
+| `prefersMarkdown` | Default core's | Not an option | Required with `markdown` |
+| `htmlToMarkdown` | Default core's | Not an option | Not an option |
+| `markdownHeaders` | Not an option | Not an option | Your site's headers for Markdown, an object or a function of the path. Default `responseHeaders` |
+
+`markdown` and `metrics` must be `true` or `false`, and anything else throws. The builders generate the `createPrebuiltMiddleware` call, so you set its options only if you call it yourself. `createHandleRequest` takes the same options as `createHandler`.
+
+### Limits
+
+- **Bundle size.** Static builds put each page's Markdown, and its size estimates with `--metrics`, in the function's `pages.js` beside the compact HTML. All of it counts toward the 1 MB gzip limit, and a build over the limit is refused. Compare `funcGzipBytes` with `edgeLimitBytes` before you enroll many pages.
+- **Damaged entries.** The function checks each page against its build-time size. If the compact HTML does not match, its Markdown is not served either, and the static file answers. If only the Markdown is damaged, the compact HTML answers.
+- **Load.** With `createHandler`, every Markdown answer loads the page again, even with `cache: true`.
+
+### Check it on a preview
+
+```sh
+URL=https://<deployment>.vercel.app/pricing/
+for accept in "text/markdown" "text/html"; do
+  curl -sS -o /dev/null -D - -A "Claude-User/1.0" -H "Accept: $accept" "$URL" \
+    | grep -iE '^(HTTP|content-type|cache-control|vary|link|x-robots-tag|x-content-type-options|x-vercel-cache)'
+  echo ---
+done
+```
+
+The first answer should be `text/markdown` with `nosniff`, the second `text/html`. Both should have `private, no-store`, and `User-Agent` and `Accept` in `Vary`. If the first is HTML too, that page's Markdown was not smaller or did not convert. A static build says so for each page in its report and in `markdownBytes`.
 
 ## Opt-in response analytics
 
@@ -601,11 +704,36 @@ export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
 
 If your own sink is async, return its promise and pass `waitUntil` so Vercel does not suspend the function before the send finishes. The response never waits for it. `createHandler` has no default `waitUntil`. [HTTP delivery](#http-delivery-to-your-own-collector) shows a ready-made async sink.
 
-Each counted request produces one event whose `result` is `compact`, `original`, or `error`, with a `reason`. An event holds your configured path (or its `pageAliases` entry), the reader family, a timestamp, and byte counts. It never holds URLs, query strings, raw user agents, headers, IP addresses, HTML, or error messages. A sink that throws or rejects never affects serving. Marque does not report or retry a custom sink's failure, so check the destination itself. `createHttpSink` has its own retries and an `onError` callback.
+Each counted request produces one event whose `result` is `compact`, `original`, or `error`, with a `reason`. An event holds your configured path (or its `pageAliases` entry), the reader family, a timestamp, byte counts, and [serving metrics](#serving-metrics) if you turn them on. It never holds URLs, query strings, raw user agents, headers, IP addresses, HTML, or error messages. A sink that throws or rejects never affects serving. Marque does not report or retry a custom sink's failure, so check the destination itself. `createHttpSink` has its own retries and an `onError` callback.
 
 - **Coverage is partial.** The 15 unsafe headers in the rewrite's `missing` clause (`Cookie`, `Authorization`, `RSC`, and so on) keep those requests off the handler, so they produce no event. Request-bypass counts are therefore lower than on adapters that see every request. On non-Next deployments, a static file served by the `filesystem` step never reaches the handler either (the [static site setup](#analytics) counts those visits).
 - **Not counted:** browsers, crawlers, methods other than `GET`, the handler's own `404`s, and requests carrying `x-marque-bypass` or `x-middleware-subrequest`.
 - **Vercel's own request logs can show one visit twice.** The self-fetch forwards the reader's `User-Agent`, so it looks like a second reader request. Marque events count the visit once, and `loadPage` avoids the self-fetch.
+
+### Serving metrics
+
+Off by default. `metrics: true`, or `--metrics` on `overlay.mjs` and `prebuilt.mjs`, adds a `metrics` object to each analytics event. It never changes a response, and it does nothing without analytics.
+
+```json
+{"schema":"marque.metrics.v1","format":"html","processingUs":412,"region":"iad1","compression":"br","compressedBytesBefore":1710,"compressedBytesAfter":690}
+```
+
+| Field | Static builds | `createHandler`, `createMiddleware` |
+| --- | --- | --- |
+| `format` | `html` or `markdown` for a compact page. `null` when the static file answers, because the function does not see that response | The same for a compact page. For an original, `html` if Marque saw it declared as HTML, else `null` |
+| `processingUs` | The function's own time, in microseconds | Marque's own work only. Waiting for your app, `loadPage`, the page's body, the cache, or an analytics sink is left out |
+| `region` | `VERCEL_REGION` | `VERCEL_REGION`, or what `readRegion` returns |
+| `compression`, `compressedBytesBefore`, `compressedBytesAfter` | Estimates made at build time | Always `null`, because Marque does not compress these responses |
+
+`null` means unknown, never zero. An `error` event has no `format`.
+
+- **Region.** It is where the function ran, read from Vercel's `VERCEL_REGION` variable at runtime. Marque never takes it from a request header, which a client can set.
+- **Compressed sizes are estimates, not bytes on the wire.** The build compresses the original and each version it serves with Brotli (quality 4, text mode) and gzip (level 6). The function reports the pair for the coding the request's `Accept-Encoding` prefers, with Brotli on a tie. It reports `null` if the header names neither. Vercel compresses with its own settings.
+- **Static builds need an analytics switch.** With `--analytics-json` and `--analytics-http` both off, the build makes no size estimates, adds none to the function, and reports `metrics: false` in its summary.
+- **Not the same as `--profile`.** [`--profile`](#function-region-optional-experiment) adds `Server-Timing` and `X-Marque-Region` to responses, for measuring a preview. `--metrics` writes to events only.
+- **Markdown.** `htmlBytesAfter` is the size of what was served, so for a Markdown answer it is the Markdown's size. Turning on Markdown without `metrics` still adds the object, with only `format` filled in.
+
+**Upgrade whatever receives events first.** A collector from before `metrics` rejects events that have the object, and those events are lost. This applies to Markdown too. [Turn metrics on safely](../../analytics/README.md#turn-metrics-on-safely) has the order for both directions.
 
 ### HTTP delivery to your own collector
 
@@ -691,7 +819,7 @@ Browsers should keep your normal `cache-control`, show `x-vercel-cache: HIT` aft
 - Next 14 caches `GET` Route Handlers and `fetch()` by default, so keep both `export const dynamic = "force-dynamic"` and `cache: "no-store"` in the handler.
 - Vercel Deployment Protection rejects unauthenticated self-fetches on protected previews. Test on production or use `loadPage`, keeping protection-bypass tokens excluded from the rewrite.
 - Path matching is exact and case-sensitive. Raw files in `public/` may serve before `beforeFiles` rewrites, so enroll rendered routes.
-- Each reader request costs one function invocation plus one internal fetch (zero internal fetches with `loadPage` or a fresh page from `cache: true`), while browsers incur zero extra invocations.
+- Each reader request costs one function invocation plus one internal fetch (zero internal fetches with `loadPage`, or with a fresh page from `cache: true` unless the reader gets Markdown), while browsers incur zero extra invocations.
 - `overlay.mjs` copies only unconditional header rules onto compact pages. A header rule with `has` or `missing` conditions stops the build, in either phase, if it matches an enrolled path and could apply to an eligible reader. Conditional redirects and other status routes without `dest`, such as `www` to the main host, are allowed and run before Marque.
 - With `overlay.mjs`, the site's own routes from `vercel build` run in their original order before Marque's reader routes. Only the internal `404` for `/_marque_middleware` comes before them. The overlay checks these routes offline, so confirm redirects, headers, and functions such as `/api/*` on a preview. With `buildNativeStaticOutput`, [Vercel's merge changes that order](#route-order-after-vercel-merges).
 - Avoid downstream CDN rules that force a TTL on enrolled paths.
@@ -700,10 +828,22 @@ Browsers should keep your normal `cache-control`, show `x-vercel-cache: HIT` aft
 
 Remove `marqueRewrites(...)` from `beforeFiles` (or the Marque entries from `vercel.json` `rewrites`) and redeploy. Readers return to the original page immediately. The `/api/marque` route can stay or be deleted later because direct requests return only the public page or `404`. For an existing Vercel build, run [`overlay.mjs --off`](#rolling-back---off) or leave the overlay step out, then redeploy. For a site that calls `buildNativeStaticOutput`, [build with `enabled: false`](#turning-it-off-and-what-it-will-replace) and redeploy. Static sites rebuild with [`prebuilt.mjs --off`](#turning-it-off---off). To turn off only the cache, see [its rollback step](#enabling-checking-and-rolling-back).
 
+To turn off one feature and keep compact HTML, change its setting and deploy again. Nothing needs purging, because every Marque response is `private, no-store` and the compact page cache never holds Markdown.
+
+| Setup | Markdown only | Metrics only | All of Marque |
+| --- | --- | --- | --- |
+| Next.js or `vercel.json` with `createHandler` | `markdown: false` | `metrics: false` | Remove `marqueRewrites`, or the Marque `rewrites` entries |
+| `overlay.mjs` | Run it again without `--markdown` | Run it again without `--metrics` | `--off` |
+| `buildNativeStaticOutput` | `markdown: false` | `metrics: false` | `enabled: false` |
+| `prebuilt.mjs` | Build without `--markdown` | Build without `--metrics` | `--off` |
+| Your own `createMiddleware` | `markdown: false` | `metrics: false` | Remove the call from your middleware |
+
+Leaving an option out is the same as `false`. Events have a `metrics` object while either feature is on, so turn both off before you [downgrade a collector](../../analytics/README.md#turn-metrics-on-safely).
+
 ## Tests
 
 ```sh
-node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapters/vercel/overlay.test.mjs adapters/vercel/prebuilt.test.mjs adapters/vercel/verify-pilot.test.mjs
+node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapters/vercel/overlay.test.mjs adapters/vercel/prebuilt.test.mjs adapters/vercel/markdown-metrics.test.mjs adapters/vercel/verify-pilot.test.mjs
 ```
 
 `vercel.test.mjs` runs the shared Kestrel acceptance suite (`integration/acceptance/harness.mjs`) through the offline rewrite matcher and handler against real `core/index.mjs`, plus unit tests covering the 16-header `missing` cap, handler-only bypass headers, `loadPage` gating and homepage `/` mapping, flag-free Next regex compilation, `marqueHeaders` complement rules, internal routing header stripping, loop blocking, open-proxy `404`s, `vercel.json` parity, stale header removal, and opt-in analytics (outcomes, uncounted traffic, sink isolation, and redaction).
@@ -713,5 +853,7 @@ node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapt
 `overlay.test.mjs` covers `overlayBuildOutput` on synthetic Vercel builds: what it keeps, route order, inherited headers, every refusal, repeated runs, stale, edited, and orphaned output, restoring after a failed write, the `--off` rollback, the command line, and preview self-access. It covers `buildNativeStaticOutput` the same way: what it emits and serves, its marker, turning it off, the files and options it refuses, and restoring the old output after a failure. Regression tests cover conditional header rules, conditional routes with `dest`, the end of the `hit` phase, and routes the overlay cannot read. Both functions also run from npm and pnpm `node_modules` layouts.
 
 `prebuilt.test.mjs` covers both `createMiddleware` and `createPrebuiltMiddleware`. It runs the same acceptance suite, then builds a synthetic static site with `--analytics-json`, `--analytics-http`, both, analytics off, and Marque off, and checks what each visitor gets, that compact pages are prepared once and served unchanged, the files in the function, every refused build, and that a failed build leaves the previous output intact.
+
+`markdown-metrics.test.mjs` covers Markdown and serving metrics in all three static builders, `createHandler` with and without a cache, and `createMiddleware`. It compares whole responses and events under mixed concurrent requests. It also covers the canonical, robots, and `nosniff` headers, damaged page entries, pages that do not convert, `Accept-Encoding`, timing, region, and what each function bundle may contain.
 
 `verify-pilot.test.mjs` runs the preview verifier against its offline rehearsal and local loopback servers, and checks that each fault it looks for fails its own check.

@@ -28,7 +28,19 @@ The Worker runs only on the exact paths you enroll. When a user-initiated AI ret
 
    Entries containing `*`, `?`, `#`, whitespace, or missing a leading `/` are dropped and never widened.
 
-   Optionally set `MARQUE_READER_NO_TRANSFORM = "true"` in the same `[vars]` block to send generated reader HTML with `Cache-Control: private, no-store, no-transform`. It is off by default and only the exact string `"true"` turns it on. Browser responses and every pass-through response are never changed. See the RUM caveat below before enabling it.
+   Optionally set `MARQUE_READER_NO_TRANSFORM = "true"` in the same `[vars]` block to send generated reader copies, HTML or Markdown, with `Cache-Control: private, no-store, no-transform`. It is off by default and only the exact string `"true"` turns it on. Browser responses and every pass-through response are never changed. See the RUM caveat below before enabling it.
+
+   Optionally set `MARQUE_MARKDOWN = "true"` to answer readers whose `Accept` prefers Markdown with `Content-Type: text/markdown; charset=utf-8`. It is off by default. Readers that do not ask for Markdown, and pages core cannot safely convert, still get compact HTML. Generated copies in either format carry `Cache-Control: private, no-store` and `Vary: User-Agent, Accept`.
+
+   Markdown also needs `MARQUE_SITE_ORIGIN`, your site's exact public origin. Markdown names its source and resolves links with it, never with the request's own host, which can be a `workers.dev` or local address.
+
+   ```toml
+   # in the same [vars] block
+   MARQUE_MARKDOWN = "true"
+   MARQUE_SITE_ORIGIN = "https://kestrel.example"
+   ```
+
+   It must be an `http` or `https` origin without a path, query, fragment, or credentials. While it is missing or invalid, readers keep getting compact HTML and no error is raised, so check for `Content-Type: text/markdown` after you deploy. In code, pass `markdown: true` and `siteOrigin` to `createWorker()`. The variable replaces `siteOrigin`, an invalid `siteOrigin` throws a `TypeError`, and an invalid variable never falls back to it.
 
 4. **Deploy** from a checkout of the full repository because the Worker imports `../../core/index.mjs` and `../../analytics/index.mjs`.
 
@@ -87,7 +99,7 @@ curl -s -A "Claude-User/1.0" -H "Cookie: a=b" "$URL" | wc -c # signed-in request
 - Never store optimized responses with `caches.default.put()`, and never add `User-Agent` to `cf.cacheKey`. Cloudflare ignores `Vary: User-Agent`, so cache isolation relies on running the Worker in front of the cache together with `private, no-store`.
 - Cache the origin subrequest only with narrowly scoped exact-path Cache Rules on approved public HTML. Never apply "Cache Everything" or other cache-all rules to dynamic, session, or credential paths.
 - Cloudflare features that inject HTML after the Worker runs, such as Web Analytics or Real User Monitoring (RUM), change both the original and the compact bodies and break exact byte and SHA-256 verification. Turn off automatic HTML injection on just the staging hostname or test paths, for example with a Configuration Rule that enables **Disable Real User Monitoring (RUM)** (`disable_rum: true`, [Configuration Rules settings](https://developers.cloudflare.com/rules/configuration-rules/settings/)). Adding `Cache-Control: no-transform` to the source HTML is not a workaround, because Marque's core policy bypasses any response with `no-transform`.
-- If you cannot add a narrowly scoped Configuration Rule, set the Worker variable `MARQUE_READER_NO_TRANSFORM = "true"` instead. It adds `no-transform` to generated reader HTML only, so browsers keep automatic analytics (RUM) while Cloudflare does not inject scripts into the reader copy. It is off by default, and the default reader `Cache-Control: private, no-store` is unchanged unless the value is exactly `"true"`. The tradeoff is that `no-transform` may also stop edge compression on that reader response, so compare wire sizes on the reader path before and after enabling it. Never put `no-transform` on the source HTML, because Marque bypasses any source response that carries it. While automatic analytics stay on for browser responses, any post-Worker change to browser HTML, even whitespace left around an injected script, makes the browser copy differ from the origin and can fail the strict byte checks in `verify.mjs`, so run pinned byte checks on a clean staging hostname or with an exact-path RUM exclusion.
+- If you cannot add a narrowly scoped Configuration Rule, set the Worker variable `MARQUE_READER_NO_TRANSFORM = "true"` instead. It adds `no-transform` to generated reader copies only, HTML or Markdown, so browsers keep automatic analytics (RUM) while Cloudflare does not inject scripts into the reader copy. It is off by default, and the default reader `Cache-Control: private, no-store` is unchanged unless the value is exactly `"true"`. The tradeoff is that `no-transform` may also stop edge compression on that reader response, so compare wire sizes on the reader path before and after enabling it. Never put `no-transform` on the source HTML, because Marque bypasses any source response that carries it. While automatic analytics stay on for browser responses, any post-Worker change to browser HTML, even whitespace left around an injected script, makes the browser copy differ from the origin and can fail the strict byte checks in `verify.mjs`, so run pinned byte checks on a clean staging hostname or with an exact-path RUM exclusion.
 - If your origin serves different HTML by `User-Agent`, those variants mix under the URL cache key. Marque assumes one shared origin HTML per enrolled URL.
 - Workers Free allows roughly 10 ms of CPU time per request. Remove any page that approaches that budget from the route list without widening routes.
 - The Worker calls `ctx.passThroughOnException()` before running any Marque code so an unhandled exception falls back to the origin. Cloudflare does not document whether `passThroughOnException()` covers CPU-limit errors (1102), so drop slow pages from your routes.
@@ -127,6 +139,19 @@ Each counted request produces one event with one result, for the response the Wo
 
 `page` is a path or alias you configured, never the requested URL. Everything else is a timestamp, a byte count, or a value from a fixed list. Events never contain URLs, query strings, raw user agents, header values, cookies, IP addresses, request IDs, HTML, or error messages.
 
+With Markdown or metrics on, events can also carry a `metrics` object:
+
+```json
+{"schema":"marque.metrics.v1","format":"markdown","processingUs":null,"region":null,"compression":null,"compressedBytesBefore":null,"compressedBytesAfter":null}
+```
+
+- **`format`** is `html` or `markdown` for a compact page, and `null` for an original or an error.
+- **`processingUs`** needs `MARQUE_METRICS = "true"`. It is how long Marque worked on the page, in microseconds. Timing starts in core's `onProcessingStart`, once your origin's whole response body has been read, so it includes neither the wait for the response headers nor the body download. **Expect `null` in production.** Workers [freeze the clock between I/O](https://developers.cloudflare.com/workers/runtime-apis/performance/), and this work is synchronous CPU work, so usually no time appears to pass. Marque then reports `null`, meaning unknown, never zero. It is also `null` when the hook did not run, such as for a bypassed request, an ineligible, unreadable, or empty page, or a core without the hook.
+- **`region`** is always `null`. A Cloudflare location code says where a request arrived, not a region your Worker is set to run in, and Marque does not guess one from headers.
+- **The compression fields** are always `null`, because Cloudflare compresses after the Worker.
+
+Metrics reach JSON lines and callbacks only. The Analytics Engine columns below do not include them.
+
 ### Turn it on with Workers Analytics Engine
 
 Uncomment the binding in `wrangler.toml` and deploy:
@@ -144,6 +169,7 @@ These `[vars]` adjust it. Each is read per request from that deployment's own `e
 | `MARQUE_ANALYTICS_ENV` | `"production"` (default when unset or empty) or `"test"`. Any other value is recorded as `"test"`, so a typo never inflates production numbers. |
 | `MARQUE_ANALYTICS_JSON` | Exactly `"true"` also writes each event as a JSON line. |
 | `MARQUE_ANALYTICS_ENABLED` | Exactly `"false"` turns off the binding and the JSON lines without removing them. It does not turn off an `analytics` option set in code. |
+| `MARQUE_METRICS` | Exactly `"true"` adds [serving metrics](#what-an-event-contains) to each event. Off by default, and does nothing without analytics. In code: `metrics: true`. |
 | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID, such as `'{"/pricing":"pricing"}'`. Aliases use ASCII letters, digits, and `_ . / -`. Invalid JSON and invalid aliases are ignored. |
 
 Keep staging and `verify.mjs` traffic separate from production, because the verifier sends real reader requests. Set `MARQUE_ANALYTICS_ENV = "test"` on the staging deployment, use a separate dataset, or do both as in the commented `[env.staging]` example in `wrangler.toml`.
