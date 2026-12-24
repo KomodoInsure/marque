@@ -4,6 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { gzipSync } from "node:zlib";
 import { htmlToMarkdown, optimize, optimizeHtml } from "./index.mjs";
+import { parseMarkdownActions } from "./actions.mjs";
+import { renderPlanFitForm } from "../examples/agent-discovery/pages.mjs";
 import { formatCanonicalLink, hasCanonicalLinkHeader, mergeRobotsTag } from "./optimize.mjs";
 
 const URL_ = "https://aster.example/pricing";
@@ -599,4 +601,57 @@ test("a throwing onProcessingStart getter reports runtime_error and leaves the r
   assert.equal(res.bodyUsed, false);
   assert.equal(await res.text(), PAGE);
   assert.deepEqual(decisions, [{ outcome: "fallback", reason: "runtime_error", bytesBefore: null, bytesAfter: null }]);
+});
+
+test("a GET form reaches Markdown readers as an action, in fewer bytes than the compact HTML", async () => {
+  const source = renderPlanFitForm({ agentHead: true, origin: "https://aster.example" });
+  let decision;
+  const served = await optimize(request(), page(source), PATHS, { markdown: true, onDecision: d => (decision = d) });
+  assert.equal(served.headers.get("content-type"), "text/markdown; charset=utf-8");
+  const markdown = await served.text();
+  assert.deepEqual([decision.format, decision.bytesAfter], ["markdown", utf8Bytes(markdown)]);
+  assert.ok(decision.bytesAfter < utf8Bytes(optimizeHtml(source)));
+  const [action] = parseMarkdownActions(markdown);
+  assert.equal(action.endpoint, "https://aster.example/plan-fit/result");
+  assert.deepEqual(action.fields.map(f => f.name), ["employees", "guests", "identity", "require_guest_idp", "scim", "guest_provisioning"]);
+
+  const relative = await optimize(request(), page(source), PATHS, { markdown: true, url: null });
+  assert.equal(parseMarkdownActions(await relative.text())[0].endpoint, "/plan-fit/result");
+});
+
+test("a page whose actions outweigh its tags is served as compact HTML, with the form itself", async () => {
+  const body = `<main><h1>Find</h1><p>Search every guide we publish here.</p><form action="/s"><input name=q><button>Go</button></form></main>`;
+  const served = await optimize(request(), page(html(HEAVY, body)), PATHS, { markdown: true });
+  assert.equal(served.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.match(await served.text(), /<form action="\/s">/);
+});
+
+test("a form that CSS hides never reaches text/markdown", async () => {
+  const filler = "<p>Every plan includes support, exports and a full audit log for your team.</p>".repeat(4);
+  const form = attrs => `<form action="/secret-form" ${attrs}><input name="q"><button>Go</button></form>`;
+  const cases = [
+    ["", "", true],
+    [".hide{display:none}", 'class="hide"', false],
+    ["", 'style="display: /* c */ none"', false],
+    ["@media (max-width:600px){.hide{display:none}}", 'class="hide"', false],
+    ["main>form{display:none}", "", false],
+  ];
+  for (const [css, attrs, isListed] of cases) {
+    const source = html(`${HEAVY}<style>${css}</style>`, `<main><h1>Plans</h1>${filler}${form(attrs)}</main>${"<div class='spacer-element-with-a-long-name'></div>".repeat(20)}`);
+    for (const url of [undefined, null]) {
+      const served = await optimize(request(), page(source), PATHS, { markdown: true, ...(url === null && { url }) });
+      assert.equal(served.headers.get("content-type"), "text/markdown; charset=utf-8");
+      assert.equal(/## Actions|secret-form/.test(await served.text()), isListed, css);
+    }
+  }
+});
+
+test("onOriginalHtml gets the page that a compact result was made from, and cannot disturb serving", async () => {
+  const seen = [];
+  const compact = await optimize(request({ accept: "text/html" }), page(PAGE), PATHS, { onOriginalHtml: (...args) => seen.push(args) });
+  assert.deepEqual(seen, [[PAGE]]);
+  assert.equal(await compact.text(), optimizeHtml(PAGE));
+  const failing = await optimize(request({ accept: "text/html" }), page(PAGE), PATHS, { onOriginalHtml: () => { throw new Error("no"); } });
+  assert.equal(await failing.text(), optimizeHtml(PAGE));
+  await optimize(request(), page(PAGE), PATHS, { markdown: true, onOriginalHtml: () => assert.fail("Markdown was served") });
 });

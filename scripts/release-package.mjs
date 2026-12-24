@@ -51,6 +51,7 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "package.json",
   "core/index.mjs",
   "core/html.mjs",
+  "core/actions.mjs",
   "core/markdown.mjs",
   "core/negotiation.mjs",
   "core/optimize.mjs",

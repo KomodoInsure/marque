@@ -75,7 +75,7 @@ jobs:
           if grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"; then
             echo "tarball contains unexpected adapter files"; exit 1
           fi
-          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md; do
+          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
@@ -118,7 +118,7 @@ jobs:
             for f in $hidden; do mv "node_modules/marque/$f.hidden" "node_modules/marque/$f"; done
           }
           core='
-            const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "htmlToMarkdown", "isReader", "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize"];
+            const expected = ["DEFAULT_MAX_BYTES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "extractActions", "htmlToMarkdown", "isReader", "optimize", "optimizeHtml", "prefersMarkdown", "shouldOptimize"];
             check(JSON.stringify(Object.keys(m).sort()) === JSON.stringify(expected), "exports " + Object.keys(m));
             const out = m.optimizeHtml("<!doctype html><html><head><title>Plans</title><style>p{color:red}</style><script src=/a.js></script></head><body><main><h1>Plans</h1><p>The team plan costs $15 per seat per month, billed annually.</p><a href=/contact>Contact sales</a></main></body></html>");
             check(!out.includes("<script") && !out.includes("<style") && out.includes("$15 per seat"), "optimizeHtml did not strip page weight: " + out);

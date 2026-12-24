@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 
 import { EXIT_CODES, runCheck } from "../cli/check.mjs";
 import { analyzeHtml } from "../cli/analyze.mjs";
+import { optimizeHtml } from "../core/index.mjs";
 import { formatHuman, formatJson } from "../cli/format.mjs";
 import * as F from "./check-fixtures/pages.mjs";
 
@@ -1567,5 +1568,104 @@ Use --verbose for more headers, removed scripts, and finding codes.
       if (verbose) for (const name of ["Set-Cookie", "Cookie", "Authorization"]) assert.match(out, new RegExp(`^ {2}${name} +\\[redacted\\]$`, "m"));
     }
     assert.match(formatHuman(makeReport({ responseHeaders: { "set-cookie": "present" } }), { verbose: true }), /^ {2}Set-Cookie +present$/m);
+  });
+});
+
+// ===========================================================================
+// --expect-action: forms a reader can submit without JavaScript
+
+describe("--expect-action", () => {
+  const PAGE_URL = `${KESTREL}/plan-fit`;
+  const actionOf = r => assertionOf(r.report, "expect-action").map(a => [a.target, a.ok, a.reason]);
+  const FORM = `<form action="/plan-fit/result" toolname="check_plan_fit_form"><input name="seats" type="number" required>
+<select name="plan"><option value="a">A</option><option value="unknown">Unknown</option></select>
+<input type="checkbox" name="t" value="1"><input type="checkbox" name="t" value="2"><button>Check</button></form>`;
+  const pageWith = body => `<!doctype html><title>Plan fit</title><script src="/a.js"></script><main><h1>Plan fit</h1><p>Check which plan fits your team before you buy.</p>${body}</main>`;
+
+  test("method and path, path, full URL and tool name all pass", async () => {
+    const r = await checkFile(pageWith(FORM), PAGE_URL, [
+      "--expect-action", "GET:/plan-fit/result", "--expect-action", "/plan-fit/result",
+      "--expect-action", `${KESTREL}/plan-fit/result?token=topsecret`, "--expect-action=check_plan_fit_form",
+    ]);
+    assert.equal(r.code, EXIT_CODES.pass, r.out);
+    assert.deepEqual(actionOf(r), [
+      ["GET:/plan-fit/result", true, "action_contract_kept"], ["/plan-fit/result", true, "action_contract_kept"],
+      ["/plan-fit/result", true, "action_contract_kept"], ["check_plan_fit_form", true, "action_contract_kept"],
+    ]);
+    assert.ok(finding(r.report, "structural_check_only"));
+    assert.doesNotMatch(r.out, /topsecret|https?:|kestrel\.example/);
+    const lv = await checkFile(F.LV_PLAIN_FORM_HTML, `${LV}/plan-fit`, ["--expect-action", "GET:/plan-fit/result"]);
+    assert.equal(lv.code, EXIT_CODES.pass);
+  });
+
+  for (const [label, body, spec, reason] of [
+    ["no such form", "", "/plan-fit/result", "action_not_found"],
+    ["another path", FORM, "/other", "action_not_found"],
+    ["an unusable target", FORM, "GET:javascript:void(0)", "action_not_found"],
+    ["another method", FORM, "POST:/plan-fit/result", "action_method_mismatch"],
+    ["a POST form", FORM.replace("<form", '<form method="post"'), "/plan-fit/result", "action_unsupported_method"],
+    ["a script-only button", FORM.replace("<button>", '<button type="button">'), "check_plan_fit_form", "action_missing_native_submit"],
+    ["a script-only form", "<form><input name=q><button>Go</button></form>", "/plan-fit", "action_missing_action"],
+    ["a token field", FORM.replace("<button>", '<input type="hidden" name="csrf_token" value="hunter2"><button>'), "/plan-fit/result", "action_sensitive_input"],
+    ["a hidden form", `<div hidden>${FORM}</div>`, "/plan-fit/result", "action_form_hidden"],
+    ["a form hidden by CSS", `<style>.old{display:none}</style><div class="old">${FORM}</div>`, "/plan-fit/result", "action_form_hidden"],
+    ["another origin", FORM.replace('"/plan-fit', '"https://user:hunter2@api.example/plan-fit'), "check_plan_fit_form", "action_credentialed_action"],
+  ]) {
+    test(`${label} -> blocked, ${reason}`, async () => {
+      for (const extra of [[], ["--markdown"]]) {
+        const r = await checkFile(pageWith(body), PAGE_URL, ["--expect-action", spec, ...extra]);
+        assert.equal(r.code, EXIT_CODES.blocked, r.out);
+        assert.deepEqual(actionOf(r).map(a => a.slice(1)), [[false, reason]]);
+        assert.doesNotMatch(r.out, /hunter2|https?:|api\.example|void\(0\)/);
+      }
+    });
+  }
+
+  test("a contract that changes in the compact HTML is blocked", () => {
+    const original = pageWith(FORM);
+    const run = (from, to, spec = "/plan-fit/result") => {
+      assert.ok(original.includes(from), from);
+      return analyzeHtml({ originalHtml: original, transformedHtml: original.replace(from, to), baseUrl: PAGE_URL, assertions: { expectAction: [spec] } });
+    };
+    for (const [from, to, reason] of [
+      [FORM, "", "html_action_missing"],
+      ['"/plan-fit/result"', '"/plan-fit/other"', "html_endpoint_changed"],
+      ["<button>", "<button disabled>", "html_action_missing"],
+      ['name="seats"', 'name="seat"', "html_field_dropped"],
+      ["<button>", "<input name=more><button>", "html_field_added"],
+      [" required", "", "html_required_changed"],
+      ['<input type="checkbox" name="t" value="2">', "", "html_repeated_changed"],
+      ['<option value="unknown">Unknown</option>', "", "html_values_changed"],
+    ]) {
+      const { status, assertions } = run(from, to);
+      assert.deepEqual([status, assertions[0].ok, assertions[0].reason], ["blocked", false, reason]);
+    }
+    assert.equal(run('"/plan-fit/result"', '"/x"', "check_plan_fit_form").assertions[0].reason, "html_endpoint_changed");
+  });
+
+  test("the original page's CSS and ids decide for the compact HTML too, and the result keeps contracts to itself", () => {
+    const run = body => {
+      const originalHtml = pageWith(body);
+      return analyzeHtml({ originalHtml, transformedHtml: optimizeHtml(originalHtml), baseUrl: PAGE_URL, assertions: { expectAction: ["/plan-fit/result"] } });
+    };
+    assert.equal(run(`<script id="f"></script>${FORM.replace("<form", '<form id="f"').replace("</form>", '</form><button form="f">Go</button>')}`).assertions[0].reason, "action_ambiguous_form_ownership");
+    assert.equal(run(`<style>${"b{display:none}".repeat(20_001)}</style>${FORM}`).assertions[0].reason, "action_too_many_css_rules");
+    const analysis = run(FORM.replace("<button>", '<input type="hidden" name="ref" value="hidden-default"><button>'));
+    assert.equal(analysis.assertions[0].ok, true);
+    assert.doesNotMatch(JSON.stringify(analysis), /hidden-default|https?:|kestrel/);
+    assert.deepEqual(Object.keys(analysis).sort(), Object.keys(analyzeHtml({ originalHtml: 1, transformedHtml: 1 })).sort());
+  });
+
+  test("not evaluated, unreadable and empty targets", async () => {
+    const path = await fixtureFile(pageWith(FORM));
+    const spec = `GET:${KESTREL}/plan-fit/result?k=topsecret`;
+    const bypass = await check(["check", "--file", path, "--json", "--expect-action", spec]);
+    assert.equal(bypass.code, EXIT_CODES.bypass);
+    assert.deepEqual(actionOf(bypass), [["GET:/plan-fit/result", null, "not evaluated: no rewrite"]]);
+    const { assertions } = analyzeHtml({ originalHtml: "<!--", transformedHtml: "x", assertions: { expectAction: [spec] } });
+    assert.deepEqual(assertions, [{ kind: "expect-action", target: "GET:/plan-fit/result", ok: false, reason: "analysis_incomplete" }]);
+    assert.equal((await check(["check", "--file", path, "--expect-action", " "])).code, EXIT_CODES.usage);
+    const human = await check(["check", "--file", path, "--public", "--url", PAGE_URL, "--expect-action", "POST:/plan-fit/result"]);
+    assert.match(human.out, /FAIL {2}expect-action "POST:\/plan-fit\/result" \(action method mismatch\)/);
   });
 });

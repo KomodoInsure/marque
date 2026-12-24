@@ -187,13 +187,14 @@ export function createServingExtras({
    * both versions of the HTML. The page keeps its own body, so that it can still answer.
    * @param {Response} page
    * @param {() => Headers} readHeaders the headers of the answer, but for what Markdown itself needs
-   * @param {{ path: string, bytesBefore: number, bytesAfter: number }} about the page's own path, and core's sizes
+   * @param {{ path: string, bytesBefore: number, bytesAfter: number, originalHtml?: string }} about the page's own
+   *   path, core's sizes, and what core made the page from, unless it is still the original
    * @returns {Promise<{ response: Response, format: "markdown", facts: object } | null>}
    */
-  async function toMarkdown(page, readHeaders, { path, bytesBefore, bytesAfter }) {
+  async function toMarkdown(page, readHeaders, { path, bytesBefore, bytesAfter, originalHtml }) {
     try {
       const html = await page.clone().text();
-      const text = await convert(html, { url: origin === null ? undefined : new URL(path, origin).href });
+      const text = await convert(html, { url: origin === null ? undefined : new URL(path, origin).href, originalHtml });
       if (typeof text !== "string" || text.trim() === "" || text.includes("\0") || !text.isWellFormed()) return null;
       const bytes = new TextEncoder().encode(text);
       if (!(bytes.byteLength < bytesAfter && bytes.byteLength < bytesBefore)) return null;
@@ -224,17 +225,20 @@ export function createServingExtras({
      * core.optimize(), with its decision, and with the wait for the body left out of the measured time: core
      * says when it has the whole body. It gives up on a binary or oversized one before the end, and so does this.
      * The stopwatch is running when it returns.
-     * @returns {Promise<{ response: Response, rewritten: boolean, decision: object | null }>}
-     *   `response` is `page` itself, with its body still readable, unless `rewritten`
+     * @returns {Promise<{ response: Response, rewritten: boolean, decision: object | null, originalHtml?: string }>}
+     *   `response` is `page` itself, with its body still readable, unless `rewritten`. With `markdown` on, a
+     *   rewritten page comes with its original text, which says which of its forms are hidden
      */
     async optimizePage(request, page, paths, stopwatch) {
       let decision = null;
+      let originalHtml;
       const options = { onDecision: (snapshot) => { decision = snapshot; } };
+      if (markdown) options.onOriginalHtml = (html) => { originalHtml = html; };
       if (stopwatch !== IDLE_STOPWATCH) options.onProcessingStart = () => { stopwatch.resume(); };
       stopwatch.pause();
       try {
         const response = await optimize(request, page, paths, options);
-        return { response, rewritten: response !== page, decision };
+        return { response, rewritten: response !== page, decision, originalHtml };
       } finally {
         stopwatch.resume(); // does nothing if core already said that it has the body
       }
@@ -244,8 +248,8 @@ export function createServingExtras({
      * The version of a compact page to send. With `markdown` on, both versions vary on Accept, and a page
      * that has no usable Markdown keeps its compact HTML.
      * @param {Response} compact a rewritten response with its final headers
-     * @param {{ path: string, decision: { bytesBefore: number, bytesAfter: number } | null }} [markdownOf] the
-     *   page's own path and core's decision, for a request that wants Markdown
+     * @param {{ path: string, decision: { bytesBefore: number, bytesAfter: number } | null, originalHtml?: string }} [markdownOf]
+     *   the page's own path, and what optimizePage() returned, for a request that wants Markdown
      * @returns {Promise<{ response: Response, format: "html" | "markdown", facts: object }>} `facts` holds the
      *   event's reason and byte counts where core's own decision does not have them
      */
@@ -254,8 +258,8 @@ export function createServingExtras({
       if (!markdown) return asHtml;
       varyOnAccept(compact.headers);
       if (!markdownOf) return asHtml;
-      const { path, decision } = markdownOf;
-      const converted = await toMarkdown(compact, () => compact.headers, { path, ...decision });
+      const { path, decision, originalHtml } = markdownOf;
+      const converted = await toMarkdown(compact, () => compact.headers, { path, ...decision, originalHtml });
       if (converted === null) return asHtml;
       release(compact);
       return converted;
@@ -466,10 +470,10 @@ export function createHandler({
   async function rewrite({ orig, target, stopwatch }, page, wantsMarkdown = false) {
     try {
       const optimized = await extras.optimizePage(orig, page, enrolled, stopwatch);
-      const { response, rewritten, decision } = optimized;
+      const { response, rewritten, decision, originalHtml } = optimized;
       if (rewritten) {
         finishHeaders(response.headers);
-        return { response, rewritten, decision };
+        return { response, rewritten, decision, originalHtml };
       }
       const served = wantsMarkdown ? await extras.representUnchanged(optimized, { path: target, finishHeaders }) : null;
       return served === null ? { response: clean(response), rewritten, decision } : { served, rewritten, decision };
@@ -480,14 +484,14 @@ export function createHandler({
 
   async function serve(visit, page, wantsMarkdown) {
     const { target, tracker, stopwatch } = visit;
-    const { response, rewritten, decision, served: unchanged } = await rewrite(visit, page, wantsMarkdown);
+    const { response, rewritten, decision, originalHtml, served: unchanged } = await rewrite(visit, page, wantsMarkdown);
     if (decision) tracker?.observeDecision(decision);
     stopwatch.resume();
     if (!rewritten && !unchanged) {
       tracker?.recordResponse(response, { rewritten, ...extras.eventFields(originalFormat(response), stopwatch) });
       return response;
     }
-    const served = unchanged ?? await extras.represent(response, wantsMarkdown ? { path: target, decision } : undefined);
+    const served = unchanged ?? await extras.represent(response, wantsMarkdown ? { path: target, decision, originalHtml } : undefined);
     tracker?.recordResponse(served.response, { rewritten: true, ...served.facts, ...extras.eventFields(served.format, stopwatch) });
     return served.response;
   }
