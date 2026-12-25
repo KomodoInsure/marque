@@ -84,7 +84,7 @@ jobs:
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
-          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/http.mjs package/analytics/queue.mjs package/analytics/redis.mjs package/analytics/aws.mjs package/analytics/postgres.mjs package/analytics/ingress.mjs package/analytics/posthog.mjs package/analytics/README.md package/analytics/QUEUE.md package/analytics/POSTHOG.md package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/measure.mjs package/cli/report.mjs package/cli/transport.mjs; do
+          for f in package/analytics/index.mjs package/analytics/schema.mjs package/analytics/sinks.mjs package/analytics/http.mjs package/analytics/queue.mjs package/analytics/redis.mjs package/analytics/aws.mjs package/analytics/postgres.mjs package/analytics/ingress.mjs package/analytics/posthog.mjs package/analytics/README.md package/analytics/QUEUE.md package/analytics/POSTHOG.md package/cli/audit.mjs package/cli/analyze.mjs package/cli/format.mjs package/cli/headers.mjs package/cli/measure.mjs package/cli/report.mjs package/cli/transport.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           if grep -E '^package/(\.github|examples|integration|scripts|release|core/scripts)/|\.test\.mjs$' "$pack/files.txt"; then
@@ -212,10 +212,12 @@ jobs:
           '
 
           test "$(head -n 1 node_modules/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
+          test "$(head -n 1 node_modules/marque/cli/audit.mjs)" = '#!/usr/bin/env node' || { echo "cli/audit.mjs lost its shebang"; exit 1; }
           test "$(head -n 1 node_modules/marque/cli/report.mjs)" = '#!/usr/bin/env node' || { echo "cli/report.mjs lost its shebang"; exit 1; }
           test "$(head -n 1 node_modules/marque/cli/measure.mjs)" = '#!/usr/bin/env node' || { echo "cli/measure.mjs lost its shebang"; exit 1; }
           test -x node_modules/.bin/marque
           ./node_modules/.bin/marque --help | grep -q 'marque check'
+          ./node_modules/.bin/marque audit --help | grep -q 'marque audit'
           ./node_modules/.bin/marque report --help | grep -q 'marque report'
           ./node_modules/.bin/marque measure --help | grep -q 'marque measure'
           printf '%s\n' "$event" | ./node_modules/.bin/marque report --json > report.json
@@ -256,6 +258,9 @@ jobs:
           <body><main><h1>Products</h1><p>Every desk and chair ships with a five-year warranty.</p><ul class="product-feature-list">$items</ul></main></body>
           </html>
           HTML
+          mkdir audit-site
+          cp fixture.html audit-site/pricing.html
+          ./node_modules/.bin/marque audit --dir audit-site --public --emit-paths | grep -qF '"/pricing"'
           ./node_modules/.bin/marque check --file actions-fixture.html --public --url https://site.example/products --actions actions.json --preview-out actions-preview.html
           ./node_modules/.bin/marque check --file actions-fixture.html --public --url https://site.example/products --actions actions.json --markdown --preview-out actions-preview.md
           for f in actions-preview.html actions-preview.md; do

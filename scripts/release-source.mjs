@@ -128,6 +128,7 @@ export const REQUIRED_FILES = Object.freeze([
   "analytics/QUEUE.md",
   "analytics/POSTHOG.md",
   "cli/check.mjs",
+  "cli/audit.mjs",
   "cli/report.mjs",
   "cli/analyze.mjs",
   "cli/format.mjs",
@@ -166,6 +167,7 @@ export const REQUIRED_FILES = Object.freeze([
   "integration/demo.mjs",
   "integration/analytics-demo.mjs",
   "integration/agent-observation.test.mjs",
+  "integration/audit.test.mjs",
   "integration/check.test.mjs",
   "integration/check-agents.test.mjs",
   "integration/check-content.test.mjs",
@@ -223,6 +225,7 @@ export const REQUIRED_FILES = Object.freeze([
 export const EXECUTABLE_FILES = Object.freeze(
   new Set([
     "cli/check.mjs",
+    "cli/audit.mjs",
     "cli/report.mjs",
     "cli/measure.mjs",
     "adapters/cloudflare/verify.mjs",

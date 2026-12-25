@@ -20,6 +20,15 @@ node cli/check.mjs check https://example.com/pricing
 
 It makes one read-only request and prints a report showing the HTTP status and cache headers, what Marque removed, how many bytes it saved, what needs review, or why it skipped the page. Add `--verbose` for recorded safe headers, script names, and finding codes. Use `--preview-out page.html` to save the compact HTML to a file or `--preview` to print it to stdout.
 
+To check many pages at once and get the exact paths that passed, audit a sitemap, a list of URLs, or a local static build:
+
+```sh
+node cli/check.mjs audit --sitemap https://example.com/sitemap.xml
+node cli/check.mjs audit --dir ./dist --public
+```
+
+It requests each page once, up to 50 pages unless you raise `--max-urls`. The [CLI guide](cli/README.md#marque-audit) has the details.
+
 ## Install
 
 Choose one integration for each page. They all use the same optimizer.

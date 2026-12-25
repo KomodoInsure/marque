@@ -1,4 +1,4 @@
-// Output for `marque check`: a human summary and a JSON report, both built only
+// Output for `marque check`, with text helpers `marque audit` shares: a human summary and a JSON report, both built only
 // from the report assembled in check.mjs, which never holds raw HTML, full URLs,
 // raw header values or upstream error text. Strings are still sanitized here,
 // because assertion targets and findings can echo operator or page input. The
@@ -40,9 +40,9 @@ const WIDTH = 80;
 const MAX_TEXT = 4000; // messages, paths and labels are never cut in practice
 
 const isNum = n => typeof n === "number" && Number.isFinite(n);
-const fmtInt = n => (isNum(n) ? n.toLocaleString("en-US") : "n/a");
-const plural = (n, one) => `${fmtInt(n)} ${one}${n === 1 ? "" : "s"}`;
-const change = (before, after) => `${fmtInt(before)} -> ${fmtInt(after)}`;
+export const fmtInt = n => (isNum(n) ? n.toLocaleString("en-US") : "n/a");
+export const plural = (n, one) => `${fmtInt(n)} ${one}${n === 1 ? "" : "s"}`;
+export const change = (before, after) => `${fmtInt(before)} -> ${fmtInt(after)}`;
 const list = v => (Array.isArray(v) ? v : []);
 
 // Tags, except the <url> and <name> placeholders used in command-line guidance.
@@ -51,13 +51,13 @@ const OPEN_TAG = /<(?!(?:url|name)>)(?=[/a-z!])/gi;
 const URL_LIKE = /https?:\/\/[^\s"'<>()\[\]]*/gi;
 
 /** sanitize() for the human summary: also neutralizes HTML tags and absolute URLs. */
-function clean(value) {
+export function clean(value) {
   const s = sanitize(value ?? "", MAX_TEXT).replace(URL_LIKE, "[url]").replace(TAG, "[$1]");
   return s.replace(OPEN_TAG, "< ").trim();
 }
 
 /** Word-wrap to WIDTH. `text` may be an array of tokens that must stay whole. */
-function wrap(text, first = "", hang = first) {
+export function wrap(text, first = "", hang = first) {
   const [head, ...rest] = Array.isArray(text) ? text : text.split(/ +/).filter(Boolean);
   if (head === undefined) return [];
   const lines = [first + head];
@@ -73,7 +73,7 @@ const commaList = items =>
   items.map((item, i) => (i < items.length - 1 ? `${item},` : item)).flatMap(item => (item.length > 60 ? item.split(" ") : [item]));
 
 /** Titled, aligned [label, value] rows without empty values; a very long label wraps its value. */
-function table(title, pairs) {
+export function table(title, pairs) {
   const shown = pairs.filter(([, value]) => value?.length);
   const pad = Math.max(15, ...shown.map(([label]) => (label.length <= 22 ? label.length + 2 : 0)));
   const hang = " ".repeat(2 + pad);
@@ -83,7 +83,7 @@ function table(title, pairs) {
 }
 
 /** A titled section, or nothing when it has no lines. */
-const section = (title, lines) => (lines.length ? [...wrap(title, "", "  "), ...lines] : []);
+export const section = (title, lines) => (lines.length ? [...wrap(title, "", "  "), ...lines] : []);
 
 // --- Agent (only with --accept or --markdown-by-accept)
 
@@ -311,7 +311,7 @@ const REVIEW_TEXT = {
 const equivalentVerified = r => list(r.assertions).some(a => a.ok === true && a.reason === "verified_plain_html_equivalent");
 
 /** Review findings to show by default: a specific CSS finding covers the rules Marque couldn't evaluate. */
-function reviewsOf(r) {
+export function reviewsOf(r) {
   const reviews = list(r.findings).filter(f => f.severity === "review");
   const explained = reviews.some(f => f.code === "responsive_duplicate_content" || f.code === "css_hidden_content_revealed");
   return explained ? reviews.filter(f => f.code !== "unparsed_inline_hiding_css") : reviews;

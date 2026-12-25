@@ -72,6 +72,7 @@ npm run test:analytics:redis                                       # integration
 - `prebuilt.test.mjs` runs the suite against a minimal build-time adapter using `optimizeHtml` and `prebuilt: true`.
 - `demo.mjs` and `demo.test.mjs` implement and test the quickstart demo.
 - `check-fixtures/pages.mjs` holds deterministic HTML fixtures for `marque check` verdict paths (positive pages, JS-only vs. plain HTML actions, empty app mounts, unfinished streamed Suspense, CSS-hidden conflicting prices, and decoy markup).
+- `audit.test.mjs` runs the offline suite for `marque audit`: URL lists, sitemaps, static builds, limits, privacy, and exit codes.
 - `check.test.mjs` runs the offline end-to-end suite for `marque check` (see [`cli/README.md`](../cli/README.md)).
 - `buyer-journey.test.mjs` runs an offline end-to-end buyer-action test pairing `marque check`, the Cloudflare adapter, and a surviving native `GET` form on loopback `127.0.0.1`.
 - `edge-verify.test.mjs` runs the offline and loopback-HTTP suite for `adapters/cloudflare/verify.mjs` (`npm run verify:edge`).

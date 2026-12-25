@@ -1,4 +1,4 @@
-// Safe, read-only input transport for `marque check`.
+// Safe, read-only input transport for `marque check` and `marque audit`.
 //
 // URL mode issues one GET with only a User-Agent header, never follows
 // redirects, and reads the body only when core's own policy
@@ -99,6 +99,23 @@ function networkErrorCode(err) {
   return typeof code === "string" && /^[A-Z0-9_]{2,40}$/.test(code) ? code : null;
 }
 
+/** One GET with only a User-Agent header, redirects never followed. Throws TransportError. */
+async function sendGet(url, { userAgent, signal, timeoutMs, fetch: fetchImpl = globalThis.fetch }) {
+  try {
+    return await fetchImpl(url.href, {
+      method: "GET",
+      headers: { "user-agent": userAgent },
+      redirect: "manual",
+      credentials: "omit",
+      signal,
+    });
+  } catch (err) {
+    const code = networkErrorCode(err);
+    if (code === "timeout") throw new TransportError("timeout", `request timed out after ${timeoutMs} ms`);
+    throw new TransportError("network_error", code ? `network error (${code})` : "network error");
+  }
+}
+
 /**
  * Fetch a live URL safely.
  *
@@ -131,23 +148,10 @@ function networkErrorCode(err) {
  */
 export async function fetchTarget(
   url,
-  { request, paths, userAgent, timeoutMs, maxBytes, eligibilityOptions = {}, fetch: fetchImpl = globalThis.fetch },
+  { request, paths, userAgent, timeoutMs, maxBytes, eligibilityOptions = {}, fetch },
 ) {
   const signal = AbortSignal.timeout(timeoutMs);
-  let upstream;
-  try {
-    upstream = await fetchImpl(url.href, {
-      method: "GET",
-      headers: { "user-agent": userAgent },
-      redirect: "manual",
-      credentials: "omit",
-      signal,
-    });
-  } catch (err) {
-    const code = networkErrorCode(err);
-    if (code === "timeout") throw new TransportError("timeout", `request timed out after ${timeoutMs} ms`);
-    throw new TransportError("network_error", code ? `network error (${code})` : "network error");
-  }
+  const upstream = await sendGet(url, { userAgent, signal, timeoutMs, fetch });
 
   // Captured first, so a later body failure can still report what arrived.
   const status = typeof upstream?.status === "number" ? upstream.status : null;
@@ -191,6 +195,34 @@ export async function fetchTarget(
     headers: upstream.headers,
   });
   return { kind: "eligible", response, bytes, responseHeaders, release: () => {} };
+}
+
+/**
+ * GET a small text resource that is not a page, such as a sitemap: a 200 with at
+ * most `maxBytes` of decoded UTF-8. Errors are TransportErrors built from `prefix`
+ * (of the code) and `label`; they never carry the URL, the contents or upstream text.
+ * @param {URL} url
+ * @param {{ prefix: string, label: string, userAgent: string, timeoutMs: number, maxBytes: number, fetch?: typeof fetch }} opts
+ * @returns {Promise<string>}
+ */
+export async function fetchText(url, { prefix, label, userAgent, timeoutMs, maxBytes, fetch }) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const response = await sendGet(url, { userAgent, signal, timeoutMs, fetch });
+  const { status } = response;
+  if (status !== 200) {
+    cancelBody(response);
+    if (status >= 300 && status < 400) throw new TransportError(`${prefix}_redirect`, `${label} redirects (HTTP ${status}), and redirects are never followed; use its final URL`);
+    throw new TransportError(`${prefix}_status`, `${label} answered HTTP ${status} instead of 200`);
+  }
+  let bytes;
+  try {
+    bytes = response.body ? await readStreamCapped(response.body, maxBytes) : new Uint8Array();
+  } catch (err) {
+    if (networkErrorCode(err) === "timeout") throw new TransportError("timeout", `body read timed out after ${timeoutMs} ms`);
+    throw new TransportError("network_error", "error while reading the response body");
+  }
+  if (bytes === null) throw new TransportError(`${prefix}_too_large`, `${label} is larger than ${maxBytes} bytes`);
+  return decodeText(bytes, { prefix, label });
 }
 
 /** Statuses the Response constructor refuses outright or refuses with a body. */
@@ -238,6 +270,42 @@ async function readBoundedFile(path, maxBytes, { prefix, label, tooLarge }) {
   }
 }
 
+function decodeText(bytes, { prefix, label }) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new TransportError(`${prefix}_read_error`, `${label} is not UTF-8 text`);
+  }
+}
+
+/** Read a regular UTF-8 text file of at most `maxBytes`. See readBoundedFile() for the errors. */
+export async function loadTextFile(path, { prefix, label, maxBytes }) {
+  const bytes = await readBoundedFile(path, maxBytes, {
+    prefix,
+    label,
+    tooLarge: { code: `${prefix}_too_large`, message: `${label} file is larger than ${maxBytes} bytes` },
+  });
+  return decodeText(bytes, { prefix, label: `${label} file` });
+}
+
+/** Read UTF-8 text of at most `maxBytes` from stdin, with loadTextFile()'s errors. */
+export async function readTextStream(stream, { prefix, label, maxBytes }) {
+  const chunks = [];
+  let total = 0;
+  try {
+    for await (const chunk of stream) {
+      const bytes = Buffer.from(chunk); // stdin may be set to give strings
+      total += bytes.length;
+      if (total > maxBytes) break;
+      chunks.push(bytes);
+    }
+  } catch {
+    throw new TransportError(`${prefix}_read_error`, `could not read ${label} from stdin`);
+  }
+  if (total > maxBytes) throw new TransportError(`${prefix}_too_large`, `${label} input is larger than ${maxBytes} bytes`);
+  return decodeText(Buffer.concat(chunks), { prefix, label: `${label} input` });
+}
+
 /**
  * Read the --actions file's text, at most `maxBytes` (1 MiB). It is only decoded
  * here: check() parses and validates it.
@@ -246,16 +314,7 @@ async function readBoundedFile(path, maxBytes, { prefix, label, tooLarge }) {
  * @returns {Promise<string>}
  */
 export async function loadActionsFile(path, { maxBytes = MAX_ACTIONS_FILE_BYTES } = {}) {
-  const bytes = await readBoundedFile(path, maxBytes, {
-    prefix: "actions_file",
-    label: "--actions",
-    tooLarge: { code: "actions_file_too_large", message: `--actions file is larger than ${maxBytes} bytes` },
-  });
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    throw new TransportError("actions_file_read_error", "--actions file is not UTF-8 text");
-  }
+  return loadTextFile(path, { prefix: "actions_file", label: "--actions", maxBytes });
 }
 
 /**

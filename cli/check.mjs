@@ -44,6 +44,8 @@ export const HELP = `Usage:
   marque check --file <path> [--public] [options]
   marque check --help
   marque report [file] [--json]   Summarize analytics events (see marque report --help)
+  marque audit --urls <file> | --sitemap <url-or-file> | --dir <path> --public
+                                  Check many pages and list the paths to enroll (see marque audit --help)
   marque measure <url> [--rounds N] [--json]   Measure live bytes & TTFB (3 requests/round; see cli/MEASURE.md)
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
@@ -99,7 +101,8 @@ Examples:
   marque check --file ./pricing.html --public --url https://www.example.com/pricing --json
 `;
 
-class UsageError extends Error {}
+/** Bad arguments: exit code 5. */
+export class UsageError extends Error {}
 
 const VALUE_OPTIONS = new Set([
   "file",
@@ -125,7 +128,7 @@ const LIST_OPTIONS = new Map([
 ]);
 const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-by-accept"]);
 
-function parseIntStrict(raw, name, min, max) {
+export function parseIntStrict(raw, name, min, max) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`--${name} must be an integer`);
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < min || n > max) throw new UsageError(`--${name} must be between ${min} and ${max}`);
@@ -505,7 +508,7 @@ function bypassNextAction(report, plan) {
   return NEXT_ACTIONS[reason] ?? `Skipped by core (${reason ?? "unknown"}): verify the page is public, 200 and text/html, or ${LEAVE}`;
 }
 
-function withSavings(decision) {
+export function withSavings(decision) {
   const { bytesBefore, bytesAfter } = decision;
   const known = typeof bytesBefore === "number" && typeof bytesAfter === "number";
   const bytesSaved = known ? bytesBefore - bytesAfter : null;
@@ -565,7 +568,7 @@ const pageOptions = (plan, { contracts, actions }) => ({
 });
 
 /** The --actions configuration as given: { config }, or { problem } when it is not JSON. Throws TransportError. */
-async function loadActionsConfig(plan) {
+export async function loadActionsConfig(plan) {
   if (plan.actions !== undefined) return { config: plan.actions };
   const text = await loadActionsFile(plan.actionsFile);
   try {
@@ -1207,8 +1210,12 @@ export async function runCheck(argv, io = {}) {
   return report.exitCode;
 }
 
-/** `marque` entry: `report` and `measure` are loaded only when asked for; all else is `check`. */
+/** `marque` entry: `audit`, `report` and `measure` are loaded only when asked for; all else is `check`. */
 export async function runCli(argv, io = {}) {
+  if (argv[0] === "audit") {
+    const { runAudit } = await import("./audit.mjs");
+    return runAudit(argv.slice(1), io);
+  }
   if (argv[0] === "report") {
     const { runReport } = await import("./report.mjs");
     return runReport(argv.slice(1), io);
