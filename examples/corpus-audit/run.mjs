@@ -6,9 +6,11 @@
 //
 // Offline and dependency-free. Exits with 1 when a page does not match, and with
 // 2 for bad arguments. --show prints the Markdown of the pages it ran.
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { analyzeMarkdownAssertions, extractDocument, normalizeText } from "../../cli/analyze.mjs";
 import { runCheck } from "../../cli/check.mjs";
 import { extractActions, htmlToMarkdown, optimize, optimizeHtml } from "../../core/index.mjs";
@@ -189,4 +191,5 @@ async function main(argv) {
   }
 }
 
-process.exitCode = await main(process.argv.slice(2));
+// Importing auditPage() or summarize() runs nothing.
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) process.exitCode = await main(process.argv.slice(2));
