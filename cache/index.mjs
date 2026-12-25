@@ -1,6 +1,7 @@
 // Cache of compact HTML pages, for any adapter that can fetch its origin and run
 // core's optimize(). Pages live in this instance's memory, or in a store that
-// several instances share. Standard Web APIs only and nothing host-specific.
+// several instances share. Standard Web APIs only and nothing host-specific. A
+// cache holds one format: HTML, unless it was created for Markdown instead.
 //
 // It stores a page only when the origin's own headers say a shared cache may
 // (RFC 9111), and fails closed: anything ambiguous is served but not stored. It
@@ -10,11 +11,12 @@
 import { LAYERED_STORE_INTERNAL, createLayeredCacheStore, isLayeredCacheStore } from "./front.mjs";
 import { MEMORY_STORE_SYNC, createMemoryCacheStore, isMemoryCacheStore } from "./memory.mjs";
 import {
-  URL_EPOCH_BUCKETS, cancelQuietly, captureReplayHeaders, copyList, createEntryRecord, ensureVaryAccept,
-  ensureVaryUserAgent, hasBrand, hasNonReplayablePolicy, inspectRequest, inspectUpstreamResponse, isCacheStore,
-  isCompactHtmlType, isStoredEntryExpired, isStoredEntryStale, isTimed, normalizeCacheOptions, normalizeScope,
-  outdatedVariants, randomHex, readBody, renewEntryRecord, revokesUrl, satisfiesRequest, selects, statusOf,
-  urlBucket, validateStoredEntry, variantOf,
+  EMPTY_DELIVERED_ACTIONS, URL_EPOCH_BUCKETS, cancelQuietly, captureReplayHeaders, copyList, createEntryRecord,
+  createPreloadArtifact, ensureVaryAccept, ensureVaryUserAgent, hasBrand, hasNonReplayablePolicy, heldRepresentation,
+  inspectRequest, inspectUpstreamResponse, isCacheStore, isStoredEntryExpired, isStoredEntryStale, isTimed,
+  normalizeCacheOptions, normalizeDeliveredActions, normalizeScope, outdatedVariants, parsePreloadUrl, randomHex, readBody,
+  readPreloadArtifact, renewEntryRecord, representationOfType, revokesUrl, satisfiesRequest, selects, statusOf, urlBucket,
+  validateStoredEntry, variantOf,
 } from "./policy.mjs";
 
 export { DEFAULT_CACHE_OPTIONS, isCacheStore } from "./policy.mjs";
@@ -152,6 +154,9 @@ function openStore(config) {
  *   true, memory store options or a memory store. The shared store still confirms every use.
  * @param {boolean} [options.markdown] set it when `transform` may answer with Markdown. Requests that prefer
  *   Markdown then bypass the cache, which only ever holds HTML, and replayed pages vary on Accept
+ * @param {"html" | "markdown"} [options.representation] hold pages of exactly this format, which `transform` must
+ *   declare in Content-Type; a page of any other is served but not stored. No request bypasses the cache for the
+ *   format it prefers, so send it only those whose answer has this one. Not together with `markdown: true`
  * @param {(failure: { op: string, reason: "error" | "timeout" | "invalid_entry" | "invalid_result" }) => void} [options.onStoreError]
  *   told about every store failure while a request was served; never gets a URL, header or message
  */
@@ -172,6 +177,8 @@ export function createCompactHtmlCache(options = {}) {
   // Every fetch that may store a page, waited for or not, up to a fixed ceiling.
   const tracked = new Set();
   const maxTracked = Math.max(config.maxInflight * 4, MIN_TRACKED_FLIGHTS);
+  // Fetches that never store a page, in a cache with a store of its own: only to know whether theirs was purged. Up to the same ceiling.
+  const uncached = new Set();
   const renewals = new Map(); // entry key -> the latest renewal of it under way
   let untrackedCount = 0; // fetches under way beyond that ceiling
   // How many invalidations have run while there were untracked fetches: of
@@ -183,6 +190,7 @@ export function createCompactHtmlCache(options = {}) {
   let lastOwnOrder = 0; // orders upstream fetches when the store does not
   let instanceId = null; // set on first use: random numbers may not be available at import
   let nextLineageId = 0;
+  const preloadedEntries = new WeakSet(); // entries from importPreload() that no 304 has renewed yet
   // Purges a shared store did not take, see "Fences".
   const urlFences = new Map(); // canonical URL -> fence
   const pathFences = new Map(); // pathname -> fence
@@ -314,7 +322,11 @@ export function createCompactHtmlCache(options = {}) {
     counters.evicted += found.evicted;
     if (isPrivateStore) return found;
     const { token, fromFront } = found;
-    const entries = found.entries.map(entry => validateStoredEntry(entry, config, canonicalUrl)).filter(Boolean);
+    const entries = found.entries.map(stored => {
+      const entry = validateStoredEntry(stored, config, canonicalUrl);
+      if (entry && preloadedEntries.has(stored)) preloadedEntries.add(entry); // still the same page, whatever the check made of it
+      return entry;
+    }).filter(Boolean);
     if (entries.length < found.entries.length) reportStoreError("getUrl", "invalid_entry");
     return { entries, token, fromFront };
   }
@@ -483,7 +495,7 @@ export function createCompactHtmlCache(options = {}) {
   }
 
   function detachWhere(matches, exceptFlight = null) {
-    for (const flight of knownFlights()) if (flight !== exceptFlight && matches(flight)) detach(flight);
+    for (const flight of [...knownFlights(), ...uncached]) if (flight !== exceptFlight && matches(flight)) detach(flight);
   }
 
   /**
@@ -499,13 +511,20 @@ export function createCompactHtmlCache(options = {}) {
   // --- What an answer outdates ---------------------------------------------
 
   /**
+   * The token that shows what came after a purge since this fetch began, or null when there was none. The store cannot
+   * always tell: it may take purges of many other pages for one of this. A cache with a store of its own can, because
+   * it stops its fetches at every purge of their page.
+   */
+  const sinceOf = (flight, token) => (isPrivateStore && flight?.tracked && !flight.invalidated ? null : token);
+
+  /**
    * Drop a page's entries, and stop fetches of it already under way, except
    * `exceptFlight`. With the `token` of the fetch that brought the reason, what
    * was fetched and stored after a later purge stays.
    */
   function* invalidateUrl(reader, exceptFlight = null, token = null) {
     const { canonicalUrl, pathname } = reader;
-    const since = isFenced(reader) ? null : token; // a page that is fenced off is due to be purged in any case
+    const since = isFenced(reader) ? null : sinceOf(exceptFlight, token); // a page that is fenced off is due to be purged in any case
     detachUrl(canonicalUrl, exceptFlight, epochOf(since));
     const startSeq = fenceSeq;
     // Do not ask again when the store has just refused this purge to the same request.
@@ -635,7 +654,7 @@ export function createCompactHtmlCache(options = {}) {
 
   // --- Responses -------------------------------------------------------------
 
-  function replay(entry, cacheStatus) {
+  function replay(entry, cacheStatus, { coalesced = false, preloaded = false } = {}) {
     const headers = new Headers(entry.replayHeaders);
     headers.set("cache-control", "private, no-store");
     // The page may have been stored without `markdown`, and so without Accept.
@@ -647,17 +666,46 @@ export function createCompactHtmlCache(options = {}) {
       decision: null,
       htmlBytesBefore: entry.htmlBytesBefore,
       htmlBytesAfter: entry.htmlBytesAfter,
+      deliveredActions: entry.deliveredActions ?? EMPTY_DELIVERED_ACTIONS,
+      coalesced,
+      preloaded,
     };
   }
 
-  function hit(entry, fromFront = false) {
+  function hit(entry, fromFront = false, coalesced = false) {
     sync?.touchSync(entry.canonicalUrl, entry.variantKey, { scope });
     counters.hits++;
     if (fromFront) counters.frontHits++;
-    return replay(entry, "hit");
+    return replay(entry, "hit", { coalesced });
   }
 
-  function passOn({ response, rewritten, decision = null }, cacheStatus) {
+  /**
+   * The format of a page from the transform, or null when it is neither HTML nor
+   * Markdown. An undeclared one is HTML, unless this cache was told what it holds.
+   */
+  const formatOf = headers =>
+    (config.representation === null && !headers.has("content-type") ? "html" : representationOfType(headers.get("content-type")));
+
+  /**
+   * What the transform returned, each property read once. `deliveredActions` is null
+   * when they are not valid: the reader gets the page all the same, but storing it
+   * would repeat the mistake.
+   */
+  function readTransformed(result) {
+    const { response, rewritten, decision = null } = result;
+    let deliveredActions = EMPTY_DELIVERED_ACTIONS;
+    if (rewritten === true) { // any other page is the origin's own
+      try {
+        const given = result.deliveredActions;
+        if (given !== undefined) deliveredActions = normalizeDeliveredActions(given, formatOf(response.headers));
+      } catch {
+        deliveredActions = null;
+      }
+    }
+    return { response, rewritten, decision, deliveredActions };
+  }
+
+  function passOn({ response, rewritten, decision, deliveredActions }, cacheStatus) {
     const size = value => (rewritten && Number.isSafeInteger(value) ? value : null);
     return {
       response,
@@ -666,6 +714,9 @@ export function createCompactHtmlCache(options = {}) {
       decision,
       htmlBytesBefore: size(decision?.bytesBefore),
       htmlBytesAfter: size(decision?.bytesAfter),
+      deliveredActions: deliveredActions ?? EMPTY_DELIVERED_ACTIONS,
+      coalesced: false,
+      preloaded: false,
     };
   }
 
@@ -673,14 +724,11 @@ export function createCompactHtmlCache(options = {}) {
   function unexpected304(response, cacheStatus) {
     cancelQuietly(response.body);
     const headers = { "content-type": "text/plain; charset=utf-8", "cache-control": "private, no-store" };
-    return passOn({
+    return passOn(readTransformed({
       response: new Response("Bad Gateway", { status: 502, statusText: "Bad Gateway", headers }),
       rewritten: false,
-    }, cacheStatus);
+    }), cacheStatus);
   }
-
-  /** True for a rewritten page declared to be anything but the HTML this cache holds. */
-  const isOtherFormat = headers => headers.has("content-type") && !isCompactHtmlType(headers.get("content-type"));
 
   // --- Serving ---------------------------------------------------------------
 
@@ -700,6 +748,7 @@ export function createCompactHtmlCache(options = {}) {
    * will show whether the page was purged since. Both are null when the store
    * failed: then the answer must not be stored. `startToken` is the same token, but
    * null when it may be older than the fetch and so cannot tell what came after it.
+   * The cache's own memory gives only the latter.
    */
   function* beginFetch(reader, { usable, token }) {
     const failed = { token: null, startToken: null, order: null };
@@ -708,8 +757,10 @@ export function createCompactHtmlCache(options = {}) {
     const { canonicalUrl, pathname } = reader;
     const begun = yield* callFor(reader, extractBegun, "beginFetch", canonicalUrl, { scope, pathname });
     if (!begun) return failed;
-    // Only this cache purges its private store, and detach() tells its fetches exactly which pages.
-    return isPrivateStore ? { ...failed, order: begun.order } : { ...begun, startToken: begun.token };
+    // Only this cache purges its own store, and it stops its fetches of that very page itself. The store
+    // may take a purge of another page for one of this, so it is not asked before a page is stored. What
+    // an answer from before a purge may still remove does take the token.
+    return isPrivateStore ? { ...begun, token: null, startToken: begun.token } : { ...begun, startToken: begun.token };
   }
 
   /**
@@ -737,33 +788,47 @@ export function createCompactHtmlCache(options = {}) {
    */
   function* serveUncached(reader, fetchUpstream, transform) {
     counters.bypassed++;
-    const upstream = yield* send(reader, fetchUpstream, null, null, { usable: true, token: null });
+    if (!isPrivateStore || uncached.size >= maxTracked) return yield* passThrough(reader, null, fetchUpstream, transform);
+    const flight = {
+      reader, canonicalUrl: reader.canonicalUrl, pathname: reader.pathname, key: null, settle() {}, tracked: true, invalidated: false,
+    };
+    uncached.add(flight);
+    try {
+      return yield* passThrough(reader, flight, fetchUpstream, transform);
+    } finally {
+      uncached.delete(flight);
+    }
+  }
+
+  /** The same for one request. `flight` tells whether the page was purged meanwhile, null when that is left to the token. */
+  function* passThrough(reader, flight, fetchUpstream, transform) {
+    const upstream = yield* send(reader, fetchUpstream, null, null, { usable: true, token: null }, flight);
     const { response, order, startToken } = upstream;
     const status = statusOf(response);
     if (status === 304 && reader.mode === "no-store") {
-      yield* invalidateUrl(reader, null, startToken);
+      yield* invalidateUrl(reader, flight, startToken);
       return unexpected304(response, "bypass");
     }
     // A 304 or 412 is about the reader's own condition, not about the page.
     if (reader.mode === "conditional" && (status === 304 || status === 412)) {
-      yield* applyConditionalAnswer(reader, response.headers, order, startToken);
-      return passOn(yield transform(response), "bypass");
+      yield* applyConditionalAnswer(reader, flight, response.headers, order, sinceOf(flight, startToken));
+      return passOn(readTransformed(yield transform(response)), "bypass");
     }
     const storable = inspectUpstreamResponse(upstream, reader, config); // before transform can consume or change it
     // Also before transform, which may throw. A fetch sent earlier may still bring
     // an older page, and nothing stored here would tell it so.
-    if (storable) yield* supersede({ vary: storable.vary, etag: storable.freshness.etag }, reader, order, null, startToken);
-    else yield* invalidateUrl(reader, null, startToken);
-    const result = yield transform(response);
-    if (storable && !result.rewritten) yield* invalidateUrl(reader, null, startToken);
+    if (storable) yield* supersede({ vary: storable.vary, etag: storable.freshness.etag }, reader, order, flight, startToken);
+    else yield* invalidateUrl(reader, flight, startToken);
+    const result = readTransformed(yield transform(response));
+    if (storable && !result.rewritten) yield* invalidateUrl(reader, flight, startToken);
     return passOn(result, "bypass");
   }
 
   /** Drop what the headers of a 304 or 412 to the reader's own condition contradict. */
-  function* applyConditionalAnswer(reader, headers, order, token) {
+  function* applyConditionalAnswer(reader, flight, headers, order, token) {
     // A page that is fenced off is due to be purged, whatever these headers say.
     if (revokesUrl(headers, reader, [], config) || order === null || isFenced(reader)) {
-      yield* invalidateUrl(reader, null, token);
+      yield* invalidateUrl(reader, flight, token);
       return;
     }
     // Only these two headers are compared with what is stored, `Vary` with every variant.
@@ -775,7 +840,7 @@ export function createCompactHtmlCache(options = {}) {
     }
     const variants = found.entries;
     if (revokesUrl(headers, reader, variants, config)) {
-      yield* invalidateUrl(reader, null, token);
+      yield* invalidateUrl(reader, flight, token);
       return;
     }
     const outdated = outdatedVariants(headers, reader, variants);
@@ -783,7 +848,7 @@ export function createCompactHtmlCache(options = {}) {
     // Stop the fetches under way here for the same variants, and leave the others alone.
     bumpUrlEpoch(reader.canonicalUrl);
     const epoch = epochOf(token);
-    detachWhere(flight => !isPurgedBetween(epoch, flight.epoch) && outdated.some(entry => selects(entry, flight.reader)));
+    detachWhere(other => !isPurgedBetween(epoch, other.epoch) && outdated.some(entry => selects(entry, other.reader)), flight);
     for (const { varySignature, variantKey } of outdated) {
       yield* supersedeStored(reader, { varySignature, variantKey, etag: null, order, token });
     }
@@ -791,8 +856,9 @@ export function createCompactHtmlCache(options = {}) {
 
   /**
    * Store `renewed`, which a 304 made from `entry`, unless the stored page is
-   * another one by now. Returns the entry to serve, or null when the 304 confirms
-   * a body that must not be served any more.
+   * another one by now. Returns the `entry` to serve, or null when the 304 confirms
+   * a body that must not be served any more. `fromPreload` is true for the one 304
+   * that replaced an imported page by a confirmed one.
    *
    * Another request's 304 may have renewed the page meanwhile. The later request
    * wins: an older 304 changes nothing, a newer one adds its headers. Renewals from
@@ -824,7 +890,7 @@ export function createCompactHtmlCache(options = {}) {
       turn.failed = result === null;
       if (!result || isFlightInvalidated(flight)) return null;
       counters.evicted += result.evicted ?? 0;
-      if (result.stored) return next;
+      if (result.stored) return { entry: next, fromPreload: retries === 0 && preloadedEntries.delete(entry) };
       if (result.reason === "too_large") break;
       if (result.reason !== "newer_same_lineage" && result.reason !== "concurrent_same_lineage") return null;
 
@@ -835,7 +901,7 @@ export function createCompactHtmlCache(options = {}) {
         reportStoreError("renew", "invalid_entry");
         return null;
       }
-      if (result.reason === "newer_same_lineage") return current;
+      if (result.reason === "newer_same_lineage") return { entry: current, fromPreload: false };
       if (retries === MAX_RENEW_RETRIES) return null;
       base = current;
       next = renewEntryRecord(current, upstream, reader, config);
@@ -890,14 +956,18 @@ export function createCompactHtmlCache(options = {}) {
         const renewed = renewEntryRecord(entry, upstream, reader, config);
         cancelQuietly(upstream.response.body);
         if (!renewed) {
-          // Without a usable clock this says nothing about the page, so the full answer decides.
-          if (isTimed(upstream)) yield* invalidateUrl(reader, flight, upstream.startToken);
+          // Without a usable clock this says nothing about the page, so the full answer decides. Neither
+          // does it when a purge or a newer answer has overtaken the request, unless the page is not public.
+          // Only when that is certain: an untracked fetch may be taken for purged because of another page.
+          if (isTimed(upstream) && (!flight.invalidated || revokesUrl(upstream.response.headers, reader, [], config))) {
+            yield* invalidateUrl(reader, flight, upstream.startToken);
+          }
         } else if (!isFlightInvalidated(flight) && upstream.order !== null) {
           const latest = yield* storeRenewed(entry, renewed, upstream, reader, flight);
           if (latest) {
             counters.revalidated++;
-            shared = latest;
-            return replay(latest, "revalidated");
+            shared = latest.entry;
+            return replay(latest.entry, "revalidated", { preloaded: latest.fromPreload });
           }
         }
         // Otherwise the page was purged, evicted or replaced while the origin
@@ -916,15 +986,20 @@ export function createCompactHtmlCache(options = {}) {
       }
       const storable = inspectUpstreamResponse(upstream, reader, config); // before transform can consume or change it
       answer = { storable, order: upstream.order, startToken: upstream.startToken };
-      const result = yield transform(upstream.response);
+      const result = readTransformed(yield transform(upstream.response));
       if (!storable || !result.rewritten || hasNonReplayablePolicy(result.response.headers)) {
         // The page is not (or no longer) a public compact page: forget every variant.
         yield* invalidateUrl(reader, flight, upstream.startToken);
         return passOn(result, "miss");
       }
-      if (isOtherFormat(result.response.headers)) {
-        // Another format, such as Markdown, is not stored. HTML of the same version stays; an older version goes.
+      if (formatOf(result.response.headers) !== heldRepresentation(config)) {
+        // Another format than this cache holds is not stored. What it holds of the same version stays; an older version goes.
         yield* supersede({ vary: storable.vary, etag: storable.freshness.etag }, reader, upstream.order, flight, upstream.startToken);
+        return passOn(result, "miss");
+      }
+      if (result.deliveredActions === null) {
+        // Nothing can be repeated of a page that misstates its actions, and the stored one has others, also under the same ETag.
+        yield* supersede({ vary: storable.vary, etag: null }, reader, upstream.order, flight, upstream.startToken);
         return passOn(result, "miss");
       }
       const { freshness, vary, cdnHeaders } = storable;
@@ -938,6 +1013,7 @@ export function createCompactHtmlCache(options = {}) {
         return passOn(result, "miss");
       }
       const bodyBytes = yield readBody(result.response, maxEntryBytes);
+      const bytesBefore = result.decision?.bytesBefore;
       const page = bodyBytes && createEntryRecord({
         canonicalUrl: reader.canonicalUrl,
         pathname: reader.pathname,
@@ -953,7 +1029,9 @@ export function createCompactHtmlCache(options = {}) {
         bodyBytes,
         replayHeaders: captureReplayHeaders(result.response.headers, config),
         compactVary: ensureVaryUserAgent(result.response.headers.get("vary")),
-        htmlBytesBefore: result.decision?.bytesBefore ?? null,
+        htmlBytesBefore: isCount(bytesBefore) ? bytesBefore : null,
+        representation: config.representation ?? undefined,
+        deliveredActions: result.deliveredActions,
       }, config);
       const keepable = page && fits(page);
       // Unlike a purged fetch, one that a newer answer contradicts still shows what is out of date.
@@ -973,9 +1051,9 @@ export function createCompactHtmlCache(options = {}) {
           detachWhere(other => other.canonicalUrl === reader.canonicalUrl && other.order < upstream.order, flight);
         }
         if (!isFlightInvalidated(flight)) shared = page;
-      } else if (overtaken || outcome?.reason === "too_large" || (!outcome && known.isKnown)) {
-        // Too large to keep, overtaken, or refused by a failing store. The versions it replaces are
-        // outdated all the same, whether stored or still on their way, and whatever their ETag. After
+      } else if (overtaken || outcome?.reason === "too_large" || outcome?.reason === "invalid_entry" || (!outcome && known.isKnown)) {
+        // Too large to keep, overtaken, of a version the store does not know, or refused by a
+        // failing store. The versions it replaces are outdated all the same, whether stored or still on their way, and whatever their ETag. After
         // a purge there are none: what is stored by then is newer than this answer.
         yield* supersede({ vary, etag: null }, reader, upstream.order, flight, upstream.startToken);
       } else if (!outcome) fenceUrl(reader, flight); // an older page may still arrive in the store, which has not seen this one
@@ -1006,18 +1084,19 @@ export function createCompactHtmlCache(options = {}) {
     const reader = inspectRequest(request, canonicalUrl, config);
     if (!reader) {
       counters.bypassed++;
-      return passOn(yield transform(yield fetchUpstream({ ifNoneMatch: null, acceptEncoding: null })), "bypass");
+      return passOn(readTransformed(yield transform(yield fetchUpstream({ ifNoneMatch: null, acceptEncoding: null }))), "bypass");
     }
     reader.budget = createBudget();
     if (reader.mode !== "cache") return yield* serveUncached(reader, fetchUpstream, transform);
     let known = yield* lookup(reader);
     if (known.fresh) return hit(known.entry, known.fromFront);
 
-    // A page that was never fresh cannot be shared, so nobody waits for it.
+    // A page that was never fresh cannot be shared, so nobody waits for it. An imported
+    // one is only kept from being fresh until its first 304, which may be all it lacks.
     const { entry } = known;
+    const canBeFresh = !entry || entry.freshUntilMs > entry.responseTimeMs || (config.maxTtlMs > 0 && preloadedEntries.has(entry));
     const shareable =
-      config.coalesce && known.usable && !reader.forceValidate && reader.maxAgeMs === null && reader.minFreshMs === null &&
-      !(entry && entry.freshUntilMs <= entry.responseTimeMs);
+      config.coalesce && known.usable && !reader.forceValidate && reader.maxAgeMs === null && reader.minFreshMs === null && canBeFresh;
     let key = null;
     if (shareable) {
       key = `${reader.canonicalUrl}\0${entry ? entry.variantKey : `cold\0${reader.acceptEncoding ?? "raw"}\0${variantOf(reader, allowedVaryHeaders)}`}`;
@@ -1030,7 +1109,7 @@ export function createCompactHtmlCache(options = {}) {
         // An invalidation since then would have removed it.
         if (shared && isStillStored(shared, leader) && selects(shared, reader) && satisfiesRequest(shared, reader, clock())) {
           counters.coalesced++;
-          return hit(shared);
+          return hit(shared, false, true);
         }
         // Go alone from here: waiting again could go on forever.
         known = yield* lookup(reader);
@@ -1050,13 +1129,19 @@ export function createCompactHtmlCache(options = {}) {
    * `fetchUpstream` sends the reader's request, with `ifNoneMatch` as
    * If-None-Match and `acceptEncoding` as Accept-Encoding, each only when it is not
    * null. Both are null for a request the cache does not manage.
+   *
+   * `deliveredActions` are those the transform reported with this very page, also
+   * when it comes from the cache: at most 8, each an endpoint path and the page's own
+   * format. A page that reports anything else is served without them, and not stored.
+   * `coalesced` is true for a hit that waited for another reader's fetch, and
+   * `preloaded` for the one answer whose 304 first confirmed a page from importPreload().
    * @param {object} input
    * @param {Request} input.request the reader's request
    * @param {string} [input.canonicalUrl] the public page URL, when request.url is not it
    * @param {(init: { ifNoneMatch: string | null, acceptEncoding: string | null }) => Promise<Response>} input.fetchUpstream
-   * @param {(response: Response) => Promise<{ response: Response, rewritten: boolean, decision?: object | null }>} input.transform
+   * @param {(response: Response) => Promise<{ response: Response, rewritten: boolean, decision?: object | null, deliveredActions?: { endpoint: string, format: "html" | "markdown" }[] }>} input.transform
    *   makes the final response; only a `rewritten` one is stored
-   * @returns {Promise<{ response: Response, rewritten: boolean, cacheStatus: "hit" | "revalidated" | "miss" | "bypass", decision: object | null, htmlBytesBefore: number | null, htmlBytesAfter: number | null }>}
+   * @returns {Promise<{ response: Response, rewritten: boolean, cacheStatus: "hit" | "revalidated" | "miss" | "bypass", decision: object | null, htmlBytesBefore: number | null, htmlBytesAfter: number | null, deliveredActions: ReadonlyArray<Readonly<{ endpoint: string, format: "html" | "markdown" }>>, coalesced: boolean, preloaded: boolean }>}
    */
   const resolve = async input => drive(resolveSteps(input));
 
@@ -1082,6 +1167,25 @@ export function createCompactHtmlCache(options = {}) {
       fenceOff(op, target, args.at(-1).pathname);
       throw error;
     });
+  }
+
+  // --- Preload -------------------------------------------------------------------
+
+  /** This cache's own memory. A shared store outlives an instance, and its other users could not tell what was imported. */
+  function preloadStore() {
+    if (sync === null) throw new TypeError("marque: cache preload is only supported on in-memory caches");
+    // A store from another copy of this module may be older than preloading.
+    if (typeof sync.preloadSync !== "function") throw new TypeError("marque: cache preload requires a compatible in-memory cache store");
+    return sync;
+  }
+
+  /** The page exportPreload() was asked for. */
+  function preloadPage(url) {
+    try {
+      return parsePreloadUrl(url);
+    } catch {
+      throw new TypeError("marque: cache exportPreload needs an exact http(s) URL without query or fragment");
+    }
   }
 
   const cache = {
@@ -1116,6 +1220,43 @@ export function createCompactHtmlCache(options = {}) {
       detachWhere(() => true);
       const cleared = purge("clear", { scope });
       return sync ? undefined : cleared.then(() => undefined);
+    },
+    /**
+     * The stored variants of one page as plain, frozen JSON for importPreload(), or
+     * null when there is none that can be revalidated. In-memory caches only.
+     * @param {string | URL} url the exact page, without query or fragment
+     * @returns {Promise<object | null>}
+     */
+    async exportPreload(url) {
+      const memory = preloadStore();
+      const { canonicalUrl, origin } = preloadPage(url);
+      const nowMs = clock();
+      if (Number.isNaN(nowMs) || (config.allowedOrigins && !config.allowedOrigins.has(origin))) return null;
+      const { entries, evicted } = memory.getUrlSync(canonicalUrl, { scope, nowMs });
+      counters.evicted += evicted;
+      return createPreloadArtifact(canonicalUrl, entries, config, nowMs);
+    },
+    /**
+     * Add what exportPreload() returned for one page to this cache. None of it is
+     * served before the origin has confirmed it with a 304. All of an artifact is
+     * checked first, and one that is not valid changes nothing: that is no error, but
+     * a `reason`. The checks show that it is well formed, not who wrote it, so import
+     * only what you trust like your own code. In-memory caches only.
+     * @param {unknown} artifact
+     * @returns {Promise<Readonly<{ imported: number, skipped: number, reason: string | null }>>} `reason` is
+     *   null when at least one variant was imported
+     */
+    async importPreload(artifact) {
+      const memory = preloadStore();
+      instanceId ??= randomHex(8); // here, so that a host without random numbers is not taken for a bad artifact
+      const nowMs = clock();
+      const answer = (imported, skipped, reason) => Object.freeze({ imported, skipped, reason });
+      const { reason, records, expired } = readPreloadArtifact(artifact, config, nowMs, newLineageId);
+      if (records.length === 0) return answer(0, expired, reason);
+      const added = memory.preloadSync(records, { scope, maxVariantsPerUrl, maxEntryBytes, nowMs });
+      counters.evicted += added.evicted;
+      for (const entry of added.storedEntries) preloadedEntries.add(entry);
+      return answer(added.imported, expired + added.skipped, added.imported > 0 ? null : added.reason ?? "outdated");
     },
     /** A snapshot of the counters since creation and the current size, null where the store does not tell it. */
     stats() {

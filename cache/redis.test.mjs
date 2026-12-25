@@ -423,6 +423,8 @@ function createClock() {
 const URL_A = "https://example.com/pricing";
 const NO_CACHE = Object.freeze({ "cache-control": "no-cache" });
 const LANGUAGE = Object.freeze({ vary: "Accept-Language" });
+const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+const CHECK = Object.freeze({ endpoint: "/api/check", format: "markdown" });
 const [EN, FR] = ["en", "fr"].map(language => Object.freeze({ "accept-language": language }));
 
 /** An entry as the cache makes it. `language` null: the page does not vary. */
@@ -465,19 +467,29 @@ const transform = async response => (response.status === 200
   ? { response: new Response((await response.text()).replace("full ", ""), { headers: response.headers }), rewritten: true }
   : { response, rewritten: false });
 
-/** One server instance on a store. `origin.answer` makes the response of every fetch. */
-function createInstance(store, clock, origin, options = {}) {
+/** The same as Markdown, with one action, as core reports it. */
+const toMarkdown = async upstream => {
+  const { response, rewritten } = await transform(upstream);
+  if (!rewritten) return { response, rewritten };
+  for (const [name, value] of Object.entries({ "content-type": MARKDOWN_TYPE, "x-content-type-options": "nosniff", link: `<${URL_A}>; rel="canonical"` })) response.headers.set(name, value);
+  return { response, rewritten, deliveredActions: [CHECK] };
+};
+
+/** One server instance on a store. `origin.answer` makes the response of every fetch. `last` is what resolve() returned last. */
+function createInstance(store, clock, origin, { transform: ownTransform = transform, ...options } = {}) {
   const failures = [];
+  const instance = { last: null };
   const cache = createCompactHtmlCache({ now: clock, onStoreError: ({ op, reason }) => { failures.push(`${op} ${reason}`); }, ...options, store });
   const get = async (headers = {}, url = URL_A) => {
     const result = await cache.resolve({
       request: new Request(url, { headers }),
       fetchUpstream: async () => { origin.fetches++; return origin.answer(url); },
-      transform,
+      transform: ownTransform,
     });
+    instance.last = result;
     return `${result.cacheStatus} ${await result.response.text()}`;
   };
-  return { cache, get, failures };
+  return Object.assign(instance, { cache, get, failures });
 }
 
 /** Timeouts do not keep a process alive, so a test that only waits for one must. */
@@ -1539,6 +1551,137 @@ test("Markdown of a newer version drops the stored HTML of the older one for eve
     type = "text/html";
     assert.deepEqual([await two(), await one()], ["miss full v2", "hit full v2"], "never v1 again");
   }
+});
+
+/** The fields of the only page on the server whose names begin with this, as text. */
+const fieldsOf = (redis, prefix) => [...redis.hash(redis.pageKeys[0])].filter(([name]) => name.startsWith(prefix)).map(([, value]) => value);
+
+test("a cache of Markdown shares its pages with type and actions, and a 304 never sends the body again", async () => {
+  for (const frontCache of [false, true]) {
+    const { store, clock, redis } = setup();
+    const origin = createOrigin();
+    const options = { frontCache, representation: "markdown", namespace: "markdown", transform: toMarkdown };
+    const [one, two] = [createInstance(store, clock, origin, options), createInstance(store, clock, origin, options)];
+    assert.deepEqual([await one.get(), await two.get({ accept: "text/markdown" })], ["miss v1", "hit v1"]);
+    const expectPage = ({ last }) => {
+      assert.deepEqual([last.deliveredActions, last.preloaded, last.coalesced], [[CHECK], false, false]);
+      assert.deepEqual(["content-type", "x-content-type-options", "link"].map(name => last.response.headers.get(name)), [MARKDOWN_TYPE, "nosniff", `<${URL_A}>; rel="canonical"`]);
+    };
+    expectPage(one);
+    expectPage(two);
+    const [meta] = fieldsOf(redis, "m:").map(text => JSON.parse(text));
+    assert.deepEqual([meta.formatVersion, meta.representation, meta.deliveredActions], [2, "markdown", [CHECK]]);
+
+    const [body] = fieldsOf(redis, "b:");
+    clock.advance(300_000); // the default maxTtlMs
+    origin.answer = () => new Response(null, { status: 304, headers: { "cache-control": "public, max-age=600", etag: '"v1"', "x-frame-options": "DENY" } });
+    redis.log.length = 0;
+    assert.equal(await two.get(), "revalidated v1");
+    expectPage(two);
+    assert.ok(!JSON.stringify(redis.log).includes(body), "the body stays where it is");
+    assert.deepEqual([await one.get(), one.last.response.headers.get("x-frame-options")], ["hit v1", "DENY"]);
+    expectPage(one);
+    assert.deepEqual([one.failures, two.failures, origin.fetches], [[], [], 2]);
+  }
+});
+
+/** What an entry of version 1 consists of, in the order it is written. */
+const V1_FIELDS = [
+  "formatVersion", "key", "canonicalUrl", "pathname", "varySignature", "variantKey", "splitting", "absent", "variant", "etag", "initialAgeMs", "responseTimeMs",
+  "freshUntilMs", "staleUntilMs", "requiresRevalidation", "cdnHeaders", "replayHeaders", "compactVary", "order", "lineageId", "htmlBytesBefore", "htmlBytesAfter", "sizeBytes",
+];
+/** The store as a release that knows version 1 alone sees it: any other entry is invalid to it. */
+const asOlderRelease = store => ({
+  ...store,
+  getUrl: async (...args) => {
+    const found = await store.getUrl(...args);
+    return { ...found, entries: found.entries.map(entry => (entry.formatVersion === 1 ? entry : null)) };
+  },
+});
+
+test("while a deploy is under way, older and newer instances use each other's plain pages, and never misread any other", async () => {
+  for (const frontCache of [false, true]) {
+    const { store, clock, redis } = setup();
+    const origin = createOrigin();
+    const actions = [{ endpoint: "/quote", format: "html" }];
+    const withActions = async upstream => ({ ...await transform(upstream), deliveredActions: actions });
+    const older = createInstance(asOlderRelease(store), clock, origin);
+    const plain = createInstance(store, clock, origin, { frontCache });
+    const newer = createInstance(store, clock, origin, { frontCache, transform: withActions });
+    const named = createInstance(store, clock, origin, { frontCache, representation: "html", transform: withActions });
+    const versionOf = () => JSON.parse(fieldsOf(redis, "m:")[0]).formatVersion;
+
+    assert.deepEqual([await plain.get(), await older.get(), versionOf()], ["miss v1", "hit v1", 1]);
+    assert.deepEqual(Object.keys(JSON.parse(fieldsOf(redis, "m:")[0])), V1_FIELDS);
+    clock.advance(300_000);
+    origin.answer = () => new Response(null, { status: 304, headers: { "cache-control": "public, max-age=600", etag: '"v1"' } });
+    assert.deepEqual([await newer.get(), versionOf(), await older.get()], ["revalidated v1", 1, "hit v1"], "a renewal keeps the version");
+    assert.deepEqual(newer.last.deliveredActions, [], "what an older page delivers, nobody has recorded");
+    assert.deepEqual([older.failures, plain.failures, newer.failures], [[], [], []]);
+
+    origin.answer = () => page("v2");
+    assert.deepEqual([await newer.get(NO_CACHE), versionOf(), await plain.get(), await named.get()], ["miss v2", 2, "hit v2", "hit v2"]);
+    for (const { last } of [plain, named]) assert.deepEqual(last.deliveredActions, actions);
+    origin.answer = () => page("v3");
+    assert.deepEqual([await older.get(), older.failures, versionOf()], ["miss v3", ["getUrl invalid_entry"], 1], "it cannot read that one, and replaces it");
+    assert.deepEqual([await newer.get(), await plain.get()], ["hit v3", "hit v3"]);
+    origin.answer = () => page("v4");
+    assert.deepEqual([await named.get(), named.failures, versionOf()], ["miss v4", ["getUrl invalid_entry"], 2], "this one needs pages that name their format");
+    assert.deepEqual([await newer.get(), await plain.get()], ["hit v4", "hit v4"]);
+  }
+});
+
+test("a page of HTML is written as before unless the cache names its format or the page has actions", async () => {
+  for (const [options, version] of [
+    [{}, 1], [{ representation: "html" }, 2],
+    [{ transform: async upstream => ({ ...await transform(upstream), deliveredActions: [{ endpoint: "/quote", format: "html" }] }) }, 2],
+  ]) {
+    const { store, clock, redis } = setup();
+    const instance = createInstance(store, clock, createOrigin(), options);
+    assert.deepEqual([await instance.get(), await instance.get()], ["miss v1", "hit v1"]);
+    const [text] = fieldsOf(redis, "m:");
+    assert.equal(JSON.parse(text).formatVersion, version);
+    assert.equal(/representation|deliveredActions/.test(text), version === 2);
+  }
+});
+
+test("a page whose format or actions someone changed in the store is not served", async () => {
+  const { store, clock, redis } = setup();
+  const one = createInstance(store, clock, createOrigin(), { representation: "markdown", transform: toMarkdown });
+  for (const [label, update] of Object.entries({
+    "the other format": meta => { meta.representation = "html"; },
+    "the other type": meta => { meta.replayHeaders[0][1] = "text/html"; },
+    "no format": meta => { delete meta.representation; },
+    "no actions": meta => { delete meta.deliveredActions; },
+    "actions that are null": meta => { meta.deliveredActions = null; },
+    "actions in the other format": meta => { meta.deliveredActions[0].format = "html"; },
+    "another site": meta => { meta.deliveredActions[0].endpoint = "//b.example/api"; },
+    "something about the reader": meta => { meta.deliveredActions[0].email = "a@b.example"; },
+    "nine actions": meta => { meta.deliveredActions = Array.from({ length: 9 }, (_, i) => ({ ...CHECK, endpoint: `/${i}` })); },
+    "version 1": meta => { meta.formatVersion = 1; },
+  })) {
+    await one.get();
+    const hash = redis.hash(redis.pageKeys[0]);
+    const field = [...hash.keys()].find(name => name.startsWith("m:"));
+    const meta = JSON.parse(hash.get(field));
+    update(meta);
+    hash.set(field, JSON.stringify(meta));
+    one.failures.length = 0;
+    assert.equal(await one.get(), "miss v1", label);
+    assert.deepEqual([one.failures, one.last.deliveredActions], [["getUrl invalid_entry"], [CHECK]], label);
+    assert.equal(await one.get(), "hit v1", "and was replaced");
+  }
+});
+
+test("pages cannot be exported from, or imported into, a shared store", async () => {
+  const { store, clock, redis } = setup();
+  for (const options of [{}, { frontCache: true }, { representation: "markdown" }]) {
+    const { cache } = createInstance(store, clock, createOrigin(), options);
+    for (const ask of [() => cache.exportPreload(URL_A), () => cache.importPreload({})]) {
+      await assert.rejects(ask, { name: "TypeError", message: "marque: cache preload is only supported on in-memory caches" });
+    }
+  }
+  assert.equal(redis.log.length, 0, "the server is not asked");
 });
 
 // --- Failures ------------------------------------------------------------------------------

@@ -2,8 +2,11 @@
 // memory path, every store through the conformance suite, and what happens when a
 // store fails, hangs or lies. Offline; page lifetimes run on an injected clock.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import * as cacheModule from "./index.mjs";
 import { runCacheStoreConformanceTests } from "./conformance.mjs";
@@ -207,6 +210,88 @@ describe("cache policy helpers", () => {
     assert.deepEqual([clamped.freshUntilMs - T0, clamped.staleUntilMs - T0], [5 * SECOND, 15 * SECOND]);
     for (const json of ["", "null", "[]", "5", "{", undefined]) assert.equal(policy.deserializeEntry(json, entry.bodyBytes), null);
   });
+
+  test("an entry is written as releases before 0.5 read it, and names its format and actions only when it has to", async () => {
+    assert.equal(policy.CACHE_FORMAT_VERSION, 1);
+    const metaOf = async (options, extra = {}) => {
+      const store = createMemoryCacheStore();
+      const transform = async response => ({ response, rewritten: true, ...extra });
+      await rig({ store, transform, ...options }).get({ "accept-language": "de" });
+      const { entries: [entry] } = await store.getUrl(URL_X, { scope: SCOPE, nowMs: T0 });
+      const json = policy.serializeEntryMeta(entry);
+      assert.deepEqual(policy.deserializeEntry(json, entry.bodyBytes), entry);
+      assert.deepEqual(policy.validateStoredEntry(policy.deserializeEntry(json, entry.bodyBytes), policy.normalizeCacheOptions(options), URL_X), entry);
+      return json.replace(/"lineageId":"[0-9a-f]{16}:1"/, '"lineageId":"L"');
+    };
+    const wire = (version, size, more = "") =>
+      `{"formatVersion":${version},"key":"https://a.example/x\\u0000\\u001f","canonicalUrl":"https://a.example/x","pathname":"/x","varySignature":"",` +
+      `"variantKey":"\\u001f","splitting":[],"absent":[],"variant":"","etag":"\\"v1\\"","initialAgeMs":0,"responseTimeMs":${T0},"freshUntilMs":${T0 + 60 * SECOND},` +
+      `"staleUntilMs":${T0 + 3660 * SECOND},"requiresRevalidation":false,"cdnHeaders":[],"replayHeaders":[["content-type","text/html"]],"compactVary":"User-Agent",` +
+      `"order":1,"lineageId":"L","htmlBytesBefore":null,"htmlBytesAfter":2,"sizeBytes":${size}${more}}`;
+    assert.equal(await metaOf({}), wire(1, 205));
+    assert.equal(await metaOf({}, { deliveredActions: [] }), wire(1, 205));
+    assert.equal(await metaOf({ representation: "html" }), wire(2, 209, ',"representation":"html","deliveredActions":[]'));
+    assert.equal(await metaOf({}, { deliveredActions: [{ endpoint: "/a", format: "html" }] }),
+      wire(2, 215, ',"representation":"html","deliveredActions":[{"endpoint":"/a","format":"html"}]'));
+  });
+
+  test("isCompactMarkdownType: Markdown in a charset core reads, written without a fault", () => {
+    for (const value of [
+      "text/markdown", "TEXT/MarkDown", " text/markdown ", "text/markdown;", "text/markdown; charset=utf-8", "text/markdown;charset=UTF-8", 'text/markdown ; charset="utf-8"',
+      'text/markdown; charset="u\\tf-8"', "text/markdown; CHARSET=utf8", "text/markdown; charset=us-ascii", "text/markdown; charset=ascii", "text/markdown; charset=unicode-1-1-utf-8",
+      "text/markdown; charset=unicode11utf8", "text/markdown; charset=unicode20utf8", "text/markdown; charset=x-unicode20utf8",
+      "text/markdown; variant=GFM; charset=utf-8", 'text/markdown; note="charset=latin1; x"; charset=utf-8',
+    ]) assert.deepEqual([policy.isCompactMarkdownType(value), policy.representationOfType(value)], [true, "markdown"], value);
+    for (const value of [
+      null, undefined, 5, {}, ["text/markdown"], "", "text/html", "text/plain", "text/markdownx", "text/x-markdown", "xtext/markdown", "text/markdown/x", "text /markdown",
+      "text/markdown charset=utf-8", "text/markdown; charset", "text/markdown; charset=", 'text/markdown; charset=""', "text/markdown; charset =utf-8", "text/markdown; charset= utf-8",
+      "text/markdown; charset=utf-16", "text/markdown; charset=iso-8859-1", "text/markdown; charset=utf-8x", 'text/markdown; charset=" utf-8"', 'text/markdown; charset="utf-8',
+      "text/markdown; charset=utf-8; charset=utf-8", "text/markdown; charset=utf-8; Charset=latin1", "text/markdown; charset=utf-8 x", "text/markdown; =x", "text/markdown; a=b=c",
+      "text/markdown, text/markdown", 'text/markdown; a="b,c"', "text/markdown; charset=utf-8\n", "text/markdown;\x00", `text/markdown; a=${"b".repeat(3000)}`,
+    ]) assert.equal(policy.isCompactMarkdownType(value), false, String(value));
+    assert.equal(policy.representationOfType("text/html;charset=utf-8"), "html");
+    for (const value of [null, "", "text/plain", "text/markdown; charset=latin1", "text/html; charset=latin1"]) assert.equal(policy.representationOfType(value), null, String(value));
+  });
+
+  test("normalizeDeliveredActions: at most eight plain pairs of an endpoint path and a format", () => {
+    const html = endpoint => ({ endpoint, format: "html" });
+    const isFrozen = list => [list, ...list].every(Object.isFrozen);
+    const longest = `/${"a".repeat(254)}`;
+    for (const endpoint of ["/", "/api/check", "/api/check/", "/a.b/c_d/~e-f", "/...", "/.well-known/x", "/a/..b", longest]) {
+      const given = [html(endpoint)];
+      const got = policy.normalizeDeliveredActions(given, "html");
+      assert.deepEqual(got, given, endpoint);
+      assert.ok(isFrozen(got) && got !== given && got[0] !== given[0]);
+      assert.equal(policy.normalizeDeliveredActions(given, "markdown"), null);
+      assert.equal(policy.normalizeDeliveredActions(given, null), null, "a page of no known format has none");
+      assert.deepEqual(policy.normalizeDeliveredActions(given), given);
+    }
+    const eight = Array.from({ length: 8 }, (_, i) => html(`/${i}`));
+    assert.deepEqual(policy.normalizeDeliveredActions(eight, "html"), eight);
+    assert.deepEqual(policy.normalizeDeliveredActions([Object.assign(Object.create(null), html("/a"))], "html"), [html("/a")]);
+    for (const format of ["html", "markdown", null, undefined]) assert.equal(policy.normalizeDeliveredActions([], format), policy.EMPTY_DELIVERED_ACTIONS);
+    assert.ok(Object.isFrozen(policy.EMPTY_DELIVERED_ACTIONS));
+
+    for (const endpoint of [
+      "", "api", "//b.example", "/a//b", "/a?b=c", "/a#b", "/a b", "/a%20b", "/é", "/a\n", "/a\\b", "/.", "/..", "/a/./b", "/a/../b", "/a/..", "https://a.example/api",
+      `${longest}a`, null, undefined, 5, ["/a"], { toString: () => "/a" },
+    ]) assert.equal(policy.normalizeDeliveredActions([html(endpoint)], "html"), null, String(endpoint));
+    let ran = 0;
+    const getter = { enumerable: true, get() { ran++; return "/a"; } };
+    const fail = () => { throw new Error("x"); };
+    class Action { endpoint = "/a"; format = "html"; }
+    for (const [label, value] of Object.entries({
+      "nine": [...eight, html("/8")], "the same twice": [html("/a"), html("/a")], "an unknown format": [{ endpoint: "/a", format: "text" }], "no format": [{ endpoint: "/a" }],
+      "two formats": [html("/a"), { endpoint: "/b", format: "markdown" }], "more in it": [{ ...html("/a"), id: 1 }], "a symbol in it": [{ ...html("/a"), [Symbol("x")]: 1 }],
+      "a hidden property": [Object.defineProperty(html("/a"), "id", { value: 1 })], "a getter": [Object.defineProperty(html("/a"), "endpoint", getter)],
+      "a hidden endpoint": [Object.defineProperty(html("/a"), "endpoint", { value: "/a", enumerable: false })],
+      "an inherited endpoint": [Object.create({ endpoint: "/a" }, { format: { value: "html", enumerable: true } })], "a class instance": [new Action()], "a list": [["/a", "html"]],
+      "null": null, "undefined": undefined, "an item that is null": [null], "text": "[]", "an object": {}, "something like a list": { length: 0 }, "a set": new Set(),
+      "a hole": Array(1), "a named property": Object.assign([html("/a")], { more: 1 }), "a getter as an item": Object.defineProperty([html("/a")], 0, getter),
+      "a proxy that throws": new Proxy([], { ownKeys: fail }), "an item that throws": [new Proxy(html("/a"), { getOwnPropertyDescriptor: fail })],
+    })) assert.equal(policy.normalizeDeliveredActions(value, "html"), null, label);
+    assert.equal(ran, 0, "no getter runs");
+  });
 });
 
 // --- Options ---------------------------------------------------------------------
@@ -256,6 +341,20 @@ describe("cache options", () => {
     assert.deepEqual([{}, { markdown: undefined }, { markdown: true }].map(options => policy.normalizeCacheOptions(options).markdown), [false, false, true]);
     assert.throws(() => createCompactHtmlCache({ maxEntry: 1 }), { message: 'marque: unknown cache option "maxEntry"' });
     assert.ok(createCompactHtmlCache({ allowedOrigins: ["https://a.example"], allowedVaryHeaders: ["x-country"], absentOnlyVaryHeaders: ["rsc"], extraReplayHeaders: ["x-version"] }));
+  });
+
+  test("representation: one of two names, or not at all, and not together with markdown: true", () => {
+    for (const value of ["", "HTML", "text/html", "md", null, true, false, 0, ["html"], { toString: () => "html" }]) {
+      assert.throws(() => createCompactHtmlCache({ representation: value }), { name: "TypeError", message: 'marque: cache representation must be "html" or "markdown"' });
+    }
+    for (const representation of ["html", "markdown"]) {
+      assert.throws(() => createCompactHtmlCache({ representation, markdown: true }), {
+        name: "TypeError", message: "marque: cache representation cannot be combined with markdown: true",
+      });
+      for (const markdown of [undefined, false]) assert.equal(policy.normalizeCacheOptions({ representation, markdown }).representation, representation);
+    }
+    for (const options of [{}, { representation: undefined }, { markdown: true }]) assert.equal(policy.normalizeCacheOptions(options).representation, null);
+    assert.ok(!("representation" in DEFAULT_CACHE_OPTIONS));
   });
 
   test("store, frontCache and onStoreError", () => {
@@ -843,9 +942,33 @@ describe("a store that fails, hangs or lies", () => {
     }
   });
 
+  /** The fields of an entry that is split by these headers and holds this variant, whether or not they agree. */
+  const variantOf = (splitting, variant) => {
+    const varySignature = splitting.join(",");
+    return { varySignature, splitting, variant, variantKey: `${varySignature}\x1f${variant}`, key: `${URL_X}\0${varySignature}\x1f${variant}` };
+  };
+
   /** What changes one good entry into one that must not be served. */
   const TAMPERED = {
     "another format version": e => ({ ...e, formatVersion: 2 }),
+    "a format version nobody knows": e => ({ ...e, formatVersion: 3 }),
+    "a format in an entry of version 1": e => ({ ...e, representation: "html" }),
+    "actions in an entry of version 1": e => ({ ...e, deliveredActions: [] }),
+    "a version 2 without actions": e => ({ ...e, formatVersion: 2, representation: "html" }),
+    "a version 2 without a format": e => ({ ...e, formatVersion: 2, deliveredActions: [] }),
+    "a page in Markdown": e => ({ ...e, formatVersion: 2, representation: "markdown", deliveredActions: [], replayHeaders: [["content-type", "text/markdown"]] }),
+    "HTML with the type of Markdown": e => ({ ...e, formatVersion: 2, representation: "html", deliveredActions: [], replayHeaders: [["content-type", "text/markdown"]] }),
+    "a replay header twice": e => ({ ...e, replayHeaders: [["x-robots-tag", "all"], ["x-robots-tag", "none"]] }),
+    "a CDN header twice": e => ({ ...e, cdnHeaders: [["cdn-cache-control", "max-age=5"], ["cdn-cache-control", "max-age=5"]] }),
+    "a variant without a Vary": e => ({ ...e, ...variantOf([], "accept=0") }),
+    "a Vary without a variant": e => ({ ...e, ...variantOf(["accept"], "") }),
+    "a variant of another header": e => ({ ...e, ...variantOf(["accept"], "accept-language=0") }),
+    "a variant with a part too many": e => ({ ...e, ...variantOf(["accept"], "accept=0\x1eaccept-language=0") }),
+    "a variant with a part too few": e => ({ ...e, ...variantOf(["accept", "accept-language"], "accept=0") }),
+    "a variant that is neither absent nor a value": e => ({ ...e, ...variantOf(["accept"], "accept=2:text/html") }),
+    "an absent header with a value": e => ({ ...e, ...variantOf(["accept"], "accept=0text/html") }),
+    "a variant with a control character": e => ({ ...e, ...variantOf(["accept"], "accept=1:a\x1fb") }),
+    "a variant value no request can have": e => ({ ...e, ...variantOf(["accept"], `accept=1:${"a".repeat(257)}`) }),
     "another page": e => ({ ...e, canonicalUrl: "https://a.example/y", pathname: "/y", key: e.key.replace("/x", "/y") }),
     "another path": e => ({ ...e, pathname: "/y" }),
     "another key": e => ({ ...e, key: `${e.key}x` }),
@@ -895,6 +1018,23 @@ describe("a store that fails, hangs or lies", () => {
         delete r.broken.getUrl;
         assert.deepEqual(await fresh.get(), ["hit", "v2"], label);
       }
+    }
+  });
+
+  test("an entry of version 2 with nothing wrong in it is used, by caches that hold HTML", async () => {
+    const extension = { formatVersion: 2, representation: "html", deliveredActions: [{ endpoint: "/a", format: "html" }] };
+    for (const [options, change, status] of [
+      [{}, {}, "hit"], [{}, { replayHeaders: [] }, "hit"], [{ representation: "html" }, {}, "hit"],
+      [{ representation: "html" }, { replayHeaders: [] }, "miss"], [{ representation: "markdown" }, {}, "miss"],
+      [{}, variantOf(["accept"], `accept=1:${"a".repeat(256)}`), "hit"],
+    ]) {
+      const r = open();
+      await r.get();
+      const { entries: [good], token } = await r.memory.getUrl(URL_X, { nowMs: T0 });
+      r.broken.getUrl = async () => ({ entries: [{ ...good, ...extension, ...change }], token });
+      const reader = rig({ store: r.store, ...options });
+      const { cacheStatus, deliveredActions } = await reader.send({ accept: "a".repeat(256) });
+      assert.deepEqual([cacheStatus, deliveredActions], [status, status === "hit" ? extension.deliveredActions : []], JSON.stringify([options, change]));
     }
   });
 
@@ -1976,6 +2116,31 @@ describe("a store that fails, hangs or lies", () => {
     }
   });
 
+  test("a 304 that contradicts the page removes it, also when a fetch too many to track might have been purged", async t => {
+    const r = rig({ maxInflight: 1 });
+    r.script(page("1"));
+    assert.deepEqual(await r.get(), ["miss", "1"]);
+    // Up to 256 fetches are told one by one what a purge is about. For any beyond that, it could be their page.
+    const releases = [];
+    r.respond = () => new Promise(resolve => { releases.push(() => resolve(page("other"))); });
+    const others = Array.from({ length: 256 }, (_, i) => r.get({}, `https://a.example/other-${i}`));
+    r.respond = () => page("unexpected");
+    t.after(() => {
+      for (const release of releases) release();
+      return Promise.all(others);
+    });
+    let arrive;
+    r.script(() => new Promise(resolve => { arrive = resolve; }), page("2"), page("2"));
+    const refresh = r.get(NO_CACHE);
+    assert.deepEqual([releases.length, r.calls.at(-1)], [256, '"1"']);
+    r.cache.invalidatePath("/unrelated");
+    arrive(notModified("2"));
+    assert.deepEqual(await refresh, ["miss", "2"]);
+    assert.deepEqual(await r.get(), ["miss", "2"], "not the page the origin has just contradicted");
+    assert.deepEqual(await r.get(), ["hit", "2"]);
+    assert.deepEqual(r.calls.slice(-3), ['"1"', null, null]);
+  });
+
   test("a page stored under another Vary does not stop a newer fetch from replacing it", async () => {
     const { a, b } = twoInstances();
     const vary = { vary: "Accept-Language" };
@@ -2238,5 +2403,1193 @@ describe("the cache holds HTML only", () => {
       const { cacheStatus, response } = await rig({ store }).send(HTML);
       assert.deepEqual([cacheStatus, varyOf(response)], ["hit", ["accept-encoding", "user-agent"]]);
     }
+  });
+});
+
+// --- One format per cache ------------------------------------------------------------
+
+const TYPES = { html: "text/html; charset=utf-8", markdown: "text/markdown; charset=utf-8" };
+const FORMATS = Object.keys(TYPES);
+const otherThan = format => FORMATS.find(name => name !== format);
+const action = (format, endpoint = "/api/check") => ({ endpoint, format });
+
+/** A transform that answers with this type (null: none), body and actions, whatever the origin sent. */
+const answerWith = ({ type = TYPES.html, actions, headers = {}, rewritten = true, body } = {}) => async response => ({
+  response: new Response(body ?? await response.text(), { headers: { ...(type !== null && { "content-type": type }), vary: response.headers.get("vary") ?? "", ...headers } }),
+  rewritten, ...(actions !== undefined && { deliveredActions: actions }),
+});
+
+/** Undeclared for real: a Response with a text body gets a type of its own otherwise. */
+const undeclared = transform => async response => {
+  const result = await transform(response);
+  result.response.headers.delete("content-type");
+  return result;
+};
+
+describe("a cache of one representation", () => {
+  test("no request bypasses it for the format it prefers, and Accept only splits variants", async () => {
+    for (const representation of FORMATS) {
+      const r = rig({ representation, transform: answerWith({ type: TYPES[representation] }) });
+      r.respond = () => page("v1", { vary: "Accept" });
+      for (const accept of ["text/markdown", "text/html", "text/markdown, */*;q=0.1"]) {
+        assert.deepEqual([await r.get({ accept }), await r.get({ accept })], [["miss", "v1"], ["hit", "v1"]], accept);
+      }
+      const { stored, bypassed, urls, entries } = r.cache.stats();
+      assert.deepEqual({ stored, bypassed, urls, entries }, { stored: 3, bypassed: 0, urls: 1, entries: 3 });
+    }
+  });
+
+  test("a page is stored only with the format declared; the default also takes HTML that declares nothing", async () => {
+    const latin1 = ["text/html; charset=iso-8859-1", "text/markdown; charset=iso-8859-1"];
+    const other = ["text/plain", "application/json", "text/x-markdown", "text/markdown; charset=utf-8; charset=utf-8", "text/html, text/markdown"];
+    const markdown = [TYPES.markdown, "text/markdown", 'TEXT/Markdown;charset="UTF-8"', "text/markdown; variant=CommonMark"];
+    const html = [TYPES.html, "text/html", "text/html;charset=us-ascii"];
+    for (const [options, stored] of [[{}, [...html, null]], [{ representation: "html" }, html], [{ representation: "markdown" }, markdown]]) {
+      for (const makeStore of [() => undefined, createRemoteStore]) {
+        for (const type of [null, ...html, ...markdown, ...latin1, ...other]) {
+          const transform = type === null ? undeclared(answerWith()) : answerWith({ type });
+          const r = rig({ ...options, store: makeStore(), transform });
+          const label = `${JSON.stringify(options)} ${type}`;
+          assert.deepEqual([await r.get(), await r.get()], [["miss", "v1"], [stored.includes(type) ? "hit" : "miss", "v1"]], label);
+          assert.deepEqual([r.cache.stats().stored, r.failures], [stored.includes(type) ? 1 : 0, []], label);
+        }
+      }
+    }
+  });
+
+  test("another format leaves the stored page of the same version, and outdates one of an older version", async () => {
+    for (const representation of FORMATS) {
+      let type = TYPES[representation];
+      const r = rig({ representation, transform: async response => answerWith({ type })(response) });
+      await r.get();
+      type = TYPES[otherThan(representation)];
+      assert.deepEqual(await r.get(NO_CACHE), ["miss", "v1"]);
+      assert.deepEqual([await r.get(), r.cache.stats().invalidated], [["hit", "v1"], 0]);
+      r.script(page("v2"));
+      assert.deepEqual(await r.get(NO_CACHE), ["miss", "v2"]);
+      assert.deepEqual([r.cache.stats().entries, r.cache.stats().invalidated], [0, 1]);
+    }
+  });
+
+  test("a fallback in the other format shares nothing with the readers who waited for it", async () => {
+    const r = rig({ representation: "markdown", transform: answerWith({ type: TYPES.html }) });
+    let arrive;
+    r.script(() => new Promise(resolve => { arrive = () => resolve(page("v1")); }));
+    const leader = r.send();
+    const waiter = r.send();
+    assert.equal(r.calls.length, 1);
+    arrive();
+    for (const { cacheStatus, coalesced } of [await leader, await waiter]) assert.deepEqual([cacheStatus, coalesced], ["miss", false]);
+    assert.equal(r.calls.length, 2);
+  });
+
+  test("what an entry names counts for its size; one that names nothing is as large as before", async () => {
+    const utf8 = policy.utf8Length;
+    const sizeOf = async (options, transform = answerWith()) => {
+      const store = createMemoryCacheStore();
+      await rig({ store, transform, ...options }).get();
+      return (await store.getUrl(URL_X, { nowMs: T0 })).entries[0].sizeBytes;
+    };
+    const plain = await sizeOf({});
+    assert.equal(plain, utf8("v1") + 128 + utf8(`${URL_X}\0\x1f${URL_X}`) + utf8('User-Agent"v1"') + utf8(`content-type${TYPES.html}`));
+    assert.equal(await sizeOf({ representation: "html" }), plain + 4);
+    const actions = [action("html"), action("html", "/quote")];
+    const extended = plain + utf8("html" + "/api/checkhtml" + "/quotehtml");
+    assert.equal(await sizeOf({}, answerWith({ actions })), extended);
+
+    const body = "x".repeat(256); // so that the limit is one the option allows
+    const exact = extended - utf8("v1") + body.length;
+    for (const [maxEntryBytes, status] of [[exact, "hit"], [exact - 1, "miss"]]) {
+      const r = rig({ maxEntryBytes, transform: answerWith({ actions, body }) });
+      await r.get();
+      assert.equal((await r.get())[0], status, String(maxEntryBytes));
+    }
+  });
+});
+
+// --- Delivered actions ---------------------------------------------------------------
+
+describe("delivered actions", () => {
+  const RESULT_FIELDS = [
+    "response", "rewritten", "cacheStatus", "decision", "htmlBytesBefore", "htmlBytesAfter", "deliveredActions", "coalesced", "preloaded",
+  ];
+  const isDeeplyFrozen = list => [list, ...list].every(Object.isFrozen);
+
+  test("every answer has the same nine fields, and actions only when it is a page that has them", async () => {
+    for (const makeStore of [() => undefined, createMemoryCacheStore, createRemoteStore, createMinimalStore]) {
+      const actions = [action("html"), action("html", "/")];
+      const r = rig({
+        store: makeStore(),
+        transform: async response => (response.status === 200
+          ? answerWith({ actions })(response) : { response, rewritten: false, deliveredActions: actions }),
+      });
+      const send = async (label, headers, want, { answer, url } = {}) => {
+        if (answer) r.script(answer);
+        const result = await r.send(headers, url);
+        assert.deepEqual(Object.keys(result), RESULT_FIELDS, label);
+        assert.deepEqual([result.cacheStatus, result.coalesced, result.preloaded, result.deliveredActions], [want, false, false, result.rewritten ? actions : []], label);
+        assert.ok(isDeeplyFrozen(result.deliveredActions), label);
+        assert.ok([...result.response.headers.keys()].every(name => !/marque|action/.test(name)), "never as a header");
+        return result;
+      };
+      await send("a miss", {}, "miss");
+      await send("a hit", {}, "hit");
+      await send("a renewed page", NO_CACHE, "revalidated", { answer: notModified("v1") });
+      await send("a request the cache does not manage", { cookie: "a=b" }, "bypass");
+      await send("no-store", { "cache-control": "no-store" }, "bypass");
+      assert.equal((await send("the reader's own condition", { "if-none-match": '"v1"' }, "bypass", { answer: notModified("v1") })).rewritten, false);
+      assert.equal((await send("an error page", {}, "miss", { answer: new Response("no", { status: 500 }), url: "https://a.example/broken" })).rewritten, false);
+      const nobodyAsked = await send("a 304 nobody asked for", {}, "miss", { answer: notModified("v1"), url: "https://a.example/odd" });
+      assert.equal(nobodyAsked.response.status, 502);
+    }
+  });
+
+  test("a page without actions has none, and stays readable for releases that know none", async () => {
+    for (const actions of [undefined, []]) {
+      const store = createMemoryCacheStore();
+      const r = rig({ store, transform: answerWith({ actions }) });
+      for (const status of ["miss", "hit"]) {
+        const { cacheStatus, deliveredActions } = await r.send();
+        assert.deepEqual([cacheStatus, deliveredActions, Object.isFrozen(deliveredActions)], [status, [], true]);
+      }
+      const { entries: [entry] } = await store.getUrl(URL_X, { nowMs: T0 });
+      assert.deepEqual([entry.formatVersion, "representation" in entry, "deliveredActions" in entry], [1, false, false]);
+    }
+  });
+
+  test("the answer and what is stored are copies: neither the list nor its items can be changed later", async () => {
+    const actions = [action("html")];
+    const r = rig({ transform: answerWith({ actions }) });
+    const { deliveredActions } = await r.send();
+    actions[0].endpoint = "/changed";
+    actions.push(action("html", "/more"));
+    assert.deepEqual([deliveredActions, (await r.send()).deliveredActions], [[action("html")], [action("html")]]);
+    assert.throws(() => { deliveredActions[0].endpoint = "/changed"; }, TypeError);
+    assert.throws(() => { deliveredActions.push(action("html", "/more")); }, TypeError);
+  });
+
+  test("what transform() returns is read once, and a getter that throws costs the page its place, not the reader", async () => {
+    const reads = {};
+    const counted = result => new Proxy(result, { get: (target, name) => { reads[name] = (reads[name] ?? 0) + 1; return target[name]; } });
+    const r = rig({ transform: async response => counted(await answerWith({ actions: [action("html")] })(response)) });
+    await r.send();
+    assert.equal(reads.deliveredActions, 1);
+    assert.deepEqual((await r.send()).deliveredActions, [action("html")]);
+
+    const hostile = async response => Object.defineProperty(await answerWith()(response), "deliveredActions", { get() { throw new Error("secret"); } });
+    const s = rig({ transform: hostile });
+    for (const headers of [{}, {}, { cookie: "a=b" }]) {
+      const { cacheStatus, response, deliveredActions } = await s.send(headers);
+      assert.deepEqual([cacheStatus, await response.text(), deliveredActions], [headers.cookie ? "bypass" : "miss", "v1", []]);
+    }
+    assert.equal(s.cache.stats().stored, 0);
+  });
+
+  test("actions that do not go with the page's own format are not reported, and such a page is not stored", async () => {
+    for (const [type, actions, want] of [
+      [TYPES.html, [action("html")], "stored"], [TYPES.html, [action("markdown")], "refused"],
+      [TYPES.markdown, [action("markdown")], "served"], [TYPES.markdown, [action("html")], "refused"],
+      ["text/plain", [action("html")], "refused"], ["text/plain", [], "served"], [TYPES.html, null, "refused"], [TYPES.html, {}, "refused"],
+    ]) {
+      const r = rig({ transform: answerWith({ type, actions }) });
+      const results = [await r.send(), await r.send(), await r.send({ cookie: "a=b" })];
+      assert.deepEqual(results.map(result => result.cacheStatus), ["miss", want === "stored" ? "hit" : "miss", "bypass"], `${type} ${JSON.stringify(actions)}`);
+      for (const { deliveredActions } of results) assert.deepEqual(deliveredActions, want === "refused" ? [] : actions);
+    }
+    const nameless = undeclared(answerWith({ actions: [action("html")] }));
+    assert.deepEqual((await rig({ transform: nameless }).send()).deliveredActions, [action("html")], "HTML, by the default");
+    assert.deepEqual((await rig({ representation: "html", transform: nameless }).send()).deliveredActions, [], "unknown");
+  });
+
+  test("a page that misstates its actions drops the stored one, also of the same version, but no other variant", async () => {
+    for (const makeStore of [() => undefined, createRemoteStore]) {
+      let actions = [action("html")];
+      const r = rig({ store: makeStore(), transform: async response => answerWith({ actions })(response) });
+      r.respond = () => page("v1", { vary: "Accept-Language" });
+      const [en, fr] = [{ "accept-language": "en" }, { "accept-language": "fr" }];
+      await r.get(en);
+      await r.get(fr);
+      actions = [action("html"), action("html")];
+      assert.equal((await r.send({ ...en, ...NO_CACHE })).deliveredActions.length, 0);
+      actions = [action("html")];
+      assert.deepEqual([await r.get(fr), await r.get(en), await r.get(en)], [["hit", "v1"], ["miss", "v1"], ["hit", "v1"]]);
+    }
+  });
+
+  test("the waiting reader is told apart from one who finds the page stored", async () => {
+    const r = rig({ transform: answerWith({ actions: [action("html")] }) });
+    let arrive;
+    r.script(() => new Promise(resolve => { arrive = () => resolve(page("v1")); }));
+    const pending = [r.send(), r.send(), r.send()];
+    arrive();
+    const results = [...await Promise.all(pending), await r.send()];
+    assert.deepEqual(results.map(({ cacheStatus, coalesced }) => [cacheStatus, coalesced]), [["miss", false], ["hit", true], ["hit", true], ["hit", false]]);
+    for (const { deliveredActions, preloaded } of results) assert.deepEqual([deliveredActions, preloaded], [[action("html")], false]);
+  });
+
+  test("a store of an older release refuses such pages: they are served, and nothing older after them", async () => {
+    // Such a copy knows version 1 alone, and says so.
+    const memory = createMemoryCacheStore();
+    const old = { ...memory, put: async (entry, context) => (entry.formatVersion === 1 ? memory.put(entry, context) : { stored: false, reason: "invalid_entry" }) };
+    await rig({ store: old }).get();
+    const r = rig({ store: old, transform: answerWith({ actions: [action("html")] }) });
+    assert.deepEqual(await r.get(), ["hit", "v1"]);
+    r.script(page("v2"));
+    assert.deepEqual(await r.get(NO_CACHE), ["miss", "v2"]);
+    r.script(page("v3"));
+    assert.deepEqual(await r.get(), ["miss", "v3"], "not v1");
+    assert.deepEqual([r.cache.stats().stored, r.failures], [0, []]);
+  });
+});
+
+// --- Preload -------------------------------------------------------------------------
+
+describe("exportPreload() and importPreload()", () => {
+  const PAGE = "https://a.example/pricing";
+  const DAY = 86_400_000;
+  const WEEK = 7 * DAY;
+  const PRECONNECT = '<https://cdn.example>; rel="preconnect"';
+  const CANONICAL = `<${PAGE}>; rel="canonical"`;
+  const REVALIDATE = "public, max-age=0, must-revalidate";
+  // What a host with revalidated static pages sends: its 304 leaves out Link and Content-Type.
+  const origin200 = (body = "full page", etag = '"abc"') => new Response(body, {
+    headers: {
+      "content-type": "text/html", etag, "cache-control": REVALIDATE, vary: "Accept-Encoding, Accept",
+      link: PRECONNECT, "x-content-type-options": "nosniff",
+    },
+  });
+  const origin304 = (more = {}) => new Response(null, {
+    status: 304, headers: { etag: '"abc"', "cache-control": REVALIDATE, vary: "Accept-Encoding, Accept", "x-content-type-options": "nosniff", ...more },
+  });
+  /** What core makes of that page. */
+  const compact = format => answerWith({
+    type: TYPES[format], actions: [action(format)], body: `compact ${format}`,
+    headers: {
+      "x-content-type-options": "nosniff", vary: "Accept-Encoding, Accept, User-Agent",
+      link: format === "markdown" ? `${PRECONNECT}, ${CANONICAL}` : PRECONNECT,
+    },
+  });
+  const open = (format, options = {}) => rig({ maxStaleRevalidateMs: WEEK, transform: compact(format), ...options });
+  const roundTrip = artifact => JSON.parse(JSON.stringify(artifact));
+
+  /** A cache with one page, stored at T0, and what it exports. */
+  async function exported(format = "html", options = {}) {
+    const r = open(format, options);
+    r.script(origin200());
+    await r.send({}, PAGE);
+    return roundTrip(await r.cache.exportPreload(PAGE));
+  }
+
+  for (const [label, format, options] of [
+    ["a cache of HTML by default", "html", {}], ["a cache of html", "html", { representation: "html" }], ["a cache of markdown", "markdown", { representation: "markdown" }],
+  ]) {
+    test(`${label}: a new instance serves the exported page after one 304, with everything but what the 304 says anew`, async () => {
+      const artifact = await exported(format, options);
+      for (const makeStore of [() => undefined, createMemoryCacheStore]) {
+        const cold = open(format, { ...options, store: makeStore() });
+        cold.clock.advance(3 * DAY);
+        assert.deepEqual(await cold.cache.importPreload(artifact), { imported: 1, skipped: 0, reason: null });
+        assert.equal(cold.calls.length, 0, "importing asks nobody");
+        for (const preloaded of [true, false, false]) {
+          cold.script(origin304());
+          const { response, ...result } = await cold.send({}, PAGE);
+          assert.deepEqual(result, {
+            rewritten: true, cacheStatus: "revalidated", decision: null, htmlBytesBefore: null, htmlBytesAfter: `compact ${format}`.length,
+            deliveredActions: [action(format)], coalesced: false, preloaded,
+          });
+          assert.equal(await response.text(), `compact ${format}`);
+          assert.deepEqual(Object.fromEntries(response.headers), {
+            "cache-control": "private, no-store", "content-type": TYPES[format], vary: "Accept-Encoding, Accept, User-Agent",
+            "x-content-type-options": "nosniff", link: format === "markdown" ? `${PRECONNECT}, ${CANONICAL}` : PRECONNECT,
+          });
+          cold.clock.advance(DAY);
+        }
+        assert.deepEqual(cold.calls, ['"abc"', '"abc"', '"abc"']);
+        const { revalidated, stored, misses } = cold.cache.stats();
+        assert.deepEqual({ revalidated, stored, misses }, { revalidated: 3, stored: 0, misses: 0 });
+      }
+    });
+  }
+
+  test("a 304 that says something else about a Markdown page's merged headers has it made again, once", async () => {
+    const artifact = await exported("markdown", { representation: "markdown" });
+    for (const more of [{ link: PRECONNECT }, { "x-robots-tag": "noindex" }]) {
+      const cold = open("markdown", { representation: "markdown" });
+      await cold.cache.importPreload(artifact);
+      cold.script(origin304(more), origin200());
+      const result = await cold.send({}, PAGE);
+      assert.deepEqual([result.cacheStatus, result.preloaded, cold.calls], ["miss", false, ['"abc"', null]]);
+      cold.script(origin304());
+      const next = await cold.send({}, PAGE);
+      assert.deepEqual([next.cacheStatus, next.preloaded], ["revalidated", false]);
+    }
+    // HTML has them in the page itself, so there the 304 decides as ever.
+    const html = open("html");
+    await html.cache.importPreload(await exported("html"));
+    html.script(origin304({ link: "</a.css>; rel=preload; as=style" }));
+    const { cacheStatus, preloaded, response } = await html.send({}, PAGE);
+    assert.deepEqual([cacheStatus, preloaded, response.headers.get("link")], ["revalidated", true, "</a.css>; rel=preload; as=style"]);
+  });
+
+  test("an imported page is never served without a 304, however fresh it was, and then lives as any other", async () => {
+    const source = open("html");
+    source.script(page("v1", { "cache-control": "public, max-age=300" }));
+    await source.send({}, PAGE);
+    const artifact = roundTrip(await source.cache.exportPreload(PAGE));
+    const cold = open("html");
+    await cold.cache.importPreload(artifact);
+    const answers = [];
+    cold.script(notModified("v1"));
+    for (let i = 0; i < 2; i++) {
+      const { cacheStatus, preloaded } = await cold.send({}, PAGE);
+      answers.push([cacheStatus, preloaded]);
+    }
+    assert.deepEqual([answers, cold.calls], [[["revalidated", true], ["hit", false]], ['"v1"']]);
+
+    for (const [answer, status, body] of [
+      [() => origin200("new", '"new"'), "miss", "compact html"], [() => new Response("gone", { status: 404 }), "miss", "gone"],
+      [() => page("v2", { "cache-control": "private" }), "miss", "compact html"],
+    ]) {
+      const r = open("html", { transform: async response => (response.status === 200 ? compact("html")(response) : { response, rewritten: false }) });
+      await r.cache.importPreload(artifact);
+      r.script(answer);
+      const result = await r.send({}, PAGE);
+      assert.deepEqual([result.cacheStatus, await result.response.text(), result.preloaded, r.calls], [status, body, false, ['"v1"']]);
+    }
+    const down = open("html");
+    await down.cache.importPreload(artifact);
+    down.script(() => { throw new Error("origin down"); });
+    await assert.rejects(down.send({}, PAGE), /origin down/);
+  });
+
+  test("the artifact is frozen JSON with exactly what a new instance needs", async () => {
+    const r = open("markdown", { representation: "markdown", namespace: "md", version: "build-7", allowedVaryHeaders: ["accept", "accept-language"], absentOnlyVaryHeaders: ["rsc"] });
+    r.respond = () => new Response("full", {
+      headers: { "content-type": "text/html", etag: 'W/"abc"', "cache-control": "public, max-age=60", vary: "Accept-Language, RSC", age: "5", "cdn-cache-control": "max-age=30" },
+    });
+    for (const language of ["en", "fr"]) await r.send({ "accept-language": language }, PAGE);
+    r.clock.advance(SECOND);
+    const artifact = await r.cache.exportPreload(new URL(PAGE));
+    assert.deepEqual(Object.keys(artifact), ["schema", "scope", "representation", "canonicalUrl", "entries"]);
+    const entry = language => ({
+      varySignature: "accept-language,rsc", splitting: ["accept-language"], absent: ["rsc"], variant: `accept-language=1:${language}`,
+      etag: 'W/"abc"', initialAgeMs: 5 * SECOND, responseTimeMs: T0, staleUntilMs: T0 + WEEK,
+      cdnHeaders: [["cdn-cache-control", "max-age=30"]],
+      replayHeaders: [["content-type", TYPES.markdown], ["x-content-type-options", "nosniff"], ["link", `${PRECONNECT}, ${CANONICAL}`]],
+      compactVary: "Accept-Encoding, Accept, User-Agent", htmlBytesBefore: null, deliveredActions: [action("markdown")],
+      bodyBase64: btoa("compact markdown"),
+    });
+    assert.deepEqual(roundTrip(artifact), {
+      schema: "marque.cache.preload.v1", scope: { namespace: "md", version: "build-7" }, representation: "markdown", canonicalUrl: PAGE,
+      entries: [entry("en"), entry("fr")],
+    });
+    assert.deepEqual(roundTrip(artifact), artifact, "JSON holds all of it");
+    const assertFrozen = value => {
+      if (value === null || typeof value !== "object") return;
+      assert.ok(Object.isFrozen(value));
+      Object.values(value).forEach(assertFrozen);
+    };
+    assertFrozen(artifact);
+
+    const cold = open("markdown", { representation: "markdown", namespace: "md", version: "build-7", absentOnlyVaryHeaders: ["rsc"] });
+    assert.deepEqual(await cold.cache.importPreload(artifact), { imported: 2, skipped: 0, reason: null });
+    assert.deepEqual(roundTrip(await cold.cache.exportPreload(PAGE)), roundTrip(artifact), "an imported page can be passed on, no younger than it was");
+  });
+
+  test("exportPreload() needs the exact URL of a page", async () => {
+    const { cache } = open("html");
+    for (const url of [
+      `${PAGE}?a=1`, `${PAGE}?`, `${PAGE}#top`, `${PAGE}#`, "https://user@a.example/pricing", "https://user:pw@a.example/pricing", "ftp://a.example/x",
+      "data:text/html,x", "blob:https://a.example/1", "/pricing", "pricing", "", null, undefined, 5, {}, [PAGE], new URL(`${PAGE}?a=1`),
+    ]) {
+      await assert.rejects(cache.exportPreload(url), {
+        name: "TypeError", message: "marque: cache exportPreload needs an exact http(s) URL without query or fragment",
+      }, String(url));
+    }
+    for (const url of [PAGE, new URL(PAGE), "http://a.example", "HTTPS://A.EXAMPLE:443/pricing"]) assert.equal(await cache.exportPreload(url), null);
+  });
+
+  test("only what can be revalidated elsewhere is exported", async () => {
+    const fill = async (answer, options = {}, transform = compact("html")) => {
+      const r = open("html", { transform, ...options });
+      r.script(answer);
+      await r.send({}, PAGE);
+      assert.equal(r.cache.stats().stored, 1);
+      return r;
+    };
+    assert.equal(await (await fill(page("v1", { etag: null }))).cache.exportPreload(PAGE), null, "without an ETag");
+    assert.equal(await (await fill(origin200(), {}, undeclared(compact("html")))).cache.exportPreload(PAGE), null, "without a type");
+    const store = createMemoryCacheStore();
+    const any = await fill(origin200(), { store });
+    const limited = open("html", { store, allowedOrigins: ["https://b.example"] });
+    assert.equal(await any.cache.exportPreload("https://b.example/pricing"), null, "a page of another origin");
+    assert.equal(await limited.cache.exportPreload(PAGE), null, "an origin that is not allowed here");
+    assert.equal((await any.cache.exportPreload(PAGE)).entries.length, 1);
+
+    let now = T0;
+    const clocked = await fill(origin200(), { now: () => now });
+    for (const value of [NaN, Infinity, undefined]) {
+      now = value;
+      assert.equal(await clocked.cache.exportPreload(PAGE), null, "without a clock");
+    }
+    now = T0;
+    assert.equal((await clocked.cache.exportPreload(PAGE)).entries.length, 1);
+
+    // It is imported as expired, so its time to be revalidated starts with the origin's answer, not when it expired.
+    const aging = await fill(page("v1"), { maxStaleRevalidateMs: 10 * SECOND });
+    aging.clock.advance(10 * SECOND);
+    assert.equal((await aging.cache.exportPreload(PAGE)).entries[0].staleUntilMs, T0 + 10 * SECOND);
+    aging.clock.advance(1);
+    assert.equal(await aging.cache.exportPreload(PAGE), null);
+    assert.equal((await aging.send({}, PAGE)).cacheStatus, "hit", "though it is still good here");
+    aging.clock.advance(120 * SECOND);
+    assert.equal(await aging.cache.exportPreload(PAGE), null, "expired");
+    assert.deepEqual([aging.cache.stats().entries, aging.cache.stats().evicted], [0, 1]);
+  });
+
+  test("an export fits the limits an equal cache imports with, and keeps what was used last", async () => {
+    const languages = ["a", "b", "c", "d"];
+    const vary = { vary: "Accept-Language" };
+    const body = "x".repeat(400);
+    const fill = async options => {
+      const r = open("html", { transform: answerWith({ body }), ...options });
+      r.respond = () => page("v1", vary);
+      for (const language of languages) await r.send({ "accept-language": language }, PAGE);
+      await r.send({ "accept-language": "a" }, PAGE); // used last
+      return r;
+    };
+    const variantsOf = artifact => artifact.entries.map(({ variant }) => variant.at(-1)).join("");
+    const all = await fill({});
+    assert.equal(variantsOf(await all.cache.exportPreload(PAGE)), "bcda");
+
+    const size = all.cache.stats().bytes / 4; // each is 4 bytes larger once it names its format, as an imported page does
+    for (const [maxBytes, want] of [[size * 3, "da"], [size * 3 + 11, "da"], [size * 3 + 12, "cda"]]) {
+      const artifact = roundTrip(await (await fill({ maxBytes })).cache.exportPreload(PAGE));
+      assert.equal(variantsOf(artifact), want);
+      assert.deepEqual(await open("html", { maxBytes }).cache.importPreload(artifact), { imported: want.length, skipped: 0, reason: null });
+    }
+    const edge = open("html", { transform: answerWith({ body }), maxEntryBytes: size });
+    edge.script(page("v1", { vary: "Accept-Language" }));
+    await edge.send({ "accept-language": "a" }, PAGE);
+    assert.equal(edge.cache.stats().stored, 1);
+    assert.equal(await edge.cache.exportPreload(PAGE), null, "it would be too large to import");
+  });
+
+  /** Artifacts that are refused as a whole, by their reason. Each changes one good artifact for `representation: "html"`. */
+  const REFUSED = {
+    invalid_artifact: {
+      "null": () => null, "text": a => JSON.stringify(a), "a list": a => [a], "a class instance": a => Object.assign(new Map(), a), "a promise": a => Promise.resolve(a),
+      "nothing in it": () => ({}), "a missing field": ({ representation, ...a }) => a, "another field": a => ({ ...a, note: "" }),
+      "a symbol": a => ({ ...a, [Symbol("x")]: 1 }), "an inherited field": ({ schema, ...a }) => Object.setPrototypeOf(a, { schema }),
+      "a hidden field": a => Object.defineProperty({ ...a }, "schema", { value: a.schema, enumerable: false }),
+      "another schema": a => ({ ...a, schema: "marque.cache.preload.v2" }), "no schema": a => ({ ...a, schema: undefined }),
+      "a scope that is text": a => ({ ...a, scope: "default:1" }), "a scope with more in it": a => ({ ...a, scope: { ...a.scope, region: "x" } }),
+      "half a scope": a => ({ ...a, scope: { namespace: "default" } }), "an undefined scope part": a => ({ ...a, scope: { namespace: undefined, version: undefined } }),
+      "a scope that cannot be": a => ({ ...a, scope: { namespace: "a b", version: "1" } }),
+      "an unknown representation": a => ({ ...a, representation: "text" }), "a list as representation": a => ({ ...a, representation: ["html"] }),
+      "a URL with a query": a => ({ ...a, canonicalUrl: `${PAGE}?a=1` }), "a URL with a fragment": a => ({ ...a, canonicalUrl: `${PAGE}#a` }),
+      "a URL written otherwise": a => ({ ...a, canonicalUrl: "https://A.example/pricing" }), "a path": a => ({ ...a, canonicalUrl: "/pricing" }),
+      "another scheme": a => ({ ...a, canonicalUrl: "ftp://a.example/pricing" }), "a URL object": a => ({ ...a, canonicalUrl: new URL(PAGE) }),
+      "no entries": a => ({ ...a, entries: [] }), "entries that are no list": a => ({ ...a, entries: { 0: a.entries[0], length: 1 } }),
+      "a sparse list": a => ({ ...a, entries: Object.assign(Array(2), { 0: a.entries[0] }) }), "a list with a name": a => ({ ...a, entries: Object.assign([...a.entries], { extra: 1 }) }),
+      "an entry that is null": a => ({ ...a, entries: [null] }), "an entry with more in it": a => withEntry(a, { order: 5 }),
+      "an entry without its body": a => ({ ...a, entries: a.entries.map(({ bodyBase64, ...e }) => e) }),
+      "the same variant twice": a => ({ ...a, entries: [a.entries[0], a.entries[0]] }),
+      "two Vary signatures": a => ({ ...a, entries: [a.entries[0], { ...a.entries[0], varySignature: "accept", splitting: ["accept"], variant: "accept=1:b" }] }),
+      "a time ahead of the clock": a => withEntry(a, { responseTimeMs: T0 + 60_001 }), "a time that is text": a => withEntry(a, { responseTimeMs: String(T0) }),
+      "a time before 1970": a => withEntry(a, { responseTimeMs: -1 }), "a time that is null": a => withEntry(a, { responseTimeMs: null }),
+    },
+    scope_mismatch: {
+      "another namespace": a => ({ ...a, scope: { ...a.scope, namespace: "other" } }), "another version": a => ({ ...a, scope: { ...a.scope, version: "2" } }),
+    },
+    representation_mismatch: { "the other format": a => ({ ...a, representation: "markdown" }) },
+    origin_not_allowed: { "another origin": a => ({ ...a, canonicalUrl: "https://b.example/pricing" }) },
+    too_many_variants: {
+      "more than maxVariantsPerUrl": a => ({ ...a, entries: Array.from({ length: 5 }, (_, i) => ({ ...a.entries[0], variant: `accept=1:${i}` })) }),
+    },
+    invalid_entry: {
+      "no ETag": a => withEntry(a, { etag: null }), "a list of ETags": a => withEntry(a, { etag: '"a", "b"' }), "an ETag with spaces": a => withEntry(a, { etag: ' "abc"' }),
+      "a negative age": a => withEntry(a, { initialAgeMs: -1 }), "an age that is null": a => withEntry(a, { initialAgeMs: null }),
+      "a lifetime that ends before it starts": a => withEntry(a, { staleUntilMs: T0 - 1 }), "a lifetime that is null": a => withEntry(a, { staleUntilMs: null }),
+      "a body that is no base64": a => withEntry(a, { bodyBase64: "%%%%" }), "a body of bytes": a => withEntry(a, { bodyBase64: [1, 2] }), "a body with a line break": a => withEntry(a, { bodyBase64: "YWJj\nYWJj" }),
+      "actions in the other format": a => withEntry(a, { deliveredActions: [action("markdown")] }), "actions that are null": a => withEntry(a, { deliveredActions: null }),
+      "an action with a query": a => withEntry(a, { deliveredActions: [action("html", "/api?q=1")] }),
+      "the other type": a => withHeader(a, "content-type", TYPES.markdown), "no type": a => withHeader(a, "content-type", null),
+      "a type twice": a => withEntry(a, { replayHeaders: [...a.entries[0].replayHeaders, ["content-type", TYPES.html]] }),
+      "another charset": a => withHeader(a, "content-type", "text/html; charset=iso-8859-1"),
+      "a cookie": a => withEntry(a, { replayHeaders: [...a.entries[0].replayHeaders, ["set-cookie", "a=b"]] }),
+      "a header not allowed here": a => withEntry(a, { replayHeaders: [...a.entries[0].replayHeaders, ["x-other", "1"]] }),
+      "a header with a line break": a => withHeader(a, "link", "a\r\nset-cookie: b=c"), "a header that is no pair": a => withEntry(a, { replayHeaders: [["content-type"]] }),
+      "a header of three parts": a => withEntry(a, { replayHeaders: [["content-type", TYPES.html, "x"]] }),
+      "a nonce": a => withHeader(a, "link", "</a.js>; rel=preload; nonce=x"),
+      "a CDN header that forbids storage": a => withEntry(a, { cdnHeaders: [["cdn-cache-control", "no-store"]] }),
+      "a CDN header twice": a => withEntry(a, { cdnHeaders: [["cdn-cache-control", "max-age=1"], ["cdn-cache-control", "max-age=2"]] }),
+      "a header that is no CDN header": a => withEntry(a, { cdnHeaders: [["cache-control", "public"]] }),
+      "a Vary without User-Agent": a => withEntry(a, { compactVary: "Accept" }), "a Vary that is no text": a => withEntry(a, { compactVary: null }),
+      "an unsafe Vary": a => withEntry(a, { varySignature: "cookie", splitting: ["cookie"], variant: "cookie=0" }),
+      "a signature that is no text": a => withEntry(a, { varySignature: 5 }), "a variant that is no text": a => withEntry(a, { variant: 5 }),
+      "a variant without its header": a => withEntry(a, { variant: "" }), "a variant of another header": a => withEntry(a, { variant: "accept-language=0" }),
+      "a variant with a second part": a => withEntry(a, { variant: "accept=0\x1eaccept-language=0" }), "a variant with a control character": a => withEntry(a, { variant: "accept=1:a\x07" }),
+      "a variant value longer than any request may have": a => withEntry(a, { variant: `accept=1:${"a".repeat(257)}` }),
+      "headers that must be absent, unknown here": a => withEntry(a, { varySignature: "accept,rsc", absent: ["rsc"] }),
+      "a count that is no count": a => withEntry(a, { htmlBytesBefore: -1 }), "a count that is text": a => withEntry(a, { htmlBytesBefore: "5" }),
+    },
+    too_large: {
+      "a body over the limit": a => withEntry(a, { bodyBase64: btoa("x".repeat(1100)) }),
+      "text far over the limit": a => withEntry(a, { bodyBase64: "!".repeat(100_000) }), // not even decoded
+      "a body that only fits without its headers": a => withEntry(a, { bodyBase64: btoa("x".repeat(1020)) }),
+      "too much together": a => ({ ...a, entries: ["a", "b"].map(value => ({ ...a.entries[0], variant: `accept=1:${value}`, bodyBase64: btoa("x".repeat(350)) })) }),
+    },
+  };
+  const withEntry = (artifact, change) => ({ ...artifact, entries: [{ ...artifact.entries[0], ...change }] });
+  const withHeader = (artifact, name, value) => withEntry(artifact, {
+    replayHeaders: [...artifact.entries[0].replayHeaders.filter(([other]) => other !== name), ...(value === null ? [] : [[name, value]])],
+  });
+  const STRICT = { representation: "html", allowedOrigins: ["https://a.example"], maxBytes: 1024 };
+
+  test("an artifact with anything wrong in it changes nothing, and says why", async () => {
+    const good = await exported("html", STRICT);
+    for (const [reason, cases] of Object.entries(REFUSED)) {
+      for (const [label, change] of Object.entries(cases)) {
+        const r = open("html", STRICT);
+        await r.send({}, "https://a.example/other");
+        const before = r.cache.stats();
+        const answer = await r.cache.importPreload(change(structuredClone(good)));
+        assert.deepEqual(answer, { imported: 0, skipped: 0, reason }, label);
+        assert.ok(Object.isFrozen(answer));
+        assert.deepEqual([r.cache.stats(), r.failures], [before, []], label);
+        assert.deepEqual(await r.cache.importPreload(good), { imported: 1, skipped: 0, reason: null }, `after ${label}`);
+      }
+    }
+  });
+
+  test("one bad variant refuses the good ones with it", async () => {
+    const good = await exported("html", STRICT);
+    const other = { ...good.entries[0], variant: "accept=1:b" };
+    for (const [change, reason] of [[{}, null], [{ etag: "abc" }, "invalid_entry"], [{ responseTimeMs: T0 + DAY }, "invalid_artifact"]]) {
+      const r = open("html", STRICT);
+      const { imported, reason: got } = await r.cache.importPreload({ ...good, entries: [good.entries[0], { ...other, ...change }] });
+      assert.deepEqual([imported, got, r.cache.stats().entries], reason === null ? [2, null, 2] : [0, reason, 0]);
+    }
+  });
+
+  test("reading an artifact runs none of its code", async () => {
+    const good = await exported("html", STRICT);
+    const { cache } = open("html", STRICT);
+    let ran = 0;
+    const trap = (object, name) => Object.defineProperty({ ...object }, name, { enumerable: true, get() { ran++; return object[name]; } });
+    const trapItem = list => Object.defineProperty([...list], 0, { enumerable: true, get() { ran++; return list[0]; } });
+    const entry = good.entries[0];
+    const text = { toString() { ran++; return PAGE; }, valueOf() { ran++; return 1; }, toJSON() { ran++; return PAGE; }, [Symbol.toPrimitive]() { ran++; return PAGE; } };
+    const cases = [
+      ...Object.keys(good).map(name => trap(good, name)),
+      ...Object.keys(good.scope).map(name => ({ ...good, scope: trap(good.scope, name) })),
+      { ...good, entries: trapItem(good.entries) },
+      ...Object.keys(entry).map(name => ({ ...good, entries: [trap(entry, name)] })),
+      ...["splitting", "replayHeaders", "deliveredActions"].map(name => ({ ...good, entries: [{ ...entry, [name]: trapItem(entry[name]) }] })),
+      { ...good, entries: [{ ...entry, deliveredActions: [trap(entry.deliveredActions[0], "endpoint")] }] },
+      { ...good, entries: [{ ...entry, replayHeaders: [trapItem(entry.replayHeaders[0])] }] },
+      ...Object.keys(good).map(name => ({ ...good, [name]: text })),
+      ...Object.keys(entry).map(name => ({ ...good, entries: [{ ...entry, [name]: text }] })),
+    ];
+    for (const artifact of cases) {
+      const { imported, reason } = await cache.importPreload(artifact);
+      assert.equal(imported, 0);
+      assert.match(reason, /^invalid_(?:artifact|entry)$/);
+    }
+    assert.equal(ran, 0);
+    const fail = () => { throw new Error("secret"); };
+    const hostile = new Proxy(good, { ownKeys: fail, getPrototypeOf: fail, getOwnPropertyDescriptor: fail, get: fail });
+    for (const artifact of [hostile, { ...good, entries: hostile }, { ...good, entries: [hostile] }]) {
+      assert.equal((await cache.importPreload(artifact)).reason, "invalid_artifact");
+    }
+  });
+
+  test("limits of time: a small lead of the other clock is accepted, and nothing can be revalidated for longer than here", async () => {
+    const good = await exported("html");
+    const importAt = async (nowMs, options = {}, artifact = good) => {
+      const r = open("html", { now: () => nowMs, ...options });
+      return { r, answer: await r.cache.importPreload(artifact) };
+    };
+    const [ok, expired] = [{ imported: 1, skipped: 0, reason: null }, { imported: 0, skipped: 1, reason: "expired" }];
+    assert.deepEqual((await importAt(T0 - 60_000)).answer, ok);
+    assert.deepEqual((await importAt(T0 - 60_001)).answer, { imported: 0, skipped: 0, reason: "invalid_artifact" });
+    assert.deepEqual((await importAt(T0 + WEEK)).answer, ok);
+    assert.deepEqual((await importAt(T0 + WEEK + 1)).answer, expired);
+    assert.deepEqual((await importAt(T0 + 5 * SECOND, { maxStaleRevalidateMs: 5 * SECOND })).answer, ok);
+    assert.deepEqual((await importAt(T0 + 5 * SECOND + 1, { maxStaleRevalidateMs: 5 * SECOND })).answer, expired);
+    const longer = withEntry(good, { staleUntilMs: Number.MAX_SAFE_INTEGER });
+    assert.deepEqual((await importAt(T0 + WEEK + 1, {}, longer)).answer, expired);
+    for (const nowMs of [NaN, Infinity]) assert.deepEqual((await importAt(nowMs)).answer, { imported: 0, skipped: 0, reason: "invalid_artifact" });
+
+    const { r, answer } = await importAt(T0 + 2, { transform: compact("html") }, {
+      ...good, entries: [good.entries[0], { ...good.entries[0], variant: "accept=1:b", staleUntilMs: T0 + 1 }],
+    });
+    assert.deepEqual([answer, r.cache.stats().entries], [{ imported: 1, skipped: 1, reason: null }, 1]);
+  });
+
+  test("an import never replaces a page, nor brings back one that an answer or a purge has outdated", async () => {
+    const good = await exported("html");
+    const accept = value => ({ accept: value });
+    const variant = (value, more = {}) => ({ ...good.entries[0], variant: `accept=1:${value}`, ...more });
+    const both = { ...good, entries: [variant("a"), variant("b")] };
+    const nothing = (skipped, reason) => ({ imported: 0, skipped, reason });
+
+    const twice = open("html");
+    await twice.cache.importPreload(both);
+    assert.deepEqual(await twice.cache.importPreload(both), nothing(2, "outdated"), "already there");
+
+    const stored = open("html");
+    stored.respond = () => origin200("full", '"other"');
+    await stored.send(accept("a"), PAGE);
+    assert.deepEqual(await stored.cache.importPreload(both), { imported: 1, skipped: 1, reason: null }, "only the variant that is missing");
+    stored.script(origin304({ etag: '"other"' }), origin304());
+    assert.deepEqual([(await stored.send(accept("a"), PAGE)).preloaded, (await stored.send(accept("b"), PAGE)).preloaded], [false, true]);
+
+    for (const [label, purge] of [
+      ["invalidate()", cache => cache.invalidate(PAGE)], ["invalidatePath()", cache => cache.invalidatePath("/pricing")],
+    ]) {
+      const r = open("html");
+      await purge(r.cache);
+      assert.deepEqual(await r.cache.importPreload(both), nothing(2, "invalidated"), label);
+      const elsewhere = { ...both, canonicalUrl: "https://a.example/docs" };
+      assert.equal((await r.cache.importPreload(elsewhere)).imported, 2, "another page");
+      r.cache.clear();
+      for (const artifact of [both, elsewhere]) assert.deepEqual(await r.cache.importPreload(artifact), nothing(2, "invalidated"), `${label}, then clear()`);
+      assert.equal(r.cache.stats().entries, 0);
+      assert.equal((await open("html").cache.importPreload(both)).imported, 2, "a new instance takes it");
+    }
+
+    const gone = open("html", { transform: async response => (response.status === 200 ? compact("html")(response) : { response, rewritten: false }) });
+    gone.script(new Response("gone", { status: 404 }));
+    await gone.send(accept("a"), PAGE);
+    assert.deepEqual(await gone.cache.importPreload(both), nothing(2, "invalidated"), "the origin has withdrawn the page");
+
+    const uncached = open("html");
+    uncached.script(origin200());
+    await uncached.send({ ...accept("a"), "cache-control": "no-store" }, PAGE);
+    assert.deepEqual(await uncached.cache.importPreload(both), { imported: 1, skipped: 1, reason: null }, "a newer answer, that nobody stored");
+
+    const varies = open("html");
+    varies.script(page("v1", { vary: "Accept-Language" }));
+    await varies.send({}, PAGE);
+    assert.deepEqual(await varies.cache.importPreload(both), nothing(2, "outdated"), "the page varies by something else now");
+    varies.clock.advance(WEEK + 61 * SECOND);
+    const later = { ...both, entries: both.entries.map(e => ({ ...e, responseTimeMs: T0 + WEEK, staleUntilMs: T0 + 2 * WEEK })) };
+    assert.deepEqual(await varies.cache.importPreload(later), nothing(2, "outdated"), "also once that page has expired");
+    assert.equal(varies.cache.stats().entries, 0);
+  });
+
+  test("after clear() nothing is imported any more, whatever was stored before", async () => {
+    const good = await exported("html");
+    const invalidated = { imported: 0, skipped: 1, reason: "invalidated" };
+    for (const makeStore of [() => undefined, createMemoryCacheStore]) {
+      for (const [label, prepare] of [
+        ["an empty cache", () => {}], ["a page fetched here", r => r.send({}, PAGE)], ["an imported page", r => r.cache.importPreload(good)],
+        ["another page", r => r.send({}, "https://a.example/other")],
+        ["a page outdated by one nobody stored", async r => { await r.send({}, PAGE); await r.send({ "cache-control": "no-store" }, PAGE); }],
+      ]) {
+        const r = open("html", { store: makeStore() });
+        await prepare(r);
+        r.cache.clear();
+        assert.deepEqual(await r.cache.importPreload(good), invalidated, label);
+        assert.equal(r.cache.stats().entries, 0, label);
+        assert.equal((await r.send({}, PAGE)).cacheStatus, "miss", "it goes on without");
+      }
+    }
+    // clear() is about one scope.
+    const store = createMemoryCacheStore();
+    open("html", { store, version: "2" }).cache.clear();
+    assert.equal((await open("html", { store }).cache.importPreload(good)).imported, 1);
+  });
+
+  test("a scope the store has forgotten may have been purged, so nothing is imported into it either", async () => {
+    const good = await exported("html");
+    const store = createMemoryCacheStore();
+    const r = open("html", { store });
+    r.cache.invalidate(PAGE);
+    const others = Array.from({ length: 64 }, (_, i) => open("html", { store, version: `other-${i}` }));
+    for (const { cache } of others) cache.invalidate(PAGE); // the store remembers 64 scopes
+    assert.deepEqual(await r.cache.importPreload(good), { imported: 0, skipped: 1, reason: "invalidated" });
+  });
+
+  test("the store's own limits hold", async () => {
+    const good = await exported("html");
+    const list = count => ({ ...good, entries: Array.from({ length: count }, (_, i) => ({ ...good.entries[0], variant: `accept=1:${i}` })) });
+    const few = open("html", { store: createMemoryCacheStore({ maxVariantsPerUrl: 2 }) });
+    assert.deepEqual(await few.cache.importPreload(list(4)), { imported: 2, skipped: 2, reason: null });
+    assert.equal(few.cache.stats().evicted, 0);
+    const taken = open("html", { maxVariantsPerUrl: 1 });
+    taken.respond = () => page("v1", { vary: "Accept-Encoding, Accept" });
+    await taken.send({ accept: "a" }, PAGE);
+    assert.deepEqual(await taken.cache.importPreload(list(1)), { imported: 0, skipped: 1, reason: "outdated" });
+    assert.equal((await taken.send({ accept: "a" }, PAGE)).cacheStatus, "hit", "a page fetched here keeps its place");
+    const small = open("html", { store: createMemoryCacheStore({ maxEntryBytes: 256 }) });
+    assert.deepEqual(await small.cache.importPreload(list(1)), { imported: 0, skipped: 1, reason: "outdated" });
+    const wide = open("html", { maxVariantsPerUrl: 32 });
+    assert.equal((await wide.cache.importPreload(list(32))).imported, 32);
+    assert.equal((await open("html", { maxVariantsPerUrl: 32 }).cache.importPreload(list(33))).reason, "too_many_variants");
+
+    // A full store makes room as for any page: what was used least goes first, an import's own pages too.
+    const full = open("html", { store: createMemoryCacheStore({ maxEntries: 2 }) });
+    await full.send({}, "https://a.example/other");
+    assert.deepEqual(await full.cache.importPreload(list(3)), { imported: 2, skipped: 1, reason: null });
+    assert.deepEqual([full.cache.stats().entries, full.cache.stats().evicted, full.cache.stats().stored], [2, 2, 1]);
+  });
+
+  test("a fetch under way, or a purge, wins over an import that comes in between", async () => {
+    const good = await exported("html");
+    const r = open("html");
+    let arrive;
+    r.script(() => new Promise(resolve => { arrive = resolve; }));
+    const slow = r.send({}, PAGE);
+    assert.equal((await r.cache.importPreload(good)).imported, 1);
+    arrive(page("v2", { vary: "Accept-Encoding, Accept" }));
+    assert.equal((await slow).cacheStatus, "miss");
+    const { cacheStatus, preloaded } = await r.send({}, PAGE);
+    assert.deepEqual([cacheStatus, preloaded, r.calls.length], ["hit", false, 1]);
+
+    const purged = open("html");
+    await purged.cache.importPreload(good);
+    purged.script(() => new Promise(resolve => { arrive = resolve; }), origin200());
+    const revalidating = purged.send({}, PAGE);
+    assert.equal(purged.cache.invalidate(PAGE), 1);
+    arrive(origin304());
+    const result = await revalidating;
+    assert.deepEqual([result.cacheStatus, result.preloaded, purged.calls, purged.cache.stats().entries], ["miss", false, ['"abc"', null], 0]);
+  });
+
+  /** Three readers at once on a cache that has just imported the page. Their 304s arrive in this order of requests. */
+  async function burst(options, headers, { reversed = false, makeStore = () => undefined } = {}) {
+    const r = open("html", { store: makeStore(), ...options });
+    await r.cache.importPreload(await exported("html"));
+    let arrivals = [];
+    r.respond = () => new Promise(resolve => { arrivals.push(() => resolve(origin304(headers))); });
+    const pending = [r.send({}, PAGE), r.send({}, PAGE), r.send({}, PAGE)];
+    const atOnce = r.calls.length;
+    let done = false;
+    const all = Promise.all(pending).finally(() => { done = true; });
+    while (!done) {
+      await new Promise(resolve => { setImmediate(resolve); }); // every fetch is waited for by now, so the answers count in this order
+      const next = reversed ? arrivals.reverse() : arrivals;
+      arrivals = [];
+      for (const arrive of next) arrive();
+    }
+    const results = await all;
+    for (const { deliveredActions, response } of results) assert.deepEqual([deliveredActions, await response.text()], [[action("html")], "compact html"]);
+    r.respond = () => origin304(headers);
+    return { r, atOnce, fetches: r.calls.length, seen: results.map(({ cacheStatus, coalesced, preloaded }) => ({ cacheStatus, coalesced, preloaded })) };
+  }
+  const revalidated = preloaded => ({ cacheStatus: "revalidated", coalesced: false, preloaded });
+  const FRESH = { "cache-control": "public, max-age=300" };
+
+  test("readers who arrive together at an imported page share its first 304 when that makes it fresh", async () => {
+    for (const makeStore of [() => undefined, createMemoryCacheStore]) {
+      const { r, atOnce, fetches, seen } = await burst({ maxTtlMs: 300_000 }, FRESH, { makeStore });
+      const waited = { cacheStatus: "hit", coalesced: true, preloaded: false };
+      assert.deepEqual([atOnce, fetches, seen], [1, 1, [revalidated(true), waited, waited]]);
+      const { cacheStatus, preloaded } = await r.send({}, PAGE);
+      assert.deepEqual([cacheStatus, preloaded, r.cache.stats().coalesced], ["hit", false, 2]);
+    }
+  });
+
+  test("a first 304 that leaves the page expired is shared with nobody, and only one answer says preloaded", async () => {
+    for (const headers of [{}, { "cache-control": "public, no-cache" }]) {
+      const { r, atOnce, fetches, seen } = await burst({ maxTtlMs: 300_000 }, headers);
+      assert.deepEqual([atOnce, fetches, seen], [1, 3, [revalidated(true), revalidated(false), revalidated(false)]]);
+      assert.deepEqual([(await r.send({}, PAGE)).preloaded, r.cache.stats().coalesced], [false, 0]);
+    }
+  });
+
+  test("without lifetimes, or without coalescing, everyone asks the origin at once, and still only one answer says preloaded", async () => {
+    for (const makeStore of [() => undefined, createMemoryCacheStore]) {
+      for (const [options, headers] of [[{ maxTtlMs: 0 }, FRESH], [{ maxTtlMs: 0 }, {}], [{ coalesce: false }, FRESH], [{ coalesce: false }, {}]]) {
+        for (const reversed of [false, true]) {
+          const { r, atOnce, fetches, seen } = await burst(options, headers, { reversed, makeStore });
+          const label = JSON.stringify([options, headers, reversed]);
+          assert.deepEqual([atOnce, fetches], [3, 3], label);
+          assert.ok(seen.every(({ cacheStatus, coalesced }) => cacheStatus === "revalidated" && !coalesced), label);
+          assert.deepEqual(seen.map(({ preloaded }) => preloaded), reversed ? [false, false, true] : [true, false, false], label);
+          assert.equal((await r.send({}, PAGE)).preloaded, false, label);
+          assert.equal(r.cache.stats().coalesced, 0, label);
+        }
+      }
+    }
+  });
+
+  test("a reader who wants the origin's word, or a purge meanwhile, is not answered by a shared first 304", async () => {
+    const good = await exported("html");
+    const r = open("html");
+    await r.cache.importPreload(good);
+    const arrivals = [];
+    r.respond = () => new Promise(resolve => { arrivals.push(resolve); });
+    const pending = [r.send({}, PAGE), r.send(NO_CACHE, PAGE), r.send({ "cache-control": "max-age=5" }, PAGE)];
+    assert.equal(r.calls.length, 3, "nobody of these waits");
+    for (const arrive of arrivals) arrive(origin304(FRESH));
+    assert.deepEqual((await Promise.all(pending)).map(({ cacheStatus, coalesced }) => [cacheStatus, coalesced]), Array(3).fill(["revalidated", false]));
+
+    const purged = open("html");
+    await purged.cache.importPreload(good);
+    let arrive;
+    purged.script(() => new Promise(resolve => { arrive = resolve; }));
+    purged.respond = () => origin200("full", '"new"');
+    const both = [purged.send({}, PAGE), purged.send({}, PAGE)];
+    assert.equal(purged.calls.length, 1);
+    purged.cache.invalidate(PAGE);
+    arrive(origin304(FRESH));
+    for (const { cacheStatus, preloaded, coalesced } of await Promise.all(both)) assert.deepEqual([cacheStatus, preloaded, coalesced], ["miss", false, false]);
+    assert.deepEqual(purged.calls.slice(1), [null, null], "neither has anything to confirm any more");
+  });
+
+  const EN = { "accept-language": "en" };
+  const VARIES = { vary: "Accept-Language", "cache-control": "public, max-age=300" };
+  /** Starts a request; the function returned answers its next fetch. */
+  const start = (r, headers) => {
+    const arrivals = [];
+    const before = r.respond;
+    r.respond = () => new Promise(resolve => { arrivals.push(resolve); });
+    const result = r.send(headers, PAGE);
+    r.respond = before;
+    assert.equal(arrivals.length, 1);
+    return answer => { arrivals[0](answer); return result; };
+  };
+
+  // The store tells the latest 1024 purged URLs apart. Older ones share counters, so to it one of
+  // these looks like a purge of the page too. A cache with a store of its own knows better.
+  test("many other pages are purged while a page is fetched: only outdated answers are held back", async () => {
+    const purgeOthers = r => { for (let i = 0; i < 4096; i++) r.cache.invalidate(`https://a.example/other-${i}`); };
+    const assertHolds = async (r, etag, calls) => {
+      assert.equal((await r.send(EN, PAGE)).cacheStatus, "hit");
+      assert.deepEqual((await r.cache.exportPreload(PAGE)).entries.map(entry => entry.etag), [etag]);
+      assert.deepEqual(r.calls, calls);
+    };
+    const EXPIRED = { "cache-control": "public, max-age=0" };
+
+    const refreshed = open("html");
+    refreshed.script(page("v1"));
+    await refreshed.send({}, PAGE);
+    const refresh = start(refreshed, NO_CACHE);
+    purgeOthers(refreshed);
+    assert.equal((await refresh(page("v2"))).cacheStatus, "miss");
+    await assertHolds(refreshed, '"v2"', [null, '"v1"']);
+
+    const confirmed = open("html");
+    confirmed.script(page("v1", EXPIRED));
+    await confirmed.send({}, PAGE);
+    const confirm = start(confirmed, {});
+    purgeOthers(confirmed);
+    assert.equal((await confirm(notModified("v1"))).cacheStatus, "revalidated");
+    assert.equal(confirmed.cache.stats().revalidated, 1);
+    await assertHolds(confirmed, '"v1"', [null, '"v1"']);
+
+    // The page itself is purged as well, before or after the others: now the answer is from before that.
+    for (const steps of [[r => r.cache.invalidate(PAGE), purgeOthers], [purgeOthers, r => r.cache.invalidate(PAGE)]]) {
+      for (const [headers, late] of [[{}, page("v1", { "cache-control": "private" })], [{ "cache-control": "no-store" }, page("v1", { "cache-control": "private" })], [{}, page("v1")]]) {
+        const purged = open("html");
+        const slow = start(purged, headers);
+        for (const step of steps) step(purged);
+        purged.script(page("v2"));
+        assert.equal((await purged.send({}, PAGE)).cacheStatus, "miss");
+        await slow(late);
+        await assertHolds(purged, '"v2"', [null, null]);
+      }
+    }
+
+    // Two 304s at once that both bring another Vary: the second leaves what the reader of the first has stored.
+    const stale = open("html", { coalesce: false });
+    stale.script(page("v1", EXPIRED));
+    await stale.send(EN, PAGE);
+    const [first, second] = [start(stale, EN), start(stale, EN)];
+    purgeOthers(stale);
+    stale.respond = () => page("v1", VARIES);
+    for (const arrive of [first, second]) assert.equal((await arrive(notModified("v1", VARIES))).cacheStatus, "miss");
+    await assertHolds(stale, '"v1"', [null, '"v1"', '"v1"', null, null]);
+  });
+
+  // 304s of an outdated fetch in a cache with a store of its own, and in one with a memory store.
+  for (const [where, makeStore] of [["the cache's own memory", () => undefined], ["createMemoryCacheStore()", createMemoryCacheStore]]) {
+    test(`two 304s that change the Vary of an imported page: the later one leaves what the first one's reader stored (${where})`, async () => {
+      const source = open("html");
+      source.script(page("v1"));
+      await source.send({}, PAGE);
+      const artifact = await source.cache.exportPreload(PAGE);
+      for (const options of [{ coalesce: false }, { coalesce: false, maxStaleRevalidateMs: WEEK, maxTtlMs: 200_000 }]) {
+        const r = open("html", { store: makeStore(), ...options });
+        await r.cache.importPreload(artifact);
+        const [first, second] = [start(r, EN), start(r, EN)];
+        assert.deepEqual(r.calls, ['"v1"', '"v1"']);
+        r.respond = () => page("v1", VARIES);
+        assert.equal((await first(notModified("v1", VARIES))).cacheStatus, "miss");
+        assert.deepEqual([r.cache.stats().entries, r.cache.stats().invalidated], [1, 1]);
+        assert.equal((await second(notModified("v1", VARIES))).cacheStatus, "miss");
+        assert.deepEqual([r.cache.stats().entries, r.cache.stats().invalidated], [1, 1], "the second changes nothing");
+        assert.deepEqual(r.calls, ['"v1"', '"v1"', null, null]);
+        assert.equal((await r.send(EN, PAGE)).cacheStatus, "hit");
+      }
+    });
+
+    test(`a private answer from before a purge leaves the page fetched after it (${where})`, async () => {
+      for (const purge of [cache => cache.invalidate(PAGE), cache => cache.invalidatePath("/pricing"), cache => cache.clear()]) {
+        for (const headers of [{}, { "cache-control": "no-store" }]) {
+          const r = open("html", { store: makeStore() });
+          const slow = start(r, headers);
+          purge(r.cache);
+          r.script(page("v2"));
+          await r.send({}, PAGE);
+          assert.equal((await r.send({}, PAGE)).cacheStatus, "hit");
+          await slow(page("v1", { "cache-control": "private" }));
+          assert.equal((await r.send({}, PAGE)).cacheStatus, "hit", String(purge));
+          assert.equal(r.calls.length, 2);
+        }
+      }
+      // Without a purge in between, the same answer withdraws the page, whichever was asked for first.
+      const r = open("html", { store: makeStore() });
+      const slow = start(r, {});
+      r.script(page("v2"));
+      await r.send(NO_CACHE, PAGE);
+      await slow(page("v1", { "cache-control": "private" }));
+      assert.equal(r.cache.stats().entries, 0);
+    });
+
+    test(`an older 304 after a page with another Vary leaves that page, unless it says the page is not public (${where})`, async () => {
+      for (const [label, headers, kept] of [
+        ["the new Vary", VARIES, true], ["another ETag", { ...VARIES, etag: '"v0"' }, true], ["not public any more", { ...VARIES, "cache-control": "private" }, false],
+        ["no-store", { ...VARIES, "cache-control": "no-store" }, false], ["a cookie", { ...VARIES, "set-cookie": "a=b" }, false], ["an unsafe Vary", { ...VARIES, vary: "Cookie" }, false],
+      ]) {
+        const r = open("html", { store: makeStore() });
+        r.script(page("v1", { "cache-control": "public, max-age=0" }));
+        await r.send(EN, PAGE);
+        const older = start(r, EN);
+        r.script(page("v2", VARIES));
+        assert.equal((await r.send(EN, PAGE)).cacheStatus, "miss");
+        assert.equal(r.cache.stats().entries, 1);
+        r.respond = () => page("v2", kept ? VARIES : headers);
+        assert.equal((await older(notModified("v1", headers))).cacheStatus, "miss", label);
+        assert.equal(r.cache.stats().entries, kept ? 1 : 0, label);
+        assert.equal((await r.send(EN, PAGE)).cacheStatus, kept ? "hit" : "miss", label);
+
+        // The 304 decides that alone when the full answer it asks for does not come.
+        const cut = open("html", { store: makeStore() });
+        cut.script(page("v1", { "cache-control": "public, max-age=0" }));
+        await cut.send(EN, PAGE);
+        const failing = start(cut, EN);
+        cut.script(page("v2", VARIES));
+        await cut.send(EN, PAGE);
+        cut.respond = () => { throw new Error("origin down"); };
+        await assert.rejects(failing(notModified("v1", headers)), /origin down/);
+        assert.equal(cut.cache.stats().entries, kept ? 1 : 0, label);
+      }
+    });
+  }
+
+  test("a memory store shared by several caches: each knows its own imports, and scopes stay apart", async () => {
+    const good = await exported("html");
+    const store = createMemoryCacheStore();
+    const [one, two, apart] = [open("html", { store }), open("html", { store, maxStaleRevalidateMs: WEEK - 1 }), open("html", { store, version: "2" })];
+    assert.equal((await one.cache.importPreload(good)).imported, 1);
+    assert.equal((await apart.cache.importPreload(good)).reason, "scope_mismatch");
+    assert.equal(apart.cache.stats().entries, 0);
+    two.script(origin304());
+    const seen = await two.send({}, PAGE);
+    assert.deepEqual([seen.cacheStatus, seen.preloaded], ["revalidated", false], "it did not import the page");
+    one.script(origin304());
+    assert.equal((await one.send({}, PAGE)).preloaded, false, "nor is it one any more");
+  });
+
+  test("a memory store of another copy of the modules works, one from before preloading is refused", async t => {
+    const good = await exported("html");
+    // A second installation, with records of its own that say nothing to this one.
+    const dir = await mkdtemp(path.join(tmpdir(), "marque-cache-copy-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const root = fileURLToPath(new URL("../", import.meta.url));
+    for (const name of ["core", "cache"]) await cp(path.join(root, name), path.join(dir, name), { recursive: true });
+    const { createMemoryCacheStore: createInCopy } = await import(pathToFileURL(path.join(dir, "cache", "memory.mjs")).href);
+    const r = open("html", { store: createInCopy() });
+    assert.deepEqual(await r.cache.importPreload(good), { imported: 1, skipped: 0, reason: null });
+    assert.deepEqual(roundTrip(await r.cache.exportPreload(PAGE)), good);
+    for (const preloaded of [true, false]) {
+      r.script(origin304());
+      const result = await r.send({}, PAGE);
+      assert.deepEqual([result.cacheStatus, result.preloaded], ["revalidated", preloaded]);
+    }
+
+    const real = createMemoryCacheStore();
+    const { preloadSync, ...before } = real[MEMORY_STORE_SYNC];
+    assert.equal(typeof preloadSync, "function");
+    const old = Object.defineProperties({ ...real }, {
+      [Symbol.for("marque.memoryCacheStore.v1")]: { value: true }, [MEMORY_STORE_SYNC]: { value: before },
+    });
+    const legacy = open("html", { store: old });
+    assert.equal((await legacy.send({}, PAGE)).cacheStatus, "miss", "it serves as before");
+    for (const ask of [() => legacy.cache.exportPreload(PAGE), () => legacy.cache.importPreload(good)]) {
+      await assert.rejects(ask, { name: "TypeError", message: "marque: cache preload requires a compatible in-memory cache store" });
+    }
+  });
+
+  test("both methods are the cache's own: it is as recognisable and as frozen as before, and stats() lists the same", async () => {
+    const { cache } = open("html");
+    assert.deepEqual(Object.keys(cache), ["resolve", "invalidate", "invalidatePath", "clear", "exportPreload", "importPreload", "stats"]);
+    assert.ok(isCompactHtmlCache(cache) && Object.isFrozen(cache));
+    const keys = Object.keys(cache.stats());
+    await cache.importPreload(await exported("html"));
+    assert.deepEqual(Object.keys(cache.stats()), keys);
+  });
+
+  test("a host that has no random numbers yet is not taken for a bad artifact", async t => {
+    const good = await exported("html");
+    const { cache } = open("html");
+    const mock = t.mock.method(globalThis.crypto, "getRandomValues", () => { throw new Error("not in global scope"); });
+    await assert.rejects(cache.importPreload(good), /not in global scope/);
+    mock.mock.restore();
+    assert.equal((await cache.importPreload(good)).imported, 1);
+  });
+
+  test("preloadSync() checks what it is given, whoever calls it", async () => {
+    const store = createMemoryCacheStore();
+    const r = open("html", { store });
+    await r.cache.importPreload(await exported("html"));
+    const { entries: [entry] } = await store.getUrl(PAGE, { nowMs: T0 });
+    assert.deepEqual([entry.formatVersion, entry.order, entry.requiresRevalidation, entry.freshUntilMs], [2, 0, true, T0]);
+    const empty = createMemoryCacheStore()[MEMORY_STORE_SYNC];
+    for (const variant of ["", "accept=1", "accept-language=0", "accept=0\x1eaccept=0", "accept=1:a\0"]) {
+      const variantKey = `${entry.varySignature}\x1f${variant}`;
+      const changed = { ...entry, variant, variantKey, key: `${PAGE}\0${variantKey}` };
+      assert.equal(empty.putSync(changed).reason, "invalid_entry", variant);
+      assert.equal(empty.preloadSync([changed], { nowMs: T0 }).reason, "invalid_entry", variant);
+    }
+    for (const entries of [[], [null], [entry, {}], [entry, { ...entry, order: -1 }]]) {
+      const { imported, skipped, reason, storedEntries } = empty.preloadSync(entries, { nowMs: T0 });
+      assert.deepEqual([imported, skipped, reason, storedEntries], [0, entries.length, "invalid_entry", []]);
+    }
+    const before = empty.beginFetchSync(PAGE).order;
+    const { imported, storedEntries: [added] } = empty.preloadSync([entry], { nowMs: T0 });
+    assert.deepEqual([imported, added.order, empty.beginFetchSync(PAGE).order], [1, 0, before + 1], "an import takes no place in the order");
+  });
+});
+
+describe("a page the origin withdraws while a newer fetch of it is under way", () => {
+  const PAGE = "https://a.example/pricing";
+  const OTHER = "https://a.example/other";
+  const PRIVATE = { "cache-control": "private" };
+  const WITHDRAWN = [
+    ["private", () => page("v1", PRIVATE)],
+    ["404", () => new Response("gone", { status: 404, headers: { "content-type": "text/html", "cache-control": PUBLIC_60 } })],
+    ["a cookie", () => page("v1", { "set-cookie": "a=b" })],
+  ];
+  const READERS = [
+    ["a reader", {}, WITHDRAWN],
+    ["a no-store reader", { "cache-control": "no-store" }, WITHDRAWN],
+    ["a conditional reader", { "if-none-match": '"mine"' }, [...WITHDRAWN, ["a private 304", () => notModified("mine", PRIVATE)]]],
+  ];
+  const STORES = [["the cache's own memory", () => undefined], ["createMemoryCacheStore()", createMemoryCacheStore]];
+  const purgeMany = r => { for (let i = 0; i < 4096; i++) r.cache.invalidate(`${OTHER}-${i}`); };
+
+  /** Starts a request whose fetch waits; the function returned answers it and waits for the reader's response. */
+  const hold = (r, headers) => {
+    let arrive;
+    r.script(() => new Promise(resolve => { arrive = resolve; }));
+    const pending = r.get(headers, PAGE);
+    assert.equal(typeof arrive, "function");
+    return answer => { arrive(answer); return pending; };
+  };
+
+  /** The first fetch withdraws the page, a second one that began after `between` brings v2. What does a third reader get? */
+  async function assertThird(expected, { makeStore, between, headers, answer, isStored }, label) {
+    const r = rig({ store: makeStore() });
+    const first = hold(r, headers);
+    await between(r);
+    const second = hold(r, NO_CACHE);
+    const steps = [() => first(answer()), () => second(page("v2"))];
+    for (const step of isStored ? steps.reverse() : steps) await step();
+    r.script(page("v3"));
+    assert.deepEqual(await r.get({}, PAGE), expected, label);
+  }
+  async function assertAll(expected, makeStore, betweens) {
+    for (const [how, between] of betweens) {
+      for (const [who, headers, answers] of READERS) {
+        for (const [what, answer] of answers) {
+          for (const isStored of [false, true]) {
+            await assertThird(expected, { makeStore, between, headers, answer, isStored }, `${how}, ${who}, ${what}, v2 ${isStored ? "stored" : "under way"}`);
+          }
+        }
+      }
+    }
+  }
+
+  for (const [where, makeStore] of STORES) {
+    test(`purges of other pages in between change nothing: the page is gone (${where})`, async () => {
+      await assertAll(["miss", "v3"], makeStore, [
+        ["nothing", () => {}],
+        ["another page is gone", async r => { r.script(new Response("gone", { status: 404 })); await r.get({}, OTHER); }],
+        ["another page is purged", r => { r.cache.invalidate(OTHER); }],
+        ["another path is purged", r => { r.cache.invalidatePath("/other"); }],
+        // To a store this many may look like a purge of the page. Only a cache that has it to itself knows better.
+        ...(makeStore() === undefined ? [["many other pages are purged", purgeMany]] : []),
+      ]);
+    });
+
+    test(`a purge of the page itself in between: the answer is from before it, and v2 stays (${where})`, async () => {
+      await assertAll(["hit", "v2"], makeStore, [
+        ["its URL", r => { r.cache.invalidate(PAGE); }],
+        ["its path", r => { r.cache.invalidatePath("/pricing"); }],
+        ["everything", r => { r.cache.clear(); }],
+        ["its URL, then many others", r => { r.cache.invalidate(PAGE); purgeMany(r); }],
+        ["many others, then its URL", r => { purgeMany(r); r.cache.invalidate(PAGE); }],
+        ["another answer that withdraws it", async r => { r.script(page("v0", PRIVATE)); await r.get(NO_CACHE, PAGE); }],
+      ]);
+    });
+  }
+
+  test("a 304 to a reader's own condition stops newer fetches of a variant it outdates, whatever else was purged", async () => {
+    for (const between of [() => {}, r => { r.cache.invalidate(OTHER); }, purgeMany]) {
+      const r = rig();
+      r.script(page("v0"));
+      await r.get({}, PAGE);
+      const first = hold(r, { "if-none-match": '"mine"' });
+      between(r);
+      const second = hold(r, NO_CACHE);
+      await first(notModified("v1"));
+      await second(page("v2"));
+      r.script(page("v3"));
+      assert.deepEqual(await r.get({}, PAGE), ["miss", "v3"]);
+    }
+  });
+
+  test("more no-store readers at once than are kept track of: a purge of another page still changes nothing", async () => {
+    const r = rig({ maxInflight: 1 });
+    const releases = [];
+    r.respond = () => new Promise(resolve => { releases.push(() => resolve(page("other"))); });
+    const others = Array.from({ length: 256 }, (_, i) => r.get({ "cache-control": "no-store" }, `${OTHER}-${i}`));
+    r.respond = () => page("v3");
+    const first = hold(r, { "cache-control": "no-store" });
+    r.cache.invalidate(OTHER);
+    const second = hold(r, NO_CACHE);
+    await first(page("v1", PRIVATE));
+    await second(page("v2"));
+    assert.deepEqual(await r.get({}, PAGE), ["miss", "v3"]);
+    for (const release of releases) release();
+    await Promise.all(others);
+    assert.deepEqual([r.cache.stats().inflight, r.cache.stats().bypassed], [0, 257]);
+  });
+
+  test("a memory store's token counts the purges of its own page, path and scope, and of no other", async () => {
+    const store = createMemoryCacheStore();
+    const countsOf = async () => {
+      const [{ c, p, u }, read] = [await store.beginFetch(PAGE, { pathname: "/pricing" }), (await store.getUrl(PAGE, { nowMs: T0 })).token];
+      assert.deepEqual([read.c, read.p, read.u], [c, p, u], "the path follows from the URL when it is not given");
+      return { c, p, u };
+    };
+    const before = await countsOf();
+    await store.invalidateUrl(OTHER);
+    await store.invalidatePath("/other");
+    assert.deepEqual(await countsOf(), before);
+    await store.invalidateUrl(PAGE);
+    const purged = await countsOf();
+    assert.ok(purged.u > before.u && purged.p === before.p && purged.c === before.c);
+    await store.invalidatePath("/pricing");
+    const both = await countsOf();
+    assert.ok(both.u === purged.u && both.p > purged.p && both.c === purged.c);
+    await store.clear();
+    assert.ok((await countsOf()).c > both.c);
   });
 });

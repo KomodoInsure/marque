@@ -18,8 +18,10 @@
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -37,10 +39,12 @@ import {
   OBSERVE_AGENTS_PLACEHOLDER,
   PUBLIC_PATHS_PLACEHOLDER,
   PUBLIC_PATH_PLACEHOLDER,
+  PRELOAD_FILE_NAME,
   READER_RUNTIME_PACKAGES,
   SITE_ACTIONS_PLACEHOLDER,
   analyticsRuntimeClosure,
   buildAwsPackage,
+  cacheRuntimeClosure,
   coreRuntimeClosure,
   extractFunctionCode,
   renderTemplate,
@@ -49,6 +53,8 @@ import {
   templatePublicPathsParameter,
   verifySelfContained,
 } from "./scripts/build.mjs";
+import { SNAPSHOT_SCHEMA, generateAwsPreload } from "./scripts/preload.mjs";
+import { MAX_PRELOAD_FILE_BYTES, canonicalJson, hashPreloadArtifact, hashPreloadPayload } from "./handler.mjs";
 import {
   MAX_CLOUDFRONT_FUNCTION_BYTES,
   compileCloudFrontViewerRequest,
@@ -93,6 +99,7 @@ const BROWSER_UA = NON_READER_USER_AGENTS.Chrome;
 const SPDX = "AGPL-3.0-only";
 const EXPECTED_BUNDLE = [
   "LICENSE", "analytics/aws.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
+  "cache/front.mjs", "cache/index.mjs", "cache/memory.mjs", "cache/policy.mjs",
   "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
   "handler.mjs", "package.json",
 ];
@@ -320,8 +327,8 @@ describe("1. isolated local build and artifacts", () => {
     // because the bundle's imports map resolves (proven at runtime in section 4).
     assert.deepEqual(build.unreachableFallbacks, [
       'handler.mjs: import("../../core/index.mjs")', 'handler.mjs: import("../../core/policy.mjs")',
-      'handler.mjs: import("../../analytics/index.mjs")', 'handler.mjs: import("../../analytics/queue.mjs")',
-      'handler.mjs: import("../../analytics/aws.mjs")',
+      'handler.mjs: import("../../analytics/index.mjs")', 'handler.mjs: import("../../cache/index.mjs")',
+      'handler.mjs: import("../../analytics/queue.mjs")', 'handler.mjs: import("../../analytics/aws.mjs")',
     ]);
     // Left to the Lambda runtime, and only through a dynamic import().
     assert.deepEqual(build.runtimeImports, [
@@ -334,7 +341,9 @@ describe("1. isolated local build and artifacts", () => {
     assert.deepEqual(build.consumer.stagedFiles, EXPECTED_CONSUMER_BUNDLE);
     assert.deepEqual(listFilesRecursive(p("consumer")), EXPECTED_CONSUMER_BUNDLE);
     for (const absent of ["handler.mjs", "core/html.mjs", "core/optimize.mjs", "analytics/redis.mjs"]) assert.ok(!EXPECTED_CONSUMER_BUNDLE.includes(absent));
-    for (const absent of ["consumer.mjs", "analytics/http.mjs", "analytics/redis.mjs"]) assert.ok(!EXPECTED_BUNDLE.includes(absent), `${absent} in the reader`);
+    for (const absent of ["consumer.mjs", "analytics/http.mjs", "analytics/redis.mjs", "cache/redis.mjs", "cache/conformance.mjs"]) assert.ok(!EXPECTED_BUNDLE.includes(absent), `${absent} in the reader`);
+    assert.ok(!EXPECTED_CONSUMER_BUNDLE.some((f) => f.startsWith("cache/")), "the consumer has no page cache");
+    assert.equal(CONSUMER_PACKAGE_JSON.imports["#marque/cache"], undefined);
     assert.deepEqual(readFileSync(p("consumer", "consumer.mjs")), readFileSync(path.join(ADAPTER_DIR, "consumer.mjs")));
     for (const f of EXPECTED_CONSUMER_BUNDLE.filter((x) => /^(core|analytics)\//.test(x))) {
       assert.deepEqual(readFileSync(p("consumer", f)), readFileSync(path.join(REPO_ROOT, f)), f);
@@ -377,9 +386,9 @@ describe("1. isolated local build and artifacts", () => {
     }
   });
 
-  test("staged files are byte-identical copies of handler.mjs and the core and analytics runtime modules", () => {
+  test("staged files are byte-identical copies of handler.mjs and the core, analytics and cache runtime modules", () => {
     assert.deepEqual(readFileSync(p("lambda", "handler.mjs")), readFileSync(path.join(ADAPTER_DIR, "handler.mjs")));
-    for (const f of EXPECTED_BUNDLE.filter((x) => /^(core|analytics)\//.test(x))) {
+    for (const f of EXPECTED_BUNDLE.filter((x) => /^(core|analytics|cache)\//.test(x))) {
       assert.deepEqual(readFileSync(p("lambda", f)), readFileSync(path.join(REPO_ROOT, f)), f);
     }
   });
@@ -404,6 +413,27 @@ describe("1. isolated local build and artifacts", () => {
         assert.throws(() => closure(`await import("${spec}");`), /only \.\/ siblings/, `dynamic ${spec}`);
       }
       assert.throws(() => closure('import "./missing.mjs";'), /analytics file missing/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cacheRuntimeClosure: the four files of the in-memory cache, never a shared store's or a test's", () => {
+    const { files, coreFiles } = cacheRuntimeClosure();
+    assert.deepEqual(files, ["front.mjs", "index.mjs", "memory.mjs", "policy.mjs"]);
+    assert.deepEqual(files.map((f) => `cache/${f}`), EXPECTED_BUNDLE.filter((f) => f.startsWith("cache/")));
+    assert.deepEqual(coreFiles, ["negotiation.mjs", "policy.mjs"]);
+    const dir = mkdtempSync(path.join(TMP, "marque-aws-closure-"));
+    try {
+      const closure = (index) => { writeFileSync(path.join(dir, "index.mjs"), index); return cacheRuntimeClosure(dir); };
+      for (const name of ["redis.mjs", "redis-live.mjs", "conformance.mjs"]) {
+        writeFileSync(path.join(dir, name), "");
+        assert.throws(() => closure(`export * from "./${name}";`), new RegExp(`not for a Lambda: ${name.replace(".", "\\.")}`));
+      }
+      for (const spec of ["node:fs", "redis", "./cache.test.mjs", "../analytics/index.mjs", "../../core/index.mjs"]) {
+        assert.throws(() => closure(`import x from "${spec}";`), /cache\/index\.mjs imports .*: only \.\/ siblings/, spec);
+      }
+      assert.throws(() => closure('import "./missing.mjs";'), /cache file missing/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -816,6 +846,188 @@ describe("2c. builds with site actions", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 2d. Builds with preloaded pages: --preload <file>
+// ---------------------------------------------------------------------------
+
+const PRELOAD_SITE = "https://www.example.com";
+const PRELOAD_BACKEND = "https://origin.internal.example";
+const PRELOAD_HTML = `<!doctype html><html lang="en"><head><title>Products</title><style>${".card{margin:0 auto;padding:24px}".repeat(80)}</style></head><body><main><h1>Products</h1>` +
+  `<p>We make office furniture and stock it in several stores.</p><ul class="product-list">${"<li class=\"product-list__item product-list__item--card\"><span>Standing desk</span></li>".repeat(6)}</ul></main><script src="/app.js"></script></body></html>`;
+const PRELOAD_PAGE_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60", etag: '"v1"', vary: "Accept" };
+const preloadOptions = (over = {}) => ({
+  quiet: true, originBaseUrl: PRELOAD_BACKEND, siteOrigin: PRELOAD_SITE, publicPaths: [ACTIONS_PAGE], markdown: true, actions: SITE_ACTIONS,
+  snapshots: {
+    schema: SNAPSHOT_SCHEMA, capturedAt: "2026-12-20T12:00:00Z",
+    entries: ["text/html", "text/markdown"].map((accept) => ({ path: ACTIONS_PAGE, accept, headers: PRELOAD_PAGE_HEADERS, body: PRELOAD_HTML })),
+  },
+  ...over,
+});
+
+/** A package with site actions and their pages preloaded, and the zip extracted. Built once, when a test first needs it. */
+let preloadBuild = null;
+function buildWithPreload() {
+  preloadBuild ??= (async () => {
+    const dir = mkdtempSync(path.join(TMP, "marque-aws-e2e-build-"));
+    tempDirs.push(dir);
+    // Captured a minute ago, so that a Lambda running now may still use the pages.
+    const capturedAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000).toISOString();
+    const { artifact } = await generateAwsPreload(preloadOptions({ capturedAt }));
+    const built = await buildAwsPackage({ quiet: true, outDir: path.join(dir, "dist"), publicPaths: [ACTIONS_PAGE], actions: SITE_ACTIONS, preload: artifact });
+    return { artifact, built, extractDir: extractZip(built.zip.path) };
+  })();
+  return preloadBuild;
+}
+
+/** The artifact after `change`, with its digests made to match again unless `isDamaged`, and its scope with `isRescoped`. */
+function changedPreload(artifact, change, { isDamaged = false, isRescoped = false } = {}) {
+  const copy = structuredClone(artifact);
+  change(copy);
+  if (isDamaged) return copy;
+  if (isRescoped) for (const { payload } of copy.entries) payload.scope.version = createHash("sha256").update(canonicalJson(copy.binding)).digest("hex");
+  for (const entry of copy.entries) entry.payloadSha256 = hashPreloadPayload(entry.payload);
+  copy.integrity.digest = hashPreloadArtifact(copy);
+  return copy;
+}
+
+describe("2d. builds with preloaded pages", () => {
+  test("the default build has no preload", () => {
+    assert.equal(build.preload, null);
+    assert.equal(PRELOAD_FILE_NAME, "marque.preload.json");
+    assert.ok(!EXPECTED_BUNDLE.includes(PRELOAD_FILE_NAME) && !existsSync(p("lambda", PRELOAD_FILE_NAME)));
+    assert.match(readFileSync(path.join(ADAPTER_DIR, ".gitignore"), "utf8"), /^marque\.preload\.json$/m);
+  });
+
+  test("--preload adds one file to the reader bundle, and changes nothing else that is built", async () => {
+    const { bundled } = await buildsWithActions();
+    const { artifact, built, extractDir: dir } = await buildWithPreload();
+    const files = [...EXPECTED_BUNDLE, ACTIONS_FILE_NAME, PRELOAD_FILE_NAME].sort();
+    assert.deepEqual([...built.stagedFiles].sort(), files);
+    assert.deepEqual(listFilesRecursive(dir), files);
+    for (const file of files) if (file !== PRELOAD_FILE_NAME) assert.deepEqual(readFileSync(path.join(dir, file)), readFileSync(path.join(bundled.lambdaDir, file)), file);
+    const json = readFileSync(path.join(dir, PRELOAD_FILE_NAME), "utf8");
+    assert.equal(json, `${JSON.stringify(artifact, null, 2)}\n`);
+    assert.deepEqual(built.preload, {
+      entries: 2, bytes: Buffer.byteLength(json), sha256: createHash("sha256").update(json).digest("hex"), routes: [ACTIONS_PAGE], representations: ["html", "markdown"],
+    });
+    assert.equal(built.consumer.zip.sha256, build.consumer.zip.sha256);
+    assert.deepEqual(built.consumer.stagedFiles, EXPECTED_CONSUMER_BUNDLE);
+    assert.equal(built.cloudFrontFunction.sha256, bundled.cloudFrontFunction.sha256);
+    assert.equal(readFileSync(built.template.path, "utf8"), readFileSync(bundled.template.path, "utf8"));
+  });
+
+  test("the command lines: snapshots to artifact to zip, byte for byte the same every time", () => inTempDir(async (dir) => {
+    const { snapshots, publicPaths, actions } = preloadOptions();
+    writeFileSync(path.join(dir, "snapshots.json"), JSON.stringify(snapshots));
+    writeFileSync(path.join(dir, "actions.json"), JSON.stringify(actions));
+    const run = (script, ...args) => {
+      const r = spawnSync(process.execPath, [path.join(ADAPTER_DIR, "scripts", script), "--public-paths", JSON.stringify(publicPaths), "--actions=actions.json", ...args], { cwd: dir, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    const zips = [["--preload", "./a.json"], ["--preload=b.json"]].map((args, i) => {
+      const out = run("preload.mjs", "--snapshots", "snapshots.json", `--out=${"ab"[i]}.json`, "--origin-base-url", PRELOAD_BACKEND, "--site-origin", PRELOAD_SITE, "--markdown");
+      assert.match(out, /captured at +2026-12-20T12:00:00\.000Z\n[^]*pages +2, with 2 variants\n/);
+      assert.match(run("build.mjs", "--out", path.join(dir, "dist"), ...args), /preloaded pages +2 in marque\.preload\.json \(\d+ bytes\), off until you deploy with ReaderCache=true/);
+      return readFileSync(path.join(dir, "dist", "marque-lambda.zip"));
+    });
+    assert.deepEqual(readFileSync(path.join(dir, "a.json")), readFileSync(path.join(dir, "b.json")));
+    assert.ok(zips[0].equals(zips[1]));
+    const direct = await buildAwsPackage({ quiet: true, outDir: path.join(dir, "marque-direct"), publicPaths, actions, preload: (await generateAwsPreload(preloadOptions())).artifact });
+    assert.ok(readFileSync(direct.zip.path).equals(zips[0]), "the same from code");
+  }));
+
+  test("the README's example works as printed", () => inTempDir((dir) => {
+    const readme = readFileSync(path.join(ADAPTER_DIR, "README.md"), "utf8");
+    const section = readme.slice(readme.indexOf("### Preload pages"), readme.indexOf("### Turn the cache off"));
+    const blocks = (language) => [...section.matchAll(new RegExp(`^ *\`\`\`${language}\\n([^]*?)^ *\`\`\`$`, "gm"))].map(([, text]) => text);
+    const [snapshots] = blocks("json");
+    writeFileSync(path.join(dir, "snapshots.json"), snapshots);
+    const commands = blocks("sh").map((text) => text.replace(/\\\n\s*/g, "").trim());
+    assert.deepEqual(commands.map((command) => command.split(" -- ")[0]), ["npm run preload", "npm run build"]);
+    for (const command of commands) {
+      // What npm would run, but with its files in the temporary directory.
+      const script = JSON.parse(readFileSync(path.join(ADAPTER_DIR, "package.json"), "utf8")).scripts[command.split(" ")[2]].replace(/^node (\S+)$/, (_, file) => path.join(ADAPTER_DIR, file));
+      const args = [...command.slice(command.indexOf(" -- ") + 4).matchAll(/'([^']*)'|(\S+)/g)].map(([, quoted, bare]) => quoted ?? bare);
+      const run = spawnSync(process.execPath, [script, ...args, ...(command.startsWith("npm run build") ? ["--out", path.join(dir, "dist")] : [])], { cwd: dir, encoding: "utf8" });
+      assert.equal(run.status, 0, run.stderr);
+    }
+    const bundled = JSON.parse(readFileSync(path.join(dir, "dist", "lambda", PRELOAD_FILE_NAME), "utf8"));
+    assert.deepEqual(bundled.entries.map((entry) => [entry.path, entry.representation]), [["/pricing", "html"]]);
+    const ignored = readFileSync(path.join(ADAPTER_DIR, ".gitignore"), "utf8").split("\n");
+    for (const file of ["snapshots.json", PRELOAD_FILE_NAME]) assert.ok(ignored.includes(file), file);
+  }));
+
+  test("a preload that the Lambda would refuse is refused before the output dir is touched", () => inTempDir(async (dir) => {
+    const { artifact } = await buildWithPreload();
+    const outDir = path.join(dir, "dist");
+    mkdirSync(outDir);
+    writeFileSync(path.join(outDir, "sentinel"), "keep");
+    const file = path.join(dir, "preload.json");
+    const attempt = (options) => buildAwsPackage({ quiet: true, outDir, publicPaths: [ACTIONS_PAGE], actions: SITE_ACTIONS, ...options });
+    const assertUntouched = (label) => assert.deepEqual(readdirSync(outDir), ["sentinel"], label);
+    const isDamaged = { isDamaged: true };
+    const isRescoped = { isRescoped: true };
+    const { artifact: byAccept } = await generateAwsPreload(preloadOptions({ markdownByAccept: true }));
+    assert.ok(byAccept.entries.some((entry) => entry.representation === "markdown-by-accept"));
+    for (const [label, options, message] of [
+      ["a string", { preload: "CANARY" }, /invalid_artifact/],
+      ["an array", { preload: [artifact] }, /invalid_artifact/],
+      ["another schema", { preload: changedPreload(artifact, (a) => { a.schema = "marque.aws.preload.v2"; }) }, /invalid_artifact/],
+      ["no entries", { preload: changedPreload(artifact, (a) => { a.entries = []; }) }, /invalid_artifact/],
+      ["a digest that is not one", { preload: changedPreload(artifact, (a) => { a.integrity.digest = "CANARY"; }, isDamaged) }, /integrity_mismatch/],
+      ["a changed time", { preload: changedPreload(artifact, (a) => { a.generatedAt = "2026-12-21T12:00:00.000Z"; }, isDamaged) }, /integrity_mismatch/],
+      ["a changed page", { preload: changedPreload(artifact, (a) => { a.entries[0].payload.entries[0].bodyBase64 = "Q0FOQVJZ"; }, isDamaged) }, /integrity_mismatch/],
+      ["a changed page under a matching top digest", { preload: changedPreload(artifact, (a) => { a.entries[0].payload.entries[0].bodyBase64 = "Q0FOQVJZ"; a.integrity.digest = hashPreloadArtifact(a); }, isDamaged) }, /integrity_mismatch/],
+      ["other code", { preload: changedPreload(artifact, (a) => { a.binding.buildFingerprint = "0".repeat(64); }) }, /made with other versions of core\/, cache\/ or handler\.mjs/],
+      ["other actions", { actions: [siteAction({ title: "Compare stock" })], preload: artifact }, /made with other actions/],
+      ["no actions", { actions: undefined, preload: artifact }, /made with other actions/],
+      ["another markdownByAccept", { markdownByAccept: true, preload: artifact }, /another --markdown-by-accept/],
+      ["a page that is not enrolled", { publicPaths: ["/pricing"], actions: undefined, preload: (await generateAwsPreload(preloadOptions({ actions: undefined }))).artifact }, /path_not_enrolled/],
+      ["another scope", { preload: changedPreload(artifact, (a) => { a.entries[0].payload.scope.version = "1"; }) }, /scope_mismatch/],
+      ["another kind's namespace", { preload: changedPreload(artifact, (a) => { a.entries[0].payload.scope.namespace = "aws:markdown"; }) }, /scope_mismatch/],
+      ["a namespace of one's own, which no stack can set", { preload: (await generateAwsPreload(preloadOptions({ cacheNamespace: "blue" }))).artifact }, /made with --cache-namespace/],
+      ["a version of one's own", { preload: (await generateAwsPreload(preloadOptions({ cacheVersion: "7" }))).artifact }, /made with --cache-version/],
+      ["Markdown without markdown", { preload: changedPreload(artifact, (a) => { a.binding.markdown = false; }, isRescoped) }, /representation_mismatch/],
+      ["Markdown for others without markdownByAccept", { preload: changedPreload(byAccept, (a) => { a.binding.markdownByAccept = false; }, isRescoped) }, /representation_mismatch/],
+      ["another format", { preload: changedPreload(artifact, (a) => { a.entries[0].payload.representation = "markdown"; }) }, /representation_mismatch/],
+      ["another page's address", { preload: changedPreload(artifact, (a) => { a.entries[0].payload.canonicalUrl = "https://CANARY.example/products"; }) }, /invalid_artifact/],
+      ["the same page twice", { preload: changedPreload(artifact, (a) => { a.entries.push(a.entries[0]); }) }, /invalid_artifact/],
+    ]) {
+      await assert.rejects(attempt(options), (error) => {
+        assert.match(error.message, message, label);
+        assert.match(error.message, /^the preload cannot be bundled: .*scripts\/preload\.mjs$/, label);
+        assert.doesNotMatch(error.message, /CANARY/, label);
+        return true;
+      }, label);
+      assertUntouched(label);
+    }
+
+    const run = (...args) => {
+      const r = spawnSync(process.execPath, [path.join(ADAPTER_DIR, "scripts", "build.mjs"), "--out", outDir, "--public-paths", JSON.stringify([ACTIONS_PAGE]), ...args], { encoding: "utf8" });
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, /^marque build failed: .*--preload/);
+      assert.doesNotMatch(r.stderr, /CANARY/);
+      assertUntouched();
+      return r.stderr;
+    };
+    writeFileSync(file, '{"CANARY": ');
+    assert.match(run("--preload", file), /is not valid JSON/);
+    writeFileSync(file, Buffer.from('{"a":"CANARY \u00ff"}', "latin1"));
+    assert.match(run(`--preload=${file}`), /is not valid UTF-8/);
+    // Sparse: it has this size without the bytes ever being written.
+    writeFileSync(file, "");
+    truncateSync(file, MAX_PRELOAD_FILE_BYTES + 1);
+    assert.match(run("--preload", file), new RegExp(`is larger than ${MAX_PRELOAD_FILE_BYTES} bytes`));
+    assert.match(run("--preload", dir), /cannot read/);
+    assert.match(run("--preload", path.join(dir, "missing.json")), /cannot read .*ENOENT/);
+    run("--preload=");
+    run("--preload");
+    // null and undefined are the default build.
+    for (const preload of [null, undefined]) assert.equal((await attempt({ preload })).preload, null);
+  }));
+});
+
+// ---------------------------------------------------------------------------
 // 3. Template structure
 // ---------------------------------------------------------------------------
 
@@ -1027,6 +1239,56 @@ describe("3. rendered template.yaml structure", () => {
     // Besides that, Markdown only appears in two rules: it needs the public origin, and MarkdownByAccept needs it.
     assert.equal(templateText.match(/!Ref Markdown\b/g).length, 3);
     assert.doesNotMatch(fn, /AWS_REGION:/, "Lambda reserves it and sets it itself");
+  });
+
+  test("ReaderCache and TimingSampleRate: off by default, only variables of the reader, and the handler takes what the template allows", () => {
+    const fn = resource("ReaderFunction");
+    const example = readFileSync(path.join(ADAPTER_DIR, "parameters.example.json"), "utf8");
+    const code = stripComments(templateText);
+    const optional = {
+      ReaderCache: "MARQUE_CACHE", ReaderCachePreload: "MARQUE_CACHE_PRELOAD", ReaderCacheMaxTtlMs: "MARQUE_CACHE_MAX_TTL_MS",
+      ReaderCacheMaxStaleRevalidateMs: "MARQUE_CACHE_MAX_STALE_REVALIDATE_MS", TimingSampleRate: "MARQUE_TIMING_SAMPLE_RATE",
+    };
+    for (const [name, env] of Object.entries(optional)) {
+      assert.match(fn, new RegExp(`^          ${env}: !Ref ${name}$`, "m"));
+      assert.equal(scalar(parameter(name), "Type"), "String");
+      assert.equal(code.split(`!Ref ${name}\n`).length - 1, 1, `${name} changes nothing but the variable: no rule, condition or other resource`);
+      assert.equal(templateText.split(`${env}:`).length - 1, 1, "the reader only");
+      assert.doesNotMatch(example, new RegExp(name));
+    }
+    for (const [name, def] of [["ReaderCache", "'false'"], ["ReaderCachePreload", "'true'"]]) {
+      assert.equal(scalar(parameter(name), "Default"), def);
+      assert.deepEqual(listValues(parameter(name), /^\s*AllowedValues:\s*$/), ["'false'", "'true'"]);
+      for (const value of ["TRUE", "on", ""]) assert.notEqual(parameterProblem(templateText, name, value), null, value);
+    }
+
+    // Both limits, exactly: the template and the handler agree on every value around them.
+    const limits = [["ReaderCacheMaxTtlMs", "MARQUE_CACHE_MAX_TTL_MS", "maxTtlMs", 86_400_000], ["ReaderCacheMaxStaleRevalidateMs", "MARQUE_CACHE_MAX_STALE_REVALIDATE_MS", "maxStaleRevalidateMs", 2_592_000_000]];
+    for (const [name, env, option, max] of limits) {
+      assert.equal(scalar(parameter(name), "Default"), "''");
+      const read = (value) => extracted.configFromEnv({ MARQUE_CACHE: "true", [env]: value }).cache[option];
+      assert.deepEqual([parameterProblem(templateText, name, ""), read("")], [null, undefined]);
+      const digits = String(max).length;
+      const allowed = [0, 1, 9, 10, 300_000, max - 1, max, ...Array.from({ length: digits - 1 }, (_, i) => [10 ** (i + 1) - 1, 10 ** (i + 1)]).flat()];
+      for (let step = 1; step < max; step *= 10) allowed.push(max - step);
+      for (const value of allowed) assert.deepEqual([parameterProblem(templateText, name, String(value)), read(String(value))], [null, value], `${name}=${value}`);
+      for (const value of [String(max + 1), String(max * 10), String(max + 10 ** (digits - 2)), "-1", "1.5", "00", "01", " 1", "1e3", "5m"]) {
+        assert.notEqual(parameterProblem(templateText, name, value), null, `${name}=${value}`);
+        if (!/^0\d$/.test(value)) assert.throws(() => read(value), new RegExp(`${env} must be an integer from 0 to ${max}`), value);
+      }
+    }
+
+    assert.equal(scalar(parameter("TimingSampleRate"), "Default"), "'0'");
+    for (const value of ["0", "0.05", "0.000001", "1", "1.0", "0.0"]) {
+      assert.equal(parameterProblem(templateText, "TimingSampleRate", value), null, value);
+      assert.equal(extracted.configFromEnv({ MARQUE_TIMING_SAMPLE_RATE: value }).timingSampleRate ?? 0, Number(value));
+    }
+    for (const value of ["", "1.1", "2", ".5", "-0.1", "1e-3", "0.0000001", "50%"]) assert.notEqual(parameterProblem(templateText, "TimingSampleRate", value), null, JSON.stringify(value));
+
+    // The template's defaults leave both off.
+    const defaults = Object.fromEntries(Object.entries(optional).map(([name, env]) => [env, scalar(parameter(name), "Default").slice(1, -1)]));
+    const config = extracted.configFromEnv(defaults);
+    for (const option of ["cache", "timingSampleRate", "timingJsonLog"]) assert.ok(!(option in config), option);
   });
 
   test("PublicSiteOrigin: empty by default, an exact https origin the handler accepts, and required with Markdown=true", () => {
@@ -1334,7 +1596,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.ok(rel.startsWith("..") || path.isAbsolute(rel), `extract dir ${extractDir} must not be inside ${REPO_ROOT}`);
   });
 
-  test("zip root: handler.mjs (Handler: handler.handler), package.json, LICENSE, core/*.mjs, analytics/*.mjs only", () => {
+  test("zip root: handler.mjs (Handler: handler.handler), package.json, LICENSE, core/*.mjs, analytics/*.mjs, cache/*.mjs only", () => {
     assert.deepEqual(listFilesRecursive(extractDir), EXPECTED_BUNDLE);
     assert.ok(!listFilesRecursive(extractDir).some((f) => /\.test\.mjs$|README|scripts\//.test(f)), "no tests, docs or scripts");
     const pkg = JSON.parse(readFileSync(path.join(extractDir, "package.json"), "utf8"));
@@ -1367,6 +1629,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.ok(out.seen.some((s) => s.specifier === "#marque/core" && s.url === `${root}core/index.mjs`));
     assert.ok(out.seen.some((s) => s.specifier === "#marque/core/policy" && s.url === `${root}core/policy.mjs`));
     assert.ok(out.seen.some((s) => s.specifier === "#marque/analytics" && s.url === `${root}analytics/index.mjs`));
+    assert.ok(!out.seen.some((s) => /cache/.test(s.specifier) || s.url.startsWith(`${root}cache/`)), "the page cache is off");
     // analytics/ imports ../core/ inside the bundle; only ../../ would leave it.
     assert.ok(!out.seen.some((s) => s.specifier.startsWith("../../")), "checkout fallback never attempted");
     assert.equal(out.sameCore, true);
@@ -1394,8 +1657,8 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     }`;
 
   /** Run `body` in a fresh process and return `{ result, seen, files }`: what it returns, every `{ specifier, url }` it resolved, and the files loaded. `hook` is one more register() module, for a stand-in SDK. */
-  function runExtracted(dir, body, { hook = "" } = {}) {
-    const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
+  function runExtracted(dir, body, { hook = "", nodeOptions = [] } = {}) {
+    const run = spawnSync(process.execPath, [...nodeOptions, "--input-type=module", "-e", `
       import { register } from "node:module"; // the synchronous hooks API is missing from Node 22.0.0
       import { MessageChannel } from "node:worker_threads";
       const seen = [];
@@ -1423,7 +1686,8 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     return { ...out, files: [...files].sort() };
   }
 
-  const READER_COLD_START = EXPECTED_BUNDLE.filter((f) => f.endsWith(".mjs") && !/(queue|aws)\.mjs$/.test(f));
+  const CACHE_FILES = ["cache/front.mjs", "cache/index.mjs", "cache/memory.mjs", "cache/policy.mjs"];
+  const READER_COLD_START = EXPECTED_BUNDLE.filter((f) => f.endsWith(".mjs") && !/(queue|aws)\.mjs$/.test(f) && !CACHE_FILES.includes(f));
   const serve = (durableAnalytics) => `
     const { createHandler } = await load("handler.mjs");
     const sent = [];
@@ -1445,6 +1709,50 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.equal(on.result.statusCode, 200);
     assert.equal(JSON.parse(on.result.sent[0].MessageBody).schema, "marque.queue.v1");
     assert.deepEqual(on.files, [...READER_COLD_START, "analytics/aws.mjs", "analytics/queue.mjs"].sort());
+  });
+
+  test("the reader loads the page cache only when it is turned on, and then from inside the zip, with and without require() of ES modules", () => {
+    const ask = (handlerOf) => `
+      Object.assign(process.env, { MARQUE_ORIGIN_BASE_URL: ${JSON.stringify(ORIGIN_URL)}, MARQUE_PUBLIC_PATHS: "/pricing" });
+      let fetches = 0;
+      const fetch = globalThis.fetch = async () => { fetches++; return new Response("<!doctype html><title>t</title><style>" + ".a{margin:0}".repeat(200) + "</style><main><p>" + "text ".repeat(200) + "</p></main>", { headers: { "content-type": "text/html", "cache-control": "public, max-age=60", etag: '"v1"' } }); };
+      const mod = await load("handler.mjs");
+      const handler = ${handlerOf};
+      const event = ${JSON.stringify(createOacSignedEvent({ rawPath: "/pricing", userAgent: READER_UA }))};
+      const responses = [...await Promise.all([handler(event), handler(event)]), await handler(event)];
+      return { statuses: responses.map((res) => res.statusCode), isCompact: !/<style>/.test(responses[2].body), fetches };`;
+    const inCode = (cache) => ask(`mod.createHandler({ originBaseUrl: process.env.MARQUE_ORIGIN_BASE_URL, paths: ["/pricing"], fetch, cache: ${cache} })`);
+    const fromEnv = (value) => ask(`(process.env.MARQUE_CACHE = ${JSON.stringify(value)}, mod.handler)`);
+    const served = (fetches) => ({ statuses: [200, 200, 200], isCompact: true, fetches });
+
+    // Lambda can run Node.js with this option.
+    const nodeOptions = ["--no-experimental-require-module"];
+    for (const body of [inCode("undefined"), inCode("false"), fromEnv(""), fromEnv("false")]) {
+      const { result, files } = runExtracted(extractDir, body, { nodeOptions });
+      assert.deepEqual([result, files], [served(3), READER_COLD_START]);
+    }
+    for (const body of [inCode("true"), fromEnv("true")]) {
+      const { result, files, seen } = runExtracted(extractDir, body, { nodeOptions });
+      assert.deepEqual([result, files], [served(1), [...READER_COLD_START, ...CACHE_FILES].sort()]);
+      assert.ok(seen.some(({ specifier, url }) => specifier === "#marque/cache" && url === pathToFileURL(path.join(extractDir, "cache", "index.mjs")).href));
+      assert.ok(!seen.some(({ specifier }) => specifier.startsWith("../../")), "the checkout fallback is never tried");
+    }
+
+    // The hooks above do not see require(). These do, where Node.js has them.
+    if (typeof nodeModule.registerHooks !== "function") return;
+    const cacheFilesOf = (body) => {
+      const { result } = runExtracted(extractDir, `
+        const { registerHooks } = await import("node:module");
+        const urls = new Set();
+        registerHooks({ resolve(specifier, context, next) { const resolved = next(specifier, context); urls.add(resolved.url); return resolved; } });
+        const result = await (async () => { ${body} })();
+        return { result, urls: [...urls].filter((url) => !url.startsWith("node:")) };`);
+      const root = pathToFileURL(extractDir + path.sep).href;
+      for (const url of result.urls) assert.ok(url.startsWith(root), `resolved outside the extracted zip: ${url}`);
+      return [result.result, result.urls.map((url) => url.slice(root.length)).filter((file) => file.startsWith("cache/")).sort()];
+    };
+    for (const body of [inCode("undefined"), fromEnv("false")]) assert.deepEqual(cacheFilesOf(body), [served(3), []]);
+    for (const body of [inCode("true"), fromEnv("true")]) assert.deepEqual(cacheFilesOf(body), [served(1), CACHE_FILES]);
   });
 
   test("the extracted consumer delivers with nothing from outside its zip", () => {
@@ -2355,6 +2663,146 @@ async function assertDirectUnoptimized(route, extraHeaders, label) {
   assertCleanOriginFetch(calls[0]);
   for (const h of Object.keys(extraHeaders)) assert.ok(!(h in calls[0].headers), `${label}: ${h} not relayed upstream`);
 }
+
+describe("5d. page cache, preload and timing from the extracted zip", () => {
+  /** What the stack sets on the function for a build of buildWithPreload(), as the template's own defaults. */
+  const stackEnv = (parameters) => ({
+    MARQUE_ORIGIN_BASE_URL: PRELOAD_BACKEND, MARQUE_PUBLIC_PATHS: JSON.stringify([ACTIONS_PAGE]), MARQUE_REQUIRE_SERVICE_AUTH: "true",
+    MARQUE_MARKDOWN: "true", MARQUE_SITE_ORIGIN: PRELOAD_SITE, MARQUE_ACTIONS_ENABLED: "true", MARQUE_MAX_RESPONSE_BYTES: "4194304",
+    MARQUE_CACHE: "false", MARQUE_CACHE_PRELOAD: "true", MARQUE_CACHE_MAX_TTL_MS: "", MARQUE_CACHE_MAX_STALE_REVALIDATE_MS: "", MARQUE_TIMING_SAMPLE_RATE: "0",
+    ...parameters,
+  });
+
+  /**
+   * Answer one reader request for each `accept` in a fresh process, from the handler in `dir` alone. The origin
+   * answers a matching If-None-Match with a 304. `seen` has each If-None-Match it got, `read` what became of
+   * the bundled preload file: null when nothing opened it.
+   */
+  function serveFrom(dir, env, accepts = ["text/html"]) {
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const { events, page, headers } = JSON.parse(fs.readFileSync(0, "utf8"));
+      let read = null;
+      const { openSync, readFileSync } = fs;
+      const watch = (file) => { if (String(file).endsWith(${JSON.stringify(PRELOAD_FILE_NAME)})) read = "opened"; };
+      fs.openSync = (file, ...rest) => { watch(file); return openSync(file, ...rest); };
+      fs.readFileSync = (file, ...rest) => { watch(file); return readFileSync(file, ...rest); };
+      syncBuiltinESMExports();
+      const seen = [];
+      const logs = [];
+      const lines = [];
+      console.error = (...a) => { logs.push(a.join(" ")); };
+      globalThis.fetch = async (url, init) => {
+        const etag = new Headers(init.headers).get("if-none-match");
+        seen.push(etag);
+        return etag === headers.etag ? new Response(null, { status: 304, headers: { etag, "cache-control": headers["cache-control"], vary: headers.vary } }) : new Response(page, { headers });
+      };
+      const { handler } = await import(${JSON.stringify(pathToFileURL(path.join(dir, "handler.mjs")).href)});
+      const write = process.stdout.write;
+      process.stdout.write = (chunk) => { lines.push(chunk); return true; };
+      const responses = [];
+      try { for (const event of events) responses.push(await handler(event)); } finally { process.stdout.write = write; }
+      process.stdout.write(JSON.stringify({ responses, seen, logs, lines, read }));`], {
+      cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, ...env },
+      input: JSON.stringify({ page: PRELOAD_HTML, headers: PRELOAD_PAGE_HEADERS, events: accepts.map((accept) => createOacSignedEvent({ rawPath: ACTIONS_PAGE, userAgent: READER_UA, headers: { accept } })) }),
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(!run.stdout.includes(REPO_ROOT), "no reference back into the checkout");
+    const out = JSON.parse(run.stdout);
+    for (const res of out.responses) {
+      assertValidLambdaUrlV2Response(res);
+      assert.deepEqual([res.statusCode, res.headers["cache-control"]], [200, "private, no-store"]);
+    }
+    return out;
+  }
+  const ACCEPTS = ["text/html", "text/markdown", "text/html", "text/markdown"];
+
+  test("the template's defaults: every request goes to the origin, nothing is timed, and the bundled pages are never opened", async () => {
+    const { extractDir: dir } = await buildWithPreload();
+    const { responses, ...rest } = serveFrom(dir, stackEnv(), ACCEPTS);
+    assert.deepEqual(rest, { seen: [null, null, null, null], logs: [], lines: [], read: null });
+    const byHand = Object.fromEntries(Object.entries(stackEnv()).filter(([name]) => !/^MARQUE_(CACHE|TIMING)/.test(name)));
+    assert.deepEqual(serveFrom(dir, byHand, ACCEPTS), { responses, ...rest }, "a function set up without these variables");
+    // Turning the cache off is enough, whatever else is set.
+    const rollback = { MARQUE_CACHE_MAX_TTL_MS: "CANARY", MARQUE_CACHE_MAX_STALE_REVALIDATE_MS: "-1" };
+    assert.deepEqual(serveFrom(dir, stackEnv(rollback), ACCEPTS), { responses, ...rest });
+  });
+
+  test("ReaderCache=true: each page is fetched once, and then answered from memory with the same bytes", async () => {
+    const { extractDir: dir } = await buildsWithActions();
+    const { responses: live } = serveFrom(dir, stackEnv(), ACCEPTS);
+    for (const [ttl, seen] of [["", [null, null]], ["0", [null, null, '"v1"', '"v1"']]]) {
+      const { responses, ...rest } = serveFrom(dir, stackEnv({ MARQUE_CACHE: "true", MARQUE_CACHE_MAX_TTL_MS: ttl }), ACCEPTS);
+      assert.deepEqual(responses, live, ttl);
+      assert.deepEqual(rest, { seen, logs: [], lines: [], read: "opened" }, `ReaderCacheMaxTtlMs='${ttl}'`);
+    }
+  });
+
+  test("with bundled pages: the first request needs only a 304, and the page and its actions are those of a live one", async () => {
+    const { extractDir: dir } = await buildWithPreload();
+    const { responses: live } = serveFrom(dir, stackEnv(), ACCEPTS);
+    const { responses, seen, logs, lines } = serveFrom(dir, stackEnv({ MARQUE_CACHE: "true", MARQUE_TIMING_SAMPLE_RATE: "1" }), ACCEPTS);
+    assert.deepEqual([seen, logs], [['"v1"', '"v1"'], []]);
+    assert.deepEqual(responses.map(({ body }) => body), live.map(({ body }) => body));
+    assert.deepEqual(responses.map(({ headers }) => headers["content-type"]), live.map(({ headers }) => headers["content-type"]));
+    for (const { body } of responses) assert.ok(body.includes(ACTION_ENDPOINT));
+    const timings = lines.map((line) => { assert.match(line, /^\{.*\}\n$/); return JSON.parse(line); });
+    assert.deepEqual(timings.map((t) => [t.schema, t.page, t.format, t.cache, t.preloaded, t.originStatus, t.originFetches]), [
+      ["marque.aws.timing.v1", ACTIONS_PAGE, "html", "revalidated", true, 304, 1], ["marque.aws.timing.v1", ACTIONS_PAGE, "markdown", "revalidated", true, 304, 1],
+      ["marque.aws.timing.v1", ACTIONS_PAGE, "html", "hit", false, null, 0], ["marque.aws.timing.v1", ACTIONS_PAGE, "markdown", "hit", false, null, 0],
+    ]);
+
+    const off = serveFrom(dir, stackEnv({ MARQUE_CACHE: "true", MARQUE_CACHE_PRELOAD: "false" }), ["text/html"]);
+    assert.deepEqual([off.seen, off.read, off.logs], [[null], null, []], "ReaderCachePreload=false: not even opened");
+  });
+
+  test("bundled pages that cannot be used never fail a request, and are only reported when timing is on", async () => {
+    const { artifact, built, extractDir: dir } = await buildWithPreload();
+    const [live] = serveFrom(dir, stackEnv()).responses;
+    /** The zip extracted again, with what `write(file)` makes of its preload. */
+    const withPreloadFile = (write) => {
+      const changed = extractZip(built.zip.path);
+      const file = path.join(changed, PRELOAD_FILE_NAME);
+      rmSync(file);
+      write(file);
+      return changed;
+    };
+    const cacheOn = { MARQUE_CACHE: "true" };
+    for (const [reason, from, env] of [
+      ["invalid_json", withPreloadFile((file) => writeFileSync(file, '{"CANARY": ')), {}],
+      ["invalid_artifact", withPreloadFile((file) => writeFileSync(file, '["CANARY"]')), {}],
+      ["unreadable", withPreloadFile((file) => mkdirSync(file)), {}],
+      ["unreadable", withPreloadFile((file) => assert.equal(spawnSync("mkfifo", [file]).status, 0)), {}],
+      ["too_large", withPreloadFile((file) => { writeFileSync(file, ""); truncateSync(file, MAX_PRELOAD_FILE_BYTES + 1); }), {}],
+      ["integrity_mismatch", withPreloadFile((file) => writeFileSync(file, JSON.stringify(changedPreload(artifact, (a) => { a.binding.origin = "https://CANARY.example"; }, { isDamaged: true })))), {}],
+      ["binding_mismatch", dir, { MARQUE_ACTIONS_ENABLED: "false" }],
+      ["binding_mismatch", dir, { MARQUE_ORIGIN_BASE_URL: "https://other.internal.example" }],
+      ["binding_mismatch", dir, { MARQUE_MAX_RESPONSE_BYTES: "65536" }],
+    ]) {
+      const { responses: [res], seen, logs } = serveFrom(from, stackEnv({ ...cacheOn, ...env }));
+      assert.deepEqual([seen, logs], [[null], []], reason);
+      if (env.MARQUE_ACTIONS_ENABLED === undefined) assert.equal(res.body, live.body, reason);
+      const timed = serveFrom(from, stackEnv({ ...cacheOn, ...env, MARQUE_TIMING_SAMPLE_RATE: "1" }), ["text/html", "text/html"]);
+      assert.deepEqual(timed.logs, [JSON.stringify({ source: "marque-aws-reader", level: "warn", code: "preload_rejected", reason })], "once");
+      assert.deepEqual([timed.seen, timed.lines.map((line) => JSON.parse(line).cache)], [[null], ["miss", "hit"]], "the cache works without them");
+    }
+    // A file that is not there is no preload at all.
+    const none = serveFrom(withPreloadFile(() => {}), stackEnv({ ...cacheOn, MARQUE_TIMING_SAMPLE_RATE: "1" }));
+    assert.deepEqual([none.seen, none.logs], [[null], []]);
+  });
+
+  test("an invalid cache variable is a generic 500 with the cache on", () => {
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      const { handler } = await import(${JSON.stringify(pathToFileURL(path.join(extractDir, "handler.mjs")).href)});
+      console.log(JSON.stringify(await handler(${JSON.stringify(createOacSignedEvent({ rawPath: ACTIONS_PAGE, userAgent: READER_UA }))})));`], {
+      cwd: extractDir, encoding: "utf8", env: { PATH: process.env.PATH, ...stackEnv({ MARQUE_CACHE: "true", MARQUE_CACHE_MAX_TTL_MS: "86400001" }) },
+    });
+    const res = JSON.parse(run.stdout);
+    assert.deepEqual([res.statusCode, res.headers["x-marque-fail-safe"]], [500, "config-invalid"]);
+    assert.match(run.stderr, /^marque: invalid configuration: MARQUE_CACHE_MAX_TTL_MS must be an integer from 0 to 86400000\n$/);
+  });
+});
 
 describe("6. Wave 3 regressions on the extracted artifact", () => {
   test(`finding 2 repro 1: ChatGPT-User + Cache-Control: ${VALID_QUOTED_NO_TRANSFORM} routes to the Lambda and optimizes`, async () => {

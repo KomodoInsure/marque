@@ -1,5 +1,5 @@
 import {
-  admitDeclaredActions, declaredStatus, extractActions, extractActionsFromTokens, hidesElement, renderActions, selectDeclaredActions,
+  admitDeclaredActions, declaredStatus, extractActionsFromTokens, extractActionsWithTimer, hidesElement, renderActions, selectDeclaredActions,
   withoutProjectedActions,
 } from "./actions.mjs";
 import { BLOCK, DEFAULT_MIN_TEXT_LENGTH, FOREIGN_HTML, HEADINGS, NO_METADATA, OpenElements, SCOPE, SKIPPED, VOID_ELEMENTS as VOID, cleanText, decodeAttribute, decodeEntities, inspectHtml } from "./html.mjs";
@@ -1357,9 +1357,10 @@ export function inspectMarkdown(compactHtml, options) {
 /**
  * inspectMarkdown() for optimize() alone, which may read the original's forms itself:
  * see projectHtmlActions(). The result also has `appliedEndpoints`, the endpoints of
- * the declared actions in the Markdown, as configured.
+ * the declared actions in the Markdown, as configured. `timer` is optimize()'s stage
+ * timer, and measures the work on actions apart from the conversion.
  */
-export function convertPage(compactHtml, options, readNative) {
+export function convertPage(compactHtml, options, readNative, timer = null) {
   const stats = { visibleCharsBefore: 0, visibleCharsAfter: 0, headings: 0, links: 0, tables: 0, hasCanonical: false };
   let robotsDirectives = [];
   let canonical = null;
@@ -1385,10 +1386,14 @@ export function convertPage(compactHtml, options, readNative) {
     let page = compactHtml;
     let selection = null;
     if (options?.actions !== undefined && options.actions !== null) {
-      selection = selectDeclaredActions({ actions: options.actions, path: options.path, url: options.url });
-      const configured = selection.declared.length;
-      declaredActions = declaredStatus(selection.reason ?? "page_fallback", { configured });
-      if (selection.reason === null) page = withoutProjectedActions(compactHtml, selection, options.originalHtml, maxBytes);
+      const selectActions = () => {
+        selection = selectDeclaredActions({ actions: options.actions, path: options.path, url: options.url });
+        const configured = selection.declared.length;
+        declaredActions = declaredStatus(selection.reason ?? "page_fallback", { configured });
+        if (selection.reason === null) page = withoutProjectedActions(compactHtml, selection, options.originalHtml, maxBytes);
+      };
+      if (timer === null) selectActions();
+      else timer.run("actions", selectActions);
     }
 
     // Observer errors are swallowed by inspectHtml, so the callback only buffers.
@@ -1437,34 +1442,39 @@ export function convertPage(compactHtml, options, readNative) {
     // submit with a plain GET request are listed after the page.
     const actionOptions = { url: sourceUrl, allowedOrigins: options?.allowedOrigins, maxBytes };
     const hasForm = tokens.some(t => t.kind === "tag" && t.name === "form");
-    const native =
-      hasForm && typeof options?.originalHtml === "string"
-        ? (readNative ? readNative() : extractActions(options.originalHtml, actionOptions))
-        : extractActionsFromTokens(tokens, actionOptions);
-    const { rejected } = native;
-    let { actions } = native;
-    const withActions = list => markdown + (list.length > 0 ? `\n${renderActions(list)}\n` : "");
-    let complete = withActions(actions);
-    if (utf8Exceeds(complete, maxBytes)) return result(null, "output_too_large");
-    if (selection?.reason === null) {
-      const { reason, declared, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, doc.baseHref, doc.ambiguousBase);
-      const extended = reason === null ? withActions([...actions, ...contracts]) : "";
-      const problem = reason ?? (utf8Exceeds(extended, maxBytes) ? "over_budget" : null);
-      const counts = { configured: selection.declared.length, skippedDuplicate };
-      if (problem !== null) declaredActions = declaredStatus(problem, counts);
-      else {
-        const bytesAdded = utf8Bytes(extended) - utf8Bytes(complete);
-        declaredActions = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", { ...counts, applied: contracts.length, bytesAdded });
-        appliedEndpoints = declared.map(action => action.endpoint);
-        actions = [...actions, ...contracts];
-        complete = extended;
+    if (!hasForm && selection?.reason !== null) return utf8Exceeds(markdown, maxBytes) ? result(null, "output_too_large") : result(markdown, "ok");
+
+    const addActions = () => {
+      const native =
+        hasForm && typeof options?.originalHtml === "string"
+          ? (readNative ? readNative() : extractActionsWithTimer(options.originalHtml, actionOptions, timer))
+          : extractActionsFromTokens(tokens, actionOptions);
+      const { rejected } = native;
+      let { actions } = native;
+      const withActions = list => markdown + (list.length > 0 ? `\n${renderActions(list)}\n` : "");
+      let complete = withActions(actions);
+      if (utf8Exceeds(complete, maxBytes)) return result(null, "output_too_large");
+      if (selection?.reason === null) {
+        const { reason, declared, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, doc.baseHref, doc.ambiguousBase);
+        const extended = reason === null ? withActions([...actions, ...contracts]) : "";
+        const problem = reason ?? (utf8Exceeds(extended, maxBytes) ? "over_budget" : null);
+        const counts = { configured: selection.declared.length, skippedDuplicate };
+        if (problem !== null) declaredActions = declaredStatus(problem, counts);
+        else {
+          const bytesAdded = utf8Bytes(extended) - utf8Bytes(complete);
+          declaredActions = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", { ...counts, applied: contracts.length, bytesAdded });
+          appliedEndpoints = declared.map(action => action.endpoint);
+          actions = [...actions, ...contracts];
+          complete = extended;
+        }
       }
-    }
-    return {
-      ...result(complete, "ok"),
-      ...(actions.length > 0 && { actions }),
-      ...(rejected.length > 0 && { rejectedActions: rejected }),
+      return {
+        ...result(complete, "ok"),
+        ...(actions.length > 0 && { actions }),
+        ...(rejected.length > 0 && { rejectedActions: rejected }),
+      };
     };
+    return timer === null ? addActions() : timer.run("actions", addActions);
   } catch (error) {
     return result(null, error instanceof Bail ? error.reason : "conversion_error");
   }

@@ -771,7 +771,7 @@ describe("v2 schema and runtime shape", () => {
 });
 
 describe("env-backed handler(event) entrypoint", () => {
-  const KEYS = ["MARQUE_ORIGIN_BASE_URL", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
+  const KEYS = ["MARQUE_ORIGIN_BASE_URL", "MARQUE_CACHE", "MARQUE_PUBLIC_PATHS", "MARQUE_ORIGIN_TIMEOUT_MS",
     "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
     "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
     "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
@@ -857,6 +857,32 @@ describe("env-backed handler(event) entrypoint", () => {
       }
       assert.deepEqual(logs, []);
     });
+  });
+
+  test("a package without cache/ works as long as the page cache is off", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "marque-aws-no-cache-"));
+    try {
+      copyFileSync(subjectPath ? resolve(subjectPath) : fileURLToPath(new URL("./handler.mjs", import.meta.url)), join(dir, "handler.mjs"));
+      const imports = {};
+      for (const [name, file, source] of [["#marque/core", "core.mjs", "core/index.mjs"], ["#marque/core/policy", "policy.mjs", "core/policy.mjs"], ["#marque/analytics", "analytics.mjs", "analytics/index.mjs"]]) {
+        writeFileSync(join(dir, file), `export * from ${JSON.stringify(new URL(`../../${source}`, import.meta.url).href)};\n`);
+        imports[name] = `./${file}`;
+      }
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module", imports }));
+      const isolated = await import(pathToFileURL(join(dir, "handler.mjs")).href);
+      const options = { originBaseUrl: "https://origin.example.com", paths: ["/pricing"], fetch: async () => new Response("<!doctype html><title>t</title><main><p>Text.</p></main>", { headers: { "content-type": "text/html" } }) };
+      const event = fx.createOacSignedEvent({ rawPath: "/pricing", userAgent: "Claude-User/1.0" });
+      for (const cache of [undefined, null, false, { enabled: false }]) assert.equal((await isolated.createHandler({ ...options, cache })(event)).statusCode, 200);
+      assert.throws(() => isolated.createHandler({ ...options, cache: true }), /^Error: Marque cache not found next to core \(ERR_PACKAGE_IMPORT_NOT_DEFINED\)$/);
+      await assert.rejects(isolated.loadCacheModule(), /Marque cache not found/);
+      // Nor does the entrypoint need it, until it is asked for one.
+      await withEnv({ MARQUE_ORIGIN_BASE_URL: "https://origin.example.com", MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_CACHE: "true" }, async () => {
+        const { statusCode, headers } = await isolated.handler(event);
+        assert.deepEqual([statusCode, headers["x-marque-fail-safe"]], [500, "config-invalid"]);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   /** Run `fn` with the entrypoint of a copy of the handler with bundled actions, on this checkout's own core and analytics. */
