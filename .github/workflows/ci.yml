@@ -13,7 +13,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +47,13 @@ jobs:
 
       - name: Agent-observation example tests
         run: node --test examples/agent-observation/observation.test.mjs
+
+      # The source release has this workflow but not this example, so the step is skipped there.
+      - name: Configured-actions demo tests
+        run: |
+          if [ -f examples/configured-actions-demo/demo.test.mjs ]; then
+            node --test examples/configured-actions-demo/demo.test.mjs
+          fi
 
       - name: npm pack smoke test (core + cache + analytics + CLI + Vercel overlay tarball)
         shell: bash

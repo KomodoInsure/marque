@@ -14,11 +14,13 @@
     "#marque/analytics": "./analytics/index.mjs",
     "#marque/analytics/http": "./analytics/http.mjs",
     "#marque/analytics/queue": "./analytics/queue.mjs",
-    "#marque/analytics/aws": "./analytics/aws.mjs"
+    "#marque/analytics/aws": "./analytics/aws.mjs",
+    "#marque/cache": "./cache/index.mjs"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
     "package": "node scripts/build.mjs",
+    "preload": "node scripts/preload.mjs",
     "test": "node --test *.test.mjs",
     "verify": "npm run build && npm test"
   }

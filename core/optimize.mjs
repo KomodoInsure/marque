@@ -1,7 +1,7 @@
 import {
   CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, defensiveAgentOptions, inspectRequestDelivery, inspectResponseEligibility,
 } from "./policy.mjs";
-import { declaredStatus, extractActions, projectHtmlActions, selectDeclaredActions } from "./actions.mjs";
+import { declaredStatus, extractActionsWithTimer, projectHtmlActions, selectDeclaredActions } from "./actions.mjs";
 import { declaredMetaCharset, inspectHtml, optimizeHtml as compactHtml } from "./html.mjs";
 import { convertPage } from "./markdown.mjs";
 import { prefersMarkdown } from "./negotiation.mjs";
@@ -128,7 +128,8 @@ const LINK_PART_RE = /<[^>]*>|"(?:[^"\\]|\\.)*"|[^<",;]+|[<",;]/gs;
 
 /**
  * Whether a Link header already names a canonical URL. As in RFC 8288, only
- * the first `rel` of an entry counts.
+ * the first `rel` of an entry counts. Also true for a header with a "<" or
+ * quote that is never closed: nothing can be read, or safely added, after that.
  * @param {unknown} linkValue
  * @returns {boolean}
  */
@@ -138,6 +139,7 @@ export function hasCanonicalLinkHeader(linkValue) {
   let hasTarget = false;
   let rel = null; // the current entry's first rel
   for (const [part] of `${linkValue},`.matchAll(LINK_PART_RE)) {
+    if (part === "<" || part === '"') return true; // unclosed
     if (part !== "," && part !== ";") {
       text += part;
       continue;
@@ -232,6 +234,65 @@ const without = (diagnostic, reason) => ({
   ...declaredStatus(reason, { configured: diagnostic.configured, skippedDuplicate: diagnostic.skippedDuplicate }), format: null,
 });
 const utf8 = s => new TextEncoder().encode(s);
+
+/** Whole microseconds, at least 1 for any time that passed, or null, never 0, when none did or it is unknown (NaN). */
+const wholeMicroseconds = ms => {
+  if (!(ms > 0)) return null;
+  const us = Math.max(1, Math.round(ms * 1000));
+  return Number.isSafeInteger(us) ? us : null;
+};
+const NO_TIMINGS = Object.freeze({ compactUs: null, cssUs: null, actionsUs: null, markdownUs: null });
+
+/**
+ * The stopwatch behind `options.onTimings`, or null without a monotonic clock. While
+ * `run(stage, work)` runs inside another stage, that one is paused, so no time counts
+ * twice. A stage that runs again adds to its time. One bad reading (not a finite
+ * number, or earlier than the last) makes the time of the stage it bounds NaN for good.
+ */
+function createStageTimer() {
+  let clock;
+  try {
+    clock = globalThis.performance;
+    if (typeof clock?.now !== "function") return null;
+  } catch {
+    return null;
+  }
+  const readClock = () => {
+    try {
+      const ms = clock.now();
+      return Number.isFinite(ms) ? ms : NaN;
+    } catch {
+      return NaN;
+    }
+  };
+  const totalMs = { compact: 0, css: 0, actions: 0, markdown: 0 };
+  const addSegment = ({ stage, sinceMs }, untilMs) => {
+    totalMs[stage] += untilMs >= sinceMs ? untilMs - sinceMs : NaN;
+  };
+  let active = null; // the stage whose time is running, as { stage, sinceMs }
+  return {
+    run(stage, work) {
+      const outer = active;
+      const startedMs = readClock();
+      if (outer !== null) addSegment(outer, startedMs);
+      active = { stage, sinceMs: startedMs };
+      try {
+        return work();
+      } finally {
+        const endedMs = readClock();
+        addSegment(active, endedMs);
+        active = outer;
+        if (outer !== null) outer.sinceMs = endedMs;
+      }
+    },
+    snapshot: () => ({
+      compactUs: wholeMicroseconds(totalMs.compact),
+      cssUs: wholeMicroseconds(totalMs.css),
+      actionsUs: wholeMicroseconds(totalMs.actions),
+      markdownUs: wholeMicroseconds(totalMs.markdown),
+    }),
+  };
+}
 
 /**
  * Remove page weight from an approved public HTML page, as html.mjs describes, and
@@ -335,16 +396,26 @@ export function optimizeHtml(html, options) {
  * "html" or "markdown", also when `markdown` is off. It is never called for the
  * page's own forms, nor for an action left to one of them or not added. An error in
  * one call affects neither serving nor the calls for the other actions.
+ *
+ * `options.onTimings`, when a function, is called exactly once, synchronously and
+ * after all of these, with a new `{ compactUs, cssUs, actionsUs, markdownUs }`: how
+ * long each stage of Marque's own work took, by performance.now(). Each is a whole
+ * number of microseconds from 1, or null, never 0, for a stage that did not run or
+ * whose time is not known. No time is in two of them, and a stage that a limit or a
+ * fallback cut short still counts. Without it the clock is never read. Its errors
+ * never affect serving.
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "markdown" | "html" }) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "markdown" | "html" }) => void, onTimings?: (timings: { compactUs: number | null, cssUs: number | null, actionsUs: number | null, markdownUs: number | null }) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
   let onDecision = null;
   let onActions = null;
   let onActionDelivery = null;
+  let onTimings = null;
+  let timer = null; // for onTimings only, from the first stage on
   let reported = false;
   let markdownEnabled = false;
   let actions = null; // the declared actions, or null
@@ -366,12 +437,14 @@ export async function optimize(request, response, paths, options = {}) {
     if (onActionDelivery && outcome === "optimized") {
       for (const endpoint of deliveredEndpoints) notify(onActionDelivery, { endpoint, format });
     }
+    if (onTimings) notify(onTimings, timer?.snapshot() ?? { ...NO_TIMINGS });
   };
 
   try {
     onDecision = typeof options?.onDecision === "function" ? options.onDecision : null;
     onActions = typeof options?.onActions === "function" ? options.onActions : null;
     onActionDelivery = typeof options?.onActionDelivery === "function" ? options.onActionDelivery : null;
+    onTimings = typeof options?.onTimings === "function" ? options.onTimings : null;
     actions = options?.actions ?? null;
     const onProcessingStart = typeof options?.onProcessingStart === "function" ? options.onProcessingStart : null;
     markdownEnabled = options?.markdown === true;
@@ -426,41 +499,52 @@ export async function optimize(request, response, paths, options = {}) {
       if (meta === "other" || (meta === "us-ascii" && nonAscii())) return fallback("unsupported_charset");
     }
 
-    // Only the transform limits are forwarded: optimize() never passes an
-    // onToken observer (or any other option) through to the tokenizer.
-    const inspected = inspectHtml(html, { maxBytes, minTextLength: options?.minTextLength });
+    if (onTimings) timer = createStageTimer();
+    let inspected;
+    let compactBytes = null; // when there is nothing to remove, or when this client may not have it
+    const compact = () => {
+      // Only the transform limits are forwarded: optimize() never passes an
+      // onToken observer (or any other option) through to the tokenizer.
+      inspected = inspectHtml(html, { maxBytes, minTextLength: options?.minTextLength });
+      const isRewritten = inspected.html !== null && inspected.changed && inspected.html !== html;
+      if (isRewritten && delivery.allowCompactHtml) compactBytes = utf8(inspected.html);
+    };
+    if (timer === null) compact();
+    else timer.run("compact", compact);
     if (inspected.html === null) return fallback(inspected.reason);
-    // null when there is nothing to remove, or when this client may not have it.
-    let compactBytes = delivery.allowCompactHtml && inspected.changed && inspected.html !== html ? utf8(inspected.html) : null;
 
     // Declared actions go into the compact HTML when it stays smaller than the original.
     let selected = null; // set while they may still be added
     let htmlEndpoints = []; // of the declared actions in compactBytes
     let readNative; // the page's own forms, read at most once for both formats
     if (actions !== null) {
-      const path = new URL(request.url).pathname;
-      selected = selectDeclaredActions({ actions, path, url: options.url });
-      // A page that is itself rewritten is no place to send a form, whichever way the list was checked.
-      if (selected.declared.some(({ endpoint }) => paths.includes(endpoint))) selected.reason = "invalid_actions";
-      const { reason } = selected;
-      declared = { ...declaredStatus(reason ?? "no_change", { configured: selected.declared.length }), format: null };
-      if (reason !== null) selected = null;
-      else {
-        let native = null;
-        readNative = () => (native ??= extractActions(html, { url: selected.url.href, maxBytes }));
-      }
-      if (selected !== null && compactBytes !== null) {
-        const projected = projectHtmlActions(inspected.html, {
-          originalHtml: html, actions: selected.actions, url: selected.url, path, maxBytes, charset: charset ?? "utf-8",
-        }, readNative);
-        const projectedBytes = projected.changed ? utf8(projected.html) : null;
-        const isTooLarge = projectedBytes !== null && projectedBytes.byteLength >= size;
-        declared = isTooLarge ? without(projected.diagnostic, "over_budget") : projected.diagnostic;
-        if (declared.applied > 0) {
-          compactBytes = projectedBytes;
-          htmlEndpoints = projected.appliedEndpoints;
+      const addActions = () => {
+        const path = new URL(request.url).pathname;
+        selected = selectDeclaredActions({ actions, path, url: options.url });
+        // A page that is itself rewritten is no place to send a form, whichever way the list was checked.
+        if (selected.declared.some(({ endpoint }) => paths.includes(endpoint))) selected.reason = "invalid_actions";
+        const { reason } = selected;
+        declared = { ...declaredStatus(reason ?? "no_change", { configured: selected.declared.length }), format: null };
+        if (reason !== null) selected = null;
+        else {
+          let native = null;
+          readNative = () => (native ??= extractActionsWithTimer(html, { url: selected.url.href, maxBytes }, timer));
         }
-      }
+        if (selected !== null && compactBytes !== null) {
+          const projected = projectHtmlActions(inspected.html, {
+            originalHtml: html, actions: selected.actions, url: selected.url, path, maxBytes, charset: charset ?? "utf-8",
+          }, readNative);
+          const projectedBytes = projected.changed ? utf8(projected.html) : null;
+          const isTooLarge = projectedBytes !== null && projectedBytes.byteLength >= size;
+          declared = isTooLarge ? without(projected.diagnostic, "over_budget") : projected.diagnostic;
+          if (declared.applied > 0) {
+            compactBytes = projectedBytes;
+            htmlEndpoints = projected.appliedEndpoints;
+          }
+        }
+      };
+      if (timer === null) addActions();
+      else timer.run("actions", addActions);
     }
 
     // Build the rewrite first, so that anything that throws leaves the original
@@ -490,7 +574,7 @@ export async function optimize(request, response, paths, options = {}) {
       // Markdown is served only when it is the smallest version that this
       // client may have, and never in place of HTML with actions it lacks.
       // When only the Markdown has them, it need not be smaller than that HTML.
-      const serve = (md, result, endpoints) => {
+      const choose = (md, result, endpoints) => {
         const mdHasActions = result?.applied > 0;
         if (md.markdown === null || (htmlHasActions && !mdHasActions)) return null;
         const onlyMdHasActions = mdHasActions && !htmlHasActions;
@@ -498,19 +582,23 @@ export async function optimize(request, response, paths, options = {}) {
         const mdBytes = utf8(md.markdown);
         if (mdBytes.byteLength >= limit) return null;
         if (result) declared = { ...result, format: mdHasActions ? "markdown" : null };
-        return rewrite(mdBytes, "markdown", md, mdHasActions ? endpoints : []);
+        return { md, mdBytes, endpoints: mdHasActions ? endpoints : [] };
       };
-      const md = convertPage(inspected.html, selected ? { ...mdOptions, actions: selected.actions, path: selected.path } : mdOptions, readNative);
-      const result = md.declaredActions ?? null;
-      const served = serve(md, result, md.appliedEndpoints);
-      if (served) return served;
-      // Without compact HTML, what kept them out of the Markdown is the reason.
-      if (result?.applied === 0 && declared.reason === "no_change") declared = { ...result, format: null };
-      if (md.markdown === null && !delivery.allowCompactHtml) return fallback("markdown_unavailable");
-      if (md.markdown !== null && result?.applied > 0 && !htmlHasActions) {
-        const plain = serve(convertPage(inspected.html, mdOptions, readNative), without(result, "over_budget"), []);
-        if (plain) return plain;
-      }
+      let isUnavailable = false;
+      const convert = () => {
+        const md = convertPage(inspected.html, selected ? { ...mdOptions, actions: selected.actions, path: selected.path } : mdOptions, readNative, timer);
+        const result = md.declaredActions ?? null;
+        const chosen = choose(md, result, md.appliedEndpoints);
+        if (chosen) return chosen;
+        // Without compact HTML, what kept them out of the Markdown is the reason.
+        if (result?.applied === 0 && declared.reason === "no_change") declared = { ...result, format: null };
+        isUnavailable = md.markdown === null;
+        if (isUnavailable || !(result?.applied > 0) || htmlHasActions) return null;
+        return choose(convertPage(inspected.html, mdOptions, readNative, timer), without(result, "over_budget"), []);
+      };
+      const chosen = timer === null ? convert() : timer.run("markdown", convert);
+      if (chosen) return rewrite(chosen.mdBytes, "markdown", chosen.md, chosen.endpoints);
+      if (isUnavailable && !delivery.allowCompactHtml) return fallback("markdown_unavailable");
     }
 
     if (!delivery.allowCompactHtml || compactBytes === null) {

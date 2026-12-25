@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { createCompactHtmlCache } from "./index.mjs";
+import { createCompactHtmlCache, isMemoryCacheStore } from "./index.mjs";
 
 const SECOND = 1000;
 const PUBLIC_60 = "public, max-age=60";
@@ -15,6 +15,12 @@ const NO_STORE = Object.freeze({ "cache-control": "no-store" });
 const [en, fr] = ["en", "fr"].map(language => Object.freeze({ "accept-language": language }));
 const A = "https://a.example";
 const B = "https://b.example";
+const PRECONNECT = '<https://cdn.example>; rel="preconnect"';
+const CANONICAL = `<${A}/pricing>; rel="canonical"`;
+const FORMATS = Object.freeze(["html", "markdown"]);
+const TYPES = Object.freeze({ html: "text/html; charset=utf-8", markdown: "text/markdown; charset=utf-8" });
+const otherThan = format => FORMATS.find(name => name !== format);
+const actionsIn = format => [{ endpoint: "/api/check", format }, { endpoint: "/quote", format }];
 
 const headersOf = init => new Headers(Object.entries(init).filter(([, value]) => value !== null));
 
@@ -46,6 +52,15 @@ function observed(store, log) {
     .map(name => [name, (...args) => { log.push(name); return store[name](...args); }]));
 }
 
+/** The same store, except that `change` alters every entry it returns, as anyone who can write to it could. */
+const tampered = (store, change) => ({
+  ...observed(store, []),
+  getUrl: async (...args) => {
+    const found = await store.getUrl(...args);
+    return { ...found, entries: found.entries.map(entry => ({ ...entry, ...change(entry) })) };
+  },
+});
+
 /** What an adapter's transform does, in short: a smaller body, and no validators or shared-cache headers. */
 async function transform(response) {
   if (response.status !== 200) return { response, rewritten: false };
@@ -56,6 +71,22 @@ async function transform(response) {
   const compact = text.replace("full ", "");
   return { response: new Response(compact, { headers }), rewritten: true, decision: { bytesBefore: text.length, bytesAfter: compact.length } };
 }
+
+/**
+ * The same with the page's format and its actions declared, as core reports them.
+ * Markdown is protected from sniffing, and names the canonical URL in `Link`.
+ */
+const transformTo = (format, deliveredActions = actionsIn(format)) => async upstream => {
+  const { response, ...rest } = await transform(upstream);
+  if (!rest.rewritten) return { response, ...rest };
+  const { headers } = response;
+  headers.set("content-type", TYPES[format]);
+  if (format === "markdown") {
+    headers.set("x-content-type-options", "nosniff");
+    headers.append("link", CANONICAL);
+  }
+  return { response, ...rest, deliveredActions };
+};
 
 /**
  * Register the tests of one kind of store with node:test.
@@ -82,16 +113,19 @@ export function runCacheStoreConformanceTests({
     const clock = harness.clock ?? createClock();
     const second = (await harness.createSecondStore?.()) ?? harness.store;
     const queue = [];
-    const h = { clock, stores: [harness.store, second], calls: [], respond: () => page("v1") };
+    const h = { clock, stores: [harness.store, second], calls: [], respond: () => page("v1"), transform };
     h.script = (...answers) => { queue.push(...answers); };
 
-    /** One server instance: a cache of its own on the shared data. With `isObserved`, `log` lists what its store was asked. */
-    h.instance = (index = 0, more = {}, isObserved = false) => {
+    /**
+     * One server instance: a cache of its own on the shared data. With `isObserved`, `log` lists what its store was asked.
+     * `more` may name another `transform` than that of `h`. A test that expects `failures` takes them out.
+     */
+    h.instance = (index = 0, { transform: ownTransform, ...more } = {}, isObserved = false) => {
       const log = [];
       const failures = [];
       const cache = createCompactHtmlCache({
         now: clock, storeTimeoutMs: 10_000, onStoreError: failure => { failures.push(failure); },
-        ...options, ...more, store: isObserved ? observed(h.stores[index], log) : h.stores[index],
+        ...options, store: isObserved ? observed(h.stores[index], log) : h.stores[index], ...more,
       });
       t.after(() => assert.deepEqual(failures, [], "the store never failed"));
       const get = async (headers = {}, { origin = A, path = "/pricing" } = {}) => {
@@ -102,11 +136,11 @@ export function runCacheStoreConformanceTests({
             const next = queue.length > 0 ? queue.shift() : h.respond;
             return typeof next === "function" ? next(headers, origin + path) : next;
           },
-          transform,
+          transform: ownTransform ?? h.transform,
         });
         return { status: result.cacheStatus, body: await result.response.text(), headers: result.response.headers, result };
       };
-      return { cache, get, log };
+      return { cache, get, log, failures };
     };
 
     /** Wait until this many upstream fetches were made in all. */
@@ -410,6 +444,230 @@ export function runCacheStoreConformanceTests({
         gate.resolve(page("old", {}, init));
         assert.match((await slow).body, /^old/);
         await assertHit(h, one, "new");
+      }
+    });
+
+    // --- 14. Formats and delivered actions --------------------------------------
+
+    /** The page is answered this way with the format's own headers and actions. */
+    function assertPage(got, format, status, version, label = "", { coalesced = false, preloaded = false } = {}) {
+      const { result, headers } = got;
+      assert.deepEqual([got.status, got.body, headers.get("content-type")], [status, version, TYPES[format]], label);
+      assert.deepEqual([result.deliveredActions, result.coalesced, result.preloaded], [actionsIn(format), coalesced, preloaded], label);
+      assert.ok([result.deliveredActions, ...result.deliveredActions].every(Object.isFrozen), label);
+      if (format === "markdown") assert.equal(headers.get("x-content-type-options"), "nosniff", label);
+    }
+
+    for (const frontCache of supportsCoherency ? [false, true] : [false]) {
+      const where = frontCache ? ", with a front cache" : "";
+
+      for (const format of FORMATS) {
+        test(`a cache of ${format} stores, replays and renews that format, with its delivered actions${where}`, async t => {
+          const h = await setup(t, { frontCache, representation: format });
+          h.transform = transformTo(format);
+          const [one, two] = [h.instance(0), h.instance(1)];
+          const link = format === "markdown" ? `${PRECONNECT}, ${CANONICAL}` : PRECONNECT;
+          const accept = { accept: "text/markdown, text/html;q=0.5" }; // no reason to bypass such a cache
+          h.script(page("v1", { link: PRECONNECT, "x-content-type-options": "nosniff" }));
+          assertPage(await one.get(accept), format, "miss", "v1");
+          for (const instance of [one, two, two]) {
+            const got = await assertHit(h, instance, "v1", accept);
+            assertPage(got, format, "hit", "v1");
+            assert.equal(got.headers.get("link"), link);
+          }
+          for (const instance of [two, one]) {
+            h.clock.advance(60 * SECOND);
+            h.script(notModified("v1", { "x-content-type-options": "nosniff", "x-frame-options": "DENY" }));
+            const renewed = await instance.get();
+            assertPage(renewed, format, "revalidated", "v1");
+            assert.deepEqual([renewed.headers.get("link"), renewed.headers.get("x-frame-options")], [link, "DENY"]);
+            for (const reader of [one, two]) assertPage(await assertHit(h, reader, "v1"), format, "hit", "v1");
+          }
+          h.script(page("v2"), page("v2"));
+          assertPage(await one.get(NO_STORE), format, "bypass", "v2");
+          assertPage(await two.get({ cookie: "a=b" }), format, "bypass", "v2");
+          assertPage(await assertMiss(h, one, "v3"), format, "miss", "v3", "outdated by the answer to no-store");
+        });
+
+        test(`a cache of ${format} serves any other format without storing it, and drops what that outdates${where}`, async t => {
+          const h = await setup(t, { frontCache, representation: format });
+          const [one, two] = [h.instance(0, { transform: transformTo(format) }), h.instance(1, { transform: transformTo(otherThan(format)) })];
+          assertPage(await assertMiss(h, one, "v1"), format, "miss", "v1");
+          h.script(page("v1"));
+          assertPage(await two.get(NO_CACHE), otherThan(format), "miss", "v1");
+          assertPage(await assertHit(h, one, "v1", {}, {}, "the same version stays"), format, "hit", "v1");
+          h.script(page("v2"));
+          assertPage(await two.get(NO_CACHE), otherThan(format), "miss", "v2");
+          await assertMiss(h, two, "v3", {}, {}, "not stored either");
+          const undeclared = h.instance(0, {
+            transform: async response => {
+              const result = await transformTo(format, [])(response);
+              result.response.headers.delete("content-type");
+              return result;
+            },
+          });
+          for (const version of ["v4", "v5"]) await assertMiss(h, undeclared, version, {}, {}, "a page that does not say what it is");
+        });
+      }
+
+      test(`caches of either format never read each other's pages, not even in one scope${where}`, async t => {
+        const h = await setup(t, { frontCache });
+        const instanceOf = (index, format, more) => h.instance(index, { representation: format, transform: transformTo(format), ...more });
+        const apart = FORMATS.map((format, i) => instanceOf(i, format, { namespace: format }));
+        for (const [i, one] of apart.entries()) await assertMiss(h, one, `v${i}`);
+        for (const [i, one] of apart.entries()) assertPage(await assertHit(h, one, `v${i}`), FORMATS[i], "hit", `v${i}`);
+
+        // The configuration mistake: they then take each other's place, which is a waste but nothing worse.
+        const together = FORMATS.map((format, i) => instanceOf(i, format));
+        await assertMiss(h, together[0], "both", {}, {}, "the first");
+        for (const i of [1, 0, 1]) {
+          assertPage(await assertMiss(h, together[i], "both", {}, {}, FORMATS[i]), FORMATS[i], "miss", "both");
+          assertPage(await assertHit(h, together[i], "both"), FORMATS[i], "hit", "both");
+          assert.deepEqual(together[i].failures.splice(0), [{ op: "getUrl", reason: "invalid_entry" }]);
+        }
+        const plain = h.instance(0, { transform: transformTo("html") });
+        await assertMiss(h, plain, "both", {}, {}, "a cache of HTML alone does not take Markdown");
+        assert.equal(plain.failures.splice(0).length, 1);
+        assertPage(await assertHit(h, together[0], "both"), "html", "hit", "both", "HTML with actions names its format");
+      });
+
+      test(`a plain HTML page is for caches of HTML alone, which also take one that names its format${where}`, async t => {
+        const h = await setup(t, { frontCache });
+        const [plain, named] = [h.instance(0), h.instance(1, { representation: "html" })];
+        await assertMiss(h, plain, "v1");
+        await assertHit(h, plain, "v1");
+        await assertMiss(h, named, "v2", {}, {}, "an entry that does not name its format");
+        assert.deepEqual(named.failures.splice(0), [{ op: "getUrl", reason: "invalid_entry" }]);
+        for (const instance of [named, plain]) assert.deepEqual((await assertHit(h, instance, "v2")).result.deliveredActions, []);
+      });
+
+      test(`a 304 that changes Link or X-Robots-Tag of a Markdown page has it made again${where}`, async t => {
+        const h = await setup(t, { frontCache, representation: "markdown" });
+        h.transform = transformTo("markdown");
+        const one = h.instance();
+        for (const [name, stored, answers] of [
+          ["link", PRECONNECT, [PRECONNECT, '<https://other.example>; rel="preconnect"']],
+          ["link", null, [PRECONNECT]],
+          ["x-robots-tag", "noindex", ["none"]],
+          ["x-robots-tag", null, ["noindex"]],
+        ]) {
+          for (const value of answers) {
+            const target = { path: `/${name}-${stored === null}-${answers.indexOf(value)}` };
+            const kept = stored !== null && name !== "link" ? { [name]: stored } : {}; // the transform has added to Link
+            await assertMiss(h, one, "v1", {}, target, "", page("v1", { [name]: stored }));
+            h.script(notModified("v1", kept));
+            assertPage(await one.get(NO_CACHE, target), "markdown", "revalidated", "v1", "omitted, or the same");
+            const before = h.calls.length;
+            h.script(notModified("v1", { [name]: value }), page("v1", { [name]: value }));
+            const got = await one.get(NO_CACHE, target);
+            assertPage(got, "markdown", "miss", "v1", `${name}: ${value}`);
+            assert.deepEqual(h.calls.slice(before), ['"v1"', null]);
+            assert.ok((await assertHit(h, one, "v1", {}, target)).headers.get(name).startsWith(value));
+          }
+        }
+      });
+
+      test(`a 304 cannot take the protection from sniffing off a Markdown page${where}`, async t => {
+        for (const format of FORMATS) {
+          const h = await setup(t, { frontCache, representation: format });
+          h.transform = transformTo(format);
+          const one = h.instance();
+          await assertMiss(h, one, "v1", {}, {}, "", page("v1", { "x-content-type-options": "nosniff" }));
+          for (const [value, expected] of [["other", format === "markdown" ? "nosniff" : "other"], ["NoSniff", "NoSniff"]]) {
+            h.script(notModified("v1", { "x-content-type-options": value, "content-type": "text/html" }));
+            const got = await one.get(NO_CACHE);
+            assert.deepEqual([got.status, got.headers.get("x-content-type-options"), got.headers.get("content-type")], ["revalidated", expected, TYPES[format]]);
+            assert.equal((await assertHit(h, one, "v1")).headers.get("x-content-type-options"), expected);
+          }
+        }
+      });
+
+      test(`a reader who waited for another's fetch gets the page and its actions${where}`, async t => {
+        for (const options of [{}, { representation: "markdown" }]) {
+          const h = await setup(t, { frontCache, ...options });
+          const format = options.representation ?? "html";
+          h.transform = transformTo(format);
+          const one = h.instance();
+          const gate = deferred();
+          h.script(gate.promise);
+          const leader = one.get();
+          await h.fetches(1);
+          const waiter = one.get();
+          h.script(page("other"));
+          await one.get({}, { path: "/other" }); // by now the store has answered the waiter's lookup too
+          gate.resolve(page("v1"));
+          assertPage(await leader, format, "miss", "v1");
+          assertPage(await waiter, format, "hit", "v1", "waited", { coalesced: true });
+          assertPage(await assertHit(h, one, "v1"), format, "hit", "v1");
+          assert.equal(one.cache.stats().coalesced, 1);
+        }
+      });
+
+      test(`a page that misstates its actions is served without them, not stored, and replaces what was${where}`, async t => {
+        for (const options of [{}, { representation: "markdown" }]) {
+          const h = await setup(t, { frontCache, ...options });
+          const format = options.representation ?? "html";
+          const [good, bad] = [h.instance(0, { transform: transformTo(format) }), h.instance(1, { transform: transformTo(format, actionsIn(otherThan(format))) })];
+          await assertMiss(h, good, "v1");
+          h.clock.advance(1); // a store without an order of its own goes by the time
+          h.script(page("v1"), page("v1"));
+          for (const headers of [NO_CACHE, {}]) {
+            const got = await bad.get(headers);
+            assert.deepEqual([got.status, got.body, got.result.rewritten, got.result.deliveredActions], ["miss", "v1", true, []]);
+          }
+          assert.equal(bad.cache.stats().stored, 0);
+          assertPage(await assertMiss(h, good, "v1"), format, "miss", "v1");
+          assertPage(await assertHit(h, good, "v1"), format, "hit", "v1");
+        }
+      });
+    }
+
+    test("an entry whose format or actions somebody changed in the store is not used", async t => {
+      for (const format of FORMATS) {
+        const h = await setup(t, { representation: format });
+        h.transform = transformTo(format);
+        const [action] = actionsIn(format);
+        for (const [label, change] of [
+          ["the other format", () => ({ representation: otherThan(format) })],
+          ["the other format, actions as well", () => ({ representation: otherThan(format), deliveredActions: actionsIn(otherThan(format)) })],
+          ["no format", () => ({ representation: undefined })],
+          ["an unknown format", () => ({ representation: "text" })],
+          ["another type", ({ replayHeaders }) =>
+            ({ replayHeaders: replayHeaders.map(([name, value]) => [name, name === "content-type" ? TYPES[otherThan(format)] : value]) })],
+          ["no type", ({ replayHeaders }) => ({ replayHeaders: replayHeaders.filter(([name]) => name !== "content-type") })],
+          ["two types", ({ replayHeaders }) => ({ replayHeaders: [...replayHeaders, ["content-type", TYPES[format]]] })],
+          ["no list of actions", () => ({ deliveredActions: undefined })],
+          ["actions in the other format", () => ({ deliveredActions: actionsIn(otherThan(format)) })],
+          ["an action on another site", () => ({ deliveredActions: [{ ...action, endpoint: "https://b.example/api" }] })],
+          ["an action with a query", () => ({ deliveredActions: [{ ...action, endpoint: "/api/check?email=a" }] })],
+          ["the same action twice", () => ({ deliveredActions: [action, action] })],
+          ["an action with something else in it", () => ({ deliveredActions: [{ ...action, reader: "somebody" }] })],
+          ["version 1 with these fields", () => ({ formatVersion: 1 })],
+          ["an unknown version", () => ({ formatVersion: 3 })],
+        ]) {
+          await h.instance().cache.clear();
+          await assertMiss(h, h.instance(), "v1");
+          const reader = h.instance(0, { store: tampered(h.stores[0], change) });
+          await assertMiss(h, reader, "v2", {}, {}, label);
+          assert.deepEqual([...new Set(reader.failures.splice(0).map(({ op, reason }) => `${op} ${reason}`))], ["getUrl invalid_entry"], label);
+        }
+        await assertHit(h, h.instance(0, { store: tampered(h.stores[0], () => ({})) }), "v2", {}, {}, "unchanged");
+      }
+    });
+
+    test("only a cache in memory exports and imports pages", async t => {
+      const h = await setup(t);
+      const caches = [h.instance().cache];
+      if (supportsCoherency) caches.push(h.instance(0, { frontCache: true }).cache);
+      for (const [i, cache] of caches.entries()) {
+        if (i === 0 && isMemoryCacheStore(h.stores[0])) {
+          assert.equal(await cache.exportPreload(`${A}/pricing`), null);
+          assert.equal((await cache.importPreload(null)).reason, "invalid_artifact");
+          continue;
+        }
+        for (const ask of [() => cache.exportPreload(`${A}/pricing`), () => cache.exportPreload("nonsense"), () => cache.importPreload(null)]) {
+          await assert.rejects(ask, { name: "TypeError", message: "marque: cache preload is only supported on in-memory caches" });
+        }
       }
     });
 

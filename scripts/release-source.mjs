@@ -52,7 +52,7 @@ export const CURATED_DIRS = Object.freeze([
   { dir: "cli", patterns: ["*.mjs", "README.md", "MEASURE.md"] },
   {
     dir: "adapters/aws",
-    patterns: ["*.mjs", "README.md", "lambda-url-v2.contract.md", "package.json", "parameters.example.json", "template.yaml", ".gitignore", "scripts/build.mjs"],
+    patterns: ["*.mjs", "README.md", "lambda-url-v2.contract.md", "package.json", "parameters.example.json", "template.yaml", ".gitignore", "scripts/build.mjs", "scripts/preload.mjs"],
   },
   { dir: "adapters/cloudflare", patterns: ["*.mjs", "README.md", "wrangler.toml"] },
   { dir: "adapters/static", patterns: ["*.mjs", "README.md", "nginx.conf", "Caddyfile", "nginx-analytics.conf", "Caddyfile.analytics"] },
@@ -138,6 +138,8 @@ export const REQUIRED_FILES = Object.freeze([
   "cli/MEASURE.md",
   "adapters/aws/consumer.mjs",
   "adapters/aws/consumer.test.mjs",
+  "adapters/aws/cache-preload-timing.test.mjs",
+  "adapters/aws/scripts/preload.mjs",
   "adapters/cloudflare/verify.mjs",
   "adapters/static/access-log.mjs",
   "adapters/static/actions.test.mjs",

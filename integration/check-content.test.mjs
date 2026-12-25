@@ -255,6 +255,160 @@ describe(ZERO, () => {
 
 // ---------------------------------------------------------------------------
 
+describe(UNPARSED, () => {
+  const BODY = '<div class="card"><p class="note" wire:loading>Oslo is open.</p><p class="status:after">Bergen is closed.</p></div><details><summary>More</summary><p>Text</p></details>';
+  const labels = (css, body = BODY) => all(analyze(page({ css, body })), UNPARSED).map((f) => f.message);
+
+  for (const [name, css] of Object.entries({
+    "a scrollbar": ".rail::-webkit-scrollbar { display: none }",
+    "a summary marker": "summary::-webkit-details-marker { display: none }",
+    "generated content": ".card:hover::before, .card:after { visibility: hidden }",
+    "Tailwind's [hidden] reset": '[hidden]:where(:not([hidden="until-found"])) { display: none !important }',
+    "an element the page does not have": ".modal .backdrop.is-closed { display: none }",
+    "an escaped class the page does not have": ".modal .md\\:flex { display: none }",
+    "absent elements in an at-rule": "@media (max-width: 9px) { .drawer { display: none } @supports (gap: 1px) { #menu a.drawer { display: none } } }",
+    "a nested rule for an absent element": ".drawer { color: red; @media (min-width: 9px) { display: none } }",
+    "an escaped attribute the page does not have": ".card [wire\\:offline] { display: none }",
+    "braces in a string": '@media (gap) { .drawer::before { content: "}{"; display: none } .drawer { display: none } }',
+    "print rules in a layer": "@layer base { @media print { .card { display: none } } }",
+  })) test(`silent: ${name}`, () => assert.deepEqual(labels(css), []));
+
+  for (const [name, css] of Object.entries({
+    "a descendant of an absent class": "body.dark .note { display: none }",
+    "a class of the page in an at-rule": "@media (max-width: 9px) { .drawer { display: none } .note { display: none } }",
+    "a nested at-rule": "@layer base { @supports (gap: 1px) { .card { visibility: hidden } } }",
+    "a nested rule": ".card { & > p { display: none } }",
+    "the declarations of a nested block": "@layer a { .card { @media (min-width: 9px) { display: none } } }",
+    "a type selector": "@media (max-width: 9px) { p { display: none } }",
+    "an alternative in parentheses": "div :is(.absent, .note) { display: none }",
+    "a negation": ".card > :not(.absent) { display: none }",
+    "a class next to a matching one": ".card .note.is-closed { display: none }",
+    "the class in other letters": "div .NOTE { display: none }",
+    "an escaped class": "div .\\6e ote { display: none }",
+    "an attribute of the page": "div [class~='note'] { display: none }",
+    "an escaped attribute": "[wire\\:loading] { display: none }",
+    "an attribute in a namespace": "[*|note] { display: none }",
+    "an escaped colon": ".card .status\\:after { display: none }",
+    "a parenthesis in a string": '[data-x="("], .card .note { display: none }',
+    "a parenthesis in a string after one": '[data-x=")"], .card .note { display: none }',
+    "an unclosed parenthesis": ".absent:is(.x, .card .note { display: none }",
+    "a brace in a string": '@media (gap) { .absent::before { content: "}" } .note { display: none } }',
+    "a quote in a comment": "/* don't */ .card .note { display: none } /* can't */",
+    "the content of <details>": "details::details-content { display: none }",
+    "nesting too deep to read": `${"@layer a {".repeat(12)} .absent { display: none } ${"}".repeat(12)}`,
+  })) test(`reported: ${name}`, () => assert.equal(labels(css).length, 1));
+
+  test("a class or id with an unknown character reference may be any", () => {
+    for (const attr of ["class", "id"]) {
+      const body = `<div class="card"><p ${attr}="a&UnderBar;b">Oslo is open.</p></div>`;
+      assert.equal(labels(".card .a_b { display: none }", body).length, 1, attr);
+      assert.equal(labels("@media (gap) { .drawer { display: none } }", body).length, 1, attr);
+      assert.equal(labels(".drawer::before { display: none }", body).length, 0, attr);
+    }
+  });
+
+  test("hostile selectors are read in linear time", () => {
+    const cost = (css) => {
+      let least = Infinity;
+      for (let run = 0; run < 3; run++) {
+        const before = process.cpuUsage();
+        labels(css);
+        const { user, system } = process.cpuUsage(before);
+        least = Math.min(least, user + system);
+      }
+      return least;
+    };
+    for (const css of [
+      (n) => `a${":before".repeat(n)}! { display: none }`, (n) => `${".a ".repeat(n)} { display: none }`, (n) => `a${"[b ".repeat(n)} { display: none }`,
+      (n) => `${"@layer a {".repeat(n)} .b { display: none }`, (n) => `@media (gap) { ${".a .b { display: none } ".repeat(n)} }`,
+      (n) => `@media (gap) { ${`.a [${"\\aaaaaaaa".repeat(90)}! { display: none } `.repeat(n / 100)} }`,
+      (n) => `${'"\\"'.repeat(n)} .a { display: none }`, (n) => `${"/*".repeat(n)} .a { display: none }`, (n) => `${"url(".repeat(n)} .a { display: none }`,
+    ]) {
+      cost(css(2_000)); // warm up
+      // Eight times the input: some 8 times the work, or 64 times when it is quadratic. Small times are noise.
+      const [small, large] = [cost(css(5_000)), cost(css(40_000))];
+      assert.ok(large < 30 * Math.max(small, 2_000), `${css(2).slice(0, 40)}: ${small} and ${large} \u00b5s`);
+    }
+  });
+});
+
+describe("css_hidden_content_revealed", () => {
+  const revealed = (css, attrs) => all(analyze(page({ css, body: `<p ${attrs}>Oslo is open.</p>` })), "css_hidden_content_revealed").length === 1;
+  const TABS = ".pane { display: none } .active { display: block }";
+
+  test("rules that match one element compete as in a browser", () => {
+    assert.equal(revealed(TABS, 'class="pane"'), true);
+    assert.equal(revealed(TABS, 'class="pane active"'), false);
+    assert.equal(revealed(TABS, 'class="active pane"'), false, "the order of the classes means nothing");
+    assert.equal(revealed(".active { display: block } .pane { display: none }", 'class="pane active"'), true, "the later rule wins");
+    assert.equal(revealed("p.pane { display: none } .active { display: block }", 'class="pane active"'), true, "the more specific rule wins");
+    assert.equal(revealed("#x { display: none } p.active { display: block }", 'id="x" class="active"'), true);
+    assert.equal(revealed(".pane { display: none !important } #x { display: block }", 'id="x" class="pane"'), true, "!important wins");
+    assert.equal(revealed(".pane { visibility: hidden } .active { display: block }", 'class="pane active"'), true, "display does not undo visibility");
+    assert.equal(revealed(".pane { display: none !important; display: block }", 'class="pane"'), true);
+    for (const display of ["var(--d, none)", "var(--d)", "bogus", "block bogus", "revert-layer", "-ms-flexbox"]) {
+      assert.equal(revealed(`.pane { display: none } .active { display: ${display} }`, 'class="pane active"'), true, display);
+      assert.equal(revealed(`.pane { display: none; display: ${display} }`, 'class="pane"'), true, display);
+    }
+    for (const display of ["flex", "INLINE-GRID", "inline  flow-root", "block list-item", "contents", "-webkit-box", "unset"]) {
+      assert.equal(revealed(`.pane { display: none } .active { display: ${display} }`, 'class="pane active"'), false, display);
+    }
+    assert.equal(revealed("@media (min-width: 9px) { .active { display: block } } .pane { display: none }", 'class="pane active"'), true, "conditional rules show nothing");
+  });
+
+  test("a link in the open tab can be asserted, one in a closed tab cannot", () => {
+    const html = page({ css: TABS, body: '<div class="pane active"><a href="/yearly">Yearly</a></div><div class="pane"><a href="/monthly">Monthly</a></div>' });
+    const { assertions } = analyze(html, { expectLink: ["/yearly", "/monthly"] });
+    assert.deepEqual(assertions.map((a) => a.ok), [true, false]);
+  });
+});
+
+test("text assertions know every character reference", () => {
+  const html = page({ body: "<p>Caf&eacute; in &Oslash;stfold &check; 5&nbsp;&frac12; &hearts; &amp;eacute; &rarr; &#8364;20</p>" });
+  const expectText = ["Café in Østfold ✓ 5 ½ ♥ &eacute; → €20"];
+  assert.deepEqual(analyze(html, { expectText }).assertions.map((a) => a.ok), [true]);
+});
+
+describe("<base href>", () => {
+  const baseUrl = "https://juniper.example/shop/list";
+  const form = '<form action="search"><input name="q"><button>Go</button></form>';
+  const check = (base, assertions, body = `<a href="terms">Terms</a>${form}`) => {
+    const html = `<!DOCTYPE html><html><head><title>Juniper</title>${base}<link rel="canonical" href="boats"><style>p{color:red}</style></head><body>${FILLER}${body}</body></html>`;
+    return analyzeHtml({ originalHtml: html, transformedHtml: inspectHtml(html).html, baseUrl, assertions }).assertions.map((a) => a.ok);
+  };
+  const at = (dir) => ({ expectLink: [`${dir}terms`], expectCanonical: [`${dir}boats`], expectForm: [`GET:${dir}search`] });
+  const ALL = [true, true, true];
+  const NONE = [false, false, false];
+
+  test("links, the canonical and forms resolve against it, as in a browser", () => {
+    assert.deepEqual(check('<base href="/en/">', at("/en/")), ALL);
+    assert.deepEqual(check('<base href="/en/">', at("/shop/")), NONE);
+    assert.deepEqual(check('<base href="&#47;en/"><base href="/no/">', at("/en/")), ALL, "the first one counts");
+    assert.deepEqual(check('<base target="_blank"><base href="/en/">', at("/en/")), ALL);
+    assert.deepEqual(check('<base href="https://cdn.example/">', at("/")), NONE, "another origin");
+    assert.deepEqual(check('<base href="https://cdn.example/">', at("https://cdn.example/")), ALL);
+  });
+
+  test("one that does not count leaves the page's own address", () => {
+    for (const base of [
+      "", '<base href="data:text/html,x">', '<base href="javascript:x()">', '<base href="https://[">',
+      '<template><base href="/no/"></template>', '<noscript><base href="/no/"></noscript>', '<svg><base href="/no/"></base></svg>',
+    ]) assert.deepEqual(check(base, at("/shop/")), ALL, base);
+  });
+
+  test("with one that cannot be read, only absolute addresses match", () => {
+    assert.deepEqual(check('<base href="/&UnderBar;/">', { expectLink: ["/shop/terms", "/_/terms"] }), [false, false]);
+    assert.deepEqual(check('<base href="/&UnderBar;/">', { expectLink: ["/terms"] }, '<a href="https://juniper.example/terms">Terms</a>'), [true]);
+  });
+
+  test("a form without an action still goes to the page itself", () => {
+    const own = check('<base href="/en/">', { expectForm: ["GET:/en/"] }, '<form><input name="q"><button>Go</button></form>');
+    assert.deepEqual(own, [false]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
 describe("marque check --file", () => {
   let dir;
   let file;

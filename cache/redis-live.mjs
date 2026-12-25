@@ -271,24 +271,40 @@ const transform = async response => (response.status === 200
   ? { response: new Response((await response.text()).replace("full ", ""), { headers: response.headers }), rewritten: true }
   : { response, rewritten: false });
 
-/** One server instance with its own connection. `origin.answer` makes the response of every fetch. */
-async function createInstance(t, origin, { keyPrefix, store: storeOptions = {}, open = connect, ...cacheOptions }) {
+/** The same in the other format when asked to, with one action, as core reports it. */
+const transformTo = format => async upstream => {
+  const { response, rewritten } = await transform(upstream);
+  if (!rewritten) return { response, rewritten };
+  response.headers.set("content-type", `text/${format}; charset=utf-8`);
+  if (format === "markdown") response.headers.set("x-content-type-options", "nosniff");
+  return { response, rewritten, deliveredActions: [{ endpoint: "/api/check", format }] };
+};
+
+/**
+ * One server instance with its own connection. `origin.answer` makes the response of every fetch, `view` what the
+ * instance sees of its store, and `last` is what resolve() returned last.
+ */
+async function createInstance(t, origin, {
+  keyPrefix, store: storeOptions = {}, open = connect, transform: ownTransform = transform, view = store => store, ...cacheOptions
+}) {
   const connection = await open(target);
   t.after(() => connection.close());
   const failures = [];
+  const instance = { last: null };
   const cache = createCompactHtmlCache({
     storeTimeoutMs: 10_000, onStoreError: ({ op, reason }) => { failures.push(`${op} ${reason}`); }, ...cacheOptions,
-    store: createRedisCacheStore({ keyPrefix, operationTimeoutMs: 5_000, ...storeOptions, ...connection.options }),
+    store: view(createRedisCacheStore({ keyPrefix, operationTimeoutMs: 5_000, ...storeOptions, ...connection.options })),
   });
   const get = async (headers = {}, url = URL_A) => {
     const result = await cache.resolve({
       request: new Request(url, { headers }),
       fetchUpstream: async () => { origin.fetches++; return origin.answer(url); },
-      transform,
+      transform: ownTransform,
     });
+    instance.last = result;
     return `${result.cacheStatus} ${await result.response.text()}`;
   };
-  return { cache, get, failures };
+  return Object.assign(instance, { cache, get, failures });
 }
 
 const createOrigin = () => ({ fetches: 0, answer: () => page("v1") });
@@ -601,6 +617,96 @@ for (const frontCache of [false, true]) {
       assert.equal(origin.fetches, 2);
       assert.deepEqual([one.failures, two.failures], [[], []]);
     });
+  });
+}
+
+/** What an entry of version 1 consists of, in the order it is written. */
+const V1_FIELDS = [
+  "formatVersion", "key", "canonicalUrl", "pathname", "varySignature", "variantKey", "splitting", "absent", "variant", "etag", "initialAgeMs", "responseTimeMs",
+  "freshUntilMs", "staleUntilMs", "requiresRevalidation", "cdnHeaders", "replayHeaders", "compactVary", "order", "lineageId", "htmlBytesBefore", "htmlBytesAfter", "sizeBytes",
+];
+/** The store as a release that knows version 1 alone sees it: any other entry is invalid to it. */
+const asOlderRelease = store => ({
+  ...store,
+  getUrl: async (...args) => {
+    const found = await store.getUrl(...args);
+    return { ...found, entries: found.entries.map(entry => (entry.formatVersion === 1 ? entry : null)) };
+  },
+});
+
+test("on a real server, older and newer instances use each other's plain pages during a deploy, and never misread any other", async t => {
+  const keyPrefix = nextPrefix();
+  const origin = createOrigin();
+  const [plain, newer] = [await createInstance(t, origin, { keyPrefix }), await createInstance(t, origin, { keyPrefix, transform: transformTo("html") })];
+  const older = await createInstance(t, origin, { keyPrefix, view: asOlderRelease });
+  const metaOf = async () => {
+    const { stored } = await onlyKeys(keyPrefix);
+    const field = (await admin.sendCommand(["HKEYS", stored])).find(name => name.startsWith("m:"));
+    return JSON.parse(await admin.sendCommand(["HGET", stored, field]));
+  };
+  assert.deepEqual([await plain.get(), await older.get(), await newer.get()], ["miss v1", "hit v1", "hit v1"]);
+  assert.deepEqual(Object.keys(await metaOf()), V1_FIELDS);
+  origin.answer = () => page("v2");
+  assert.deepEqual([await newer.get(NO_CACHE), (await metaOf()).formatVersion, await plain.get()], ["miss v2", 2, "hit v2"]);
+  assert.deepEqual(plain.last.deliveredActions, [{ endpoint: "/api/check", format: "html" }]);
+  origin.answer = () => page("v3");
+  assert.deepEqual([await older.get(), (await metaOf()).formatVersion, await newer.get(), await plain.get()], ["miss v3", 1, "hit v3", "hit v3"]);
+  assert.deepEqual([older.failures, newer.failures, plain.failures], [["getUrl invalid_entry"], [], []]);
+});
+
+test("on a real server, pages cannot be exported or imported, with a front cache or without", async t => {
+  const keyPrefix = nextPrefix();
+  for (const options of [{}, { frontCache: true }, { representation: "markdown" }]) {
+    const { cache } = await createInstance(t, createOrigin(), { keyPrefix, ...options });
+    for (const ask of [() => cache.exportPreload(URL_A), () => cache.importPreload({})]) {
+      await assert.rejects(ask, { name: "TypeError", message: "marque: cache preload is only supported on in-memory caches" });
+    }
+  }
+  assert.deepEqual(await keysOf(keyPrefix), []);
+});
+
+for (const format of ["html", "markdown"]) {
+  test(`on a real server, a cache of ${format} keeps format and actions through a renewal, and refuses what someone changed`, async t => {
+    const keyPrefix = nextPrefix();
+    const origin = createOrigin();
+    const options = { keyPrefix, representation: format, transform: transformTo(format) };
+    const [one, two] = [await createInstance(t, origin, options), await createInstance(t, origin, options)];
+    const expectPage = ({ last }, label) => {
+      assert.deepEqual([last.deliveredActions, last.response.headers.get("content-type")], [[{ endpoint: "/api/check", format }], `text/${format}; charset=utf-8`], label);
+      assert.equal(last.response.headers.get("x-content-type-options"), format === "markdown" ? "nosniff" : null, label);
+    };
+    const filler = "\u00e9\u{1f600}".repeat(20_000);
+    origin.answer = () => page(`v1${filler}`, { etag: '"v1"' });
+    assert.equal(await one.get(), `miss v1${filler}`);
+    assert.equal(await two.get(), `hit v1${filler}`);
+    expectPage(two, "from the other instance");
+    origin.answer = () => new Response(null, { status: 304, headers: { "cache-control": "public, max-age=600", etag: '"v1"', "x-robots-tag": "noindex" } });
+    if (format === "html") {
+      assert.equal(await two.get(NO_CACHE), `revalidated v1${filler}`);
+      expectPage(two, "renewed");
+      assert.equal(await one.get(), `hit v1${filler}`);
+      assert.equal(one.last.response.headers.get("x-robots-tag"), "noindex");
+    } else {
+      // The transform had a say in that header, so a new value for it means a new page.
+      const { answer } = origin;
+      origin.answer = () => { origin.answer = () => page("v1", { "x-robots-tag": "noindex" }); return answer(); };
+      assert.deepEqual([await two.get(NO_CACHE), origin.fetches], ["miss v1", 3]);
+      origin.answer = () => new Response(null, { status: 304, headers: { "cache-control": "public, max-age=600", etag: '"v1"', "x-robots-tag": "noindex" } });
+      assert.equal(await one.get(NO_CACHE), "revalidated v1");
+    }
+    expectPage(one, "after the renewal");
+
+    const { stored } = await onlyKeys(keyPrefix);
+    const fields = await admin.sendCommand(["HKEYS", stored]);
+    const field = fields.find(name => name.startsWith("m:"));
+    const meta = JSON.parse(await admin.sendCommand(["HGET", stored, field]));
+    assert.deepEqual([meta.formatVersion, meta.representation, meta.deliveredActions], [2, format, [{ endpoint: "/api/check", format }]]);
+    meta.deliveredActions[0].endpoint = "https://b.example/api";
+    await admin.sendCommand(["HSET", stored, field, JSON.stringify(meta)]);
+    origin.answer = () => page("v2");
+    assert.deepEqual([await one.get(), await two.get()], ["miss v2", "hit v2"]);
+    assert.deepEqual([one.failures, two.failures], [["getUrl invalid_entry"], []]);
+    expectPage(two, "made again");
   });
 }
 

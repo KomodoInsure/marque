@@ -136,7 +136,9 @@ Caching is off by default. Choose what fits your traffic:
 - **Memory in each instance:** useful when assistants return to the same dynamic pages. On Vercel, set `createHandler({ cache: true })`. In a custom handler, use `createCompactHtmlCache()` from `marque/cache`. It's the same cache.
 - **Shared across instances:** use `createRedisCacheStore` from `marque/cache/redis` with your own Redis 6.2+ or Valkey client, or write a store for another database. Pass it to `createHandler({ cache: { store } })` on Vercel or `createCompactHtmlCache({ store })` elsewhere. Add `frontCache: true` to keep local copies that are checked against the shared store before each use. If the store fails, Marque goes back to your origin.
 
-The cache only holds compact HTML. On Vercel, `createHandler` skips the cache automatically for Markdown requests. In a custom handler that serves Markdown, pass `markdown: true` to `createCompactHtmlCache()` too so Markdown requests skip it and neither format is ever served in place of the other.
+On Vercel and in a custom handler, the cache holds compact HTML. On Vercel, `createHandler` skips it automatically for Markdown requests. In a custom handler that serves Markdown, pass `markdown: true` to `createCompactHtmlCache()` too so Markdown requests skip it and neither format is ever served in place of the other.
+
+On AWS, deploy with `ReaderCache=true`. Each running Lambda instance then keeps compact HTML and Markdown in its own memory, in separate caches. You can also [bundle pages with the build](adapters/aws/README.md#preload-pages) for the first requests of a new instance. Your site confirms each one with a `304` before it's used. `ReaderCache=false` turns all of it off without a rebuild.
 
 The [cache guide](cache/README.md) covers setup, purging, and memory limits.
 
@@ -184,7 +186,7 @@ Keep these differences in mind when you compare numbers:
 
 - **Decoded bytes aren't transfer bytes.** `marque check`, `htmlBytesBefore`, and `htmlBytesAfter` count decoded bytes. Compressed sizes worked out at build time are estimates. Real transfer size depends on your CDN's or origin's `br` or `gzip`, framing, and headers. A smaller page can even transfer more bytes if it loses compression. Only `marque measure` sees the compressed body on the wire.
 - **TTFB covers the whole trip.** Every request in `marque measure` opens a new connection, so TTFB includes DNS, TCP, TLS, the network round trip, edge and origin work, and any cold start. The browser request goes first in each round and is the likeliest to pay for a cold start, so use several rounds.
-- **`processingUs` covers only Marque's step.** It leaves out the wait for your origin, downloading its page, and delivery to the reader. On Cloudflare and AWS the clock starts once the whole page has arrived. It's elapsed time, not CPU time. Cloudflare Workers freeze the clock while code runs, so there it's `null`, meaning unknown, and never `0`.
+- **`processingUs` covers only Marque's step.** It leaves out the wait for your origin, downloading its page, and delivery to the reader. On Cloudflare and AWS the clock starts once the whole page has arrived. It's elapsed time, not CPU time. Cloudflare Workers freeze the clock while code runs, so there it's `null`, meaning unknown, and never `0`. It's also `null` for a page from the AWS cache. To see where the rest of the time goes on AWS, set [`TimingSampleRate`](adapters/aws/README.md#opt-in-stage-timing). It times a share of requests, and core's four stages in it never overlap.
 
 ## Limits
 

@@ -1051,6 +1051,137 @@ test("hostile input near the size cap converts in linear time", () => {
   assert.ok(performance.now() - started < 10_000);
 });
 
+test("gaps, rules, footnote boxes and nested inline elements take linear time, or stop at a limit", () => {
+  const started = process.cpuUsage();
+  const reason = body => inspectMarkdown(page(`<p>${FILLER}</p>${body}`), { url: URL_ }).reason;
+  assert.equal(reason(`a${"<input>".repeat(140_000)}`), "ok");
+  assert.equal(htmlToMarkdown(page(`${"<hr>".repeat(190_000)}<p>${FILLER}</p>`, "")), `${FILLER}\n`);
+  const note = `<p><a role="doc-noteref" href="#n">1</a></p>${"<div class=footnotes>".repeat(120)}<p id=n role=doc-footnote>note</p>`;
+  assert.notEqual(reason(`${note}<p>${"lorem ".repeat(160_000)}</p>`), "conversion_error");
+  assert.equal(reason(`${"<span>".repeat(110)}${"<b>1</b>".repeat(60_000)}`), "too_deep");
+  assert.equal(reason(`${"<sup>".repeat(110)}${"<b>1</b>".repeat(60_000)}<a href=/x>1</a>`), "too_deep");
+  assert.equal(reason(`${"<span>".repeat(110)}${"<b>1</b>".repeat(1_000)}`), "ok");
+  assert.ok(process.cpuUsage(started).user < 8_000_000);
+});
+
+// ---------------------------------------------------------------------------
+// Markup that real site builders and component libraries send
+
+test("a struck price stays struck and apart from the current one", () => {
+  eq("<p><span>$24</span><s>$30</s><span>per user</span></p>", "$24 ~~$30~~ per user");
+  eq("<p>Was<s>$29</s>, now $19</p>", "Was ~~$29~~, now $19");
+  eq('<p><a href="/x"><del>$30</del><span>$20</span></a></p>', "[~~$30~~ $20](https://aster.example/x)");
+  eq("<p>(<strike>$5</strike>)</p>", "(~~$5~~)");
+  eq("<p><span>19</span><s>29</s></p>", "19 ~~29~~");
+  eq("<p><del>$30</del><ins>$20</ins></p>", "~~$30~~ $20");
+  eq("<p><s>30\u20ac</s>20\u20ac</p>", "~~30\u20ac~~ 20\u20ac");
+});
+
+test("a change inside a word or number stays in one piece", () => {
+  eq("<p>un<del>der</del>stand</p>", "un~~der~~stand");
+  eq("<p>$1<del>5</del><ins>9</ins>,000</p>", "$1~~5~~9,000");
+  eq("<p>Up to 1<s>0</s>5 seats</p>", "Up to 1~~0~~5 seats");
+  eq("<p><del>10</del><sup>6</sup></p>", "~~10~~^6");
+  eq("<p><del>5%</del><sup>2</sup></p>", "~~5%~~^2");
+});
+
+test("the button that opens a section is its title, any other button is a widget", () => {
+  eq('<h3><button aria-expanded="false">Can I <b>cancel</b>?</button></h3><p>Yes.</p>', "### Can I **cancel**?\n\nYes.");
+  eq('<dl><dt><button aria-controls="a"><span>Refunds?</span></button></dt><dd>30 days</dd></dl>', "- **Refunds?** 30 days");
+  eq("<h3>Plans <button>LEAK</button></h3>", "### Plans");
+  eq('<p>Menu: <button aria-expanded="false">LEAK</button> none</p>', "Menu: none");
+  eq('<h3>Filters <button aria-expanded="false" aria-controls="f">LEAK</button></h3>', "### Filters");
+  eq('<h3><button aria-expanded="false">LEAK</button><span>Filters</span></h3>', "### Filters");
+  eq('<dl><dt>Size<button aria-controls="a">LEAK</button>in cm</dt><dd>12</dd></dl>', "- **Size in cm:** 12");
+  eq('<h3>01 <button aria-expanded="false">Can I cancel?</button></h3>', "### 01 Can I cancel?"); // a number is no title
+  eq('<h3><button aria-expanded="true" hidden>LEAK</button></h3><p>x</p>', "x");
+});
+
+test("an <svg> that names itself fills a table cell that would be empty, and nothing else", () => {
+  const cell = (html, attrs = "") => md(`<table><tr><th>a<th>b<tr><td>x<td${attrs}>${html}</table>`).split("\n").at(-1);
+  assert.equal(cell('<svg aria-label="Not included"></svg>'), "| x | Not included |");
+  assert.equal(cell("<span><svg><title>Included</title><path/></svg></span>"), "| x | Included |");
+  for (const html of [
+    '<svg aria-label="LEAK" aria-hidden="true"></svg>', '<svg aria-label="LEAK" role="presentation"></svg>', '<svg aria-label="LEAK" hidden></svg>',
+    '<span hidden><svg aria-label="LEAK"></svg></span>', '<output><svg aria-label="LEAK"></svg></output>', "<svg><path/></svg>",
+  ]) assert.equal(cell(html), "| x |  |", html);
+  assert.equal(cell('<svg aria-label="LEAK"></svg>', " aria-live=polite"), "| x |  |");
+  assert.equal(cell('10 <svg aria-label="LEAK"></svg>'), "| x | 10 |");
+  eq('<p>Fast <svg aria-label="LEAK"></svg></p>', "Fast");
+  // CSS shows one of the two, and nothing says which.
+  assert.equal(cell('<svg aria-label="Included"></svg><svg aria-label="Not included"></svg>'), "| x |  |");
+});
+
+test("the link sign of a heading is left out, any other link to the page stays", () => {
+  eq('<h2 id="a">A<a href="#a" aria-label="Direct link to A">\u200b</a></h2>', "## A");
+  eq('<section id="s"><h2>S<a class="anchor" href="#s">\u00b6</a></h2></section>', "## S");
+  eq('<h2 id="b"><a href="#b">B</a></h2>', "## [B](https://aster.example/pricing/#b)");
+  eq('<a href="#z" aria-label="Jump to plans"><svg></svg></a>', "[Jump to plans](https://aster.example/pricing/#z)");
+  eq('<div id="f"><a href="#f"><img src="/i.png" alt="Chart"></a></div>', "[![Chart](https://aster.example/i.png)](https://aster.example/pricing/#f)");
+});
+
+test("link signs below an element with a long id take linear time", () => {
+  const cost = n => {
+    const html = page(`<div id="${"&amp;".repeat(n * 5)}"><p>${FILLER}</p>${'<a href="#x"></a>'.repeat(n)}</div>`);
+    let least = Infinity;
+    for (let run = 0; run < 3; run++) {
+      const before = process.cpuUsage();
+      assert.equal(inspectMarkdown(html, { url: URL_ }).reason, "ok");
+      const { user, system } = process.cpuUsage(before);
+      least = Math.min(least, user + system);
+    }
+    return least;
+  };
+  cost(500); // warm up
+  // Eight times the input: some 8 times the work, or 64 times when every link reads the id again.
+  assert.ok(cost(8_000) < 30 * cost(1_000));
+});
+
+test("a digit raised after a price is a note only when the page writes that note out", () => {
+  const note = "<p><sup>1</sup> Billed yearly</p>";
+  eq(`<p>$49<sup>1</sup></p>${note}`, "$49[1]\n\n1 Billed yearly");
+  eq("<p>$49<sup>2</sup></p><div><small><sup>1</sup>Net<br><sup>2</sup>Per seat</small></div>", "$49[2]\n\n1 Net\n2 Per seat");
+  for (const body of [
+    "<p>$49<sup>1</sup></p>", `<p>$23<sup>99</sup></p>${note}`, `<p>$49<sup>2</sup></p>${note}`, // no such note
+    "<p>$49<sup>2</sup></p><p><sup>2</sup> Billed yearly</p>", // the notes do not start at 1
+    `<p>$49<sup>1</sup></p><p>See <sup>1</sup> above</p>`, `<p>$49<sup>1</sup></p><p><sup>1</sup></p>`, // not a note
+    `<p>$49<sup>1</sup></p><div hidden>${note}</div>`,
+    `<div><div>$49</div><sup>1</sup><span>/mo</span></div><p>$49<sup>1</sup></p>`, // a price of its own
+    `<div><div>$49</div><sup>1</sup> per month</div><p>$49<sup>1</sup></p>`,
+    `<p>$10<sup>2</sup></p>${note}<p><sup>2</sup> Net</p>`, `<p>$3m<sup>2</sup></p>${note}<p><sup>2</sup> Net</p>`, // maybe a power
+  ]) assert.equal(inspectMarkdown(page(`<h1>Top</h1>${body}<p>${FILLER}</p>`), { url: URL_ }).reason, "ambiguous_price_superscript", body);
+});
+
+test("a raised digit that has a note still is none in a power, a fraction, a longer number or a fuel price", () => {
+  const notes = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<p><sup>${n}</sup> Note</p>`).join("");
+  const first = price => {
+    const { markdown, reason } = inspectMarkdown(page(`<h1>Top</h1><p>${price}</p>${notes}<p>${FILLER}</p>`), { url: URL_ });
+    return markdown?.split("\n")[4] ?? reason;
+  };
+  for (const price of [
+    "$2<sup>1</sup>/<sub>2</sub>", "$2<sup>1</sup>\u2044<sub>2</sub>", "$2<sup>1</sup> / 2", "$12/meter<sup>2</sup>", "$3/foot<sup>2</sup>", "$3/foot<sup>3</sup>",
+    "$49<sup>1</sup><sup>5</sup>", "$49<sup>1</sup> <sup>2</sup>", "$49<sup>1</sup>, <sup>2</sup>", "$49<sup>1</sup>5", "$49<sup>1</sup><span>5</span>", "$49<sup>1</sup>.50",
+    "$3.45<sup>9</sup>", "$3.45<sup>9</sup>/gal",
+  ]) assert.equal(first(price), "ambiguous_price_superscript", price);
+  assert.equal(first("$49<sup>1</sup>/mo"), "$49[1]/mo");
+  assert.equal(first("$49/mo<sup>2</sup>, billed yearly"), "$49/mo[2], billed yearly");
+  assert.equal(first("$49/user/month<sup>3</sup>"), "$49/user/month[3]");
+  assert.equal(first("$49<sup>1</sup> or $9<sup>4</sup> 5 seats"), "$49[1] or $9[4] 5 seats");
+});
+
+test("a table of code beside its line numbers is a code block without the numbers", () => {
+  eq("<table><tr><td><pre>1\n2</pre></td><td><pre><code>if (a) {\n  b()</code></pre></td></tr></table>", "```\nif (a) {\n  b()\n```");
+  eq("<table><tr><td><pre>a</pre></td><td><pre>b</pre></td></tr></table>", "|  |  |\n| --- | --- |\n| `a` | `b` |");
+  eq("<table><tr><td>Example</td><td><pre>a\nb</pre></td></tr></table>", "|  |  |\n| --- | --- |\n| Example | `a b` |");
+  const pair = (a, b, attrs = "") => md(`<table><tr><td${attrs}><pre>${a}</pre></td><td><pre>${b}</pre></td></tr></table>`);
+  assert.equal(pair("7\n8", "a\nb\n", " class=lntd"), "```\na\nb\n```");
+  // Numbers that may be data stay.
+  assert.equal(pair("x = 6\nx * 7", "42"), "```\nx = 6\nx * 7\n```\n\n```\n42\n```");
+  assert.equal(pair("for n in 1, 2, 3:\n  print(n)", "1\n2\n3"), "```\nfor n in 1, 2, 3:\n  print(n)\n```\n\n```\n1\n2\n3\n```");
+  assert.equal(pair("a\nb\nc", "1\n2\n3"), "```\na\nb\nc\n```\n\n```\n1\n2\n3\n```");
+  for (const numbers of ["42", "1\n2\n3", "1\n3", "7\n8"]) assert.equal(pair(numbers, "a\nb"), `\`\`\`\n${numbers}\n\`\`\`\n\n\`\`\`\na\nb\n\`\`\``);
+});
+
 // ---------------------------------------------------------------------------
 // A whole page
 

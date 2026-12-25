@@ -32,6 +32,19 @@ const NEGATED_JS = new RegExp(
   "gi",
 );
 
+const SVG_HTML = new Set(["foreignobject", "desc", "title"]); // their content is HTML
+const MATH_TEXT = new Set(["mi", "mo", "mn", "ms", "mtext"]); // likewise
+// Names that mean something in <svg> or <math> only, and nothing at all in HTML.
+const FOREIGN_ONLY = new Set(
+  ("animate animatemotion animatetransform circle clippath defs desc ellipse filter foreignobject g line lineargradient marker mask metadata mpath path pattern " +
+    "polygon polyline radialgradient rect set stop switch symbol text textpath tspan use view " +
+    "feblend fecolormatrix fecomponenttransfer fecomposite feconvolvematrix fediffuselighting fedisplacementmap fedistantlight fedropshadow feflood " +
+    "fefunca fefuncb fefuncg fefuncr fegaussianblur feimage femerge femergenode femorphology feoffset fepointlight fespecularlighting fespotlight fetile " +
+    "feturbulence " +
+    "annotation annotation-xml maction menclose merror mfenced mfrac mi mmultiscripts mn mo mover mpadded mphantom mprescripts mroot mrow ms mspace msqrt " +
+    "mstyle msub msubsup msup mtable mtd mtext mtr munder munderover none semantics").split(" "),
+);
+const MAX_NESTED = 256; // open elements inside <svg>/<math>
 const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 const CHROME = new Set(["header", "nav", "footer"]);
 const MOUNT_IDS = new Set(["root", "__next", "app"]);
@@ -46,6 +59,8 @@ class Fallback extends Error {
     this.reason = reason;
   }
 }
+
+const REFERENCE_CHAR = /[#a-zA-Z0-9;]/; // after "&"
 
 function isAlpha(c) {
   return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
@@ -408,8 +423,9 @@ function findScriptEnd(s, from) {
 /**
  * Index of `</name` closing a <style> or <script> inside <svg>/<math>, or -1.
  * Foreign content is tokenized as ordinary markup, so a `</style>` inside a
- * CDATA section or a comment does not close the element. Unclosed CDATA or
- * comments return -1 (fall back) rather than guess.
+ * CDATA section, a comment or an attribute of a nested tag does not close the
+ * element. Unclosed CDATA or comments, and any other markup in it, return -1
+ * (fall back) rather than guess.
  */
 function findForeignEnd(s, from, name) {
   for (let i = from; ; ) {
@@ -423,9 +439,11 @@ function findForeignEnd(s, from, name) {
       i = commentEnd(s, lt);
       if (i === -1) return -1;
     } else if (endTagAt(s, lt, name)) return lt;
+    else if (MARKUP_START.test(s[lt + 1] ?? "")) return -1;
     else i = lt + 1;
   }
 }
+const MARKUP_START = /[a-zA-Z/!?]/; // after "<"
 
 /** End of a comment starting with `<!--` at i (index after its close), or -1. */
 export function commentEnd(s, i) {
@@ -461,10 +479,38 @@ function positiveInt(value, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-function countVisible(text) {
-  const stripped = text.replace(/&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);?/gi, " ");
-  const matches = stripped.match(/[\p{L}\p{N}\p{Sc}]/gu);
-  return matches ? matches.length : 0;
+const REFERENCE = /&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);?/iy;
+
+/**
+ * How many letters, digits and currency signs a string has, without an array of
+ * them all. With `skipReferences`, character references count as nothing.
+ */
+export function countVisible(text, skipReferences = true) {
+  let count = 0;
+  for (let i = 0; i < text.length; ) {
+    const c = text.charCodeAt(i);
+    if (c < 128) {
+      if (c === 38 /* & */ && skipReferences) {
+        REFERENCE.lastIndex = i;
+        if (REFERENCE.test(text)) {
+          i = REFERENCE.lastIndex;
+          continue;
+        }
+      }
+      if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c === 36 /* $ */) count++;
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < text.length && text.charCodeAt(i) >= 128) i++;
+    for (let from = start; from < i; ) {
+      let to = Math.min(i, from + 4096);
+      if (to < i && (text.charCodeAt(to - 1) & 0xfc00) === 0xd800) to++; // keep surrogate pairs whole
+      count += text.slice(from, to).match(/[\p{L}\p{N}\p{Sc}]/gu)?.length ?? 0;
+      from = to;
+    }
+  }
+  return count;
 }
 
 /** The `hidden` attribute hides an element unless its value is "until-found". */
@@ -561,8 +607,20 @@ function tokenize(s, minText, stats, emit, emitSpan) {
   let hiddenMountSeen = false; // an app mount inside or on a hidden element
   let noscript = 0;
   let droppedScript = false;
-  let foreign = 0; // depth inside <svg>/<math>
-  // Open <template> elements, innermost last: true when inert. A plain
+  // Open elements from the outermost open <svg> or <math> on, innermost last:
+  // { name, ns, html }. `ns` is "svg", "math" or "html", and `html` says that a
+  // browser reads the content by the rules for HTML, as in <foreignObject>.
+  const nested = [];
+  const nestedNames = new Map(); // name -> how many of them are in it
+  const htmlNames = new Set(); // names in FOREIGN_ONLY that the page used for an HTML element
+  let unsure = false; // broken nesting around <svg>/<math>: parsers may disagree from here on
+  // In <select>, where parsers disagree on which tags count: 1 + how much of `nested` is around it. Else 0.
+  let select = 0;
+  let rawNoscriptEnd = -1; // where a browser that runs scripts ends the open <noscript>
+  let hasNoscriptEnd = true; // false once none is left on the page
+  let dangling = ""; // "<" or "&" when the last kept text could join what follows a removed node
+  // Open <template> elements, innermost last: { inert, select, depth }, the last two
+  // being `select` and the length of `nested` where it starts. A plain
   // <template> is inert (never rendered without script), so its contents are
   // kept verbatim and never count as visible text. A Declarative Shadow DOM
   // <template shadowrootmode="open|closed"> renders without script and is handled normally.
@@ -576,6 +634,10 @@ function tokenize(s, minText, stats, emit, emitSpan) {
   // after it. Unclosed frames simply stay open, which only hides more text
   // (falling back more often, never less).
   const frames = [];
+  // name -> { opens, frames }: the open frames of that name, and the start tags of
+  // that name since the first of them. A frame's `nest` is `opens` minus its own,
+  // so that no tag has to visit every frame.
+  const framesByName = new Map();
   let hidden = 0;
   let chrome = 0;
   let main = 0;
@@ -640,6 +702,20 @@ function tokenize(s, minText, stats, emit, emitSpan) {
     copied = to;
     otherDrops = true;
   };
+  /**
+   * Remove a whole element, tag or comment. The text around it must not become
+   * markup: "<" + comment + "img src=x>" is plain text only until they touch.
+   */
+  const dropNode = (from, to) => {
+    if (inert) return;
+    if (from > copied) {
+      let k = from;
+      while (k > copied && s[k - 1] !== ";" && REFERENCE_CHAR.test(s[k - 1])) k--;
+      dangling = k > copied && (s[k - 1] === "&" || (s[k - 1] === "<" && k === from)) ? s[k - 1] : "";
+    }
+    if (dangling !== "" && (dangling === "<" ? MARKUP_START : REFERENCE_CHAR).test(s[to] ?? "")) throw new Fallback();
+    drop(from, to);
+  };
   const dropCustom = (from, to) => {
     out.push(s.slice(copied, from), "");
     (customDrops ??= []).push(out.length - 1, from, to);
@@ -685,14 +761,25 @@ function tokenize(s, minText, stats, emit, emitSpan) {
     if (!boundaryIds) boundaryIds = new Set();
     boundaryIds.add(id);
   };
+  const pushFrame = (frame) => {
+    let same = framesByName.get(frame.name);
+    if (!same) framesByName.set(frame.name, (same = { opens: 0, frames: [] }));
+    frame.opens = same.opens;
+    same.frames.push(frame);
+    frames.push(frame);
+  };
   const release = (frame) => {
+    const same = framesByName.get(frame.name);
+    same.frames.pop();
+    if (same.frames.length === 0) framesByName.delete(frame.name);
     if (frame.hidden) hidden--;
     if (frame.chrome) chrome--;
     if (frame.main) main--;
     if (frame.mount) mount--;
   };
   const openElement = (name, attrs, selfHidden) => {
-    for (let k = 0; k < frames.length; k++) if (frames[k].name === name) frames[k].nest++;
+    const same = framesByName.get(name);
+    if (same) same.opens++;
     if (noscript) return;
     const id = attrs.get("id");
     if (selfHidden || hidden) {
@@ -700,21 +787,21 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       // still marks an app shell, but its text never counts as mount text.
       if (id !== undefined && MOUNT_IDS.has(id)) hiddenMountSeen = true;
       if (selfHidden) {
-        frames.push({ name, nest: 0, hidden: true, chrome: false, main: false, mount: false });
+        pushFrame({ name, opens: 0, hidden: true, chrome: false, main: false, mount: false });
         hidden++;
       }
       return;
     }
     const frame = {
       name,
-      nest: 0,
+      opens: 0,
       hidden: false,
       chrome: CHROME.has(name),
       main: name === "main",
       mount: id !== undefined && MOUNT_IDS.has(id),
     };
     if (!frame.chrome && !frame.main && !frame.mount) return;
-    frames.push(frame);
+    pushFrame(frame);
     if (frame.chrome) chrome++;
     if (frame.main) {
       main++;
@@ -726,16 +813,83 @@ function tokenize(s, minText, stats, emit, emitSpan) {
     }
   };
   const closeElement = (name) => {
-    let closed = false;
-    for (let k = frames.length - 1; k >= 0; k--) {
-      const frame = frames[k];
-      if (frame.name !== name) continue;
-      if (frame.nest > 0) frame.nest--;
-      else if (!closed) {
-        closed = true;
-        while (frames.length > k) release(frames.pop());
-      }
+    const same = framesByName.get(name);
+    if (!same) return;
+    const frame = same.frames[same.frames.length - 1];
+    if (same.opens === frame.opens) {
+      let last;
+      do release((last = frames.pop()));
+      while (last !== frame);
     }
+    same.opens--;
+  };
+
+  // Where a browser is in <svg> or <math>, which decides how it reads <style>,
+  // <title>, CDATA and the like.
+  const inForeign = () => nested.length > 0 && !nested[nested.length - 1].html;
+  const popNested = () => {
+    const { name } = nested.pop();
+    nestedNames.set(name, nestedNames.get(name) - 1);
+  };
+  const breakOut = () => {
+    unsure = true; // simpler parsers stay inside
+    while (inForeign()) popNested();
+  };
+  const openNested = ({ name, attrs, selfClosing }) => {
+    const parent = nested[nested.length - 1];
+    const isRoot = name === "svg" || name === "math";
+    if ((!parent || parent.html) && FOREIGN_ONLY.has(name)) htmlNames.add(name);
+    if (!parent && !isRoot) return;
+    const byHtml = !parent || (parent.html && !(parent.ns === "math" && MATH_TEXT.has(parent.name) && (name === "mglyph" || name === "malignmark")));
+    let ns = byHtml ? (isRoot ? name : "html") : parent.ns;
+    if (!byHtml && name === "svg" && parent.name === "annotation-xml") ns = "svg";
+    if (ns === "html" ? VOID.has(name) : selfClosing) return;
+    let html = ns === "html" || (ns === "svg" ? SVG_HTML.has(name) : MATH_TEXT.has(name));
+    if (ns === "math" && name === "annotation-xml") {
+      html = /^(?:text\/html|application\/xhtml\+xml)$/i.test(decodeAttribute(attrs.get("encoding") ?? ""));
+    }
+    if (nested.push({ name, ns, html }) > MAX_NESTED) throw new Fallback();
+    nestedNames.set(name, (nestedNames.get(name) ?? 0) + 1);
+  };
+  const closeNested = name => {
+    if (nested.length === 0) return;
+    if (!nestedNames.get(name)) {
+      if (FOREIGN_ONLY.has(name) && !htmlNames.has(name)) return; // closes nothing, as in "<path/></path>"
+      unsure = true;
+      if (name === "p" || name === "br") breakOut(); // as their start tags do
+      return;
+    }
+    // An end tag does not reach out of a <template>.
+    const from = templates.length > 0 ? templates[templates.length - 1].depth : 0;
+    if (from > 0 && !nested.slice(from).some(element => element.name === name)) throw new Fallback();
+    // Nor further than the elements of its own kind.
+    const isHtml = nested[nested.length - 1].ns === "html";
+    for (let isFound = false; !isFound; popNested()) {
+      const last = nested[nested.length - 1];
+      if ((last.ns === "html") !== isHtml) unsure = true;
+      isFound = last.name === name;
+    }
+  };
+  /** Whether `</template>` ends the innermost <template> in HTML, and not one in <svg> or <math>. */
+  const endsTemplate = () => {
+    if (templates.length === 0) return false;
+    let isOther = unsure;
+    for (let k = nested.length - 1; k >= templates[templates.length - 1].depth; k--) {
+      if (nested[k].name === "template") return false;
+      if (nested[k].ns !== "html") isOther = true; // an unclosed <svg> or <math> in it
+    }
+    if (isOther) throw new Fallback();
+    return true;
+  };
+  // End of a <script> or <style>, by the rules for where it is. When that is in
+  // doubt, both sets of rules must agree.
+  const findClose = (name, from, foreign) => {
+    const isInDoubt = unsure || (select && (foreign || name !== "script")); // a <script> in <select> always counts
+    const byForeign = foreign || isInDoubt ? findForeignEnd(s, from, name) : -1;
+    if (foreign && !isInDoubt) return byForeign;
+    const byHtml = name === "script" ? findScriptEnd(s, from) : findEndTag(s, from, name);
+    if (isInDoubt && byForeign !== byHtml) throw new Fallback();
+    return byHtml;
   };
 
   while (i < s.length) {
@@ -746,6 +900,11 @@ function tokenize(s, minText, stats, emit, emitSpan) {
     }
     addText(s.slice(i, lt));
     i = lt;
+    if (rawNoscriptEnd !== -1 && i >= rawNoscriptEnd) {
+      // Something in <noscript> reaches past its end tag, which ends it wherever scripts run.
+      if (i > rawNoscriptEnd) throw new Fallback();
+      rawNoscriptEnd = -1;
+    }
     const c = s[i + 1];
 
     if (c === "!") {
@@ -754,14 +913,16 @@ function tokenize(s, minText, stats, emit, emitSpan) {
         if (end === -1) throw new Fallback();
         if (!inert) stats.droppedComments++;
         if (notify) notify({ kind: "comment", dropped: !inert, inert: inert > 0 });
-        drop(i, end);
+        dropNode(i, end);
         i = end;
         continue;
       }
-      if (foreign && s.startsWith("<![CDATA[", i)) {
+      const isCdata = nested.length > 0 && nested[nested.length - 1].ns !== "html"; // else a bogus comment
+      if ((isCdata || unsure || select) && s.startsWith("<![CDATA[", i)) {
         const close = s.indexOf("]]>", i + 9);
         if (close === -1) throw new Fallback();
-        addText(s.slice(i + 9, close));
+        if ((unsure || select) && s.indexOf(">", i) !== close + 2) throw new Fallback();
+        if (isCdata) addText(s.slice(i + 9, close));
         i = close + 3;
         continue;
       }
@@ -791,46 +952,64 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       continue;
     }
 
-    const tag = scanTag(s, i, !foreign && !inert);
+    const tag = scanTag(s, i, !inert);
     if (!tag) throw new Fallback(); // EOF inside a tag
     const { name } = tag;
+    if (!tag.end && inForeign()) {
+      const isFont = name === "font" && (tag.attrs.has("color") || tag.attrs.has("face") || tag.attrs.has("size"));
+      if (isFont || name === "meta" || FOREIGN_BREAKOUT.has(name)) breakOut();
+    }
+    const foreign = nested.length > 0; // inside <svg>/<math>
+    const isForeign = inForeign(); // and read by the rules for foreign content
 
     if (tag.end) {
       if (name === "noscript" && noscript) noscript--;
-      if ((name === "svg" || name === "math") && foreign) foreign--;
       const wasInert = inert > 0;
       const wasHidden = hidden > 0;
-      if (name === "template" && !foreign && templates.length && templates.pop()) inert--;
-      else if (!foreign && !wasInert && frames.length) closeElement(name);
+      if (name === "template" && endsTemplate()) {
+        const template = templates.pop();
+        if (template.inert) inert--;
+        select = template.select;
+        while (nested.length > template.depth) popNested();
+      } else {
+        if (!foreign && !wasInert && frames.length) closeElement(name);
+        closeNested(name);
+        // Neither the end of another <select> inside <svg> nor one in a <template> closes a <select> around that.
+        if (name === "select" && nested.length < select) select = templates.length > 0 ? templates[templates.length - 1].select : 0;
+      }
       if (tagToken) tagToken(tag, wasInert, wasHidden, i);
       i = tag.next;
       continue;
     }
 
-    if (name === "template" && !foreign) {
+    // Browsers skip <style> and the like in a <frameset>, and read their content as markup.
+    if (name === "frameset" && !inert) throw new Fallback();
+
+    if (name === "template" && !isForeign) {
       // Only shadowrootmode="open" or "closed" (ASCII case-insensitive, no
       // trimming) declares a shadow root; any other value is a plain template.
       const mode = String(tag.attrs.get("shadowrootmode") ?? "").toLowerCase();
       const isInert = inert > 0 || (mode !== "open" && mode !== "closed");
       if (!inert) addId(tag.attrs.get("id")); // React's <template id="B:0"> is itself inert
-      templates.push(isInert);
+      templates.push({ inert: isInert, select, depth: nested.length });
       if (isInert) inert++;
       if (tagToken) tagToken(tag, isInert, hidden > 0, i);
       i = tag.next;
       continue;
     }
 
+    if ((name === "script" || name === "style") && tag.selfClosing && (unsure || (select && isForeign))) throw new Fallback();
     if (name === "script") {
       const jsonLd = isJsonLd(tag.attrs);
       let close = -1;
       let next = tag.next;
-      if (!(foreign && tag.selfClosing)) {
-        close = foreign ? findForeignEnd(s, tag.next, "script") : findScriptEnd(s, tag.next);
+      if (!(isForeign && tag.selfClosing)) {
+        close = findClose(name, tag.next, isForeign);
         next = closeOf(close).next;
       }
       const dropped = !jsonLd && !inert;
       if (dropped) {
-        drop(i, next);
+        dropNode(i, next);
         droppedScript = true;
         stats.droppedScripts++;
         if (close !== -1) {
@@ -855,8 +1034,8 @@ function tokenize(s, minText, stats, emit, emitSpan) {
     if (name === "style") {
       let close = -1;
       let next = tag.next;
-      if (!(foreign && tag.selfClosing)) {
-        close = foreign ? findForeignEnd(s, tag.next, "style") : findEndTag(s, tag.next, "style");
+      if (!(isForeign && tag.selfClosing)) {
+        close = findClose(name, tag.next, isForeign);
         next = closeOf(close).next;
       }
       if (!inert) stats.droppedStyles++;
@@ -864,7 +1043,7 @@ function tokenize(s, minText, stats, emit, emitSpan) {
         notify({ kind: "style", dropped: !inert, inert: inert > 0, attrs: attrsOf(tag), content: close === -1 ? "" : s.slice(tag.next, close) });
       }
       if (span) span("style", tag, inert > 0, hidden > 0, i, next);
-      drop(i, next);
+      dropNode(i, next);
       i = next;
       continue;
     }
@@ -873,8 +1052,9 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       const dropped = !inert && dropsLink(tag.attrs);
       if (dropped) {
         stats.droppedLinks++;
-        drop(i, tag.next);
+        dropNode(i, tag.next);
       }
+      openNested(tag);
       if (notify) notify({ kind: "link", dropped, inert: inert > 0, attrs: attrsOf(tag) });
       if (span) span("link", tag, inert > 0, hidden > 0, i, tag.next);
       i = tag.next;
@@ -895,7 +1075,13 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       });
     }
 
-    if (name === "plaintext" && !foreign) {
+    const isRaw = RCDATA.has(name) || RAWTEXT.has(name);
+    if ((unsure || select) && (isRaw || name === "plaintext")) {
+      // Raw text or ordinary content: the same only without any markup in it.
+      const close = findEndTag(s, tag.next, name);
+      if (close === -1 || s.slice(tag.next, close).includes("<")) throw new Fallback();
+    }
+    if (name === "plaintext" && !isForeign) {
       if (inert) throw new Fallback(); // the template can never close
       if (tagToken) tagToken(tag, inert > 0, hidden > 0 || selfHidden, i);
       addText(s.slice(tag.next), false, selfHidden);
@@ -903,7 +1089,7 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       break;
     }
 
-    if (!foreign && (RCDATA.has(name) || RAWTEXT.has(name))) {
+    if (!isForeign && isRaw) {
       const close = findEndTag(s, tag.next, name);
       const endTag = closeOf(close);
       if (tagToken) tagToken(tag, inert > 0, hidden > 0 || selfHidden, i);
@@ -919,12 +1105,19 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       if (!VOID.has(name)) openElement(name, tag.attrs, selfHidden);
     }
     if (tagToken) tagToken(tag, inert > 0, hidden > 0 || selfHidden, i);
-    if (name === "noscript") noscript++;
-    else if ((name === "svg" || name === "math") && !tag.selfClosing) foreign++;
+    if (name === "select" && !isForeign) select ||= nested.length + 1;
+    openNested(tag);
+    if (name === "noscript") {
+      noscript++;
+      if (rawNoscriptEnd === -1 && hasNoscriptEnd && (!isForeign || unsure || select)) {
+        rawNoscriptEnd = findEndTag(s, tag.next, name);
+        hasNoscriptEnd = rawNoscriptEnd !== -1;
+      }
+    }
     i = tag.next;
   }
 
-  if (inert) throw new Fallback(); // EOF inside an inert <template>
+  if (inert || rawNoscriptEnd !== -1) throw new Fallback(); // EOF inside an inert <template>, or past a </noscript> in raw text
   out.push(s.slice(copied));
 
   const count = countVisible(text);

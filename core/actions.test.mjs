@@ -534,6 +534,252 @@ test("CSS that hides something else leaves a form alone", () => {
   assert.equal(only(`<template>${styled(".hide{display:none}")}</template>${form("<input name=q>", 'action="/go" class=hide')}`).fields.length, 1);
 });
 
+/** What a stylesheet does to <form class="hide" id=f>: hides it, might hide it, or leaves it an action. */
+const verdict = (css, attrs) => {
+  const { rejected, reason } = extract(styled(css, attrs));
+  assert.equal(reason, "ok", css.slice(0, 200));
+  return { form_hidden: "hides", form_visibility_unclear: "unclear" }[rejected[0]?.reason] ?? rejected[0]?.reason ?? "shows";
+};
+const verdicts = table => {
+  for (const [expected, list] of Object.entries(table)) for (const css of list) assert.equal(verdict(css), expected, JSON.stringify(css));
+};
+
+test("escapes and comments in a declaration are resolved before it is judged", () => {
+  verdicts({
+    hides: [
+      ".hide{d\\69 splay: n\\6f ne}", ".hide{content-vis\\69 bility: hidden}", ".hide{\\44 ISPLAY:none}", ".hide{\\000064isplay:none}", ".hide{vis\\69 bility:collapse}",
+      ".hide{d\\\nisplay:none}", ".hide{d\\\r\nisplay:none}", ".hide{display:no\\\fne}", ".hide{display/**/:none}", ".hide{display:/* ;}{ */none}", ".hide{/*display:block;*/display:none}",
+      ".hide{color:red;/* } */DISPLAY:NONE}", ".hide{display:none/*", ".hide{/**/visibility/**/:/**/hidden/**/!important}", ".hide{display:n\\6fne}", ".hide{display:none\\",
+    ],
+    shows: [
+      ".hide{dis/**/play:none}", ".hide{display\\:none}", ".hide{display:none\\;}", ".hide{-display:none}", ".hide{--display:none}", ".hide{/*display:none*/}", ".hide{x:display:none}",
+      ".hide{display-x:none;transition:display 1s,visibility 1s}",
+    ],
+    unclear: [".hide{d\\69 splay:v\\61 r(--x)}", ".hide{visibility/**/:env(x)}"],
+  });
+});
+
+test("nothing inside url() is CSS, and only a function named url is one", () => {
+  verdicts({
+    shows: [
+      ".hide{background:url(a;display:none})}", ".hide{background:URL(a;display:none})}", ".hide{background:url( a\\);display:none )}", ".hide{background:url('a;display:none}')}", '.hide{background:url( "a);display:none}" )}',
+      ".hide{background:foo-url(a;display:none)}", ".hide{background:foo-url(/*);display:none}*/)}", ".hide{background:\u00e9url(/*);display:none}*/)}", ".hide{background:u\\72l(a;display:none)}",
+    ],
+    hides: [
+      ".hide{background:url(a\\)b);display:none}", ".hide{background:url( 'a)};b' );display:none}", ".hide{background:url(/*);display:none}", ".hide{background:URL(/*);display:none}", ".hide{background:x uRl(a'b);display:none}", ".hide{display:none;background:url(x}",
+      ".hide{background:url(a)url(b);display:none}", "@import url(a;b{c);.hide{display:none}", ".hide{background:foo-url('a)};');display:none}", ".hide{background:curl;display:none}",
+    ],
+  });
+});
+
+test("nothing inside a string is CSS, and an unclosed string ends at its line", () => {
+  verdicts({
+    shows: [
+      '.hide{content:"display:none"}', ".hide{content:';display:none;'}", '.hide{content:"}.hide{display:none}"}', '.hide{content:"\\"};display:none"}', ".hide{content:'\\';display:none'}", '[class="hi{de"]{display:none}',
+      '.hide{content:"a\\\n;display:none"}', '.hide{display:"none"}', '.x{content:"}.hide{display:none}',
+    ],
+    hides: [
+      '.hide{content:"a\\"};{";display:none}', '.hide{content:"\\\\";display:none}', ".hide{content:'\\\\\\'}';display:none}", '.hide{content:"it\'s};";display:none}', ".hide{content:'a\\\nb};';display:none}",
+      ...["\n", "\r", "\r\n", "\f"].flatMap(line => [".hide{content:\"};" + line + ";display:none}", ".x{content:'{" + line + "}.hide{display:none}"]),
+      '.hide{display:none}.x{content:"}', '[class="h\\69 de"]{display:none}', "[class='hide']{display:none}",
+    ],
+  });
+});
+
+test("HTML comment and CDATA delimiters around CSS are skipped", () => {
+  const wrapped = css => [["<!--", "-->"], ["<![CDATA[", "]]>"], ["/*<![CDATA[*/", "/*]]>*/"], ["<!--/*--><![CDATA[/*><!--*/", "/*]]>*/-->"]].map(([before, after]) => before + css + after);
+  verdicts({
+    hides: [
+      ...wrapped(".hide{display:none}"), ...wrapped("\n.x{content:'}'}.h\\69 de{display:none}\n"), ...wrapped('@charset "x";.hide{background:url(a});display:none}'),
+      ".x{color:red}-->.hide{display:none}", ".x{color:red}]]>.hide{display:none}", '.x{content:"<!--"}.hide{display:none}', ".x{content:'<![CDATA[{'}.hide{display:none}",
+    ],
+    shows: [...wrapped(".hide{color:red}"), ...wrapped(".x{content:'}.hide{display:none}'}"), ".hide{content:'-->;display:none;<!--'}"],
+  });
+});
+
+test("nested rules know their parents, however little the parents do themselves", () => {
+  verdicts({
+    unclear: [
+      ".page{color:red;& .hide{display:none}}", ".a{.b{.hide{display:none}}}", ".hide{&#f{display:none}}", ".hide{&{&{&{display:none}}}}", ".hide{color:red;& .q{color:red}&{display:none}}",
+      ".hide{@media screen{display:none}}", ".a{@media screen{.hide{display:none}}}", ".hide{@supports (display:grid){@layer x{display:none}}}", "@supports (display:grid){@layer x{.hide{display:none}}}",
+      "@media screen{@media (width>1px){.hide{display:none}}}", ".x .y,.hide:hover{.q{color:red}display:none}", ".hide,.other{&{display:none}}",
+    ],
+    hides: [
+      ".hide{.q{color:red}display:none}", ".hide{@media print{color:red}display:none}", ".hide{display:none;.q{color:red}}", "@media screen{@media all{.hide{display:none}}}", ".x{.y{.z{color:red}}}.hide{display:none}",
+    ],
+    shows: [
+      ".other{&{display:none}}", ".other{&{&{display:none}}}", ".hide{& .q{display:none}}", ".other{@media screen{display:none}}", ".other{@supports (display:grid){@layer x{display:none}}}", ".hide::before{&{display:none}}",
+      ".hide::before{@media screen{display:none}}", ".hide::before{.q{color:red}display:none}", ".hide{.other{display:none}}", ".other{&.hide{display:none}}",
+      // "&" still means .other after something else was nested in the block.
+      ".other{&{.q{color:red}display:none}}", ".other{&{@media screen{display:none}}}", ".other{&.hide{@media screen{.q{color:red}}display:none}}",
+    ],
+  });
+});
+
+test("at-rules in a style rule act on its selectors, and rules in them on its &", () => {
+  const hidden = ".hide{display:none}";
+  verdicts({
+    unclear: [
+      ".hide{@media screen{@supports (a:b){display:none}}}", ".hide{@media screen{@layer x{color:red}display:none}}", ".hide{@media screen{&#f{display:none}}}", ".hide{@media screen{@supports (a:b){&{@layer x{display:none}}}}}",
+      "@media screen{.hide{@supports (a:b){&{display:none}}}}", ".hide{@media screen{display:block}@media screen{display:none}}", ".hide{@media print{&{color:red}}@media screen{&{display:none}}}",
+    ],
+    shows: [
+      ".other{@media screen{&{display:none}}}", ".other{@media screen{&.hide{display:none}}}", ".hide{@media print{&{display:none}}}", ".hide{--custom:{&{display:none}}}", ".hide{@media screen{&{@media print{display:none}}}}",
+      ".hide{@media screen{display:block}}", ".hide{@media screen{&{display:block}}}",
+    ],
+    // What can only reveal changes nothing.
+    hides: [".hide{@media screen{display:block}}", ".hide{@supports (a:b){&{display:block}}}", ".hide{@media screen{@layer x{visibility:visible}}}"].map(css => hidden + css),
+  });
+});
+
+test("rules nested side by side share their parent, which keeps its own declarations", () => {
+  verdicts({
+    unclear: [".hide{&:hover{display:none}&:focus{display:none}}", ".other,.hide{&.x{display:none}&#f{display:none}}", ".hide{&:hover{display:none}display:block}", ".hide{display:block;&:hover{display:none}}"],
+    shows: [
+      ".other{&:hover{display:none}&:focus{display:none}}", ".other{&:hover{display:none}&.hide{display:none}}", ".hide{&.x{display:none}&.y{display:none}}",
+      // The parent is still sure to match, and so still reveals the form.
+      ".hide{display:none}.hide{&.x{display:none}display:block}", ".hide{display:none}.hide{&.x{display:none}&.y{color:red}display:block}",
+    ],
+    hides: [".hide{&:hover{display:block}display:none}", ".hide{&.x{display:none}&.y{display:none}display:none}", ".hide{display:block}.hide{&.x{display:none}display:none}"],
+  });
+});
+
+test("an & with nothing to stand for matches nothing, and an escaped or quoted one is no &", () => {
+  verdicts({
+    shows: [
+      "::before{&.hide{display:none}}", "::before{&{&.hide{display:none}}}", "::before{:is(&).hide{display:none}}", "::before{@media screen{&.hide{display:none}}}", ".hide::before,.hide::after{&{display:none}}",
+      ".hide{\\&{display:none}}", '.hide{[class="&"]{display:none}}',
+    ],
+    unclear: ["::before,.hide{&{display:none}}", "::before{.hide{display:none}}", "::before{:is(&,.hide){display:none}}"],
+  });
+});
+
+test("brackets hold everything up to their own end", () => {
+  verdicts({
+    shows: [
+      ".hide{grid-area:[a;display:none;b]}", ".hide{width:calc(1;display:none;2)}", ".hide{--x:[(];display:none;)]}", ".hide{--x:({;display:none;})}", ".hide{--x:[}.hide{display:none}]}", ".hide{width:calc(1;display:none}",
+      ".hide:is([a=x;y{display:none}z]){color:red}",
+    ],
+    hides: [".hide{grid-area:[a;b];display:none}", ".hide{width:calc((1) + [2]);display:none}", ".hide{--x:({;});display:none}", ".hide{width:];display:none}", "@media screen{.x[a={}]{color:red}.hide{display:none}}"],
+  });
+});
+
+test("blocks that are no style rules are skipped with everything in them", () => {
+  verdicts({
+    shows: [
+      "@keyframes k{from{display:none}.hide{display:none}}", "@-webkit-keyframes k{0%{visibility:hidden}}", "@media print{.page{.hide{display:none}}}", "@media print{@media screen{.hide{display:none}}}", ".hide{@media print{display:none}}",
+      ".hide{--custom:{display:none}}", ".hide{--custom:{.hide{display:none}}}", "--custom:{.hide{display:none}}", "@font-face{display:none}", ".hide{@starting-style{display:none}}", "@page{.hide{display:none}}",
+    ],
+    hides: ["@keyframes k{from{display:none}}.hide{display:none}", ".hide{--custom:{display:block};display:none}", "@media print{.hide{display:block}}.hide{display:none}", ".hide{@media print{display:block}display:none}"],
+  });
+});
+
+test("a rule that might apply can hide a form, but not reveal it", () => {
+  const hidden = ".hide{display:none}";
+  verdicts({
+    hides: [
+      "@media (width>9px){.hide{display:block}}", ".page .hide{display:block}", ".hide:hover{display:block}", ".hide,.hide:hover{display:block}", ".hide{&{display:block}}", ".hide{@media screen{display:block}}", "@layer x{#f{display:block}}",
+      ".hide,{display:block}", "} .hide{display:block}", "@media (width>9px){.hide{.q{color:red}display:block}}",
+    ].map(css => hidden + css),
+    shows: [".hide{display:block}", ".hide,.other{display:block}", "@media screen{.hide{display:block}}", ".hide{.q{color:red}display:block}"].map(css => hidden + css),
+    unclear: ["@media (width>9px){.hide{display:block;visibility:hidden}}", ".page .hide{visibility:visible;display:none}"],
+  });
+});
+
+test("empty selectors and stray syntax", () => {
+  verdicts({
+    shows: ["{display:none}", ".hide{color:red}{display:none}", ",{display:none}", ".hide>{display:none}", "{{display:none}}", "display:none", "display:none;", ".hide{display:none)}"],
+    // The syntax error costs only the rule after it.
+    unclear: [".hide,{display:none}", "}.hide{display:none}", "color:red;.hide{display:none}", ";.hide{display:none}", "}@media screen{.hide{display:none}}"],
+    hides: ["}.x{color:red}.hide{display:none}", "color:red;.x{}.hide{display:none}", "@import 'x';.hide{display:none}", ".hide{;;display:none}", ".hide{(;)display:none;display:none}"],
+  });
+});
+
+test("work limits count the same rules, whether or not their selectors had to be read", () => {
+  const none = { actions: [], rejected: [], reason: "too_many_css_rules" };
+  const times = (css, n = 20_001) => extract(styled(css.repeat(n)));
+  // Rules that hide or surely show something count, also those that match no element.
+  for (const css of ["::before{display:none}", "{display:none}", ".z{display:none}", ".z .y{display:none}", ".z{display:block}", ".z{display:var(--x)}", ".z{&{display:none}}", "@media (width>9px){.z{display:none}}"]) {
+    assert.equal(times(css, 20_000).actions.length, 1, css);
+    assert.deepEqual(times(css), none, css);
+  }
+  // The others never did.
+  for (const css of [".z{color:red}", ".z{}", ".z::before{display:block}", ".z .y{display:block}", "@media (width>9px){.z{display:block}}", "@media print{.z{display:none}}", "@keyframes k{from{display:none}}"]) {
+    assert.equal(times(css).actions.length, 1, css);
+  }
+  // The limit is about the page: a form that could never be an action is no way around it.
+  const page = (css, attrs) => `<style>${css}</style>${form("<input name=q>", attrs)}`;
+  for (const [attrs, reason] of [["", "missing_action"], ['method=post action="/go"', "unsupported_method"], ['action="/go" hidden', "form_hidden"]]) {
+    assert.deepEqual(extract(page(".z{display:none}".repeat(20_001), attrs)), none, attrs);
+    rejects(page(".z{color:red}".repeat(20_001), attrs), reason);
+  }
+
+  const elements = '<div class="c0"></div>'.repeat(1_000);
+  const compound = Array.from({ length: 1_500 }, (_, k) => ".c" + k).join("");
+  for (const css of [compound + "{display:none}", compound + "{color:red;&{display:none}}", compound + "{@media screen{display:none}}"]) {
+    for (const attrs of ['action="/go"', ""]) assert.deepEqual(extract(elements + page(css, attrs)), none, attrs);
+  }
+  assert.equal(extract(elements + page(compound + "{color:red}", 'action="/go"')).actions.length, 1);
+  rejects(elements + page(compound + "{color:red}", ""), "missing_action");
+});
+
+test("selectors nested too deeply to follow might match anything", () => {
+  const nested = n => ".other{" + "&{".repeat(n) + "display:none" + "}".repeat(n + 1);
+  const listed = n => ":is(".repeat(n) + ".other" + ")".repeat(n) + "{display:none}";
+  verdicts({ shows: [nested(1), nested(14), listed(1), listed(15)], unclear: [nested(15), nested(16), nested(100), listed(16), listed(100)] });
+  // The same with the last rule at a given depth, where :is() is one level more.
+  const last = (selector, depth, outer = ".other") => outer + "{" + "&{".repeat(depth - 2) + selector + "{display:none}" + "}".repeat(depth - 1);
+  verdicts({
+    shows: [last("&", 14), last("&", 15), last(":is(&.hide)", 13), last(":is(&.hide)", 14), last("&", 15, "::before"), last(":is(&.hide)", 14, "::before")],
+    unclear: [last("&", 16), last("&", 17), last(":is(&.hide)", 15), last(":is(&.hide)", 16), last("&", 16, "::before"), last("&", 15, ".hide"), last(":is(&.hide)", 14, ".hide")],
+  });
+});
+
+test("thousands of nested blocks are read without recursion", () => {
+  const nested = (open, inside, n = 5_000) => open.repeat(n) + inside + "}".repeat(n);
+  verdicts({
+    unclear: [
+      nested("&{", "display:none"), nested(".hide{", "display:none"), ".other{" + nested("&{", "display:none") + "}", ".hide{" + nested("@media screen{", "display:none") + "}", ".hide{" + nested("@media screen{", "&{display:none}") + "}",
+      nested("@media (width>1px){", ".hide{display:none}"), nested("&{display:none;", ""), "&{".repeat(5_000) + "display:none",
+    ],
+    hides: [nested("@media screen{", ".hide{display:none}"), nested("&{", "color:red") + ".hide{display:none}"],
+    shows: [
+      nested(".a{", "display:none"), nested("&{", "color:red"), nested("&{", "display:block"), ".other{" + nested("@media screen{", "display:none") + "}", ".other{" + nested("@media screen{", "&.hide{display:none}") + "}",
+      ".hide{" + nested("--x:{", "display:none") + "}",
+    ],
+  });
+});
+
+test("nested blocks that hide nothing stay much cheaper than parsing their selectors", () => {
+  const cpuUs = run => {
+    const before = process.cpuUsage();
+    run();
+    const used = process.cpuUsage(before);
+    return used.user + used.system;
+  };
+  const list = Array.from({ length: 60 }, () => '[data-a="b"]').join();
+  const page = css => styled(css.repeat(400));
+  const flat = page(list + "{color:red}&:hover{color:red}");
+  const eager = page(list + "{display:block}");
+  assert.equal(extract(flat).actions.length, 1);
+  assert.equal(extract(eager).actions.length, 1);
+  for (const inside of ["&:hover{color:red}", "@media screen{color:red}", "@media print{display:none}", "--custom:{display:none}", "@media screen{&:hover{color:red}}"]) {
+    const nested = page(list + "{color:red;" + inside + "}");
+    assert.equal(extract(nested).actions.length, 1);
+    let bestVsFlat = Infinity;
+    let bestVsEager = Infinity;
+    for (let i = 0; i < 5; i++) {
+      const f = cpuUs(() => extract(flat));
+      const n = cpuUs(() => extract(nested));
+      const e = cpuUs(() => extract(eager));
+      bestVsFlat = Math.min(bestVsFlat, n / Math.max(1, f));
+      bestVsEager = Math.min(bestVsEager, n / Math.max(1, e));
+    }
+    assert.ok(bestVsFlat < 2.5, `${inside}: nested/flat CPU ratio ${bestVsFlat.toFixed(2)}`);
+    assert.ok(bestVsEager < 0.35, `${inside}: nested/eager CPU ratio ${bestVsEager.toFixed(2)}`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Character references
 
@@ -715,4 +961,24 @@ test("long whitespace in an address and large style sheets take linear time", ()
   const distinctRes = extract(distinctHtml);
   assert.ok(performance.now() - distinctStart < 500, "distinct large selector hits budget quickly");
   assert.equal(distinctRes.reason, "too_many_css_rules");
+});
+
+test("many rules that read one long attribute take linear time", () => {
+  const started = process.cpuUsage();
+  const long = "Ab".repeat(250_000);
+  const read = (css, attrs) => extract(`<style>${css}</style>${form("<input name=q>", `action="/go" ${attrs}`)}`).reason;
+  read("[data-x]{display:none}".repeat(19_000), `data-x="${"&amp;".repeat(100_000)}&foo;"`);
+  read(":is(#a){display:none}".repeat(19_000), `id="${long}"`);
+  // Reading the value costs steps, so that a limit stops it.
+  assert.equal(read("[data-x*=zz]{display:none}".repeat(19_000), `data-x="${long}"`), "too_many_css_rules");
+  assert.equal(read("[data-x~=zz]{display:none}".repeat(19_000), `data-x="${"b ".repeat(250_000)}"`), "too_many_css_rules");
+  assert.ok(process.cpuUsage(started).user < 8_000_000);
+});
+
+test("selectors are limited for the whole page", () => {
+  const list = n => `${"b,".repeat(n - 1)}b{display:none}`;
+  const reason = css => extract(`<style>${css}</style>${form("<input name=q>")}`).reason;
+  assert.equal(reason(list(50_000)), "ok");
+  assert.equal(reason(list(50_001)), "too_many_css_rules");
+  assert.equal(reason(list(30_000) + list(30_000)), "too_many_css_rules");
 });
