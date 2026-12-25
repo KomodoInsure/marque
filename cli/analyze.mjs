@@ -10,10 +10,12 @@
 // What it never does: evaluate CSS or JavaScript, fetch or guess the contents of
 // external bundles or stylesheets, or echo raw URLs, script bodies or markup.
 // Only <style> rules of the simplest form (`.class`, `#id`, `tag.class`,
-// `tag#id` with display:none / visibility:hidden) are applied. Other inline
-// hiding CSS (compound/attribute selectors, @media/@supports, nested blocks) is
-// not evaluated; when such a <style> block is removed the result is "review"
-// (unparsed_inline_hiding_css) rather than a silent pass.
+// `tag#id` with display:none / visibility:hidden) are applied, and compete for
+// an element by !important, specificity and order. Other inline hiding CSS
+// (compound/attribute selectors, @media/@supports, nested blocks) is not
+// evaluated; when such a <style> block is removed the result is "review"
+// (unparsed_inline_hiding_css) rather than a silent pass, unless the rule can
+// match nothing on the page.
 //
 // Two more advisory checks look at what those removals do to the text. Neither
 // changes the page or proves a defect:
@@ -26,7 +28,7 @@ import {
   compareActionContracts, controlRole, cssHiding, extractActionsFromTokens, hidesElement, parseMarkdownActions, prepareActions, previewActions,
   submitProblem,
 } from "../core/actions.mjs";
-import { decodeAttribute, hasUnknownReference, inspectHtml } from "../core/html.mjs";
+import { NO_METADATA, OpenElements, decodeAttribute, decodeText, hasUnknownReference, inspectHtml } from "../core/html.mjs";
 
 const DEFAULT_BASE = "https://example.invalid/";
 
@@ -122,15 +124,6 @@ const COUNTING_PHRASE = /\bcounting\b/i;
 const METRIC_WORD =
   /\b(?:policies|customers|users|teams|companies|businesses|members|downloads|requests|transactions|orders|reviews|deployments|projects|subscribers|clients|patients|employees|countries|integrations|active|served|processed|delivered|analyzed|tracked|protected|trusted)\b/i;
 
-const NAMED = {
-  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", copy: "\u00a9", reg: "\u00ae",
-  trade: "\u2122", hellip: "\u2026", mdash: "\u2014", ndash: "\u2013", lsquo: "\u2018", rsquo: "\u2019",
-  ldquo: "\u201c", rdquo: "\u201d", middot: "\u00b7", bull: "\u2022", times: "\u00d7", divide: "\u00f7",
-  euro: "\u20ac", pound: "\u00a3", yen: "\u00a5", cent: "\u00a2", sect: "\u00a7", deg: "\u00b0",
-  plusmn: "\u00b1", frac12: "\u00bd", frac14: "\u00bc", frac34: "\u00be", larr: "\u2190", rarr: "\u2192",
-  thinsp: "\u2009", ensp: "\u2002", emsp: "\u2003", zwj: "\u200d", zwnj: "\u200c", shy: "\u00ad",
-};
-
 class ParseError extends Error {
   constructor(what) {
     super(`cannot parse HTML: ${what}`);
@@ -140,19 +133,6 @@ class ParseError extends Error {
 
 // ---------------------------------------------------------------------------
 // Small helpers
-
-/** Decode the HTML character references a reader would render. */
-export function decodeEntities(s) {
-  return s.replace(/&(#[0-9]{1,8}|#[xX][0-9a-fA-F]{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});?/g, (m, body) => {
-    if (body[0] === "#") {
-      const cp = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\ufffd";
-      return String.fromCodePoint(cp);
-    }
-    const v = NAMED[body] ?? NAMED[body.toLowerCase()];
-    return v === undefined ? m : v;
-  });
-}
 
 /** Collapse whitespace (including NBSP and friends) and drop zero-width characters. */
 export function normalizeText(s) {
@@ -252,7 +232,22 @@ const HIDING_DECL = /\bdisplay\s*:\s*none\b|\bvisibility\s*:\s*(?:hidden|collaps
 const UA_EQUIVALENT = new Set([
   "[hidden]", "template", "audio:not([controls])", "dialog:not([open])", "noscript", "script", "style",
   "input[type=hidden]", "[type=hidden]", "[hidden]:not([hidden=until-found])",
+  "[hidden]:where(:not([hidden=until-found]))", // Tailwind's reset
 ]);
+// Pseudo-elements that stand for content of the page. Any other is a box without any, such as a scrollbar,
+// a <summary> marker or generated content.
+const CONTENT_PSEUDO = new Set(["slotted", "part", "details-content"]);
+// Values of display that show an element. A value a browser does not know has no effect, and var() may be anything.
+const SHOWN_DISPLAY = new Set((
+  "block inline inline-block flex inline-flex grid inline-grid contents flow-root list-item run-in table inline-table table-row table-cell " +
+  "table-row-group table-header-group table-footer-group table-column table-column-group table-caption ruby ruby-base ruby-text math " +
+  "-webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex initial inherit unset revert"
+).split(" "));
+const DISPLAY_PAIR = /^(?:(?:block|inline|run-in) (?:flow|flow-root|table|flex|grid|ruby|math)|(?:flow|flow-root|table|flex|grid|ruby|math) (?:block|inline|run-in)|(?:(?:block|inline|flow|flow-root) )*list-item(?: (?:block|inline|flow|flow-root))*)$/;
+// Comments, strings and unquoted URLs. An unclosed string ends with its line, the others with the style sheet.
+const CSS_TOKEN = /\/\*[^]*?(?:\*\/|$)|"(?:\\[^]|[^"\\\n])*"?|'(?:\\[^]|[^'\\\n])*'?|\burl\(\s*(?!["'\s])(?:\\[^]|[^)\\])*/gi;
+const MAX_NESTING = 8; // nested blocks read before giving up on a rule
+const MAX_SELECTOR = 1000; // characters; longer ones are taken to match something
 // Media queries that apply only to print never hide anything on screen.
 const PRINT_ONLY = /^@media\s+(?:only\s+)?print\s*$/i;
 
@@ -290,26 +285,40 @@ function parseEscapedSelector(sel) {
   if (!sel.includes("\\")) return parseSimpleSelector(sel);
   const m = /^([a-zA-Z][a-zA-Z0-9-]*)?([.#])((?:\\(?:[0-9a-fA-F]{1,6}\s|[^\n])|[\w\u00a0-\uffff-])+)$/.exec(sel.trim());
   if (!m) return null;
-  const name = m[3].replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g, (_, hex, ch) => {
-    if (hex === undefined) return ch;
-    const cp = parseInt(hex, 16);
-    return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
-  });
-  return `${m[1] ? m[1].toLowerCase() : "*"}${m[2]}${name}`;
+  return `${m[1] ? m[1].toLowerCase() : "*"}${m[2]}${unescapeCss(m[3])}`;
 }
 
-/** What a declaration block does to display and visibility: "hide", "show" or null (not set). */
+/**
+ * What a declaration block does to display and visibility: "hide", "show" or null (not set).
+ * `important` names the properties set with !important, which no later plain declaration replaces.
+ */
 function hidingEffect(body) {
-  let display = null;
-  let vis = null;
+  const effect = { display: null, vis: null, important: new Set() };
   for (const d of body.split(";")) {
-    const m = /^(display|visibility)\s*:\s*([a-z-]+)/.exec(d.trim().toLowerCase());
+    const m = /^(display|visibility)\s*:\s*([^!]*)(!\s*important$)?/.exec(d.trim().toLowerCase());
     if (!m) continue;
-    if (m[1] === "display") display = m[2] === "none" ? "hide" : "show";
-    else vis = m[2] === "hidden" || m[2] === "collapse" ? "hide" : m[2] === "visible" ? "show" : vis;
+    const property = m[1] === "display" ? "display" : "vis";
+    const important = m[3] !== undefined;
+    const set = m[2].trim().replace(/\s+/g, " ");
+    let value = null;
+    if (property === "display") {
+      if (/^none\b/.test(set)) value = "hide";
+      else if (SHOWN_DISPLAY.has(set) || DISPLAY_PAIR.test(set)) value = "show";
+    } else if (/^(?:hidden|collapse)\b/.test(set)) value = "hide";
+    else if (set === "visible") value = "show";
+    if (value === null || (effect.important.has(property) && !important)) continue;
+    effect[property] = value;
+    if (important) effect.important.add(property);
   }
-  return { display, vis };
+  return effect;
 }
+
+/** Whether of two declarations of one property `a` wins over `b`: by !important, then specificity, then order. */
+const outranks = (a, b) =>
+  a.important !== b.important ? a.important : a.specificity !== b.specificity ? a.specificity > b.specificity : a.order > b.order;
+
+/** The specificity of a simple selector key: "*.x" < "p.x" < "*#x" < "p#x". */
+const specificityOf = (key) => (key[key.search(/[.#]/)] === "#" ? 2 : 0) + (key.startsWith("*") ? 0 : 1);
 
 /** Index just past the "}" matching the "{" at `open` (end of input when unclosed). */
 function blockEnd(css, open) {
@@ -354,6 +363,111 @@ function scanMediaBody(body, cond, hides, shows) {
   }
 }
 
+/**
+ * Every ".class", "#id" and "[attribute" on the page's elements, in lowercase, to tell which
+ * selectors can match one. Null when a class or id has a character reference core does not know.
+ */
+function pageFeatures(tokens) {
+  const features = new Set();
+  for (const t of tokens) {
+    if (t.kind !== "tag" || t.end || t.inert) continue;
+    for (const [name, value] of Object.entries(t.attrs)) {
+      if ((name === "id" || name === "class") && hasUnknownReference(value)) return null;
+      features.add(`[${name}`);
+      if (name === "id") features.add(`#${decodeAttribute(value).toLowerCase()}`);
+      else if (name === "class") for (const c of decodeAttribute(value).toLowerCase().split(/[\t\n\f\r ]+/)) features.add(`.${c}`);
+    }
+  }
+  return features;
+}
+
+const unescapeCss = (name) =>
+  name.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g, (_, hex, ch) => {
+    if (hex === undefined) return ch;
+    const cp = parseInt(hex, 16);
+    return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
+  });
+
+// Each escape can be read in one way only, so that a mismatch is found in linear time.
+const CSS_NAME = String.raw`(?:\\(?:(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{1,5}(?![0-9a-fA-F]))\s?|[^\n0-9a-fA-F])|[\w\u00a0-\uffff-])+`;
+const CSS_STRING = String.raw`"(?:\\[^]|[^"\\\n])*"|'(?:\\[^]|[^'\\\n])*'`;
+const SELECTOR_PART = new RegExp(
+  `(?<space>[\\s>+~]+)|(?<sign>[.#])(?<name>${CSS_NAME})|\\[\\s*(?<attribute>${CSS_NAME})\\s*(?:[~|^$*]?=\\s*(?:${CSS_STRING}|${CSS_NAME})\\s*(?:[is]\\s*)?)?\\]` +
+    `|(?<colons>::?)(?<pseudo>${CSS_NAME})|(?<open>\\()|\\*|(?<type>${CSS_NAME})`,
+  "yi",
+);
+const IN_PARENTHESES = new RegExp(`${CSS_STRING}|\\\\[^]|[^"'\\\\]`, "y");
+
+/**
+ * What the last compound of a selector asks of the element it hides: `features` as in
+ * pageFeatures(), and whether it is a pseudo-element's box. What is in parentheses may be
+ * an alternative or a negation, and is skipped. Null when anything in it is not understood.
+ */
+function selectorSubject(sel) {
+  let subject = { features: [], isBox: false };
+  for (let at = 0; at < sel.length; ) {
+    SELECTOR_PART.lastIndex = at;
+    const groups = SELECTOR_PART.exec(sel)?.groups;
+    if (groups === undefined) return null;
+    at = SELECTOR_PART.lastIndex;
+    if (groups.space) subject = { features: [], isBox: false };
+    else if (groups.name) subject.features.push((groups.sign + unescapeCss(groups.name)).toLowerCase());
+    else if (groups.attribute) subject.features.push(`[${unescapeCss(groups.attribute)}`.toLowerCase());
+    else if (groups.pseudo) {
+      const name = groups.pseudo.toLowerCase();
+      if (groups.colons === "::" ? !CONTENT_PSEUDO.has(name) : name === "before" || name === "after") subject.isBox = true;
+    } else if (groups.open) {
+      for (let depth = 1; depth > 0; at = IN_PARENTHESES.lastIndex) {
+        IN_PARENTHESES.lastIndex = at;
+        const [part] = IN_PARENTHESES.exec(sel) ?? [];
+        if (part === undefined) return null;
+        if (part === "(") depth++;
+        else if (part === ")") depth--;
+      }
+    }
+  }
+  return subject;
+}
+
+/**
+ * Whether a hiding rule with this selector surely hides no text of the page: it
+ * styles a pseudo-element, repeats what HTML means anyway, or is for an element of
+ * which the page has nothing, neither a class nor an id nor an attribute. Style
+ * sheets that serve a whole site are full of those. Anything unclear is not harmless.
+ */
+function isHarmless(selector, features) {
+  const sel = selector.trim();
+  if (sel.length > MAX_SELECTOR) return false;
+  if (UA_EQUIVALENT.has(sel.toLowerCase().replace(/\s+/g, " ").replace(/["']/g, ""))) return true;
+  const subject = selectorSubject(sel);
+  if (subject === null) return false;
+  if (subject.isBox) return true;
+  return features !== null && subject.features.length > 0 && !subject.features.some((feature) => features.has(feature));
+}
+
+/**
+ * Whether a rule somewhere in the body of a nested block may hide text of the page.
+ * `prelude` is what the block's own declarations apply to, `outer` whether that is harmless around it.
+ */
+function mayHide(body, prelude, features, outer = false, depth = 0) {
+  if (depth > MAX_NESTING) return true;
+  const harmless = prelude.startsWith("@") ? outer : splitSelectors(prelude).every((sel) => isHarmless(sel, features));
+  let own = ""; // the declarations of the block itself
+  for (let i = 0; ; ) {
+    const brace = body.indexOf("{", i);
+    if (brace === -1) return !harmless && HIDING_DECL.test(own + body.slice(i));
+    const before = body.slice(i, brace);
+    const from = before.lastIndexOf(";") + 1;
+    own += before.slice(0, from);
+    const nested = before.slice(from).trim();
+    const end = blockEnd(body, brace);
+    const inner = body.slice(brace + 1, end - 1);
+    i = end;
+    if (!HIDING_DECL.test(inner) || PRINT_ONLY.test(nested.replace(/\s+/g, " "))) continue;
+    if (mayHide(inner, nested, features, harmless, depth + 1)) return true;
+  }
+}
+
 function unparsedLabel(text) {
   // Selectors are page content: drop "<" and URL schemes so no markup or URL is echoed.
   return safeEcho(String(text).replace(/</g, "").replace(/\b[a-z][\w+.-]*:\/\//gi, ""), 80);
@@ -364,9 +478,14 @@ function splitSelectors(prelude) {
   const out = [];
   let depth = 0;
   let start = 0;
+  let quote = "";
   for (let k = 0; k < prelude.length; k++) {
     const c = prelude[k];
-    if (c === "(" || c === "[") depth++;
+    if (c === "\\") k++;
+    else if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "(" || c === "[") depth++;
     else if ((c === ")" || c === "]") && depth > 0) depth--;
     else if (c === "," && depth === 0) {
       out.push(prelude.slice(start, k));
@@ -378,20 +497,21 @@ function splitSelectors(prelude) {
 }
 
 /**
- * Scan a stylesheet's hiding rules. `hidden` holds simple top-level selectors
- * hidden in source order (a later `.x { display: block }` un-hides `.x`).
+ * Scan a stylesheet's hiding rules. `rules` maps the simple selectors of its top-level
+ * rules to what they do to display and visibility, for matchRule().
  * `unparsed` lists hiding CSS this static check does not evaluate: compound,
  * descendant, attribute or pseudo-class selectors of a top-level hiding rule,
- * and at-rules / nested blocks whose body contains a hiding declaration.
+ * and at-rules / nested blocks whose body contains a hiding declaration. Those
+ * that hide no text of the page with these pageFeatures() are left out.
  * `mediaHide` and `mediaShow` map the simple selectors that top-level,
  * non-print @media blocks hide or show to the normalized conditions doing so.
  * They only feed responsive_duplicate_content; the blocks stay in `unparsed`.
  */
-function scanHidingRules(css) {
+function scanHidingRules(css, features = new Set()) {
   // display and visibility cascade independently: `visibility: visible` never
   // un-hides `display: none`, and `display: block` never un-hides `visibility: hidden`.
-  const hiddenDisplay = new Set();
-  const hiddenVisibility = new Set();
+  const rules = new Map(); // selector key -> { display, vis }, each { value, important, specificity, order } or null
+  let order = 0;
   const unparsed = [];
   const mediaHide = new Map(); // selector key -> Set of @media conditions
   const mediaShow = new Map();
@@ -399,7 +519,8 @@ function scanHidingRules(css) {
     const label = unparsedLabel(text);
     if (label && !unparsed.includes(label) && unparsed.length < MAX_UNPARSED_HIDING) unparsed.push(label);
   };
-  const src = String(css).replace(/\/\*[\s\S]*?\*\//g, " ");
+  // Braces and semicolons in strings and URLs end nothing.
+  const src = String(css).replace(CSS_TOKEN, (part) => (part.startsWith("/*") ? " " : part.replace(/[{};]/g, "_")));
   let i = 0;
   while (i < src.length) {
     const brace = src.indexOf("{", i);
@@ -418,29 +539,33 @@ function scanHidingRules(css) {
         const cond = normalizeMedia(prelude);
         if (cond.length <= MAX_MEDIA_CONDITION) scanMediaBody(body, cond, mediaHide, mediaShow);
       }
-      if (HIDING_DECL.test(body) && !PRINT_ONLY.test(prelude.replace(/\s+/g, " "))) {
+      if (HIDING_DECL.test(body) && !PRINT_ONLY.test(prelude.replace(/\s+/g, " ")) && mayHide(body, prelude, features)) {
         note(prelude.startsWith("@") ? prelude : `nested rules in ${prelude}`);
       }
       continue;
     }
-    const { display, vis } = hidingEffect(body);
-    if (!display && !vis) continue;
+    const effect = hidingEffect(body);
+    if (!effect.display && !effect.vis) continue;
+    order++;
     for (const sel of splitSelectors(prelude)) {
       const key = parseSimpleSelector(sel);
       if (!key) {
-        const norm = sel.toLowerCase().replace(/\s+/g, " ").replace(/["']/g, "");
-        if ((display === "hide" || vis === "hide") && norm && !UA_EQUIVALENT.has(norm)) note(sel);
+        if ((effect.display === "hide" || effect.vis === "hide") && !isHarmless(sel, features)) note(sel);
         continue;
       }
-      if (display === "hide") hiddenDisplay.add(key);
-      else if (display === "show") hiddenDisplay.delete(key);
-      if (vis === "hide") hiddenVisibility.add(key);
-      else if (vis === "show") hiddenVisibility.delete(key);
+      const rule = rules.get(key) ?? { display: null, vis: null };
+      for (const property of ["display", "vis"]) {
+        if (!effect[property]) continue;
+        const declared = { value: effect[property], important: effect.important.has(property), specificity: specificityOf(key), order };
+        if (!rule[property] || outranks(declared, rule[property])) rule[property] = declared;
+      }
+      rules.set(key, rule);
     }
   }
-  const hidden = new Set([...hiddenDisplay, ...hiddenVisibility]);
-  return { hidden, unparsed, mediaHide, mediaShow };
+  return { rules, unparsed, mediaHide, mediaShow };
 }
+
+const hides = (rule) => rule.display?.value === "hide" || rule.vis?.value === "hide";
 
 /**
  * Selectors hidden by simple top-level rules of a stylesheet, in source order
@@ -450,36 +575,45 @@ function scanHidingRules(css) {
  * Returns keys like "*.legacy-tier", "p#old".
  */
 export function parseHidingRules(css) {
-  return scanHidingRules(css).hidden;
+  return new Set([...scanHidingRules(css).rules].filter(([, rule]) => hides(rule)).map(([key]) => key));
 }
 
-function normalizeRules(input) {
-  const out = new Set();
-  if (!input) return out;
-  for (const raw of input) {
+/** Rules for matchRule() from a list of hidden selectors. */
+function rulesHiding(input) {
+  const out = new Map();
+  for (const raw of input ?? []) {
     let s = String(raw).trim();
     if (s.startsWith("*")) s = s.slice(1); // keys from parseHidingRules
     if (!s) continue;
     const key = parseSimpleSelector(/[.#]/.test(s) ? s : `.${s}`); // bare name: a class
-    if (key) out.add(key);
+    if (key) out.set(key, { display: { value: "hide", important: false, specificity: specificityOf(key), order: 0 }, vis: null });
   }
   return out;
 }
 
+/**
+ * The selector in `rules` that hides the element, or null. As in a browser, the rules
+ * that match it compete for each property: a tab panel hidden by `.pane` is shown by
+ * a later `.active { display: block }`.
+ */
 function matchRule(rules, name, attrs) {
   if (!rules.size) return null;
-  const id = attrs.get("id");
-  if (id) {
-    for (const k of [`*#${id}`, `${name}#${id}`]) if (rules.has(k)) return k;
-  }
-  const cls = attrs.get("class");
-  if (cls) {
-    for (const c of cls.split(/[\t\n\f\r ]+/)) {
-      if (!c) continue;
-      for (const k of [`*.${c}`, `${name}.${c}`]) if (rules.has(k)) return k;
+  const won = { display: null, vis: null };
+  const winner = { display: null, vis: null };
+  const names = (attrs.get("class") ?? "").split(/[\t\n\f\r ]+/).filter(Boolean).map((c) => `.${c}`);
+  if (attrs.get("id")) names.unshift(`#${attrs.get("id")}`);
+  for (const n of names) {
+    for (const key of [`*${n}`, `${name}${n}`]) {
+      const rule = rules.get(key);
+      if (!rule) continue;
+      for (const property of ["display", "vis"]) {
+        if (!rule[property] || (won[property] && !outranks(rule[property], won[property]))) continue;
+        won[property] = rule[property];
+        winner[property] = key;
+      }
     }
   }
-  return null;
+  return won.display?.value === "hide" ? winner.display : won.vis?.value === "hide" ? winner.vis : null;
 }
 
 /** The @media conditions of every selector in `rules` that matches the element, each prefixed with `tag`. */
@@ -552,7 +686,7 @@ function zeroLabel(text) {
   return ZERO_PLAIN.test(text) ? "0" : null;
 }
 
-function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
+function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsiveShow }) {
   const doc = {
     visible: [],
     hidden: [],
@@ -721,7 +855,7 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
       if (!/\S/.test(raw)) return;
       inHead = false; // character data implicitly ends <head>
     }
-    const text = decodeEntities(raw);
+    const text = decodeText(raw);
     const n = countChars(text);
     if (hide) {
       doc.hidden.push(text);
@@ -890,7 +1024,7 @@ function walk(tokens, { own, ext, baseUrl, responsiveHide, responsiveShow }) {
         // Unknown character references (such as &quest; or &num;) can smuggle query or fragment
         // secrets past URL parsing; truncate before the first "&" before redacting the path.
         const safeActionRef = hasUnknownReference(rawAction) ? decodedAction.slice(0, decodedAction.indexOf("&")) : decodedAction;
-        const actionRef = safeActionRef.trim() === "" ? baseUrl : safeActionRef;
+        const actionRef = safeActionRef.trim() === "" ? documentUrl : safeActionRef;
         el.form = {
           method,
           actionKey: resolveKey(actionRef, baseUrl),
@@ -976,11 +1110,45 @@ function styleTextOf(tokens) {
 }
 
 /**
+ * What the page's relative URLs resolve against, by core's rule for actions: its first
+ * <base href>, unless that is invalid, data: or javascript:. Undefined when its value is
+ * unclear, so that only absolute URLs can match.
+ */
+function documentBase(tokens, documentUrl) {
+  const isBase = (t) => t.kind === "tag" && t.name === "base" && !t.end && !t.inert && Object.hasOwn(t.attrs, "href");
+  const last = tokens.findLastIndex(isBase);
+  const open = new OpenElements({ name: "#root", foreign: false, metadata: true });
+  for (const t of tokens.slice(0, last + 1)) {
+    if (t.kind !== "tag" || t.inert) continue;
+    if (t.end) {
+      open.end(t.name);
+      continue;
+    }
+    if (t.name === "html" || t.name === "head" || t.name === "body") continue;
+    open.beforeStart(t.name);
+    const frame = { ...open.top, name: t.name };
+    if (t.name === "svg" || t.name === "math") frame.foreign = true;
+    if (NO_METADATA.has(t.name)) frame.metadata = false;
+    if (frame.metadata && isBase(t)) {
+      if (hasUnknownReference(t.attrs.href)) return undefined;
+      try {
+        const url = new URL(decodeAttribute(t.attrs.href), documentUrl);
+        return url.protocol === "data:" || url.protocol === "javascript:" ? documentUrl : url.href;
+      } catch {
+        return documentUrl;
+      }
+    }
+    if (!VOID.has(t.name) && !(frame.foreign && t.selfClosing)) open.stack.push(frame);
+  }
+  return documentUrl;
+}
+
+/**
  * Walk one document (tokenized by core's inspectHtml) and describe what a
  * reader without script or stylesheets sees. `hiddenClasses` lists simple
  * selectors (".x", "#y", "p.z", or bare class names) that some *other*
  * stylesheet hid; text under them that is visible here is reported in
- * `revealed`. `responsiveHide` / `responsiveShow` are the other document's
+ * `revealed`. `hidingRules`, the other document's `cssHidingRules`, takes its place. `responsiveHide` / `responsiveShow` are the other document's
  * `mediaHidingSelectors` / `mediaShowingSelectors` (selector -> @media
  * conditions); the pairs this document no longer has label its `headings` and `textBlocks` with a responsive variant.
  * The document's own <style> rules are always applied. Throws
@@ -991,15 +1159,16 @@ export function extractDocument(html, options) {
 }
 
 /** extractDocument() with the token stream it read, to read the page's forms from. */
-function readDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map() } = {}) {
+function readDocument(html, { hiddenClasses, hidingRules, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map() } = {}) {
   if (typeof html !== "string") throw new TypeError("html must be a string");
   const base = validBase(baseUrl);
   const { tokens, reason } = tokenizeWithCore(html);
-  const { hidden: own, unparsed, mediaHide, mediaShow } = scanHidingRules(styleTextOf(tokens));
+  const { rules: own, unparsed, mediaHide, mediaShow } = scanHidingRules(styleTextOf(tokens), pageFeatures(tokens));
   const doc = walk(tokens, {
     own,
-    ext: normalizeRules(hiddenClasses),
-    baseUrl: base,
+    ext: hidingRules ?? rulesHiding(hiddenClasses),
+    documentUrl: base,
+    baseUrl: documentBase(tokens, base),
     responsiveHide: removedConditions(responsiveHide, mediaHide),
     responsiveShow: removedConditions(responsiveShow, mediaShow),
   });
@@ -1015,7 +1184,7 @@ function readDocument(html, { hiddenClasses, baseUrl = DEFAULT_BASE, responsiveH
     nonChromeChars: doc.mainChars + doc.otherChars,
     mounts: doc.mounts,
     revealed: doc.revealed,
-    cssHidingSelectors: [...own],
+    cssHidingRules: own,
     unparsedHidingRules: unparsed,
     mediaHidingSelectors: mediaHide,
     mediaShowingSelectors: mediaShow,
@@ -1399,7 +1568,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   try {
     compact = readDocument(transformedHtml, {
       baseUrl: base,
-      hiddenClasses: orig.cssHidingSelectors,
+      hidingRules: orig.cssHidingRules,
       responsiveHide: orig.mediaHidingSelectors,
       responsiveShow: orig.mediaShowingSelectors,
     });
