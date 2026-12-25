@@ -14,7 +14,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeEntities } from "../core/html.mjs";
-import { isPlaceholderHost, readConfiguredActions, redactUrlPath } from "./analyze.mjs";
+import { isActionSite, readConfiguredActions, redactUrlPath } from "./analyze.mjs";
 import {
   DEFAULT_TIMEOUT_MS, DEFAULT_USER_AGENT, EXIT_CODES, UsageError, buildPlan, check, loadActionsConfig, parseArgs, parseIntStrict, withSavings,
 } from "./check.mjs";
@@ -143,8 +143,8 @@ function buildAuditPlan({ values, flags }) {
     if (origin) throw new UsageError("--url-origin is only allowed with --dir");
   } else {
     if (!flags.has("public")) throw new UsageError("--dir needs --public: local files are not public HTTP responses, so the audit has to simulate one");
-    if (values.has("actions") && (origin === null || isPlaceholderHost(origin))) {
-      throw new UsageError("--actions with --dir needs --url-origin with the site's real origin, which the actions belong to");
+    if (values.has("actions") && (origin === null || !isActionSite(origin))) {
+      throw new UsageError("--actions with --dir needs --url-origin with the site's real https origin, which the actions belong to (http only on a loopback host)");
     }
   }
   const integer = (name, fallback, max) => (values.has(name) ? parseIntStrict(values.get(name), name, 1, max) : fallback);
@@ -168,8 +168,9 @@ function buildAuditPlan({ values, flags }) {
 }
 
 // ---------------------------------------------------------------------------
-// Input: every reader returns { pages: [{ url, file? }], input }, where `input`
-// says how many entries were found and why some were left out.
+// Input: every reader returns { pages: [{ url, file? }], input, unchecked }. `input`
+// says how many entries were found and why some were left out, and `unchecked` is a
+// Set of the paths left out by --max-urls.
 
 const newInput = () => ({
   found: 0,
@@ -195,6 +196,8 @@ function parseListedUrl(raw) {
 function selectUrls(entries, { maxUrls, origin = null, onInvalid }) {
   const input = newInput();
   const seen = new Set();
+  const origins = new Set();
+  const unchecked = new Set();
   const pages = [];
   for (const { raw, line } of entries) {
     input.found++;
@@ -208,13 +211,17 @@ function selectUrls(entries, { maxUrls, origin = null, onInvalid }) {
     else if (seen.has(url.href)) input.duplicates++;
     else {
       seen.add(url.href);
+      origins.add(url.origin);
       if (pages.length < maxUrls) pages.push({ url });
-      else input.overLimit++;
+      else {
+        input.overLimit++;
+        unchecked.add(url.pathname);
+      }
     }
   }
   input.audited = pages.length;
-  input.origins = new Set(pages.map(({ url }) => url.origin)).size;
-  return { pages, input };
+  input.origins = origins.size;
+  return { pages, input, unchecked };
 }
 
 async function readUrlList(plan, io) {
@@ -309,8 +316,13 @@ const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
  * The *.html files of a static build as [{ file, path }], in path order. A path is
  * what the static and Vercel adapters enroll the file as: "/" is index.html, and
  * "/a" is a/index.html, else a.html. Symlinks are never followed; dot folders,
- * node_modules and _marque, which holds Marque's own output, are left out.
+ * node_modules, _next, which holds Next.js assets, and _marque, which holds Marque's
+ * own output, are left out.
  */
+const SKIPPED_FOLDER = /^(?:\..*|node_modules|_next|_marque)$/is;
+/** Pages that hosts and Next.js send with an error status, never as a public 200. */
+const ERROR_PAGE = /^(?:404|500|_error|_not-found)$/;
+
 async function listHtmlFiles(root, input) {
   const found = new Map();
   const folders = [[]];
@@ -331,7 +343,7 @@ async function listHtmlFiles(root, input) {
     for (const item of items) {
       const { name } = item;
       if (item.isDirectory()) {
-        if (!name.startsWith(".") && name !== "node_modules" && name.toLowerCase() !== "_marque") folders.push([...parts, name]);
+        if (!SKIPPED_FOLDER.test(name)) folders.push([...parts, name]);
         continue;
       }
       if (item.isSymbolicLink()) input.skipped.symlinks++;
@@ -339,8 +351,8 @@ async function listHtmlFiles(root, input) {
       input.found++;
       const isIndex = name === "index.html";
       const segments = isIndex ? parts : [...parts, name.slice(0, -".html".length)];
-      if (/^(?:404|500)$/.test(segments.at(-1) ?? "")) {
-        input.skipped.errorPages++; // hosts send these with an error status, never as a public 200
+      if (ERROR_PAGE.test(segments.at(-1) ?? "")) {
+        input.skipped.errorPages++;
         continue;
       }
       const path = `/${segments.join("/")}`;
@@ -360,8 +372,8 @@ async function readDir(plan) {
     url.pathname = path.replace(/[%\\\u0000-\u001f]/g, encodeURIComponent);
     return { url, file };
   });
-  Object.assign(input, { audited: pages.length, overLimit: files.length - pages.length, origins: pages.length > 0 ? 1 : 0 });
-  return { pages, input };
+  Object.assign(input, { audited: pages.length, overLimit: files.length - pages.length, origins: files.length > 0 ? 1 : 0 });
+  return { pages, input, unchecked: new Set() }; // one site, and each path once
 }
 
 const READERS = { urls: readUrlList, sitemap: readSitemap, dir: readDir };
@@ -379,6 +391,18 @@ async function loadActions(actionsFile) {
   const refused = problem ?? readConfiguredActions(config, { url: ACTIONS_PROBE }).problem;
   if (refused === null) return config;
   throw new TransportError("invalid_actions_config", `the --actions configuration is refused: ${refused}`);
+}
+
+/** Why a configuration that was valid for the site as a whole was refused for this page. */
+function refusedActionsCode(url, actions) {
+  if (actions.some(({ endpoint }) => endpoint === url.pathname)) return "page_is_action_endpoint";
+  return isActionSite(url) ? "invalid_actions_config" : "actions_need_https";
+}
+
+/** How many actions are configured, and the positions, from 0, of those for a page that was not audited. */
+function matchActions(actions, pages) {
+  const audited = new Set(pages.map(({ url }) => url.pathname));
+  return { total: actions.length, unmatched: actions.flatMap(({ path }, i) => (audited.has(path) ? [] : [i])) };
 }
 
 // ---------------------------------------------------------------------------
@@ -437,13 +461,13 @@ function summarizePage(path, report, { markdown }) {
 async function auditPage(plan, { url, file }, actions, io) {
   const path = redactUrlPath(url.href);
   const pagePlan = { ...plan.page, url, file, urlGiven: true, ...(actions !== undefined && { actions }) };
-  let report;
   try {
-    ({ report } = await check(pagePlan, { fetch: io.fetch }));
+    const { report } = await check(pagePlan, { fetch: io.fetch });
+    if (report.error?.code === "invalid_actions_config") report.error.code = refusedActionsCode(url, actions);
+    return { url, summary: summarizePage(path, report, plan.page) };
   } catch {
-    report = { verdict: "error", error: { code: "internal_error" } };
+    return { url, summary: summarizePage(path, { verdict: "error", error: { code: "internal_error" } }, plan.page) };
   }
-  return { url, summary: summarizePage(path, report, plan.page) };
 }
 
 /** Bytes saved in the format the reader gets, or -1 without a rewrite. */
@@ -480,17 +504,24 @@ function countFindings(pages) {
 }
 
 /**
- * The exact paths to enroll. A path is recommended only when every audited page
- * with it passed, as the same path on another origin may not have. One that had to
- * be redacted or shortened for the report, or that has an empty segment, which no
- * host can enroll, is withheld and counted.
+ * Whether a path can be shown in full and enrolled as it is. Some adapters refuse
+ * an empty segment, "*" or a "%" that is no escape.
  */
-function recommend(results) {
+const isUsablePath = path => redactUrlPath(path) === path && !/\/\/|\*|%(?![0-9a-f]{2})/i.test(path);
+
+/**
+ * The exact paths to enroll. A path is recommended only when every audited page
+ * with it passed, as the same path on another origin may not have. The others that
+ * passed are counted: `withheldPaths` can't be enrolled or shown in full, and
+ * `uncheckedPaths` are also listed on an origin that --max-urls left out.
+ */
+function recommend(results, unchecked) {
   const passed = new Map();
   for (const { url, summary } of results) passed.set(url.pathname, (passed.get(url.pathname) ?? true) && summary.verdict === "pass");
   const paths = [...passed].filter(([, ok]) => ok).map(([path]) => path).sort(byCodeUnit);
-  const usable = paths.filter(path => redactUrlPath(path) === path && !path.includes("//"));
-  return { recommendedPaths: usable, withheldPaths: paths.length - usable.length };
+  const usable = paths.filter(isUsablePath);
+  const recommendedPaths = usable.filter(path => !unchecked.has(path));
+  return { recommendedPaths, withheldPaths: paths.length - usable.length, uncheckedPaths: usable.length - recommendedPaths.length };
 }
 
 /** An error anywhere decides, then any pass, then the closest any page came to one. */
@@ -498,8 +529,9 @@ function overallVerdict(counts) {
   return ["error", "pass", "blocked", "review"].find(verdict => counts[verdict] > 0) ?? "bypass";
 }
 
-function nextActionFor({ counts, simulated, recommendedPaths }) {
+function nextActionFor({ counts, simulated, recommendedPaths, uncheckedPaths }) {
   const errors = counts.error > 0 ? "Some pages could not be checked: fix those errors and re-run. " : "";
+  if (recommendedPaths.length === 0 && uncheckedPaths > 0) return `${errors}Nothing to enroll yet: raise --max-urls or audit one origin at a time, so that every page with a path is checked.`;
   if (recommendedPaths.length === 0) return `${errors}Nothing to enroll yet: run marque check on a page to see what holds it back.`;
   const confirm = simulated
     ? "These are local files under a simulated public response: run the audit on the live URLs, which may use other paths, before enrolling."
@@ -511,9 +543,10 @@ async function runPlan(plan, io) {
   const report = { tool: TOOL, schemaVersion: SCHEMA_VERSION, verdict: "error", exitCode: EXIT_CODES.error, mode: plan.mode, simulated: plan.page.simulated };
   let actions;
   let pages;
+  let unchecked;
   try {
     actions = await loadActions(plan.actionsFile); // a refused configuration never causes a request
-    ({ pages, input: report.input } = await READERS[plan.mode](plan, io));
+    ({ pages, input: report.input, unchecked } = await READERS[plan.mode](plan, io));
     if (pages.length === 0) throw new TransportError("no_pages", "the input has no page to audit");
   } catch (err) {
     if (!(err instanceof TransportError)) throw err;
@@ -534,8 +567,9 @@ async function runPlan(plan, io) {
       passing: totalsOf(summaries.filter(page => page.verdict === "pass"), markdown),
     },
     topFindings: countFindings(summaries),
+    ...(actions !== undefined && { configuredActions: matchActions(actions, pages) }),
     pages: summaries,
-    ...recommend(results),
+    ...recommend(results, unchecked),
   });
   report.nextAction = nextActionFor(report);
   return report;
@@ -550,7 +584,7 @@ const SKIPPED = {
   fragment: "with a fragment",
   crossOrigin: "on another origin",
   invalid: "not usable http(s) URLs",
-  errorPages: "named 404 or 500",
+  errorPages: "error pages",
   symlinks: "symlinks",
 };
 
@@ -565,8 +599,22 @@ function inputSection(r) {
     ["Duplicates", input.duplicates > 0 ? fmtInt(input.duplicates) : ""],
     ["Not audited", input.overLimit > 0 ? `${fmtInt(input.overLimit)} over the --max-urls limit (at most ${MAX_MAX_URLS})` : ""],
     ["Origins", input.origins > 1 ? `${fmtInt(input.origins)}; a path is recommended only if it passed on each one listed` : ""],
+    ["Actions", actionsText(r.configuredActions)],
   ]);
 }
+
+const MAX_HUMAN_POSITIONS = 10;
+
+/** Only positions: the configured paths themselves are never repeated. */
+function actionsText(configured) {
+  if (!configured) return "";
+  const { total, unmatched } = configured;
+  if (unmatched.length === 0) return `${fmtInt(total)} configured`;
+  const more = unmatched.length > MAX_HUMAN_POSITIONS ? ", ..." : "";
+  return `${unmatchedText(configured)} (counting from 0: ${unmatched.slice(0, MAX_HUMAN_POSITIONS).join(", ")}${more})`;
+}
+
+const unmatchedText = ({ total, unmatched }) => `${fmtInt(unmatched.length)} of ${plural(total, "configured action")} matched no audited page`;
 
 const percent = savedIn => (typeof savedIn?.percentSaved === "number" ? `${savedIn.percentSaved.toFixed(1)}%` : "-");
 
@@ -602,11 +650,12 @@ function findingsSection(topFindings) {
   return section("Most common findings", lines);
 }
 
-function pathsSection({ recommendedPaths, withheldPaths }) {
+function pathsSection({ recommendedPaths, withheldPaths, uncheckedPaths }) {
   return [
     `Recommended enrolled paths (${fmtInt(recommendedPaths.length)})`,
     formatPaths(recommendedPaths),
-    ...(withheldPaths > 0 ? wrap(`${plural(withheldPaths, "passing path")} withheld: too long, malformed or token-like, so not shown in full.`, "  ") : []),
+    ...(withheldPaths > 0 ? wrap(`${plural(withheldPaths, "passing path")} withheld: too long, not enrollable, or with a token or URL in it.`, "  ") : []),
+    ...(uncheckedPaths > 0 ? wrap(`${plural(uncheckedPaths, "passing path")} left out: also listed on another origin that was over the --max-urls limit.`, "  ") : []),
   ];
 }
 
@@ -639,12 +688,14 @@ function writeReport(report, plan, { stdout, stderr }) {
   else if (report.error) stderr.write(formatAuditHuman(report)); // no list at all, rather than an empty one
   else {
     stdout.write(`${formatPaths(report.recommendedPaths)}\n`);
-    const { counts, input, simulated, withheldPaths } = report;
+    const { configuredActions, counts, input, simulated, uncheckedPaths, withheldPaths } = report;
     const notes = [
       `${counts.pass} of ${plural(input.audited, "page")} passed`,
       counts.error > 0 && `${counts.error} failed with an error`,
       input.overLimit > 0 && `${input.overLimit} not audited (--max-urls)`,
       withheldPaths > 0 && `${withheldPaths} withheld`,
+      uncheckedPaths > 0 && `${uncheckedPaths} left out (not checked on every origin)`,
+      configuredActions?.unmatched.length > 0 && unmatchedText(configuredActions),
       simulated && "simulated public responses",
     ].filter(Boolean);
     stderr.write(`${headline(report)}: ${notes.join(", ")}\n`);

@@ -1,9 +1,9 @@
-// Output for `marque check`, with text helpers `marque audit` shares: a human summary and a JSON report, both built only
-// from the report assembled in check.mjs, which never holds raw HTML, full URLs,
-// raw header values or upstream error text. Strings are still sanitized here,
-// because assertion targets and findings can echo operator or page input. The
-// human summary also neutralizes HTML tags and absolute URLs, and redacts
-// credential-bearing headers.
+// Output for `marque check`, with text helpers `marque audit` shares: a human
+// summary and a JSON report, both built only from the report assembled in
+// check.mjs, which never holds raw HTML, full URLs, raw header values or upstream
+// error text. Strings are still sanitized here, because assertion targets and
+// findings can echo operator or page input. The human summary also neutralizes
+// HTML tags and absolute URLs, and redacts credential-bearing headers.
 
 // ANSI CSI / OSC / single-character escapes, then any remaining C0, DEL, C1.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;

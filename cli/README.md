@@ -467,7 +467,8 @@ The human summary and `--json` report never include:
 
 - the raw HTML or Markdown body, or excerpts of it
 - the full URL. Only the target type (`url` or `file`) and the pathname appear,
-  with no origin, query or credentials
+  with no origin, query or credentials. In the pathname, a token-like segment and
+  the scheme and host of an embedded URL are shown as `:redacted`
 - the values of request headers, or of sensitive headers (`Cookie`,
   `Authorization`, `Proxy-Authorization`, `Set-Cookie`). A `Set-Cookie`
   response header is reported only as `present`
@@ -687,7 +688,7 @@ Give exactly one of these:
 | Option | Notes |
 |---|---|
 | `--urls <file>` | UTF-8 text with one `http(s)` URL per line, up to 1 MiB, or `-` for stdin. Blank lines and lines starting with `#` are ignored. One unusable URL refuses the whole list before anything is requested, and the error gives its line number |
-| `--sitemap <url-or-file>` | An uncompressed XML sitemap of up to 10 MiB. From a URL, only pages on that same origin are checked. A sitemap index, a DOCTYPE and malformed XML are refused. For an index, audit one of the sitemaps it lists |
+| `--sitemap <url-or-file>` | An uncompressed XML sitemap of up to 10 MiB. From a URL, only pages on that same origin are checked. A sitemap index, a DOCTYPE and malformed XML are refused. For an index, audit one of the sitemaps it lists. A local file may list any origin, as a `--urls` list may |
 | `--dir <path> --public` | The `*.html` files of a local static build. Nothing is fetched. `--public` is required, because each file is checked as a simulated public response (`simulated: true`) |
 
 An entry with a query string or a fragment is skipped and counted, because enrolled
@@ -697,17 +698,18 @@ list or sitemap, and the report says how many were not.
 
 **Paths in a static build** follow the static and Vercel adapters: `index.html` is `/`,
 and both `a/index.html` and `a.html` are `/a`. If both exist, `a/index.html` is used.
-Pages named `404` or `500`, symlinks, `node_modules`, `_marque` and dot folders are left
-out. Your host may serve a page at another path, such as `/a/` or `/a.html`, so
+Error pages (`404`, `500`, `_error` and `_not-found`), symlinks, and the folders
+`node_modules`, `_next`, `_marque` and any whose name starts with a dot are left out.
+Your host may serve a page at another path, such as `/a/` or `/a.html`, so
 enroll the one that answers `200`.
 
 ### Options
 
 | Option | Notes |
 |---|---|
-| `--url-origin <origin>` | `--dir` only. The site's public origin, such as `https://example.com`. Never fetched. Needed with `--actions` |
+| `--url-origin <origin>` | `--dir` only. The site's public origin, such as `https://example.com`. Never fetched. Needed with `--actions`, and then it must be `https:`, or `http:` on a loopback host |
 | `--markdown`, `--markdown-by-accept`, `--user-agent <ua>`, `--timeout-ms <ms>`, `--max-bytes <n>` | As in [`marque check`](#options), for every page. The timeout also covers fetching the sitemap |
-| `--actions <file>` | The site's [configured actions](#configured-actions), read once. A refused file stops the audit before any request. A page that is itself an action's endpoint is an `error` |
+| `--actions <file>` | The site's [configured actions](#configured-actions), read once. A refused file stops the audit before any request. A page that is itself an action's endpoint is an `error` (`page_is_action_endpoint`), and so is a live page that has an action but is on plain `http:` (`actions_need_https`). The report counts the entries that match no audited page and gives their positions, from 0 |
 | `--concurrency <n>` | Pages checked at once, `1..8`, default `4` |
 | `--max-urls <n>` | Pages checked in total, `1..200`, default `50` |
 | `--json` | Machine-readable report on stdout |
@@ -743,10 +745,17 @@ Recommended enrolled paths (1)
 ```
 
 - **Only `pass` pages are recommended.** If a list has the same path on several origins,
-  it must pass on all of them. A path that is over 160 characters, has a token-like
-  segment or an empty one is withheld and counted in `withheldPaths`, because the
-  report can't show it in full or no host can enroll it. A path with an escape such as
-  `%20` is listed, but the Vercel adapter refuses it.
+  it must pass on all of them. If `--max-urls` left one of them out, the path isn't
+  recommended either, and `uncheckedPaths` counts it.
+- **Paths that can't be used are withheld** and counted in `withheldPaths`. The report
+  can't show a path in full if it is over 160 characters or has a token-like segment
+  or an embedded URL. An empty segment (`//`), a `*` or a `%` that isn't a valid
+  escape is withheld too, because some adapters refuse such a path.
+- **Your adapter may accept fewer paths.** Vercel and AWS refuse any `%`, so also
+  escapes such as `%20`. Vercel also refuses `:`, `+`, `(`, `)`, `[`, `]`, `{` and `}`.
+  The static build looks for a file with the escape in its name, and refuses a path
+  that ends in `/`, except `/` itself. Cloudflare takes all of these, but a path with a
+  comma must be set in `paths` in code, because `MARQUE_PATHS` is split at commas.
 - **A pass covers markup and policy only.** Check live cache and staging behavior before
   you enroll a path. After `--dir`, also audit the live URLs.
 - **Totals** count pages with a rewrite (`rewritten`, which includes `review` and
@@ -757,11 +766,12 @@ Recommended enrolled paths (1)
 
 `--json` has `verdict`, `exitCode`, `mode` (`urls`, `sitemap` or `dir`), `simulated`,
 `input` (what was found, skipped and not audited), `options`, `counts`, `totals`,
-`topFindings`, `pages`, `recommendedPaths`, `withheldPaths` and `nextAction`. Each page
-has `path`, `verdict`, `status`, `reason` (for a bypass or an error), `topFinding`,
-`bytesBefore`, `html`, `markdown` (only with `--markdown`), `configuredActions` (counts,
-only with `--actions`) and `findings` as codes. Run `marque check` on one page for
-the full messages.
+`topFindings`, `pages`, `recommendedPaths`, `withheldPaths`, `uncheckedPaths` and
+`nextAction`. With `--actions` it also has `configuredActions`: the `total`, and the
+positions of the `unmatched` entries. Each page has `path`, `verdict`, `status`,
+`reason` (for a bypass or an error), `topFinding`, `bytesBefore`, `html`, `markdown`
+(only with `--markdown`), `configuredActions` (counts, only with `--actions`) and
+`findings` as codes. Run `marque check` on one page for the full messages.
 
 The [privacy rules](#privacy) of `marque check` apply. The report also leaves out origins,
 response headers, local file names and the URLs it skipped.

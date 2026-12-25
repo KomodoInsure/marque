@@ -195,6 +195,7 @@ function looksSecret(segment) {
   } catch {
     /* keep raw */
   }
+  if (seg.includes("://")) return true; // an escaped URL, which has an origin of its own
   if (seg.length < 24) return false;
   if (/^[0-9a-f]{24,}$/i.test(seg)) return true; // hex digests, session ids
   if (/^eyJ[\w-]+\.[\w-]+/.test(seg)) return true; // JWT
@@ -203,7 +204,8 @@ function looksSecret(segment) {
 
 /**
  * Reduce a URL or href to a safe pathname: no origin, userinfo, query, hash or
- * control characters; long token-like path segments become ":redacted".
+ * control characters; long token-like path segments, and the scheme and host of a
+ * URL inside the path, become ":redacted".
  * Non-HTTP(S) URLs become a bracketed scheme label such as "[javascript-url]".
  */
 export function redactUrlPath(raw, baseUrl = DEFAULT_BASE) {
@@ -219,6 +221,7 @@ export function redactUrlPath(raw, baseUrl = DEFAULT_BASE) {
     return `[${scheme || "unknown"}-url]`;
   }
   let path = url.pathname
+    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/[^/]*/gi, ":redacted")
     .split("/")
     .map((seg) => (looksSecret(seg) ? ":redacted" : seg))
     .join("/");
@@ -1835,7 +1838,8 @@ export function readConfiguredActions(config, { url }) {
   const loop = actions.actions.findIndex((action) => action.endpoint === url.pathname);
   if (loop !== -1) return refuse(`actions[${loop}].endpoint must not be the checked page`);
   const page = previewActions(actions, url.pathname, { url });
-  if (!page.ok) return refuse("the page's address must be its public https URL, or a loopback one");
+  // No action can name a path core calls invalid, such as an escaped or very long one, so that page just has none.
+  if (!page.ok && page.reason !== "invalid_path") return refuse("the page's address must be its public https URL, or a loopback one");
   const entries = actions.actions.map(({ path, endpoint }, index) => ({
     index, matched: path === url.pathname, field: null, path: redactUrlPath(path, url.href), endpoint: redactUrlPath(endpoint, url.href), toolname: null,
   }));
@@ -1844,6 +1848,11 @@ export function readConfiguredActions(config, { url }) {
 
 /** Whether a URL is on a host that never exists (RFC 2606), such as the default --url. */
 export const isPlaceholderHost = (url) => /(?:^|\.)invalid\.?$/i.test(url.hostname);
+
+const PROBE_ACTION = { path: "/", title: "Probe", endpoint: "/probe", fields: [{ name: "q", label: "Q", type: "checkbox" }] };
+
+/** Whether core accepts configured actions on the site of `url`: https, or http on a loopback host. */
+export const isActionSite = (url) => previewActions([PROBE_ACTION], "/", { url: new URL("/", url) }).ok;
 
 // ---------------------------------------------------------------------------
 // Markdown output (core/markdown.mjs)

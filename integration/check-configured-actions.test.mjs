@@ -258,6 +258,17 @@ describe("--actions: command line", () => {
     assertPrivate(out);
     assert.match((await runFile(FORM_ON_PAGE, ["--actions", file])).out, /^Configured actions\n {2}In the file +2 actions, 0 for this path$/m);
   });
+
+  test("a page whose path no action can name has none, and an embedded URL is masked", async () => {
+    const file = await actionsFile([ACTION]);
+    for (const [path, shown] of [["/my%20page.html", "/my%20page.html"], ["/go/https://evil.example/x", "/go/:redacted/x"]]) {
+      const { code, report, out } = await runFile(FORM_ON_PAGE, ["--json", "--actions", file], `https://catalog.example${path}`);
+      assert.equal(code, EXIT_CODES.pass, path);
+      assert.deepEqual([report.configuredActions.total, report.configuredActions.matched], [1, 0]);
+      assert.ok(finding(report, "configured_actions_no_match").message.includes(`(${shown})`), path);
+      assertPrivate(out, ["evil.example"]);
+    }
+  });
 });
 
 describe("--actions: a refused configuration never causes a request", () => {

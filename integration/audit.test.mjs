@@ -23,6 +23,11 @@ const PASS_HTML = F.PRICING_HTML;
 const REVIEW_HTML = F.LV_ADVERTISED_HTML;
 const BYPASS_HTML = F.EMPTY_MOUNT_HTML;
 
+const STOCK_ACTION = {
+  path: "/products", title: "Check stock", endpoint: "/api/stock",
+  fields: [{ name: "sku", label: "sku", type: "select", required: true, options: [{ value: "desk", label: "desk" }] }],
+};
+
 const dir = await mkdtemp(join(tmpdir(), "marque-audit-test-"));
 after(() => rm(dir, { recursive: true, force: true }));
 let fileN = 0;
@@ -68,6 +73,9 @@ function cli(args, { input = "", script = "check.mjs" } = {}) {
     child.stdin.end(input);
   });
 }
+
+/** Undo word wrapping, to match text that may span lines. */
+const flat = text => text.replace(/\s+/g, " ");
 
 const urlset = (urls, attrs = 'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"') =>
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset ${attrs}>\n${urls.map(u => `<url><loc>${u}</loc><priority>0.5</priority></url>`).join("\n")}\n</urlset>\n`;
@@ -132,6 +140,10 @@ describe("--dir", () => {
       "tool.html": REVIEW_HTML,
       "mount.html": BYPASS_HTML,
       "404.html": PASS_HTML,
+      "_not-found.html": PASS_HTML,
+      "_error/index.html": PASS_HTML,
+      "_next/static/x.html": PASS_HTML,
+      "docs/_next/x.html": PASS_HTML,
       "notes.txt": "x",
       "_marque/pricing/index.html": PASS_HTML,
       "node_modules/x/index.html": PASS_HTML,
@@ -144,8 +156,8 @@ describe("--dir", () => {
     assert.deepEqual(verdicts(report), { "/": "pass", "/docs/a%20b%25": "pass", "/mount": "bypass", "/pricing": "pass", "/tool": "review" });
     assert.deepEqual(report.counts, { pass: 3, review: 1, blocked: 0, bypass: 1, error: 0 });
     assert.deepEqual(report.recommendedPaths, ["/", "/docs/a%20b%25", "/pricing"]);
-    assert.deepEqual([report.input.found, report.input.audited, report.input.duplicates], [7, 5, 1]);
-    assert.deepEqual([report.input.skipped.errorPages, report.input.skipped.symlinks], [1, 1]);
+    assert.deepEqual([report.input.found, report.input.audited, report.input.duplicates], [9, 5, 1]);
+    assert.deepEqual([report.input.skipped.errorPages, report.input.skipped.symlinks], [3, 1]);
     const saved = report.pages.map(p => p.html?.bytesSaved ?? -1);
     assert.deepEqual(saved, [...saved].sort((a, b) => b - a), "most bytes saved first");
     assert.deepEqual([pageOf(report, "/mount").reason, pageOf(report, "/mount").html], ["html_shell", null]);
@@ -265,6 +277,34 @@ describe("--urls", () => {
     assert.deepEqual([report.counts.pass, report.input.origins, report.recommendedPaths], [2, 2, ["/y"]]);
   });
 
+  test("a path on an origin that --max-urls left out is not recommended", async () => {
+    const list = await tempFile("https://a.example/x\nhttps://a.example/y\nhttps://b.example/x\nhttps://b.example/z\n");
+    const io = { fetch: async () => new Response(PASS_HTML, { headers: PUBLIC }) };
+    const args = ["--urls", list, "--max-urls", "2"];
+    const { report } = await audit([...args, "--json"], io);
+    assert.deepEqual([report.counts.pass, report.recommendedPaths, report.uncheckedPaths, report.withheldPaths], [2, ["/y"], 1, 0]);
+    assert.deepEqual([report.input.origins, report.input.overLimit], [2, 2]);
+    assert.match(flat((await audit(args, io)).out), /1 passing path left out: also listed on another origin/);
+    const emitted = await audit([...args, "--emit-paths"], io);
+    assert.deepEqual(JSON.parse(emitted.out), ["/y"]);
+    assert.match(emitted.err, /1 left out \(not checked on every origin\)/);
+    const only = await audit(["--urls", list, "--max-urls", "1", "--json"], io);
+    assert.deepEqual([only.report.recommendedPaths, only.report.uncheckedPaths], [[], 1]);
+    assert.match(only.report.nextAction, /raise --max-urls/);
+    const all = await audit(["--urls", list, "--json"], io);
+    assert.deepEqual([all.report.recommendedPaths, all.report.uncheckedPaths], [["/x", "/y", "/z"], 0]);
+  });
+
+  test("paths no adapter can enroll and embedded URLs are withheld, and the URL's host is masked", async () => {
+    const io = { fetch: async () => new Response(PASS_HTML, { headers: PUBLIC }) };
+    const paths = ["/ok%20page", "/a*b", "/%zz", "/100%", "/proxy/https://private-host.example/x", "/proxy/https%3A%2F%2Fprivate-host.example%2Fx"];
+    const list = await tempFile(paths.map(p => SITE + p).join("\n"));
+    const { report, out } = await audit(["--urls", list, "--json"], io);
+    assert.deepEqual([report.counts.pass, report.recommendedPaths, report.withheldPaths], [6, ["/ok%20page"], 5]);
+    assert.deepEqual(report.pages.map(p => p.path).filter(p => p.startsWith("/proxy")).sort(), ["/proxy/:redacted", "/proxy/:redacted/x"]);
+    assert.ok(!(out + (await audit(["--urls", list], io)).out).includes("private-host"));
+  });
+
   test("token-like, long and malformed paths are withheld", async () => {
     const token = "0123456789abcdef0123456789abcdef";
     const list = await tempFile([`/ok`, `/share/${token}`, `/${"long-".repeat(40)}`, `/a//b`].map(p => SITE + p).join("\n"));
@@ -370,8 +410,7 @@ describe("options", () => {
   });
 
   test("--actions is read once, applied by path and checked before any request", async () => {
-    const select = (name, value) => ({ name, label: name, type: "select", required: true, options: [{ value, label: value }] });
-    const action = { path: "/products", title: "Check stock", endpoint: "/api/stock", fields: [select("sku", "desk")] };
+    const action = STOCK_ACTION;
     const actions = await tempFile(JSON.stringify([action]), "actions.json");
     const root = await site({ "products.html": PASS_HTML, "other.html": PASS_HTML });
     const { code, report } = await audit(["--dir", root, "--public", "--url-origin", SITE, "--actions", actions, "--markdown", "--json"]);
@@ -386,6 +425,7 @@ describe("options", () => {
     const live = await audit(["--urls", list, "--actions", actions, "--json"], { fetch: async href => (fetched.push(href), new Response(PASS_HTML, { headers: PUBLIC })) });
     assert.deepEqual([live.code, verdicts(live.report)], [4, { "/products": "pass", "/api/stock": "error" }]);
     assert.deepEqual(fetched, [`${SITE}/products`], "an action's endpoint is never requested");
+    assert.equal(pageOf(live.report, "/api/stock").reason, "page_is_action_endpoint");
 
     for (const [config, expected] of [["{", "invalid_actions_config"], [JSON.stringify([{ ...action, title: "", secret: SECRET }]), "invalid_actions_config"]]) {
       const bad = await audit(["--sitemap", `${SITE}/sitemap.xml`, "--actions", await tempFile(config), "--json"], { fetch: noFetch });
@@ -393,6 +433,47 @@ describe("options", () => {
       assert.ok(!bad.out.includes(SECRET));
     }
     assert.equal((await audit(["--urls", list, "--actions", join(dir, "nope"), "--json"], { fetch: noFetch })).report.error.code, "actions_file_not_found");
+  });
+
+  test("--actions leaves pages alone whose path no action can name", async () => {
+    const actions = await tempFile(JSON.stringify([STOCK_ACTION]));
+    const root = await site({ "products.html": PASS_HTML, "my page.html": PASS_HTML, "caf\u00e9.html": PASS_HTML });
+    const { code, report } = await audit(["--dir", root, "--public", "--url-origin", SITE, "--actions", actions, "--json"]);
+    assert.equal(code, 0);
+    assert.deepEqual(report.recommendedPaths, ["/caf%C3%A9", "/my%20page", "/products"]);
+    assert.equal(pageOf(report, "/my%20page").configuredActions.matched, 0);
+    const list = await tempFile(`${SITE}/${"long/".repeat(60)}x\n`);
+    const long = await audit(["--urls", list, "--actions", actions, "--json"], { fetch: async () => new Response(PASS_HTML, { headers: PUBLIC }) });
+    assert.deepEqual([long.code, long.report.withheldPaths], [0, 1]);
+  });
+
+  test("--actions counts the entries that match no audited page, by position only", async () => {
+    const other = { ...STOCK_ACTION, path: `/${SECRET}` };
+    const actions = await tempFile(JSON.stringify([STOCK_ACTION, other, { ...other, endpoint: "/api/other" }]));
+    const args = ["--dir", await site({ "products.html": PASS_HTML }), "--public", "--url-origin", SITE, "--actions", actions];
+    const json = await audit([...args, "--json"]);
+    assert.deepEqual([json.code, json.report.configuredActions], [0, { total: 3, unmatched: [1, 2] }]);
+    const human = await audit(args);
+    assert.match(flat(human.out), /Actions 2 of 3 configured actions matched no audited page \(counting from 0: 1, 2\)/);
+    const emitted = await audit([...args, "--emit-paths"]);
+    assert.match(emitted.err, /2 of 3 configured actions matched no audited page/);
+    assert.ok(!(json.out + human.out + emitted.out + emitted.err).includes(SECRET));
+    const all = await audit([...args.slice(0, -1), await tempFile(JSON.stringify([STOCK_ACTION])), "--json"]);
+    assert.deepEqual(all.report.configuredActions, { total: 1, unmatched: [] });
+    assert.equal((await audit([...args.slice(0, -2), "--json"])).report.configuredActions, undefined);
+  });
+
+  test("--actions needs https, except on a loopback host", async () => {
+    const actions = await tempFile(JSON.stringify([STOCK_ACTION]));
+    const dirArgs = ["--dir", await site({ "products.html": PASS_HTML }), "--public", "--json"];
+    const refused = await audit([...dirArgs, "--url-origin", "http://site.example", "--actions", join(dir, "never-read")]);
+    assert.deepEqual([refused.code, refused.report.verdict], [EXIT_CODES.usage, "usage"]);
+    assert.match(refused.report.error.message, /https/);
+    assert.equal((await audit([...dirArgs, "--url-origin", "http://site.example"])).code, 0);
+    assert.equal((await audit([...dirArgs, "--url-origin", "http://127.0.0.1:8080", "--actions", actions])).code, 0);
+    const list = await tempFile("http://site.example/products\nhttp://site.example/other\n");
+    const live = await audit(["--urls", list, "--actions", actions, "--json"], { fetch: async () => new Response(PASS_HTML, { headers: PUBLIC }) });
+    assert.deepEqual([live.code, pageOf(live.report, "/products").reason, live.report.recommendedPaths], [4, "actions_need_https", ["/other"]]);
   });
 
   test("--user-agent, --markdown-by-accept, --max-bytes and --timeout-ms reach every check", async () => {
