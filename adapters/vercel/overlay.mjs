@@ -33,7 +33,7 @@ import {
   assertActionAllowedByCsp, assertActionEndpoints, assertMiddlewarePath, assertPlainDirectory, checkPaths, createFunctionBundle,
   createInternal404Route, createMiddlewareRoutesForPaths,
   describeAnalytics, describeArgumentError, describeExtras, describePages, hasActiveMetrics, hasExactNames, listPublicFiles,
-  lstatOrNull, optimizeEnrolledHtml, postHogOptionsFromFlags, readActionsFile, realTarget, resolveActions, resolveObservation, resolvePostHog,
+  lstatOrNull, optimizeEnrolledHtml, postHogOptionsFromFlags, readActionIds, readActionsFile, realTarget, resolveActionIds, resolveActions, resolveObservation, resolvePostHog,
   summarizeActions, summarizeObservation, within,
 } from "./prebuilt-bundle.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, checkResponseHeaders } from "./prebuilt-runtime.mjs";
@@ -650,17 +650,22 @@ function removeOverlay(output, { baseConfigBytes, priorConfigBytes, previousFunc
  *   takes or returns them. A reader gets each as a form in the page's compact HTML and in its Markdown. Nobody else
  *   does. They need `siteOrigin`, https: or on a loopback host. Undefined or [] changes nothing, and anything
  *   invalid is refused, also when `enabled` is false. See PREBUILT-ACTIONS.md
+ * @param {Record<string, string> | Map<string, string>} [options.actionIds] an alias for an action by its endpoint path, such
+ *   as `{ "/api/availability": "check_stock" }`. Each page served with that action then adds one marque.action.v1
+ *   `exposure` event with the alias, never the endpoint. With every kind of analytics off, or for an endpoint that no
+ *   page was given, it does nothing, and the output is as it is without it. An invalid entry is refused
  * @param {string} [options.middlewarePath] function name under functions/
  * @param {boolean} [options.quiet]
  * @returns {Promise<object>} a summary. `changed` is false when the output already was as asked.
  *   `routesBefore` and `routesAfter` count config.json's routes, and each `enrolledSummary` entry has the
  *   site's own `responseHeaders` that its compact page carries. With actions, `actions` has each one's `path`,
- *   `endpoint` and `endpointStatus`: "function" when this output has a function there, or else "unverified"
+ *   `endpoint` and `endpointStatus`: "function" when this output has a function there, or else "unverified". With
+ *   `actionIds` that count something, `actionIds` has those aliases by endpoint
  */
 export async function overlayBuildOutput({
   outputDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
   previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null, observeAgents = false,
-  markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, actions, middlewarePath = DEFAULT_MIDDLEWARE_PATH, quiet = false,
+  markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, actions, actionIds, middlewarePath = DEFAULT_MIDDLEWARE_PATH, quiet = false,
 } = {}) {
   if (typeof outputDir !== "string" || outputDir === "") throw new TypeError("marque: outputDir is required");
   if (typeof enabled !== "boolean") throw new TypeError("marque: enabled must be true or false");
@@ -681,6 +686,7 @@ export async function overlayBuildOutput({
   const observation = resolveObservation({
     markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog: posthog,
   });
+  const ids = resolveActionIds(actionIds);
   const prepared = resolveActions(actions, { enabled, paths: enrolled, siteOrigin: origin, middlewarePath });
 
   const output = resolveOutput(outputDir);
@@ -699,7 +705,7 @@ export async function overlayBuildOutput({
   };
   const finish = (changes) => {
     Object.assign(summary, changes);
-    if (!quiet) console.log(describeOverlay(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges }));
+    if (!quiet) console.log(describeOverlay(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
     return summary;
   };
 
@@ -746,6 +752,7 @@ export async function overlayBuildOutput({
 
   const pages = {};
   const markdownHeaders = {};
+  const deliveredActions = {};
   const enrolledSummary = [];
   const staticFiles = listStatic(staticDir);
   for (const enrolledPath of enrolled) {
@@ -753,9 +760,10 @@ export async function overlayBuildOutput({
     if (collision) throw new Error(`marque: ${enrolledPath} is also served by a function: ${collision}`);
     const source = findInStatic(staticDir, staticFiles, overrides, enrolledPath);
     if (!source) throw new Error(`marque: no static HTML file for enrolled path ${enrolledPath}`);
-    const { page, summary: pageSummary, markdownMetadata } = await optimizeEnrolledHtml(
+    const { page, summary: pageSummary, markdownMetadata, deliveredActions: delivered = [] } = await optimizeEnrolledHtml(
       readFileSync(source.file), enrolledPath, source.rel, { markdown, metrics: isMeasured, siteOrigin: origin, actions: prepared });
     pages[enrolledPath] = page;
+    deliveredActions[enrolledPath] = delivered;
     if (page.markdown !== undefined) { // a page without one is only ever HTML, whatever the reader prefers
       // Vercel may put a route's value over the function's own, and Markdown must never be sniffed as HTML.
       if (sniffedBy.has(enrolledPath)) {
@@ -769,8 +777,8 @@ export async function overlayBuildOutput({
   }
   const bundle = createFunctionBundle({
     pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsPostHog: posthog,
-    analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, previewOidcSelfAccess, markdown, metrics: isMeasured, ...observation.options, middlewarePath,
-    generator: "adapters/vercel/overlay.mjs",
+    analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, previewOidcSelfAccess, markdown, metrics: isMeasured, ...observation.options, deliveredActions, actionIds: ids,
+    middlewarePath, generator: "adapters/vercel/overlay.mjs",
   });
 
   const configText = `${json({ ...baseConfig, routes: augmentedRoutes })}\n`;
@@ -792,6 +800,7 @@ export async function overlayBuildOutput({
   return finish({
     changed, routesAfter: augmentedRoutes.length, funcBytes: bundle.bytes, funcGzipBytes: bundle.gzipBytes, enrolledSummary,
     ...summarizeActions(prepared, (endpoint) => ({ endpointStatus: endpointStatus(endpoint) })),
+    ...(bundle.actionIds && { actionIds: bundle.actionIds }),
   });
 }
 
@@ -1021,7 +1030,7 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
  * @param {string} options.staticDir absolute path of the built files; never modified
  * @param {string[]} [options.paths] exact enrolled paths; ignored when `enabled` is false
  * @param {boolean} [options.enabled] whether readers get compact pages
- * @param {boolean} [options.analytics] as in overlayBuildOutput(), like the next fourteen
+ * @param {boolean} [options.analytics] as in overlayBuildOutput(), like the next fifteen
  * @param {boolean} [options.analyticsHttp]
  * @param {object | false} [options.analyticsPostHog]
  * @param {string} [options.analyticsEnv]
@@ -1035,6 +1044,7 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
  * @param {boolean} [options.trustVercelVerifiedBot]
  * @param {object | null} [options.agentIpRanges]
  * @param {object[] | object} [options.actions]
+ * @param {Record<string, string> | Map<string, string>} [options.actionIds]
  * @param {string} [options.middlewarePath]
  * @param {{ src: string, headers: Record<string, string> }[]} [options.headerRules] the header rules
  *   vercel.json sets, as regular expressions. They are checked and carried by compact pages, and left out
@@ -1049,7 +1059,7 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
 export async function buildNativeStaticOutput({
   siteDir, staticDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
   previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null, observeAgents = false,
-  markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, actions, middlewarePath = DEFAULT_MIDDLEWARE_PATH, headerRules = [], assetRoutes = [], crons = [], quiet = false,
+  markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, actions, actionIds, middlewarePath = DEFAULT_MIDDLEWARE_PATH, headerRules = [], assetRoutes = [], crons = [], quiet = false,
 } = {}) {
   for (const [name, dir] of Object.entries({ siteDir, staticDir })) {
     if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new TypeError(`marque: ${name} must be an absolute path`);
@@ -1073,6 +1083,7 @@ export async function buildNativeStaticOutput({
   const checkedCrons = checkCrons(crons);
   const enrolled = enabled ? checkPaths(paths) : [];
   if (enabled && enrolled.length === 0) throw new TypeError("marque: name at least one enrolled path, or turn Marque off");
+  const ids = resolveActionIds(actionIds);
   const prepared = resolveActions(actions, { enabled, paths: enrolled, siteOrigin: origin, middlewarePath });
 
   const output = resolveNativeOutput(siteDir);
@@ -1092,7 +1103,7 @@ export async function buildNativeStaticOutput({
   };
   const finish = (changes) => {
     Object.assign(summary, changes);
-    if (!quiet) console.log(describeNative(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges }));
+    if (!quiet) console.log(describeNative(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
     return summary;
   };
 
@@ -1149,7 +1160,7 @@ export async function buildNativeStaticOutput({
       writeFileSync(stagedConfig, `${json({ version: 3, routes: [...assets, ...siteHeaders, filesystem], overrides, crons: [] })}\n`);
       overlay = await overlayBuildOutput({
         outputDir: staged, paths: enrolled, analytics, analyticsHttp, analyticsPostHog: posthog, analyticsEnv: resolvedAnalyticsEnv,
-        previewOidcSelfAccess, profile, markdown, metrics, siteOrigin: origin, ...observation.options, actions: prepared, middlewarePath, quiet: true,
+        previewOidcSelfAccess, profile, markdown, metrics, siteOrigin: origin, ...observation.options, actions: prepared, actionIds: ids, middlewarePath, quiet: true,
       });
       routes = withoutSiteHeaders(parseConfig(readFileSync(stagedConfig)).routes, {
         middlewarePath, assets, siteHeaders, enrolled, filesystem, signalOptions: observation.signals,
@@ -1193,6 +1204,7 @@ export async function buildNativeStaticOutput({
     emitted: true, changed: true, overrideCount: Object.keys(overrides).length, routesCount: routes.length,
     funcBytes: overlay?.funcBytes ?? 0, funcGzipBytes: overlay?.funcGzipBytes ?? 0, enrolledSummary: overlay?.enrolledSummary ?? [],
     ...(overlay?.actions && { actions: overlay.actions }),
+    ...(overlay?.actionIds && { actionIds: overlay.actionIds }),
   });
 }
 
@@ -1264,7 +1276,7 @@ const FLAGS = {
   "output-dir": { type: "string" }, paths: { type: "string" }, "paths-file": { type: "string" }, off: { type: "boolean" },
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
   "preview-oidc-self-access": { type: "boolean" }, profile: { type: "boolean" }, markdown: { type: "boolean" },
-  metrics: { type: "boolean" }, "site-origin": { type: "string" }, actions: { type: "string" }, "middleware-path": { type: "string" },
+  metrics: { type: "boolean" }, "site-origin": { type: "string" }, actions: { type: "string" }, "action-ids": { type: "string" }, "middleware-path": { type: "string" },
   "observe-agents": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
   quiet: { type: "boolean" }, help: { type: "boolean", short: "h" },
 };
@@ -1293,6 +1305,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
         if (!flags.paths && !flags["paths-file"]) throw new Error("--paths or --paths-file is required unless --off is given");
       }
       if (flags.actions === "") throw new Error("--actions needs a file");
+      if (flags["action-ids"]?.trim() === "") throw new Error("--action-ids needs a file or a JSON object");
       analyticsPostHog = postHogOptionsFromFlags(flags);
     }
   } catch (error) {
@@ -1306,6 +1319,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
   try {
     const listed = () => (flags["paths-file"] ? readPathsFile(flags["paths-file"]) : flags.paths.split(",").map((p) => p.trim()).filter(Boolean));
     const actions = flags.actions === undefined ? undefined : readActionsFile(flags.actions);
+    const actionIds = flags["action-ids"] === undefined ? undefined : readActionIds(flags["action-ids"]);
     const summary = await overlayBuildOutput({
       outputDir: flags["output-dir"],
       paths: flags.off ? [] : listed(),
@@ -1320,6 +1334,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       metrics: flags.metrics,
       siteOrigin: flags["site-origin"],
       actions,
+      actionIds,
       observeAgents: flags["observe-agents"],
       markdownByAccept: flags["markdown-by-accept"],
       trustVercelVerifiedBot: flags["trust-vercel-verified-bot"],
@@ -1328,7 +1343,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
     });
     if (!flags.quiet) log.log(describeOverlay(summary, {
       metrics: flags.metrics, observeAgents: flags["observe-agents"], markdownByAccept: flags["markdown-by-accept"],
-      trustVercelVerifiedBot: flags["trust-vercel-verified-bot"],
+      trustVercelVerifiedBot: flags["trust-vercel-verified-bot"], actionIds: resolveActionIds(actionIds),
     }));
     return 0;
   } catch (error) {

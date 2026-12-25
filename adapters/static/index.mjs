@@ -6,7 +6,7 @@
 // (analytics/; request time only, never during a build). Node 22+, no dependencies, no network.
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
+import { createActionExposureRecorder, createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
 import {
   admitDeclaredActions, compareActionContracts, parseMarkdownActions, selectDeclaredActions, toDeclaredActionContracts,
 } from "../../core/actions.mjs";
@@ -285,7 +285,7 @@ function nativeFormProblem({ options, contracts }, originalHtml) {
  * Compact HTML for a page with configured actions, or an error: a compact page without them is never served.
  * It is read back, so that what counts is what the file says, and it must be smaller than the original.
  */
-function checkActionPage(declared, { html, rawBytes, changed, originalHtml }, snapshot, coreReason) {
+function checkActionPage(declared, { html, rawBytes, changed, originalHtml, delivered }, snapshot, coreReason) {
   const fail = reason => new Error(`could not deliver the configured actions in compact HTML (${reason})`);
   if (!changed || !DELIVERED.has(snapshot?.reason)) {
     const reasons = [snapshot?.reason, coreReason].filter(reason => reason && reason !== "optimized");
@@ -296,7 +296,7 @@ function checkActionPage(declared, { html, rawBytes, changed, originalHtml }, sn
   if (problem === null && !isAllAdded) problem = nativeFormProblem(declared, originalHtml);
   if (problem !== null) throw fail(problem);
   if (Buffer.byteLength(html, "utf8") >= rawBytes) throw fail("over_budget");
-  return { html, rawBytes, changed, originalHtml };
+  return { html, rawBytes, changed, originalHtml, delivered };
 }
 
 /**
@@ -314,17 +314,20 @@ function checkActionPage(declared, { html, rawBytes, changed, originalHtml }, sn
  *
  * `declared` is the page's entry from declareActions(). Such a page needs compact HTML
  * that has every one of its actions, so `allowUnchanged` does not apply to it.
- * @returns {Promise<{ html: string, rawBytes: number, changed: boolean, originalHtml: string }>} `originalHtml`
- *   is the page before core changed it, whose <style> elements say which of its forms are hidden
+ * @returns {Promise<{ html: string, rawBytes: number, changed: boolean, originalHtml: string, delivered?: string[] }>} `originalHtml`
+ *   is the page before core changed it, whose <style> elements say which of its forms are hidden. `delivered` has the
+ *   endpoints of the actions core added, and not of one that a form of the page's own stands in for
  */
 async function toVariant(p, source, { allowUnchanged = false, declared } = {}) {
   if (source == null) throw new Error("source page is missing");
+  const delivered = [];
+  const onActionDelivery = ({ endpoint }) => { delivered.push(endpoint); };
   if (typeof source === "string") {
     if (source.length === 0) throw new Error("source page is empty");
     if (declared) {
       let snapshot = null;
-      const html = optimizeHtml(source, { ...declared.options, onActions: s => { snapshot = s; } });
-      const page = { html, rawBytes: Buffer.byteLength(source, "utf8"), changed: html !== source, originalHtml: source };
+      const html = optimizeHtml(source, { ...declared.options, onActionDelivery, onActions: s => { snapshot = s; } });
+      const page = { html, rawBytes: Buffer.byteLength(source, "utf8"), changed: html !== source, originalHtml: source, delivered };
       return checkActionPage(declared, page, snapshot);
     }
     const { html, changed, reason } = inspectHtml(source);
@@ -345,7 +348,7 @@ async function toVariant(p, source, { allowUnchanged = false, declared } = {}) {
     let original = null;
     let snapshot = null;
     const result = await optimize(probe, source, [p], {
-      ...(declared && { actions: declared.options.actions, url: declared.options.url, onActions: s => { snapshot = s; } }),
+      ...(declared && { actions: declared.options.actions, url: declared.options.url, onActionDelivery, onActions: s => { snapshot = s; } }),
       onDecision: d => { decision = d; },
       onOriginalHtml: text => { original = text; },
     });
@@ -353,7 +356,7 @@ async function toVariant(p, source, { allowUnchanged = false, declared } = {}) {
     if (declared) {
       if (!changed) source.body?.cancel?.().catch(() => {});
       const html = changed ? await result.text() : "";
-      const page = { html, rawBytes: decision?.bytesBefore ?? 0, changed, originalHtml: original ?? html };
+      const page = { html, rawBytes: decision?.bytesBefore ?? 0, changed, originalHtml: original ?? html, delivered };
       return checkActionPage(declared, page, snapshot, decision?.reason);
     }
     // Core reports "no_change" only after every response and HTML check has passed.
@@ -526,7 +529,8 @@ async function toMarkdown(p, { html, rawBytes, originalHtml }, convert, siteOrig
  *   before writeMarkdown, and only for a page with an entry in `markdownHeaders`
  * @param {(path: string) => unknown} [options.removeMarkdownHeaders] like remove, for those headers
  * @param {() => Iterable<string> | Promise<Iterable<string>>} [options.listExistingMarkdownHeaders]
- * @returns {Promise<{ variants: Map<string, string>, markdownVariants: Map<string, string>, markdownHeaders: Map<string, Record<string, string>>, generated: string[], pruned: string[], errors: { path: string, reason: string }[], markdownSkipped: { path: string, reason: string }[] }>}
+ * @returns {Promise<{ variants: Map<string, string>, markdownVariants: Map<string, string>, markdownHeaders: Map<string, Record<string, string>>, generated: string[], pruned: string[], errors: { path: string, reason: string }[], markdownSkipped: { path: string, reason: string }[], deliveredActions: Map<string, string[]> }>}
+ *   `deliveredActions` has the endpoints of the actions this build added to a page, in every variant that page has
  */
 export async function buildVariants({
   read, write, remove, listExisting, paths,
@@ -542,6 +546,7 @@ export async function buildVariants({
   const variants = new Map();
   const markdownVariants = new Map();
   const markdownHeaders = new Map();
+  const deliveredActions = new Map();
   const generated = [];
   const pruned = [];
   const errors = [];
@@ -643,6 +648,7 @@ export async function buildVariants({
       continue;
     }
     variants.set(p, page.html);
+    if (page.delivered?.length > 0) deliveredActions.set(p, page.delivered);
     generated.push(p);
     if (markdown === true) await buildMarkdown(p, page);
   }
@@ -663,7 +669,7 @@ export async function buildVariants({
     else if (!markdownHeaders.has(p)) await dropMarkdownHeaders(p);
   }
 
-  return { variants, markdownVariants, markdownHeaders, generated, pruned, errors, markdownSkipped };
+  return { variants, markdownVariants, markdownHeaders, generated, pruned, errors, markdownSkipped, deliveredActions };
 }
 
 // ---------------------------------------------------------------------------
@@ -870,6 +876,25 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
 // ---------------------------------------------------------------------------
 // Request handling
 
+/** The `analytics` option as collector options, or null when it is off. */
+function collectorOptions(analytics) {
+  const options = typeof analytics === "function" ? { onEvent: analytics } : analytics;
+  return options !== null && typeof options === "object" ? options : null;
+}
+
+const enrollablePaths = paths => (Array.isArray(paths) ? paths.filter(isEnrollablePath) : []);
+
+/**
+ * What records the exposures of a site's actions, or null when `analytics` is off, takes no such events, or no
+ * action has an alias. The handler's own `actionIds` replaces the one in `analytics`, also when it is empty.
+ */
+function createExposures(analytics, paths, actionIds) {
+  const options = collectorOptions(analytics);
+  return options && createActionExposureRecorder({
+    ...options, actionIds: actionIds !== undefined ? actionIds : options.actionIds, paths: enrollablePaths(paths), adapter: "static",
+  });
+}
+
 /**
  * A collector for the `analytics` option, or null when it is off. Off by
  * default: pass a function to receive each event, or createAnalyticsCollector()
@@ -880,9 +905,9 @@ export async function generateStaticDir({ distDir, outDir = DEFAULT_OUT_DIR, pat
  * A hook given only there informs events and never selects a page.
  */
 function createCollector(analytics, paths, { observeAgents, evidenceFor }) {
-  const options = typeof analytics === "function" ? { onEvent: analytics } : analytics;
-  if (options === null || typeof options !== "object") return null;
-  const enrollable = Array.isArray(paths) ? paths.filter(isEnrollablePath) : [];
+  const options = collectorOptions(analytics);
+  if (options === null) return null;
+  const enrollable = enrollablePaths(paths);
   const agents = { observeAgents: observeAgents === true || options.observeAgents === true };
   if (evidenceFor) agents.getAgentEvidence = request => evidenceFor(request) ?? {};
   return createAnalyticsCollector({ ...options, ...agents, paths: enrollable, adapter: "static" });
@@ -927,16 +952,24 @@ function elapsedUs(startedNs) {
   return Number(elapsedNs >= 500n ? (elapsedNs + 500n) / 1000n : 1n);
 }
 
-/** Build and record the response for a variant that was found. */
+/**
+ * Build and record the response for a variant that was found. The returned `event` is what was recorded, if anything.
+ * It is measured here, so whatever counting its actions takes is never part of `processingUs`.
+ */
 function serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs }) {
   const response = variantResponse(body, request.method, { markdown, format, headers });
-  tracker?.recordResponse(response, {
+  const event = tracker?.recordResponse(response, {
     rewritten: true,
     reason: "prebuilt",
     ...(metrics === true ? { ...UNMEASURED, processingUs: elapsedUs(startedNs) } : {}),
     ...(markdown === true || metrics === true ? { format } : {}),
   });
-  return response;
+  return { response, event };
+}
+
+/** Count the actions in a variant that was served. `delivered` has the endpoints of those that Marque added to it. */
+function recordExposures(exposures, request, delivered, { format, event }) {
+  if (delivered.length > 0) exposures.record(request, delivered.map(endpoint => ({ endpoint, format })), { event });
 }
 
 function buildRequest(origin, p) {
@@ -968,18 +1001,21 @@ function buildRequest(origin, p) {
  * `getAgentEvidence(request)` is a synchronous hook for operators whose own edge
  * verifies clients. It returns `{ host: { verified: true, family } }` or other evidence
  * core's classifyAgent() takes, or null when it has nothing to say. Without it every client is only what it claims to be.
- * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, actions?: object[] | object, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null }} options
+ * `actionIds` maps an action's endpoint path to an alias, such as `{ "/api/availability": "check_stock" }`. With
+ * `analytics`, each served page that Marque added such an action to then adds one marque.action.v1 `exposure` event
+ * with the alias, never the endpoint. It replaces `analytics.actionIds`. Invalid entries are ignored.
+ * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, actions?: object[] | object, actionIds?: Record<string, string> | Map<string, string>, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null }} options
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
 export async function createHandleRequest({
   paths, upstream, origin, siteOrigin = null, analytics, markdown = false, metrics = false, prefersMarkdown, htmlToMarkdown,
-  markdownByAccept = false, observeAgents = false, getAgentEvidence, actions,
+  markdownByAccept = false, observeAgents = false, getAgentEvidence, actions, actionIds,
 }) {
   if (typeof upstream !== "function") throw new TypeError("createHandleRequest: upstream is required");
   const publicOrigin = assertSiteOrigin(siteOrigin, "createHandleRequest");
   const prepared = assertActions(actions, { paths, origin: publicOrigin, caller: "createHandleRequest" });
   const base = withoutTrailingSlashes(origin === undefined ? PROBE_ORIGIN : origin);
-  const { variants, markdownVariants, markdownHeaders, errors, markdownSkipped } = await buildVariants({
+  const { variants, markdownVariants, markdownHeaders, errors, markdownSkipped, deliveredActions } = await buildVariants({
     paths,
     markdown,
     siteOrigin: publicOrigin, // never `origin` or `base`: a backend or placeholder host must not reach a reader
@@ -992,6 +1028,7 @@ export async function createHandleRequest({
   const configured = [...paths];
   const evidenceFor = evidenceSource(getAgentEvidence);
   const collector = createCollector(analytics, configured, { observeAgents, evidenceFor });
+  const exposures = createExposures(analytics, configured, actionIds);
 
   async function handleRequest(request) {
     const tracker = collector ? collector.startRequest(request) : null;
@@ -1001,7 +1038,11 @@ export async function createHandleRequest({
       const body = (format === "markdown" ? markdownVariants : variants).get(selected.pathname);
       if (typeof body !== "string") continue;
       const headers = markdownHeaders.get(selected.pathname);
-      return serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
+      const { response, event } = serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
+      if (exposures && request.method === "GET") {
+        recordExposures(exposures, request, deliveredActions.get(selected.pathname) ?? [], { format, event });
+      }
+      return response;
     }
     let response;
     try {
@@ -1023,6 +1064,52 @@ export async function createHandleRequest({
 
 const CONTENT_TYPE = "text/html; charset=utf-8";
 
+/** How core starts the section it adds actions in. Their forms are always root-relative there. */
+const ACTIONS_MARKER = "<section data-marque-actions>";
+
+/**
+ * The endpoints of the actions that the build added to one page of a dist folder. The folder does not say which they
+ * were, so they are read back from the section core puts them in, and not from the page's own forms. A site whose
+ * original page has such a section too leaves no way to tell, and nothing is counted.
+ * @param {string} html the page's compact HTML. A page with actions always has one
+ * @param {string} originalHtml
+ * @returns {string[]}
+ */
+function readAddedActions(html, originalHtml) {
+  const start = html.indexOf(ACTIONS_MARKER);
+  if (start === -1 || originalHtml.includes("data-marque-actions")) return [];
+  const section = html.slice(start, html.indexOf("</section>", start));
+  return extractActions(section).actions.map(({ endpoint }) => endpoint);
+}
+
+/**
+ * Looks up readAddedActions() for a variant that is about to be served. The files are read once for each version of
+ * a variant. A failure, such as a file that a deploy is just replacing, counts nothing and never reaches serving. It
+ * is not remembered, so the next request tries again.
+ */
+function createAddedActionsReader(dist, outDir) {
+  const known = new Map();
+  return async function addedActionsFor(p, format, body) {
+    const key = `${format} ${p}`;
+    if (known.get(key)?.body === body) return known.get(key).endpoints;
+    let endpoints = [];
+    try {
+      const html = format === "html" ? body : await readFile(variantFile(dist, outDir, p), "utf8");
+      if (html.includes(ACTIONS_MARKER)) {
+        endpoints = readAddedActions(html, await readFile(await findSource(dist, p), "utf8"));
+        if (format === "markdown") {
+          const listed = new Set(parseMarkdownActions(body).map(({ endpoint }) => new URL(endpoint, PROBE_ORIGIN).pathname));
+          endpoints = endpoints.filter(endpoint => listed.has(endpoint));
+        }
+      }
+    } catch {
+      return [];
+    }
+    known.set(key, { body, endpoints });
+    return endpoints;
+  };
+}
+
 /**
  * Serve a static dist folder the way nginx.conf and Caddyfile do: the variant
  * when selectVariant matches and the file exists, otherwise the original page.
@@ -1031,17 +1118,23 @@ const CONTENT_TYPE = "text/html; charset=utf-8";
  * `markdown`, `markdownByAccept`, `metrics`, `observeAgents` and `getAgentEvidence`
  * are as in createHandleRequest. Markdown needs a folder
  * built with `markdown: true`, and the server snippets do not offer it.
- * @param {{ distDir: string, outDir?: string, paths: string[], analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean }} options
+ *
+ * `actionIds` is as in createHandleRequest too, for a folder built with `actions`, which this
+ * handler needs no other setting for. The server snippets count no actions, and neither do
+ * the events made from their access logs.
+ * @param {{ distDir: string, outDir?: string, paths: string[], actionIds?: Record<string, string> | Map<string, string>, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createDirHandler({
   distDir, outDir = DEFAULT_OUT_DIR, paths, analytics, markdown = false, metrics = false, prefersMarkdown,
-  markdownByAccept = false, observeAgents = false, getAgentEvidence,
+  markdownByAccept = false, observeAgents = false, getAgentEvidence, actionIds,
 }) {
   const dist = path.resolve(distDir);
   const outRoot = path.join(dist, outDir);
   const evidenceFor = evidenceSource(getAgentEvidence);
   const collector = createCollector(analytics, paths, { observeAgents, evidenceFor });
+  const exposures = createExposures(analytics, paths, actionIds);
+  const addedActionsFor = exposures && createAddedActionsReader(dist, outDir);
   return async function handleRequest(request) {
     const { pathname } = new URL(request.url);
     // Case-insensitive, like the snippets: on macOS/Windows filesystems
@@ -1067,7 +1160,11 @@ export function createDirHandler({
         // of those still carry the page's own robots rules, so they are never dropped.
         continue;
       }
-      return serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
+      const { response, event } = serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
+      if (addedActionsFor && request.method === "GET") {
+        recordExposures(exposures, request, await addedActionsFor(pathname, format, body), { format, event });
+      }
+      return response;
     }
     const source = isEnrollablePath(pathname) ? await findSource(dist, pathname) : null;
     if (!source || inside(outRoot, source)) {

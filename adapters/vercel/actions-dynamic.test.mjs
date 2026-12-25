@@ -596,3 +596,138 @@ describe("vercel dynamic actions: events", () => {
     }
   });
 });
+
+describe("vercel dynamic actions: exposures", () => {
+  const IDS = Object.freeze({ [ENDPOINT]: "check_stock" });
+  const TS = "2026-12-24T12:00:00Z";
+  const exposure = (overrides = {}) => ({
+    schema: "marque.action.v1", ts: TS, environment: "production", adapter: "vercel", page: PATH, action: "check_stock",
+    stage: "exposure", reader: "Claude-User", format: "html", outcome: null, ...overrides,
+  });
+  const isAction = (event) => event.schema === "marque.action.v1";
+
+  /** The site with ACTION on it and aliases for it. `ask()` gives the answer's text or null, its headers, and its events. */
+  function counted(name, { page = site(), analytics = {}, ...options } = {}) {
+    const events = [];
+    const collector = analytics && { now: () => TS, onEvent: (event) => { events.push(event); }, ...analytics };
+    const { send, calls } = ENTRIES[name]({ siteOrigin: SITE_ORIGIN, actions: ACTIONS, actionIds: IDS, ...options, analytics: collector }, page);
+    return {
+      events, calls,
+      async ask(headers = READER, { method = "GET", path = PATH, query = "" } = {}) {
+        events.length = 0;
+        const response = await send(new Request(BASE + path + query, { method, headers }));
+        const isNext = response.headers.get(MIDDLEWARE_NEXT_HEADER) === "1";
+        return { body: isNext ? null : await response.text(), headers: Object.fromEntries(response.headers), all: [...events], exposures: events.filter(isAction) };
+      },
+    };
+  }
+
+  each("one exposure follows the response event, in the format served", async (name) => {
+    for (const options of [{}, { observeAgents: true }, { metrics: true }]) {
+      const r = counted(name, { markdown: true, markdownByAccept: true, ...options });
+      for (const [headers, format, reader] of [[READER, "html", "Claude-User"], [READER_MD, "markdown", "Claude-User"], [CURL, "markdown", null]]) {
+        const { body, all, exposures } = await r.ask(headers);
+        assert.ok(body.includes(ENDPOINT));
+        assert.deepEqual(exposures, [exposure({ format, reader })]);
+        assert.deepEqual(validateAnalyticsEvent(exposures[0]), { ok: true });
+        // The client that only its Accept names has no other event until agents are observed.
+        assert.deepEqual(all.map(isAction), reader === null && !options.observeAgents ? [true] : [false, true]);
+      }
+    }
+  });
+
+  each("without actionIds, analytics or actions, everything is as it was", async (name) => {
+    const plain = await counted(name, { actionIds: undefined }).ask();
+    assert.equal(plain.all.length, 1);
+    for (const actionIds of [null, {}, new Map(), [], "check_stock", { [ENDPOINT]: "Check Stock" }, { [SITE_ORIGIN + ENDPOINT]: "check_stock" }, { "/api/other": "other" }]) {
+      assert.deepEqual(await counted(name, { actionIds }).ask(), plain, JSON.stringify(actionIds));
+    }
+    const on = await counted(name).ask();
+    assert.deepEqual([on.body, on.headers, on.all.filter((event) => !isAction(event))], [plain.body, plain.headers, plain.all]);
+    assert.equal(on.exposures.length, 1);
+    for (const analytics of [null, { onEvent: undefined }, { onEvent: undefined, analyticsEngine: { writeDataPoint() { assert.fail("not for this event"); } }, isInternalSubrequest: () => true }]) {
+      const off = await counted(name, { analytics }).ask();
+      assert.deepEqual([off.body, off.headers, off.all], [plain.body, plain.headers, []]);
+    }
+    assert.deepEqual((await counted(name, { actions: undefined }).ask()).exposures, []);
+  });
+
+  each("the adapter's own option replaces the one in analytics, also when it is empty", async (name) => {
+    for (const [actionIds, want] of [[undefined, ["nested"]], [IDS, ["check_stock"]], [new Map([[ENDPOINT, "from-map"]]), ["from-map"]], [{}, []], [null, []]]) {
+      const { exposures } = await counted(name, { actionIds, analytics: { actionIds: { [ENDPOINT]: "nested" } } }).ask();
+      assert.deepEqual(exposures.map((event) => event.action), want);
+    }
+  });
+
+  each("page aliases, the environment and several actions carry over", async (name) => {
+    const second = { ...ACTION, title: "Check shipping", endpoint: "/api/shipping" };
+    const { all, exposures } = await counted(name, {
+      actions: [ACTION, second, { ...second, endpoint: "/api/unnamed" }], actionIds: { ...IDS, "/api/shipping": "check-shipping" },
+      analytics: { environment: "staging", pageAliases: { [PATH]: "catalog" }, now: undefined },
+    }).ask();
+    assert.deepEqual(exposures.map(({ page, environment, action }) => [page, environment, action]), [["catalog", "test", "check_stock"], ["catalog", "test", "check-shipping"]]);
+    assert.equal(new Set(all.map((event) => event.ts)).size, 1, "one time for the whole request");
+  });
+
+  each("only an answer that has the action counts", async (name) => {
+    const cases = {
+      "no room": [{ page: site(SMALL_HTML) }, READER],
+      "an own form for the endpoint": [{ page: site(HTML.replace("/search", ENDPOINT)) }, READER],
+      "not cacheable": [{ page: site(HTML, { "cache-control": "private" }) }, READER],
+      browser: [{}, BROWSER],
+      crawler: [{}, { "user-agent": "Googlebot/2.1", accept: "text/html" }],
+      query: [{}, READER, { query: "?a=1" }],
+      cookie: [{}, { ...READER, cookie: "a=b" }],
+      conditional: [name === "middleware" ? {} : { page: () => new Response(null, { status: 304 }) }, { ...READER, "if-none-match": '"v1"' }],
+      HEAD: [{}, READER, { method: "HEAD" }],
+      "another page": [{}, READER, { path: OTHER }],
+    };
+    for (const [what, [options, headers, about]] of Object.entries(cases)) {
+      const { exposures } = await counted(name, { markdown: true, markdownByAccept: true, ...options }).ask(headers, about);
+      assert.deepEqual(exposures, [], what);
+    }
+    const down = counted(name, { page: () => { throw new Error("down"); } });
+    if (name === "middleware") await down.ask();
+    else await assert.rejects(down.ask());
+    assert.deepEqual(down.events.map((event) => event.result), ["error"]);
+  });
+
+  each("internal requests are not counted, whoever makes them", async (name) => {
+    const r = counted(name, { markdown: true, markdownByAccept: true, analytics: { internalHeaders: ["x-own"], isInternalSubrequest: (request) => request.headers.has("x-custom") } });
+    for (const header of ["x-own", "x-custom", "x-marque-origin-fetch"]) {
+      for (const headers of [READER, CURL]) assert.deepEqual((await r.ask({ ...headers, [header]: "1" })).all, [], header);
+    }
+  });
+
+  each("waitUntil gets the delivery, and no failure reaches the answer", async (name) => {
+    const plain = await counted(name, { actionIds: undefined }).ask();
+    const waited = [];
+    await counted(name, { waitUntil: (promise) => { waited.push(promise); }, analytics: { onEvent: async () => {} } }).ask();
+    assert.equal(waited.length, 2);
+    await Promise.all(waited);
+    const throws = () => { throw new Error("sink"); };
+    for (const options of [
+      { analytics: { onEvent: throws } }, { analytics: { onEvent: async () => throws() }, waitUntil: throws },
+      { actionIds: { get [ENDPOINT]() { return throws(); } } }, { analytics: { now: throws } }, { analytics: { isInternalSubrequest: throws } },
+    ]) {
+      const { body, headers } = await counted(name, options).ask();
+      assert.deepEqual([body, headers], [plain.body, plain.headers]);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5)); // an unhandled rejection would fail this file
+  });
+
+  test("middleware: the platform's own waitUntil is used", async () => {
+    const waited = [];
+    const middleware = createMiddleware({
+      paths: PATHS, loadPage: () => publicPage(HTML), siteOrigin: SITE_ORIGIN, actions: ACTIONS, actionIds: IDS, analytics: async () => {},
+    });
+    await middleware(new Request(BASE + PATH, { headers: READER }), { waitUntil: (promise) => { waited.push(promise); } });
+    assert.equal(waited.length, 2);
+  });
+
+  each("no endpoint, host, label or header reaches an event", async (name) => {
+    const { all } = await counted(name, { markdown: true }).ask({ ...READER_MD, "x-trace": "c4n4ry" });
+    assert.equal(all.length, 2);
+    for (const secret of [ENDPOINT, TITLE, "example", "c4n4ry", "Desk"]) assert.ok(!JSON.stringify(all).includes(secret), secret);
+  });
+});

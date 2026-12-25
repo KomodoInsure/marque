@@ -14,11 +14,12 @@ import { createHandler as createAws } from "../adapters/aws/handler.mjs";
 import { createOacSignedEvent } from "../adapters/aws/lambda-url-v2.fixtures.mjs";
 import { createHandleRequest as createCloudflare } from "../adapters/cloudflare/index.mjs";
 import { main as staticMain } from "../adapters/static/build.mjs";
-import { createHandleRequest as createStatic, generateStaticDir } from "../adapters/static/index.mjs";
+import { createDirHandler, createHandleRequest as createStatic, generateStaticDir } from "../adapters/static/index.mjs";
 import { createCompactHtmlCache, createHandleRequest as createVercel, createHandler as createVercelHandler } from "../adapters/vercel/index.mjs";
+import { createMiddleware as createVercelMiddleware } from "../adapters/vercel/middleware.mjs";
 import { overlayBuildOutput } from "../adapters/vercel/overlay.mjs";
 import { buildStaticOutput, createOutputRouter } from "../adapters/vercel/prebuilt.mjs";
-import { validateEvent } from "../analytics/schema.mjs";
+import { validateActionEvent, validateEvent } from "../analytics/schema.mjs";
 import { runCli } from "../cli/check.mjs";
 import { compareActionContracts, extractActions, parseMarkdownActions } from "../core/actions.mjs";
 import { htmlToMarkdown, optimize, optimizeHtml, prepareActions, previewActions } from "../core/index.mjs";
@@ -339,6 +340,98 @@ for (const name of NAMES) {
     // 5. Setup
     test("an invalid configuration is refused at setup", { skip: name === "core" && "core has no setup" }, async (t) => {
       for (const actions of [null, COLLISION]) await assert.rejects(async () => openHost(t, name, configured({ actions })), /action/i);
+    });
+  });
+}
+
+// 5. Counting. One map of aliases must mean the same on every adapter. Core has no analytics, and nginx and Caddy serve
+// the files of `static` without any code of Marque's.
+const ACTION_IDS = { [ENDPOINT]: "check_stock" };
+const EXPOSURE_KEYS = ["schema", "ts", "environment", "adapter", "page", "action", "stage", "reader", "format", "outcome"];
+
+/** The adapters that can count, each opened with the `site`, a `keep` for its events, and its own options. */
+const COUNTING = {
+  ...Object.fromEntries(["cloudflare", "vercel dynamic", "aws", "static"].map((name) => [
+    name, (t, { site, keep, ...options }) => HOSTS[name]({ upstream: site, analytics: keep, ...options }),
+  ])),
+  "vercel middleware": (t, { site, keep, ...options }) => {
+    const middleware = createVercelMiddleware({ paths: ENROLLED_PATHS, loadPage: (path) => site(new Request(ORIGIN_URL + path)), analytics: keep, ...options });
+    return async (request) => (await middleware(request)) ?? site(request);
+  },
+  async "static folder"(t, { site, keep, actions, siteOrigin, actionIds, ...options }) {
+    const distDir = await writePages(tempDir(t), site);
+    await generateStaticDir({ distDir, paths: ENROLLED_PATHS, actions, siteOrigin, markdown: options.markdown });
+    return createDirHandler({ distDir, paths: ENROLLED_PATHS, analytics: keep, actionIds, ...options });
+  },
+  async "vercel overlay"(t, { site, keep, ...options }) {
+    const outputDir = await writeOutput(t, site);
+    await overlayBuildOutput({ outputDir, paths: ENROLLED_PATHS, quiet: true, analytics: true, ...options });
+    return withLoggedEvents(await createOutputRouter(outputDir, { baseUrl: ORIGIN_URL }), keep);
+  },
+  async "vercel prebuilt"(t, { site, keep, ...options }) {
+    const [staticDir, outDir] = [await writePages(tempDir(t), site), join(tempDir(t), "out")];
+    const { outputDir } = await buildStaticOutput({ staticDir, outDir, paths: ENROLLED_PATHS, quiet: true, analytics: true, ...options });
+    return withLoggedEvents(await createOutputRouter(outputDir, { baseUrl: ORIGIN_URL }), keep);
+  },
+};
+const ADAPTER_OF = (name) => name.split(" ")[0];
+
+/** A built function writes its events with console.log, one JSON line each. */
+const withLoggedEvents = (router, keep) => async (request) => {
+  const { log } = console;
+  console.log = (line) => { keep(JSON.parse(line)); };
+  try {
+    const response = await router(request);
+    return new Response(await response.text(), { status: response.status, headers: response.headers });
+  } finally {
+    console.log = log;
+  }
+};
+
+for (const [name, open] of Object.entries(COUNTING)) {
+  describe(`${name}: exposures`, () => {
+    /** Every visit's answer, and what was recorded for all of them. */
+    async function visitAll(t, options, specs) {
+      const events = [];
+      const { site = SITE, ...rest } = options;
+      const handle = await open(t, { ...configured({ markdown: true, markdownByAccept: true }), site, keep: (event) => { events.push(event); }, ...rest });
+      const answers = [];
+      for (const spec of specs) answers.push(await snapshot(await handle(makeRequest(spec))));
+      return { answers, events, exposures: events.filter(({ schema }) => schema === "marque.action.v1"), others: events.filter(({ schema }) => schema !== "marque.action.v1") };
+    }
+
+    test("each served page with the mapped action is one event by alias, and nothing else changes", async (t) => {
+      const specs = [
+        read(), readMarkdown(), readMarkdown({ ua: UNKNOWN_AGENT }),
+        // None of these gets a page that Marque added the action to.
+        read({ path: UNCONFIGURED }), { path: PAGE, ua: CHROME }, read({ path: `${PAGE}?plan=team` }), read({ headers: { accept: "text/html", cookie: "kestrel_session=abc" } }), read({ method: "HEAD" }),
+      ];
+      const off = await visitAll(t, {}, specs);
+      const on = await visitAll(t, { actionIds: ACTION_IDS }, specs);
+      assert.deepEqual(off.exposures, []);
+      assert.deepEqual(on.answers, off.answers, "the same responses");
+      const facts = ({ ts, ...event }) => event;
+      assert.deepEqual(on.others.map(facts), off.others.map(facts), "the same other events");
+      assert.deepEqual(on.exposures.map(facts), [["ChatGPT-User", "html"], ["ChatGPT-User", "markdown"], [null, "markdown"]].map(([reader, format]) => ({
+        schema: "marque.action.v1", environment: "production", adapter: ADAPTER_OF(name), page: PAGE, action: "check_stock", stage: "exposure", reader, format, outcome: null,
+      })));
+      for (const event of on.exposures) {
+        assert.deepEqual(Object.keys(event), EXPOSURE_KEYS);
+        assert.deepEqual(validateActionEvent(event), { ok: true });
+        assert.doesNotMatch(JSON.stringify(event), /api|availability|https?:|kestrel|sku/i);
+      }
+      // A response and its exposure have one time.
+      assert.equal(on.exposures[0].ts, on.others[0].ts);
+    });
+
+    test("an empty map, an unmapped action and a form of the page's own count nothing", async (t) => {
+      const own = siteWith(BLOATED_PRICING_HTML.replace("</body>", `${referenceForm(ACTION)}</body>`));
+      for (const options of [{ actionIds: {} }, { actionIds: { "/api/other": "other" } }, { actions: undefined, actionIds: ACTION_IDS }, { site: own, actionIds: ACTION_IDS }]) {
+        const { answers, exposures, others } = await visitAll(t, options, [read(), readMarkdown()]);
+        assert.deepEqual(exposures, []);
+        assert.equal(others.length, 2, "the visits themselves are counted");
+        if (options.actions !== undefined || !("actions" in options)) for (const { body } of answers) assert.ok(body.includes(ENDPOINT));
+      }
     });
   });
 }

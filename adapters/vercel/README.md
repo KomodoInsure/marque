@@ -265,11 +265,11 @@ Copy `core/` and `adapters/vercel/` together when you upgrade. With an older `co
 
 - **Your own `htmlToMarkdown` is not called on these paths.** Core writes their Markdown, so a converter cannot drop or change an action. It still runs for every other enrolled path. Your own `prefersMarkdown` works as before.
 - **These paths skip the [compact page cache](./CACHE.md#which-requests-use-it).** Each reader request loads the page again, even with `cache: true` or a shared store. Other enrolled paths are cached as before.
-- **Events do not change.** They have no field for actions, and calls to your endpoint appear only in your own logs.
+- **Response events do not change.** They have no field for actions, and calls to your endpoint appear only in your own logs. To count the pages served with an action, [give it an alias](#count-the-actions-that-readers-see).
 
 ### Check that the action fits
 
-Every rewritten page must be smaller than the original, action included. The two formats are checked separately, so an action can fit in one and not in the other, and a reader that prefers Markdown gets the one that has it. When neither can carry the action, the [usual size rule](#opt-in-markdown) applies, and the client gets the ordinary compact HTML or Markdown **without** it, as if you had not configured it. Nothing in the events says so. Check both formats after each deployment, and again when the page or the action changes:
+Every rewritten page must be smaller than the original, action included. The two formats are checked separately, so an action can fit in one and not in the other, and a reader that prefers Markdown gets the one that has it. When neither can carry the action, the [usual size rule](#opt-in-markdown) applies, and the client gets the ordinary compact HTML or Markdown **without** it, as if you had not configured it. No response event says so. Check both formats after each deployment, and again when the page or the action changes:
 
 ```sh
 PAGE=https://example.com/products
@@ -278,6 +278,34 @@ curl -s -A 'Claude-User/1.0' -H 'Accept: text/markdown' "$PAGE" | grep '^- Endpo
 ```
 
 The first command must print at least `1`, and the second must print the endpoint on `https://example.com`. If your page already mentions the endpoint, search for the action's title instead. If the action is missing, shorten its labels and options. If only the first prints `0`, compact HTML could not carry the action, and only readers that prefer Markdown get it. If only the second prints nothing, the reader got compact HTML with the action instead, because the Markdown could not carry it or was no smaller.
+
+### Count the actions that readers see
+
+Off by default. With [`analytics`](#opt-in-response-analytics) on, `actionIds` gives an action an alias, by its endpoint path. `createHandler`, `createHandleRequest`, and `createMiddleware` all take it:
+
+```js
+export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
+  paths: MARQUE_PATHS, actions: ACTIONS, siteOrigin: SITE_ORIGIN,
+  analytics: { jsonLog: true, environment: process.env.VERCEL_ENV },
+  actionIds: { "/api/availability": "check_stock" },
+});
+```
+
+Each page served with that action then adds one `marque.action.v1` event, after the unchanged `marque.response.v1`:
+
+```json
+{"schema":"marque.action.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"vercel","page":"/products","action":"check_stock","stage":"exposure","reader":"Claude-User","format":"html","outcome":null}
+```
+
+- **It counts pages served, not calls.** `stage` is always `exposure` here. Your site runs the endpoint, so it counts calls, results, and conversions itself, for example with the [same schema](../../analytics/README.md#action-events). Nothing joins these counts to one another or to a person.
+- **Only what was served counts.** A page without room for its action, a page whose own form already uses the endpoint, an original page, and an error add nothing.
+- **Only aliases are sent.** An event never holds an endpoint, URL, parameter, header, or personal data. An action without an alias is not counted, and its endpoint is never used instead.
+- **An alias** is up to 64 lowercase letters, digits, `_`, and `-`, starting with a letter. Invalid entries are ignored one by one, and never affect a page.
+- **`reader` is `null`** for a client that got Markdown through `markdownByAccept`. It is counted even without `observeAgents`.
+- **An async sink needs `waitUntil`,** as for [response events](#opt-in-response-analytics). `createMiddleware` uses the one in its context if you pass none.
+- `actionIds` replaces `analytics.actionIds`, also when it is empty. There is no environment variable for it.
+
+Before you turn it on, check that your destination [takes these events](../../analytics/README.md#where-action-events-go). Static builds have [a flag for the same](./PREBUILT-ACTIONS.md#count-the-pages-served-with-it).
 
 ### Turning it off, and limits
 
@@ -340,6 +368,7 @@ node .../adapters/vercel/overlay.mjs --output-dir .vercel/output (--paths /a/,/b
 | `--markdown-by-accept` | With `--markdown`, also answer [other clients that prefer Markdown](#other-agents). Off by default. Does nothing without `--markdown` |
 | `--observe-agents` | Let analytics events cover [other agents](#other-agents), and name the agent. Off by default. Does nothing without `--analytics-json`, `--analytics-http`, or `--analytics-posthog` |
 | `--trust-vercel-verified-bot` | With `--observe-agents`, accept [Vercel's word for a verified bot](#trustvercelverifiedbot). Off by default |
+| `--action-ids <file\|json>` | With `--actions` and analytics, [count the pages served with each action](./PREBUILT-ACTIONS.md#count-the-pages-served-with-it) under an alias. Off by default |
 | `--metrics` | Add [serving metrics](#serving-metrics) to each analytics event. Off by default. Does nothing without `--analytics-json`, `--analytics-http`, or `--analytics-posthog` |
 | `--middleware-path <name>` | Function name, one plain path segment. Default `_marque_middleware` |
 | `--quiet` | Print nothing on success |
@@ -607,6 +636,7 @@ The build also runs `core.optimize()` on each enrolled page, verifies the exact 
 | `--observe-agents` | `observeAgents` | Let events cover [other agents](#other-agents), and name the agent. Does nothing with every kind of analytics off |
 | `--trust-vercel-verified-bot` | `trustVercelVerifiedBot` | With `observeAgents`, accept [Vercel's word for a verified bot](#trustvercelverifiedbot) |
 | | `agentIpRanges` | With `observeAgents`, the [IP ranges that agents' operators publish](#agentipranges). In code only |
+| `--action-ids <file\|json>` | `actionIds` | With `actions` and analytics, [count the pages served with each action](./PREBUILT-ACTIONS.md#count-the-pages-served-with-it) under an alias. An object in code |
 | `--metrics` | `metrics` | Add [serving metrics](#serving-metrics) to each event. Does nothing with every kind of analytics off |
 | `--trailing-slash` | `trailingSlash` | Redirect `/a` to `/a/` |
 | `--clean-urls` | `cleanUrls` | Redirect `/a.html` and `/a/index.html` to the page's own URL |

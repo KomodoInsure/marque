@@ -797,7 +797,7 @@ describe("cloudflare: optional onDecision hook", () => {
     assert.ok(code.includes("const pathnameOf = (request) => new URL(request.url).pathname;"), "only the path is read from the request's URL");
     assert.equal(code.split("request.url").length - 1, 1);
     // Those options are only ever the isolated observer, the policy below, the public URL for Markdown and actions, the prepared actions and, when timed, a hook that reads the clock.
-    assert.match(code, /const\s+options\s*=\s*\{\s*\.\.\.\(observer\s*\?\s*\{\s*onDecision:\s*observer\s*\}\s*:\s*\{\}\),\s*\.\.\.policy,\s*\.\.\.\(markdown\s*\|\|\s*activeActions\s*!==\s*null\s*\?\s*\{\s*url:\s*siteOrigin\s*\+\s*pathnameOf\(request\)\s*\}\s*:\s*\{\}\),\s*\.\.\.\(activeActions\s*!==\s*null\s*\?\s*\{\s*actions:\s*activeActions\s*\}\s*:\s*\{\}\),\s*\.\.\.\(isTimed\s*\?\s*\{\s*onProcessingStart:\s*\(\)\s*=>\s*\{\s*startedAt\s*=\s*monotonicNow\(\);\s*\}\s*\}\s*:\s*\{\}\),?\s*\};/);
+    assert.match(code, /const\s+options\s*=\s*\{\s*\.\.\.\(observer\s*\?\s*\{\s*onDecision:\s*observer\s*\}\s*:\s*\{\}\),\s*\.\.\.policy,\s*\.\.\.\(markdown\s*\|\|\s*activeActions\s*!==\s*null\s*\?\s*\{\s*url:\s*siteOrigin\s*\+\s*pathnameOf\(request\)\s*\}\s*:\s*\{\}\),\s*\.\.\.\(activeActions\s*!==\s*null\s*\?\s*\{\s*actions:\s*activeActions\s*\}\s*:\s*\{\}\),\s*\.\.\.\(recordExposures\s*!==\s*null\s*\?\s*\{\s*onActionDelivery:\s*\(delivery\)\s*=>\s*\{\s*delivered\.push\(delivery\);\s*\}\s*\}\s*:\s*\{\}\),\s*\.\.\.\(isTimed\s*\?\s*\{\s*onProcessingStart:\s*\(\)\s*=>\s*\{\s*startedAt\s*=\s*monotonicNow\(\);\s*\}\s*\}\s*:\s*\{\}\),?\s*\};/);
     // Actions need a trusted site origin, and never reach the policy.
     assert.ok(code.includes("const activeActions = actions !== null && actions.actions.length > 0 && isTrustedActionOrigin(siteOrigin) ? actions : null;"));
     // markdownByAccept needs Markdown, which needs a site origin, and its evidence comes from the original request.
@@ -4197,6 +4197,258 @@ describe("cloudflare: site-configured actions", () => {
     assert.deepEqual(events.map((event) => Object.keys(event)), [base, [...base, "metrics"], base, [...base, "metrics"]]);
     assert.deepEqual(decisions.map((decision) => Object.keys(decision).length), [4, 5, 4, 5]);
     assert.deepEqual(events.map((event) => event.htmlBytesAfter), bodies.map((body) => Buffer.byteLength(body)));
+  });
+
+  describe("exposures: actionIds and MARQUE_ACTION_IDS", () => {
+    const IDS = Object.freeze({ [ENDPOINT]: "check_stock" });
+    const JSON_IDS = JSON.stringify(IDS);
+    const NOW = () => "2026-12-24T12:00:00Z";
+    const ENV_ON = Object.freeze({ MARQUE_ANALYTICS_JSON: "true", MARQUE_ACTION_IDS: JSON_IDS });
+    const exposure = (overrides = {}) => ({
+      schema: "marque.action.v1", ts: NOW(), environment: "production", adapter: "cloudflare", page: PAGE, action: "check_stock",
+      stage: "exposure", reader: "Claude-User", format: "html", outcome: null, ...overrides,
+    });
+    const isAction = (event) => event.schema === "marque.action.v1";
+    const actionsOf = (events) => events.filter(isAction);
+    const labels = (events) => actionsOf(events).map((event) => event.action);
+    const siteOptions = (options) => ({ paths: PATHS, upstream: htmlOrigin, siteOrigin: SITE, actions: ACTIONS, ...options });
+    /** A Worker and a handler over the same site, and the events that their one callback got. */
+    function counting({ analytics: given = {}, ...options } = {}) {
+      const events = [];
+      const config = siteOptions({ actionIds: IDS, analytics: { now: NOW, onEvent: (event) => { events.push(event); }, ...given }, ...options });
+      return { events, worker: createWorker(config), handler: createHandleRequest(config) };
+    }
+    /** Every JSON line that `run` logs, parsed. */
+    async function linesOf(t, run) {
+      const lines = [];
+      const log = t.mock.method(console, "log", (line) => { lines.push(JSON.parse(line)); });
+      try {
+        await run();
+      } finally {
+        log.mock.restore();
+      }
+      return lines;
+    }
+
+    test("one exposure follows the response event, in the format served, from both factories", async () => {
+      const { events, worker: w, handler } = counting({ markdown: true });
+      for (const send of [handler, (request) => ask(w, {}, request)]) {
+        for (const [accept, format] of [["text/html", "html"], [PREFERS_MARKDOWN, "markdown"]]) {
+          events.length = 0;
+          assert.ok(await hasAction(await send(from(accept))));
+          assert.deepEqual(events.map((event) => event.schema), ["marque.response.v1", "marque.action.v1"]);
+          assert.deepEqual(events[1], exposure({ format }));
+          assert.deepEqual(analytics.validateActionEvent(events[1]), { ok: true });
+        }
+      }
+    });
+
+    test("without actionIds nothing changes: core's options, the response and every event", async (t) => {
+      const { createWorker: create, createHandleRequest: createHandler, calls } = await loadRecorded(t);
+      const run = async (extra, env) => {
+        const events = [];
+        const options = siteOptions({ analytics: { now: NOW, onEvent: (event) => { events.push(event); } }, ...extra });
+        calls.optimize.length = 0;
+        const served = [await snapshot(await ask(create(options), env)), await snapshot(await createHandler(options)(from("text/html")))];
+        return { events, served, keys: calls.optimize.map((args) => Object.keys(args[3])) };
+      };
+      const want = await run({}, {});
+      assert.deepEqual(want.keys, [["onDecision", "url", "actions"], ["onDecision", "url", "actions"]]);
+      assert.equal(want.events.length, 2);
+      const off = [undefined, null, {}, new Map(), [], "check_stock", { "/api/other?x=1": "a" }, { [ENDPOINT]: "Check Stock" }, { [ENDPOINT]: "https://x.example" }];
+      for (const actionIds of off) assert.deepEqual(await run({ actionIds }, {}), want, JSON.stringify(actionIds));
+      assert.deepEqual(await run({}, { MARQUE_ACTION_IDS: "" }), want);
+      // An alias that no action uses adds no event either.
+      assert.deepEqual(actionsOf((await run({ actionIds: { "/api/other": "other" } }, {})).events), []);
+      // Counting changes neither the response nor the response events.
+      const on = await run({ actionIds: IDS }, {});
+      assert.deepEqual([on.served, on.events.filter((event) => !isAction(event))], [want.served, want.events]);
+      assert.equal(actionsOf(on.events).length, 2);
+    });
+
+    test("nothing is counted without analytics or without actions", async (t) => {
+      const lines = await linesOf(t, async () => {
+        for (const options of [{ actionIds: IDS }, { actionIds: IDS, analytics: null }, { actionIds: IDS, analytics: {} }]) {
+          assert.ok(await hasAction(await ask(createWorker(siteOptions(options)), { MARQUE_ACTION_IDS: JSON_IDS })));
+          assert.ok(await hasAction(await createHandleRequest(siteOptions(options))(from("text/html"))));
+        }
+      });
+      assert.deepEqual(lines, []);
+      const { events, worker: w, handler } = counting({ actions: undefined });
+      await ask(w, { MARQUE_ACTION_IDS: JSON_IDS });
+      await handler(from("text/html"));
+      assert.deepEqual(events.map((event) => event.schema), ["marque.response.v1", "marque.response.v1"]);
+    });
+
+    test("the top-level option replaces analytics.actionIds, also when it is empty", async () => {
+      for (const [actionIds, want] of [[undefined, ["nested"]], [IDS, ["check_stock"]], [new Map([[ENDPOINT, "from-map"]]), ["from-map"]], [{}, []], [null, []]]) {
+        const { events, worker: w, handler } = counting({ actionIds, analytics: { actionIds: { [ENDPOINT]: "nested" } } });
+        await ask(w);
+        assert.deepEqual(labels(events), want);
+        await handler(from("text/html"));
+        assert.deepEqual(labels(events), [...want, ...want]);
+      }
+    });
+
+    test("MARQUE_ACTION_IDS: unset or empty keeps the code, any other value replaces it, and an invalid one counts nothing", async () => {
+      const { events, worker: w } = counting();
+      const cases = [
+        [undefined, ["check_stock"]], ["", ["check_stock"]], [JSON.stringify({ [ENDPOINT]: "from-env" }), ["from-env"]], ["{}", []],
+        ["{", []], ["null", []], ["[]", []], ['"check_stock"', []], [JSON.stringify([[ENDPOINT, "x"]]), []], [42, []], [null, []],
+        [JSON.stringify({ [ENDPOINT]: "Not Safe" }), []], [JSON.stringify({ [SITE + ENDPOINT]: "check_stock" }), []],
+        // One bad entry costs only itself.
+        [JSON.stringify({ [ENDPOINT]: "kept", "/api/x?y": "a", "/api/z": 1 }), ["kept"]],
+      ];
+      const want = await plainWithActions();
+      for (const [MARQUE_ACTION_IDS, expected] of [...cases, ...cases.toReversed()]) {
+        events.length = 0;
+        assert.deepEqual(await snapshot(await ask(w, { MARQUE_ACTION_IDS })), want);
+        assert.deepEqual(labels(events), expected, String(MARQUE_ACTION_IDS));
+        assert.equal(events.length, expected.length + 1);
+      }
+    });
+    const plainWithActions = async () => snapshot(await ask(createWorker(siteOptions())));
+
+    test("env alone turns it on, and MARQUE_ANALYTICS_ENABLED \"false\" ignores its variable", async (t) => {
+      const w = createWorker({ paths: PATHS, upstream: htmlOrigin });
+      const env = { ...ENV_ON, MARQUE_ACTIONS: JSON_ACTIONS, MARQUE_SITE_ORIGIN: SITE };
+      const run = (extra) => linesOf(t, () => ask(w, { ...env, ...extra }));
+      const [response, action] = await run({ MARQUE_ANALYTICS_ENV: "staging" });
+      assert.equal(response.schema, "marque.response.v1");
+      assert.deepEqual(action, exposure({ ts: response.ts, environment: "test" }));
+      const aliased = await run({ MARQUE_ANALYTICS_PAGE_ALIASES: JSON.stringify({ [PAGE]: "catalog" }) });
+      assert.deepEqual(aliased.map((event) => event.page), ["catalog", "catalog"]);
+      assert.deepEqual(await run({ MARQUE_ANALYTICS_ENABLED: "false" }), []);
+
+      const { events, worker: coded } = counting();
+      await ask(coded, { MARQUE_ANALYTICS_ENABLED: "false", MARQUE_ACTION_IDS: JSON.stringify({ [ENDPOINT]: "from-env" }) });
+      assert.deepEqual(labels(events), ["check_stock"]);
+    });
+
+    test("requests with different env never share an alias, label or destination, and the cache is bounded", async (t) => {
+      const { events, worker: w } = counting();
+      for (const round of [0, 1]) {
+        for (let i = 0; i < 20; i++) {
+          events.length = 0;
+          const env = { MARQUE_ACTION_IDS: JSON.stringify({ [ENDPOINT]: `alias-${i}` }), MARQUE_ANALYTICS_ENV: i % 2 ? "test" : "production", MARQUE_ANALYTICS_JSON: i % 3 ? "false" : "true" };
+          const lines = await linesOf(t, () => ask(w, env));
+          assert.deepEqual(actionsOf(events), [exposure({ action: `alias-${i}`, environment: i % 2 ? "test" : "production" })], `${round} ${i}`);
+          assert.equal(actionsOf(lines).length, i % 3 ? 0 : 1);
+        }
+      }
+      events.length = 0;
+      await ask(w, { MARQUE_PATHS: OTHER });
+      assert.deepEqual(actionsOf(events), [], "the action's page is not enrolled here");
+    });
+
+    test("Analytics Engine gets no action event, and alone it counts none", async (t) => {
+      const points = [];
+      const dataset = () => ({ writeDataPoint: (point) => { points.push(point); } });
+      const env = { MARQUE_ANALYTICS: dataset(), MARQUE_AGENT_ANALYTICS: dataset(), MARQUE_OBSERVE_AGENTS: "true", MARQUE_ACTION_IDS: JSON_IDS };
+      const options = { actionIds: IDS, analytics: { analyticsEngine: dataset(), agentAnalyticsEngine: dataset() }, observeAgents: true };
+      const alone = await linesOf(t, () => ask(createWorker(siteOptions(options)), env));
+      assert.deepEqual(alone, []);
+      assert.equal(points.length, 2, "the response event, once per dataset");
+      const both = await linesOf(t, () => ask(createWorker(siteOptions(options)), { ...env, MARQUE_ANALYTICS_JSON: "true" }));
+      assert.deepEqual(both.map((event) => event.schema), ["marque.response.v1", "marque.action.v1"]);
+      assert.equal(points.length, 4);
+      assert.doesNotMatch(JSON.stringify(points), /marque\.action|check_stock/);
+    });
+
+    test("a client that got Markdown by its Accept is counted without a reader, observed or not", async () => {
+      for (const observeAgents of [false, true]) {
+        const { events, worker: w, handler } = counting({ markdown: true, markdownByAccept: true, observeAgents });
+        for (const send of [handler, (request) => ask(w, {}, request)]) {
+          events.length = 0;
+          assert.ok(await hasAction(await send(from(MARKDOWN, { ua: "curl/8" }))));
+          assert.deepEqual(actionsOf(events), [exposure({ reader: null, format: "markdown" })]);
+          assert.equal(events.length, observeAgents ? 2 : 1);
+        }
+      }
+    });
+
+    test("only a page that was served with the action counts", async () => {
+      const upstreams = {
+        "the origin's own Markdown": [varyingOrigin, from(PREFERS_MARKDOWN)],
+        "an error page": [async () => new Response(HTML, { status: 500, headers: { "content-type": "text/html" } }), from("text/html")],
+        "a page with no room": [async () => new Response(`<!doctype html><html><head><title>x</title></head><body><p>${FACT}</p></body></html>`, { headers: { "content-type": "text/html" } }), from("text/html")],
+        "a page with the same form of its own": [async () => new Response(HTML.replace("</body>", `<form method="get" action="${ENDPOINT}"><label>Q <input name="q"></label><button>Go</button></form></body>`), { headers: { "content-type": "text/html" } }), from("text/html")],
+        "another page": [htmlOrigin, from("text/html", { path: OTHER })],
+        "a browser": [htmlOrigin, from("text/html", { ua: BROWSER_UA })],
+        "a crawler": [htmlOrigin, from("text/html", { ua: "Googlebot/2.1" })],
+        "a query": [htmlOrigin, from("text/html", { path: `${PAGE}?a=1` })],
+        "HEAD": [htmlOrigin, from("text/html", { method: "HEAD" })],
+      };
+      for (const [what, [upstream, request]] of Object.entries(upstreams)) {
+        const { events, worker: w, handler } = counting({ upstream, markdown: true });
+        await (await ask(w, {}, request.clone())).text();
+        await (await handler(request.clone())).text();
+        assert.deepEqual(actionsOf(events), [], what);
+      }
+      const { events, worker: broken } = counting({ upstream: async () => { throw new Error("down"); } });
+      await assert.rejects(ask(broken));
+      assert.deepEqual(actionsOf(events), []);
+    });
+
+    test("internal subrequests are not counted, whoever makes them", async () => {
+      const analyticsOptions = { internalHeaders: ["x-own"], isInternalSubrequest: (request) => request.headers.has("x-custom") };
+      const { events, worker: w, handler } = counting({ analytics: analyticsOptions, markdown: true, markdownByAccept: true });
+      for (const name of [...analytics.INTERNAL_SUBREQUEST_HEADERS, "x-own", "x-custom"]) {
+        for (const request of [() => from("text/html", { headers: { [name]: "1" } }), () => from(MARKDOWN, { ua: "curl/8", headers: { [name]: "1" } })]) {
+          await ask(w, {}, request());
+          await handler(request());
+        }
+      }
+      assert.deepEqual(events, []);
+    });
+
+    test("ctx.waitUntil gets the delivery, and failures of any part never change the response", async (t) => {
+      const settled = trackRejections(t);
+      const want = await plainWithActions();
+      const waited = [];
+      const sink = async () => {};
+      const w = createWorker(siteOptions({ actionIds: IDS, analytics: sink }));
+      assert.deepEqual(await snapshot(await w.fetch(from("text/html"), {}, { waitUntil: (promise) => { waited.push(promise); } })), want);
+      assert.equal(waited.length, 2);
+      await Promise.all(waited);
+
+      const fails = [() => { throw new Error("sink"); }, () => Promise.reject(new Error("sink"))];
+      const contexts = [undefined, null, {}, { waitUntil() { throw new Error("ctx"); } }, { get waitUntil() { throw new Error("ctx"); } }];
+      for (const analyticsOption of fails) {
+        for (const ctx of contexts) {
+          const failing = createWorker(siteOptions({ actionIds: IDS, analytics: analyticsOption }));
+          assert.deepEqual(await snapshot(await failing.fetch(from("text/html"), {}, ctx)), want);
+        }
+      }
+      const hostile = { get [ENDPOINT]() { throw new Error("ids"); } };
+      for (const options of [{ actionIds: hostile, analytics: sink }, { analytics: { onEvent: sink, actionIds: hostile } }]) {
+        assert.deepEqual(await snapshot(await ask(createWorker(siteOptions(options)))), want);
+      }
+      assert.deepEqual(await settled(), []);
+    });
+
+    test("no endpoint, host, query, header or label reaches an event", async (t) => {
+      const CANARY = "c4n4ry";
+      const endpoint = `/api/${CANARY}`;
+      const actions = [{ ...ACTIONS[0], endpoint, title: `Check ${CANARY}` }];
+      const events = [];
+      const w = createWorker(siteOptions({ actions, actionIds: { [endpoint]: "check_stock", "/api/other": CANARY }, analytics: (event) => { events.push(event); } }));
+      const lines = await linesOf(t, () => ask(w, { MARQUE_ANALYTICS_JSON: "true" }, from("text/html", { host: `https://${CANARY}.workers.dev`, headers: { "x-trace": CANARY } })));
+      assert.deepEqual([labels(events), labels(lines)], [["check_stock"], ["check_stock"]]);
+      assert.doesNotMatch(JSON.stringify([events, lines]), new RegExp(CANARY));
+    });
+
+    test("wrangler.toml and the README show the variable, and their example works", async (t) => {
+      const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+      const readme = readFileSync(join(here, "README.md"), "utf8");
+      assert.ok(!toml.replace(/#.*$/gm, "").includes("MARQUE_ACTION_IDS"));
+      for (const text of [toml, readme]) {
+        const example = text.match(/^(?:# | *)MARQUE_ACTION_IDS = '(\{.*\})'$/m)?.[1];
+        const lines = await linesOf(t, () => ask(createWorker(siteOptions()), { ...ENV_ON, MARQUE_ACTION_IDS: example }));
+        assert.deepEqual(labels(lines), ["check_stock"]);
+      }
+      assert.match(readme, /Analytics Engine[^\n]*marque\.action\.v1|marque\.action\.v1[^\n]*Analytics Engine/);
+    });
   });
 
   const bun = spawnSync("bun", ["--version"], { encoding: "utf8" });

@@ -21,19 +21,19 @@ export { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, createMiddleware } fro
  * terminates the loop.
  * Every option but `upstream` is as for createHandler(). The routing rules get the ones that bring more
  * requests to the handler, too, as far as each has something to do.
- * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function, cache?: boolean | object | null, markdown?: boolean, markdownByAccept?: boolean, observeAgents?: boolean, trustVercelVerifiedBot?: boolean, getAgentEvidence?: Function | null, metrics?: boolean, siteOrigin?: string | null, nowMs?: Function, readRegion?: Function, htmlToMarkdown?: Function, prefersMarkdown?: Function, actions?: object[] }} options
+ * @param {{ paths: string[], upstream: (r: Request) => Promise<Response>, loadPage?: Function, prefix?: string, analytics?: Function | object | null | false, waitUntil?: Function, cache?: boolean | object | null, markdown?: boolean, markdownByAccept?: boolean, observeAgents?: boolean, trustVercelVerifiedBot?: boolean, getAgentEvidence?: Function | null, metrics?: boolean, siteOrigin?: string | null, nowMs?: Function, readRegion?: Function, htmlToMarkdown?: Function, prefersMarkdown?: Function, actions?: object[], actionIds?: Record<string, string> | Map<string, string> }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createHandleRequest({
   paths, upstream, loadPage, prefix = "/api/marque", analytics, waitUntil, cache,
   markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot, getAgentEvidence, metrics, siteOrigin, nowMs, readRegion,
-  htmlToMarkdown, prefersMarkdown, actions,
+  htmlToMarkdown, prefersMarkdown, actions, actionIds,
 }) {
   const { markdown: isMarkdownOn, ...signals } = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
   const rules = marqueRewrites(paths, { prefix, ...signals });
   const handlers = createHandler({
     paths, prefix, loadPage, analytics, waitUntil, cache, upstream: (request) => route(request),
-    markdown: isMarkdownOn, ...signals, getAgentEvidence, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions,
+    markdown: isMarkdownOn, ...signals, getAgentEvidence, metrics, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, actionIds,
   });
 
   // The handler's route (app/api/marque/[...path]/route.js) is directly

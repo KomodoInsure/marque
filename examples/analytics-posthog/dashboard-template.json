@@ -381,6 +381,98 @@
         "chartSettings": {}
       },
       "standaloneSql": "SELECT\n  properties.marque_page AS page,\n  properties.marque_compression AS encoding,\n  coalesce(nullIf(toString(properties.marque_format), ''), '(unreported)') AS format,\n  count() AS estimated_responses,\n  sum(toInt64OrZero(toString(properties.marque_compressed_bytes_before))) AS est_compressed_bytes_before,\n  sum(toInt64OrZero(toString(properties.marque_compressed_bytes_after))) AS est_compressed_bytes_after,\n  sum(toInt64OrZero(toString(properties.marque_compressed_bytes_saved))) AS est_compressed_bytes_saved,\n  round(100.0 * sum(toInt64OrZero(toString(properties.marque_compressed_bytes_saved))) / nullIf(sum(toInt64OrZero(toString(properties.marque_compressed_bytes_before))), 0), 1) AS est_percent_saved\nFROM events\nWHERE event = 'marque_reader_response'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND coalesce(toString(properties.marque_compressed_bytes_estimated), 'false') = 'true'\n  AND properties.marque_compression IN ('br', 'gzip')\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY page, encoding, format\nORDER BY est_compressed_bytes_saved DESC, page ASC, encoding ASC, format ASC\nLIMIT 50"
+    },
+    {
+      "key": "action_exposures_by_format",
+      "name": "Actions shown · site.example (production)",
+      "legacyNames": [],
+      "description": "How often a compact page showed each configured action, by alias and format, which is a total of its own and does not say that anyone used the action.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:action_exposures_by_format"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_action AS action,\n  properties.marque_format AS format,\n  count() AS exposures,\n  uniqExact(properties.marque_page) AS pages,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'exposure'\n  AND {filters}\nGROUP BY action, format\nORDER BY exposures DESC, action ASC, format ASC\nLIMIT 1000"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_action AS action,\n  properties.marque_format AS format,\n  count() AS exposures,\n  uniqExact(properties.marque_page) AS pages,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'exposure'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY action, format\nORDER BY exposures DESC, action ASC, format ASC\nLIMIT 1000"
+    },
+    {
+      "key": "action_invocations",
+      "name": "Action calls · site.example (production)",
+      "legacyNames": [],
+      "description": "How often your endpoint reported a call of each action, by alias, from any client and not only from readers that Marque showed it to.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:action_invocations"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_action AS action,\n  count() AS invocations,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'invocation'\n  AND {filters}\nGROUP BY action\nORDER BY invocations DESC, action ASC\nLIMIT 1000"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_action AS action,\n  count() AS invocations,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'invocation'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY action\nORDER BY invocations DESC, action ASC\nLIMIT 1000"
+    },
+    {
+      "key": "action_outcomes_by_result",
+      "name": "Action results · site.example (production)",
+      "legacyNames": [],
+      "description": "The results that your site reported for each action, by alias and outcome, which is a total of its own and not a share of the calls.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:action_outcomes_by_result"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_action AS action,\n  properties.marque_action_outcome AS outcome,\n  count() AS outcomes,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'outcome'\n  AND {filters}\nGROUP BY action, outcome\nORDER BY outcomes DESC, action ASC, outcome ASC\nLIMIT 1000"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_action AS action,\n  properties.marque_action_outcome AS outcome,\n  count() AS outcomes,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'outcome'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY action, outcome\nORDER BY outcomes DESC, action ASC, outcome ASC\nLIMIT 1000"
+    },
+    {
+      "key": "action_conversions",
+      "name": "Action conversions · site.example (production)",
+      "legacyNames": [],
+      "description": "The conversions that your site reported for each action, by alias, which is a total of its own and does not show that an assistant led to them.",
+      "tags": [
+        "marque:managed",
+        "marque:dashboard:reader-delivery:v1",
+        "marque:site:site.example",
+        "marque:env:production",
+        "marque:panel:action_conversions"
+      ],
+      "query": {
+        "kind": "DataVisualizationNode",
+        "source": {
+          "kind": "HogQLQuery",
+          "query": "SELECT\n  properties.marque_action AS action,\n  count() AS conversions,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'conversion'\n  AND {filters}\nGROUP BY action\nORDER BY conversions DESC, action ASC\nLIMIT 1000"
+        },
+        "display": "ActionsTable",
+        "chartSettings": {}
+      },
+      "standaloneSql": "SELECT\n  properties.marque_action AS action,\n  count() AS conversions,\n  max(timestamp) AS last_seen\nFROM events\nWHERE event = 'marque_action'\n  AND properties.marque_site = 'site.example'\n  AND properties.marque_environment = 'production'\n  AND properties.marque_action_stage = 'conversion'\n  AND timestamp >= now() - INTERVAL 14 DAY\nGROUP BY action\nORDER BY conversions DESC, action ASC\nLIMIT 1000"
     }
   ]
 }

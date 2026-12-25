@@ -1,6 +1,6 @@
 # Marque static adapter
 
-Use this adapter for prebuilt static pages served by nginx, Caddy, or a Node server you control. A build step writes a compact copy of each enrolled page to `dist/_marque/`, and the server sends that copy to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) while sending the original file to everyone else. There is no runtime HTML parsing, no DNS or host move, no WAF, and no new service.
+Use this adapter for prebuilt static pages served by nginx, Caddy, or a Node server you control. A build step writes a compact copy of each enrolled page to `dist/_marque/`, and the server sends that copy to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) while sending the original file to everyone else. There is no runtime HTML parsing (except in a Node handler that [counts actions](#count-the-actions-that-readers-see)), no DNS or host move, no WAF, and no new service.
 
 ## Setup
 
@@ -158,7 +158,7 @@ An action is a read-only `GET` form you declare for one exact page, such as a st
 
 **Your own `htmlToMarkdown`** also gets `path` and `actions` for a page with actions. Pass its options on to core's `htmlToMarkdown`, or write the `## Actions` section the same way. The build reads the result back, and skips the Markdown if an action is missing or its endpoint, fields or values changed.
 
-**nginx and Caddy serve actions in compact HTML only.** They ignore `Accept`, as [above](#opt-in-markdown), and need no change for this. Send the endpoint to your backend with a `location` or `handle` of its own, as for any other route.
+**nginx and Caddy serve actions in compact HTML only.** They ignore `Accept`, as [above](#opt-in-markdown), and need no change for this. They cannot [count them](#count-the-actions-that-readers-see). Send the endpoint to your backend with a `location` or `handle` of its own, as for any other route.
 
 ## Verify
 
@@ -227,6 +227,32 @@ const getAgentEvidence = (request) => {
 - It must be synchronous. If it throws or returns a promise, there is no evidence: unnamed clients get the original page, and named readers are served as they are without a hook.
 - It is asked at most once per request. As an option of the handler it informs both events and which page is served, with or without `markdownByAccept`. Evidence only ever keeps the original page, such as for a verified `GPTBot` that calls itself `Claude-User`. A `verifySignature` callback in it also runs at most once per request. Inside `analytics` it informs events only.
 
+#### Count the actions that readers see
+
+With [actions](#opt-in-actions) in the build, `actionIds` gives an action an alias for analytics, by its endpoint path. It is off by default and needs `analytics`:
+
+```js
+const handle = createDirHandler({
+  distDir: "dist", paths: ["/products", "/pricing"], analytics: { jsonLog: true },
+  actionIds: { "/api/availability": "check_stock" },
+});
+```
+
+`createHandleRequest` takes the same option. Each page served with that action then adds one `marque.action.v1` event, after the unchanged `marque.response.v1`:
+
+```json
+{"schema":"marque.action.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"static","page":"/products","action":"check_stock","stage":"exposure","reader":"Claude-User","format":"html","outcome":null}
+```
+
+- **Only the Node handlers count actions.** nginx and Caddy serve the same pages with their actions, but a log line does not say which actions a page had. `access-log.mjs` makes `marque.response.v1` events only. It emits no action event, and drops a log line that is one.
+- **It counts pages served, not calls.** `stage` is always `exposure` here. Your site runs the endpoint, so it counts calls, results, and conversions itself, for example with the [same schema](../../analytics/README.md#action-events). Nothing joins these counts to one another or to a person.
+- **Only what was served counts.** A page whose own form already uses the endpoint, an original page, `HEAD` and an error add nothing.
+- **`createDirHandler` reads the actions from the built files,** in the section Marque adds them in. If your original page already has a `data-marque-actions` attribute anywhere, Marque cannot tell the two apart and counts nothing for that page. The original file must be in `dist` too. It reads the original, and parses that one section, once for each version of a page it serves, after it has measured `processingUs`. If a file cannot be read, that request counts nothing and the next one tries again.
+- **Only aliases leave the server.** An event never holds an endpoint, URL, parameter, header, or personal data. An action without an alias is not counted, and its endpoint is never used instead.
+- **An alias** is up to 64 lowercase letters, digits, `_`, and `-`, starting with a letter. Invalid entries are ignored one by one, and never affect a page.
+- **`reader` is `null`** for a client that got Markdown through `markdownByAccept`. It is counted even without `observeAgents`.
+- `actionIds` replaces `analytics.actionIds`, also when it is empty.
+
 ### nginx
 
 1. Keep `nginx.conf` as installed and add [`nginx-analytics.conf`](./nginx-analytics.conf): its `http {}` part below the Marque maps, and its two `server {}` lines **above** `set $marque_from "";`.
@@ -285,6 +311,8 @@ Only requests that reach this server are counted. If a CDN in front answers from
 
 `access-log.mjs` drops log lines that name any other agent.
 
+[Counting actions](#count-the-actions-that-readers-see) with `actionIds` needs a Node handler too. The server snippets and `access-log.mjs` never emit `marque.action.v1`.
+
 The snippets do refuse a named reader whose own headers contradict it, as described in [Setup](#setup). They only check that signature headers are present, and never verify one.
 
 ## Rollback
@@ -307,10 +335,10 @@ Remove the server snippet and reload nginx or Caddy, then delete `dist/_marque` 
 | `selectVariant(request, paths, { markdown, markdownByAccept, getAgentEvidence })` | Returns `"/_marque/<path>/index.html"` (or `"/_marque/index.html"` for `"/"`) or `null`. With `markdown: true` it returns the `index.md` path when the request prefers Markdown, whether or not that file exists. If it does not, serve the compact HTML to a named reader (`isReader`) and the original to anyone else |
 | `variantPath(path)`, `markdownVariantPath(path)` | The two file paths for an enrolled path |
 | `variantResponse(body, method, { format, markdown, headers })` | The response for a variant. For Markdown, pass the page's entry from `markdownHeaders` as `headers` |
-| `createHandleRequest({ paths, upstream, origin, siteOrigin, actions, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them. `origin` is only where pages are fetched from, and it never appears in Markdown or an action |
+| `createHandleRequest({ paths, upstream, origin, siteOrigin, actions, actionIds, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Async acceptance-test hook that builds variants from `upstream` in memory and serves them. `origin` is only where pages are fetched from, and it never appears in Markdown or an action |
 | `isSiteOrigin(value)` | Whether `value` is an exact public origin that `siteOrigin` accepts |
-| `createDirHandler({ distDir, paths, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets, plus opt-in Markdown |
+| `createDirHandler({ distDir, paths, actionIds, analytics, markdown, markdownByAccept, metrics, observeAgents, getAgentEvidence })` | Serves a `dist` folder with the same fallback behavior as the nginx and Caddy snippets, plus opt-in Markdown |
 
-`markdown`, `markdownByAccept`, `metrics` and `observeAgents` default to `false`, and only `true` turns them on. `actions` is off when it is `undefined` or `[]`, and any other value that is not a valid list throws a `TypeError` before anything is read or written. `siteOrigin` is the public origin used in Markdown, as for `--site-origin`, and an invalid one throws a `TypeError`. The handlers and builders use core's `prefersMarkdown` and `htmlToMarkdown` unless you pass your own under the same names.
+`markdown`, `markdownByAccept`, `metrics` and `observeAgents` default to `false`, and only `true` turns them on. `actions` is off when it is `undefined` or `[]`, and any other value that is not a valid list throws a `TypeError` before anything is read or written. `actionIds` does nothing without `analytics`, and never throws. `siteOrigin` is the public origin used in Markdown, as for `--site-origin`, and an invalid one throws a `TypeError`. The handlers and builders use core's `prefersMarkdown` and `htmlToMarkdown` unless you pass your own under the same names.
 
 Run adapter tests with `node --test adapters/static/*.test.mjs`.
