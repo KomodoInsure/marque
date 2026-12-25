@@ -364,7 +364,8 @@ check is `blocked` with `configured_action_not_delivered`. When the original pag
 kept, there is no preview.
 
 Some clients keep only prose. Marque also writes the GET path, field names,
-allowed values and defaults in an ordinary paragraph outside each added form.
+allowed values, defaults and full address in an ordinary paragraph outside each
+added form.
 Review that paragraph in `--preview`. The byte counts below measure the form
 or Markdown entry before a client's own conversion.
 

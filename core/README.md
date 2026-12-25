@@ -356,7 +356,7 @@ Some readers fetch only the start of a page. Marque puts declared actions there 
 
 **Compact HTML** puts the form right after `<body>`, ahead of navigation. If the page omits `<body>`, the form can go before an opening block such as `<main>`, `<div>`, `<nav>` or `<h1>`. The retained `<head>` still comes first, so long JSON-LD can push the form beyond a reader's cutoff.
 
-Some clients extract prose and discard the form. Marque writes one sentence per added form outside the form itself. It gives the GET path, field names, choices, required fields, bounds and defaults. Marque looks for the first paragraph of the main text, preferring a `<main>` or `role="main"` region and then the block containing most of the prose. A navigation menu or aside can disappear during extraction.
+Some clients extract prose and discard the form. Marque writes one sentence per added form outside the form itself. It gives the GET path, field names, choices, required fields, bounds and defaults, and ends with the [full address](#the-full-address). Marque looks for the first paragraph of the main text, preferring a `<main>` or `role="main"` region and then the block containing most of the prose. A navigation menu or aside can disappear during extraction.
 
 When placement at the start is unsafe, Marque tries the end of `<main>` or the page. Examples include an unclosed element in `<noscript>` or a late `<meta charset>` or `<meta http-equiv>`. If Marque can't place and verify both the form and its instructions it leaves out the addition.
 
@@ -367,6 +367,18 @@ The page's own forms keep their positions in HTML. In Markdown they go at the en
 If the extra markers alone would exceed the size limits, Marque uses one section at the end, with declared actions first. Pages without added actions keep their existing layout.
 
 When you convert compact HTML yourself, pass the same `actions` and `url`: `htmlToMarkdown(compactHtml, { url, originalHtml, actions })`. If `compactHtml` already has the added forms, they are recognized and not repeated as text. The `data-marque-actions` attribute alone proves nothing. Only markup that is byte for byte what Marque writes for this configuration is recognized, and never what the original page already had.
+
+#### The full address
+
+The sentence in compact HTML ends with an address that starts with the origin of `url` and shows what each field takes. Some clients give their model a summary of the page instead of the page. The summary keeps an address but often drops the list of values beside it, and a model that sees one example tends to guess the others.
+
+| In the address | Meaning |
+| --- | --- |
+| `size={s\|m}` | One of these values, encoded for a URL |
+| `size=s` | The only value |
+| `seats={1..30}`, `{1..}`, `{..30}`, `{number}` | A number with these bounds. Steps are only in the sentence |
+| `state={state}` | The values would take more than 200 characters here, so they are only in the sentence |
+| `[&gift=yes]` | Optional. Without anything in brackets, the address has just the required fields |
 
 #### Reporting (`onActions`)
 

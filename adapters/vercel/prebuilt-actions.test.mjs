@@ -66,7 +66,7 @@ const SHORT_BODY = "<h1>Products</h1><p>Every desk and chair ships from the near
 
 /** Escaping a punctuation-heavy description makes the Markdown larger than the HTML with the same action. */
 const HTML_ONLY_PAGE = plainPage(`<script>${"window.state = 1;".repeat(300)}</script>`, SHORT_BODY);
-const HTML_ONLY_ACTIONS = [{ ...ACTION, description: "[]".repeat(150), fields: ACTION.fields.slice(0, 1), endpoint: `/api/${"product-availability-".repeat(11)}lookup` }];
+const HTML_ONLY_ACTIONS = [{ ...ACTION, description: "[]".repeat(150), fields: [{ name: "count", label: "Count", type: "number", required: true }], endpoint: "/api/lookup" }];
 
 /** Pages that cannot be compact HTML with the action, by why. */
 const UNDELIVERABLE = {
