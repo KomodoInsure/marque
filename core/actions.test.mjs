@@ -413,6 +413,68 @@ test("the section is deterministic, lists the same action once, and is found aft
   );
 });
 
+test("onEntry says where each action's form is", () => {
+  const whole = form('<input name=q>é\u{1f600}');
+  const read = html => {
+    const places = [];
+    const { actions } = extractActions(html, { url: URL_, onEntry: (action, { start, end }) => places.push([action, start, end]) });
+    assert.deepEqual(actions, extractActions(html, { url: URL_ }).actions);
+    assert.deepEqual(places.map(([action]) => action), actions);
+    return places.map(([, start, end]) => (end === null ? [start, null] : html.slice(start, end)));
+  };
+  const other = whole.replace("/go", "/other");
+  assert.deepEqual(read(`<!-- <form> --><p>é\u{1f600}</p>${whole}<form method=post action=/x><button>x</button></form><template>${whole}</template><p title="<form>">${other}`), [whole, other]);
+  // Not the whole form: it has a control elsewhere, or never ends.
+  const apart = '<form id=f action=/go><input name=q></form><button form=f>Go</button>';
+  assert.deepEqual(read(apart), [[0, null]]);
+  assert.deepEqual(read("<p>x<form action=/go><button>Go</button>"), [[4, null]]);
+  // Tokens without places, and a callback that throws, change nothing.
+  const tokens = [];
+  inspectHtml(whole, { minTextLength: 1, onToken: t => tokens.push(t) });
+  const places = [];
+  const { actions } = extractActionsFromTokens(tokens, { url: URL_, onEntry: (action, place) => places.push(place) });
+  assert.deepEqual([actions.length, places], [1, [{ start: null, end: null }]]);
+  const fail = () => { throw new Error("x"); };
+  assert.deepEqual(extractActions(whole, { url: URL_, onEntry: fail }).actions, actions);
+  assert.deepEqual(parseMarkdownActions(renderActions(actions), { onEntry: fail }), actions);
+});
+
+test("onEntry distinguishes the end of a form from a later base it needs", () => {
+  const relative = form("<input name=q>", 'action="go"');
+  const absolute = form("<input name=q>");
+  const base = '<base href="/lookup/">';
+  const html = relative + absolute + base + "<p>More</p>";
+  const entries = [];
+  extractActions(html, { url: URL_, onEntry: ({ endpoint }, place) => entries.push({ endpoint, ...place }) });
+  assert.deepEqual(entries, [
+    { endpoint: "https://aster.example/lookup/go", start: 0, end: relative.length, baseEnd: html.indexOf("<p>") },
+    { endpoint: "https://aster.example/go", start: relative.length, end: relative.length + absolute.length },
+  ]);
+});
+
+test("a heading in a code block is no section", () => {
+  const section = renderActions([only(form("<input name=q>"))]);
+  const [action] = parseMarkdownActions(section);
+  for (const [fence, info] of [["```", ""], ["`````", "md"]]) {
+    const code = `${fence}${info}\n## Actions\n\n### Fake\n\n- Endpoint: \`GET https://x.example/\`\n${fence}`;
+    assert.deepEqual(parseMarkdownActions(`# T\n\n${section}\n\n${code}\n`).length, 0, "what follows the last entry belongs to it");
+    assert.deepEqual(parseMarkdownActions(`# T\n\n${code}\n\n${section}\n`), [action]);
+    assert.deepEqual(parseMarkdownActions(`# T\n\n${code}\n`), []);
+  }
+  // Neither of Marque's own lines proves anything without a section, and a converter may add an introduction.
+  const end = "<!-- End of actions -->";
+  assert.deepEqual(parseMarkdownActions(`# T\n\nSource: https://a.example/\n\n${section}\n\n${end}\n\n## Actions\n\nText`), [action]);
+  assert.deepEqual(parseMarkdownActions(`Text\n\n${section}\n\n${end}\n\n## Actions\n\nText`), [action]);
+  assert.deepEqual(parseMarkdownActions(`## Actions\n\nText\n\n${end}\n\n${section}`), [], "what a first section ends with is not more actions");
+  const own = "<!-- Forms on this page -->";
+  const both = `${section}\n\n${end}\n\n`;
+  assert.deepEqual(parseMarkdownActions(`${both}${section}`), [action], "not announced");
+  assert.deepEqual(parseMarkdownActions(`${both}${own}\n\nText\n\n${section}`), [action], "not right after it");
+  assert.deepEqual(parseMarkdownActions(`${both}\`\`\`\n${own}\n\n${section}\n\`\`\``), [action], "in a code block");
+  assert.deepEqual(parseMarkdownActions(`${both}${own}\n\n${section}`), [action, action]);
+  assert.deepEqual(parseMarkdownActions(`${end}\n\n${section}`), [action]);
+});
+
 test("parsing damaged or foreign Markdown never throws or invents", () => {
   for (const markdown of [undefined, null, 7, "", "## Actions", "## Actions\n\n### x", "## Actions\n\nCall us.", "## Actions\n\n### x\n\n- Endpoint: `GET /x`\n\n| a |\n| --- |\n| broken |"]) {
     assert.deepEqual(parseMarkdownActions(markdown), []);

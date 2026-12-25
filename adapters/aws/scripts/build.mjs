@@ -105,6 +105,7 @@ export const CONSUMER_PACKAGE_JSON = Object.freeze({
   imports: {
     "#marque/analytics": "./analytics/index.mjs",
     "#marque/analytics/http": "./analytics/http.mjs",
+    "#marque/analytics/posthog": "./analytics/posthog.mjs",
     "#marque/analytics/queue": "./analytics/queue.mjs",
     "#marque/analytics/aws": "./analytics/aws.mjs",
   },
@@ -121,7 +122,7 @@ export const HANDLER_CHECKOUT_FALLBACKS = Object.freeze([
   "../../analytics/queue.mjs", "../../analytics/aws.mjs",
 ]);
 export const CONSUMER_CHECKOUT_FALLBACKS = Object.freeze([
-  "../../analytics/http.mjs", "../../analytics/queue.mjs", "../../analytics/aws.mjs",
+  "../../analytics/http.mjs", "../../analytics/queue.mjs", "../../analytics/aws.mjs", "../../analytics/posthog.mjs",
 ]);
 
 /**
@@ -131,9 +132,9 @@ export const CONSUMER_CHECKOUT_FALLBACKS = Object.freeze([
 export const READER_RUNTIME_PACKAGES = Object.freeze(["@aws-sdk/client-sqs", "@aws-sdk/client-sns"]);
 export const CONSUMER_RUNTIME_PACKAGES = Object.freeze([...READER_RUNTIME_PACKAGES, "@aws-sdk/client-secrets-manager"]);
 
-/** Analytics modules each bundle starts from. The reader never ships the HTTP sink. */
+/** Only the consumer ships the HTTP and PostHog sinks. */
 const READER_ANALYTICS_ENTRIES = Object.freeze(["index.mjs", "queue.mjs", "aws.mjs"]);
-const CONSUMER_ANALYTICS_ENTRIES = Object.freeze([...READER_ANALYTICS_ENTRIES, "http.mjs"]);
+const CONSUMER_ANALYTICS_ENTRIES = Object.freeze([...READER_ANALYTICS_ENTRIES, "http.mjs", "posthog.mjs"]);
 
 const IMPORT_RE = [
   /\bimport\s+[^"'`;()]*?\bfrom\s*["']([^"']+)["']/g, // import x from "y"

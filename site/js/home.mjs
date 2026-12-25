@@ -48,7 +48,7 @@ async function readSelf() {
   const markdown = await serve({ html, url: canonical, client: CLIENTS.readerMarkdown, markdown: true, actions });
   // The byte count includes the configured action, so the source shown must have it too.
   const compact = await serve({ html, url: canonical, client: CLIENTS.reader, markdown: true, actions });
-  const segments = markAddition(describeRemoval(html).segments, compact.body);
+  const segments = markAddition(describeRemoval(html).segments, compact.body, { actions, url: canonical });
   source = { html, markdown: markdown.body, segments: segments ? fold(segments) : [{ kind: null, text: compact.body }] };
   show(tabs.querySelector('[aria-selected="true"]').dataset.client);
 }

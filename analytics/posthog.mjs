@@ -152,12 +152,13 @@ export function isValidPostHogHost(value, options) {
 
 /**
  * Whether a value can be a project token, the write-only key PostHog shows in its
- * project settings. Personal API keys (`phx_`) are refused.
+ * project settings. Refuse personal API keys and structured or quoted secrets.
+ * Some older installations use tokens without a phc_ prefix.
  * @param {unknown} value
  * @returns {boolean}
  */
 export function isValidPostHogProjectToken(value) {
-  return isValidBearerToken(value) && !value.startsWith(PERSONAL_API_KEY_PREFIX);
+  return isValidBearerToken(value) && !value.startsWith(PERSONAL_API_KEY_PREFIX) && !/^[{\["]/.test(value);
 }
 
 // --- Event UUIDs ---------------------------------------------------------------

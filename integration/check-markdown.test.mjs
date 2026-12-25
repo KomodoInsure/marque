@@ -192,16 +192,16 @@ describe("--markdown: assertions", () => {
     assert.equal(report.assertions[8].target, "/docs/cancel_%28eu%29"); // no origin or query
   });
 
-  test("content that only the HTML has fails", async () => {
+  test("visible button text and links remain readable in Markdown", async () => {
     const args = ["--expect-text", "Get a quote", "--expect-link", "/inside-button"];
     const html = page({ body: '<button type="button">Get a quote <a href="/inside-button">now</a></button>' });
     const plain = await capture(runCheck, ["check", TARGET, "--json", ...args], async () => new Response(html, { headers: PUBLIC }));
     assert.equal(plain.code, EXIT_CODES.pass, "both survive in the compact HTML");
     const { code, report } = await runUrl(html, ["--json", ...args]);
-    assert.equal(code, EXIT_CODES.blocked);
+    assert.equal(code, EXIT_CODES.pass);
     assert.deepEqual(results(report), {
-      "expect-text Get a quote": [false, "not_in_markdown_text"],
-      "expect-link /inside-button": [false, "no_markdown_link"],
+      "expect-text Get a quote": [true, "found_in_markdown_text"],
+      "expect-link /inside-button": [true, "markdown_link_found"],
     });
   });
 
@@ -214,21 +214,39 @@ describe("--markdown: assertions", () => {
     });
   });
 
-  test("visible <label> text survives, but control values, buttons and hidden status text do not", async () => {
+  test("visible labels and button text survive without control values or hidden status text", async () => {
     const label = "Attach your policy or contract (PDF, DOC, or TXT \u2014 4 MB max)";
     const status = "Upload failed, try again";
     const html = page({
       body: `<form action="/upload" method="post"><label>${label} <input name="ref" value="secret-value"><textarea name="note">draft</textarea></label>
 <p role="status" hidden>${status}</p><button type="submit">Send file</button></form>`,
     });
-    const args = ["--expect-text", label, ...["secret-value", "draft", status, "Send file"].flatMap(text => ["--forbid-text", text])];
+    const args = ["--expect-text", label, "--expect-text", "Send file", ...["secret-value", "draft", status].flatMap(text => ["--forbid-text", text])];
     const { code, report } = await runFile(html, ["--json", ...args]);
     assert.equal(code, EXIT_CODES.pass);
     assert.equal(report.decision.format, "markdown");
-    assert.deepEqual(report.assertions.map(a => a.reason), ["found_in_markdown_text", ...Array(4).fill("absent_from_markdown_text")]);
+    assert.deepEqual(report.assertions.map(a => a.reason), ["found_in_markdown_text", "found_in_markdown_text", ...Array(3).fill("absent_from_markdown_text")]);
     const { out } = await runFile(html, ["--preview"]);
     assert.ok(out.includes(label));
-    for (const text of ["secret-value", "draft", status, "Send file"]) assert.ok(!out.includes(text), `preview leaks ${text}`);
+    assert.ok(out.includes("Send file"));
+    for (const text of ["secret-value", "draft", status]) assert.ok(!out.includes(text), `preview leaks ${text}`);
+  });
+
+  test("a publisher sees the omitted form count by default, without form details", async () => {
+    const body = '<form method="post" action="/private-order"><button>Buy this item</button></form>';
+    for (const n of [1, 2]) {
+      const html = page({ body: body.repeat(n) });
+      const text = await runFile(html, []);
+      assert.equal(text.code, EXIT_CODES.pass, text.out);
+      assert.ok(flat(text.out).includes(`${n} visible form${n === 1 ? "" : "s"} in Markdown`));
+      const json = await runFile(html);
+      assert.equal(json.report.decision.omittedForms, n);
+      // The existing HTML inventory reports the form path. The new decision contains only the count.
+      assert.doesNotMatch(text.out + JSON.stringify(json.report.decision), /private-order|Buy this item/);
+      assert.doesNotMatch(json.out, /Buy this item/);
+      const preview = await runFile(html, ["--preview"]);
+      assert.ok(preview.out.includes("Markdown omits form 1 (Buy this item)"));
+    }
   });
 
   test("wrong or missing canonical", async () => {
@@ -253,7 +271,7 @@ describe("--markdown: assertions", () => {
       '<form><input name="q"><button>Go</button></form>',
       FORM.replace("<label", '<input type="hidden" name="csrf_token" value="x"><label'),
     ]) {
-      const mixed = await runFile(page({ body: FORM + other }), args);
+      const mixed = await runFile(page({ body: FORM + other, wrap: 14 }), args);
       assert.equal(mixed.code, EXIT_CODES.pass);
       assert.equal(finding(mixed.report, "markdown_omits_forms")?.severity, "info", other);
       assert.match(finding(mixed.report, "markdown_omits_forms").message, /leaves out 1 visible form that/);

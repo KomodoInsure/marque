@@ -201,7 +201,90 @@ describe("no upstream value leaks into any report", () => {
   }
 });
 
+describe("publisher questions are independent of transformation safety", () => {
+  const fixture = body => page({ text: "<h1>Shop</h1><p>Find supplies for commercial projects in any state.</p>", body });
+  const inspect = (body, args = ["--json"]) => runUrl(new Response(fixture(body), { headers: PUBLIC }), args);
+  const ask = async (body, expected) => {
+    const { report, code } = await inspect(body);
+    assert.equal(code, EXIT_CODES.pass);
+    assert.deepEqual(report.questions?.map(q => q.code) ?? [], expected);
+    assert.ok(!JSON.stringify(report.questions ?? []).includes("CANARY"));
+  };
+  const form = text => `<form method="post" action="/submit"><p>${text}</p><button>Submit</button></form>`;
+
+  test("totals, mandatory charges and recovery are three different questions", async () => {
+    const order = form("Place order. Freight is added when the order is placed. CANARY");
+    await ask(order, ["order_total", "mandatory_charges", "safe_retry"]);
+    await ask(order + "<p>Sending the same request ID again returns the original order.</p>", ["order_total", "mandatory_charges"]);
+    await ask(form("Order now. Review your total before submitting. It is safe to retry with the same ID."), []);
+    const { out } = await inspect(order, []);
+    assert.match(out, /Questions for the publisher/);
+    assert.match(out.replace(/\s+/g, " "), /limit the server enforces/);
+    assert.doesNotMatch(out, /CANARY/);
+    const blocked = await inspect(order, ["--json", "--expect-text", "missing price cap"]);
+    assert.equal(blocked.code, EXIT_CODES.blocked);
+    assert.equal(blocked.report.questions.length, 3);
+  });
+
+  test("a draft path, a price range and concrete features change the questions", async () => {
+    await ask(form("I certify the answers are correct. Yes No"), ["unconfirmed_answers"]);
+    await ask(form("I certify the answers are correct. Yes No Not confirmed"), []);
+    await ask("<h2>Pricing</h2>Contact sales for a quote.", ["price_range"]);
+    await ask("<h2>Pricing</h2>Typically $40–$48 per technician. Contact sales for a quote.", []);
+    await ask("<h2>Features</h2>Seamless integrations with your tools.", ["feature_evidence"]);
+    await ask("<h2>Features</h2>Sync jobs to QuickBooks even after working offline.", []);
+  });
+
+  test("only a visible link in the copy addresses the exception question", async () => {
+    const rule = "<h2>Returns</h2>We charge a 15% restocking fee.";
+    const link = '<a href="/special">See exceptions</a>';
+    await ask(rule + `<nav>${link}</nav><div hidden>${link}</div>`, ["linked_exceptions"]);
+    await ask(rule + link, []);
+    await ask(rule + `<aside>Altered items cost more. ${link}</aside>`, ["linked_exceptions", "aside_caveat"]);
+    await ask(rule + `<aside hidden>Some fees apply.</aside>${link}`, []);
+    await ask("<header>Contact sales</header><p hidden>Order now</p><script>checkout()</script>", []);
+  });
+
+  test("prices and recommendations can hide outside the copy that a reader gets", async () => {
+    await ask('<meta name="description" content="Rooms cost $165 to $235. CANARY">', ["metadata_facts"]);
+    await ask('<meta property="og:description" content="CANARY is the best vacuum.">', ["metadata_facts"]);
+    await ask('<script type="application/ld+json">{"@type":"Offer","price":"9","name":"CANARY"}</script>', ["metadata_facts"]);
+    await ask('<template><p>Legacy offer $15 CANARY</p></template>', ["template_price"]);
+    await ask('<template><p>Enter the quantity</p></template><script>const price = "$99";</script>', []);
+    const prices = header => `<table><thead>${header}<tr><th>Name</th><th>Monthly</th></tr></thead><tbody><tr><td>Basic</td><td>$18</td></tr></tbody></table>`;
+    await ask(prices('<tr><th colspan="2">Rates</th></tr>'), ["price_headers"]);
+    await ask(prices(""), []);
+  });
+});
+
 describe("diagnostics in the report", () => {
+  test("one check shows a cookie, absent public, a CDN veto and size without reading the page", async () => {
+    const headers = {
+      "content-type": "text/html", "set-cookie": "session=CANARY", "cdn-cache-control": "no-transform",
+      "content-length": "25000000",
+    };
+    for (const args of [["--json"], [], ["--verbose"]]) {
+      const body = countingBody();
+      const { code, report, out } = await runUrl(new Response(body.stream, { headers }), args);
+      assert.equal(code, EXIT_CODES.bypass);
+      assert.doesNotMatch(out, /session|CANARY/);
+      assert.equal(body.pulls, 0);
+      if (report) {
+        assert.equal(report.decision.reason, "response_set_cookie");
+        assert.deepEqual(report.decision.blockers, [
+          "response_set_cookie", "cache_control_not_public", "cdn_cache_control_forbidden", "too_large",
+        ]);
+      } else {
+        for (const label of ["Set-Cookie", "Cache-Control lacks public", "CDN cache header", "exceeds --max-bytes"]) {
+          assert.ok(out.replace(/\s+/g, " ").includes(label), out);
+        }
+      }
+    }
+    const fixed = await runUrl(new Response(PAGE, { headers: PUBLIC }));
+    assert.equal(fixed.code, EXIT_CODES.pass);
+    assert.equal(fixed.report.decision.blockers, undefined);
+  });
+
   const assertReport = ({ code, report }, verdict, reason, status, responseHeaders, optimizedHeaders = null) => {
     assert.equal(code, EXIT_CODES[verdict]);
     assert.equal(report.error?.code ?? report.decision.reason, reason);

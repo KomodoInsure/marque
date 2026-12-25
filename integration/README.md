@@ -74,11 +74,15 @@ npm run test:analytics:redis                                       # integration
 - `check-fixtures/pages.mjs` holds deterministic HTML fixtures for `marque check` verdict paths (positive pages, JS-only vs. plain HTML actions, empty app mounts, unfinished streamed Suspense, CSS-hidden conflicting prices, and decoy markup).
 - `audit.test.mjs` runs the offline suite for `marque audit`: URL lists, sitemaps, static builds, limits, privacy, and exit codes.
 - `check.test.mjs` runs the offline end-to-end suite for `marque check` (see [`cli/README.md`](../cli/README.md)).
+- `check-action-availability.test.mjs` checks how much of a response a reader needs to see each complete action in HTML and Markdown.
+- `rehearse.test.mjs` checks [task completion](../cli/REHEARSE.md) against site events. The reader loses the lookup when it sees only a form and recovers it when the plain instructions are present. Other cases include lost replies, duplicate orders and spending limits.
+- `configured-actions.test.mjs` checks the same action across hosts, including its placement on long pages.
+- `action-handoff.test.mjs` follows a configured lookup through [buyer confirmation](ACTION_HANDOFF.md) with an in-memory publisher. It checks cancellation, failure and repeat submissions.
 - `buyer-journey.test.mjs` runs an offline end-to-end buyer-action test pairing `marque check`, the Cloudflare adapter, and a surviving native `GET` form on loopback `127.0.0.1`.
 - `edge-verify.test.mjs` runs the offline and loopback-HTTP suite for `adapters/cloudflare/verify.mjs` (`npm run verify:edge`).
 - `analytics-queue.test.mjs` runs every adapter through a durable queue to the [example collector](../examples/analytics-collector/README.md) and `marque report`, using the [queue ingress and worker](../examples/analytics-queue/README.md) and an in-memory Redis model.
 - `analytics-queue-redis.live.mjs` runs the same queue on a real Redis or Valkey server, through outages, crashes, and dead letters. It is opt-in with `npm run test:analytics:redis`.
-- `aws-queue.test.mjs` runs durable AWS analytics end to end through both packaged Lambdas, with in-memory SQS, SNS, and Secrets Manager, the real [example collector](../examples/analytics-collector/README.md), and `marque report`. Live AWS permissions need [their own check](../adapters/aws/README.md#unverified-live-aws-checks).
+- `aws-queue.test.mjs` runs durable AWS analytics through both packaged Lambdas with in-memory SQS, SNS and Secrets Manager. It tests the [example collector](../examples/analytics-collector/README.md), `marque report` and a simulated PostHog endpoint. Live AWS permissions need [their own check](../adapters/aws/README.md#unverified-live-aws-checks).
 - `portability-boundaries.test.mjs` imports every package export and adapter entrypoint in a fresh process to check that each loads offline, without third-party packages, and links only the layers it may use. It also scans runtime source for third-party imports, allowing only lazy AWS SDK clients on the AWS analytics path.
 - `release.test.mjs` covers packaging, `npm pack`, the reproducible source archive, and CI contract tests (see [`release/README.md`](../release/README.md)).
 
@@ -113,4 +117,4 @@ registerAcceptanceSuite({
 
 The harness also runs alternating `browser -> reader -> browser -> reader` and `reader -> browser -> reader` sequences through a shared cache behind the adapter, plus a `reader -> browser` poisoning check on a shared cache in front of it. See [`ADAPTER_ROUTES.md`](ADAPTER_ROUTES.md) for per-adapter routing, cache safety, and host limits.
 
-Separate research prototypes live outside `npm test` in [`examples/agent-edge`](../examples/agent-edge/README.md) (Bun) and [`examples/portable-history`](../examples/portable-history/README.md) (Python and `uv`).
+The full repository also has two research prototypes, [`examples/agent-edge`](https://github.com/KomodoInsure/marque/tree/main/examples/agent-edge) (Bun) and [`examples/portable-history`](https://github.com/KomodoInsure/marque/tree/main/examples/portable-history) (Python and `uv`). The source archive and `npm test` exclude both.

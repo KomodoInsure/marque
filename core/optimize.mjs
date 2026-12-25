@@ -352,6 +352,8 @@ export function optimizeHtml(html, options) {
  * one of the two with declared actions (see `options.actions`). Eligibility
  * is unchanged. Every rewrite then varies on Accept as well, and the snapshot
  * gains `format`: "markdown", "html" or, when nothing was rewritten, null.
+ * A Markdown response with a notice about visible forms also reports
+ * `omittedForms`, a count only. No names, addresses or values are reported.
  *
  * `options.markdownByAccept === true`, together with `markdown: true`, extends
  * Markdown to clients that are not readers but prefer it in Accept. They get
@@ -407,7 +409,7 @@ export function optimizeHtml(html, options) {
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "markdown" | "html" }) => void, onTimings?: (timings: { compactUs: number | null, cssUs: number | null, actionsUs: number | null, markdownUs: number | null }) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "markdown" | "html" }) => void, onTimings?: (timings: { compactUs: number | null, cssUs: number | null, actionsUs: number | null, markdownUs: number | null }) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null, omittedForms?: number }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
@@ -421,12 +423,13 @@ export async function optimize(request, response, paths, options = {}) {
   let actions = null; // the declared actions, or null
   let stage = "request_bypass"; // why declared actions are skipped when nothing is served from here on
   let declared = null; // what became of them, once the page is read
-  const report = (outcome, reason, bytesBefore = null, bytesAfter = null, format = null, deliveredEndpoints = []) => {
+  const report = (outcome, reason, bytesBefore = null, bytesAfter = null, format = null, deliveredEndpoints = [], omittedForms = 0) => {
     if (reported) return;
     reported = true;
     if (onDecision) {
       const decision = { outcome, reason, bytesBefore, bytesAfter };
       if (markdownEnabled) decision.format = format;
+      if (format === "markdown" && omittedForms > 0) decision.omittedForms = omittedForms;
       notify(onDecision, decision);
     }
     if (onActions) {
@@ -562,7 +565,7 @@ export async function optimize(request, response, paths, options = {}) {
       }
       const result = new Response(body, { status: 200, statusText: response.statusText, headers });
       response.body?.cancel().catch(() => {});
-      report("optimized", "optimized", size, body.byteLength, format, deliveredEndpoints);
+      report("optimized", "optimized", size, body.byteLength, format, deliveredEndpoints, md?.omittedForms);
       return result;
     };
 

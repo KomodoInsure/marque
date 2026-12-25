@@ -443,6 +443,7 @@ function summarizePage(path, report, { markdown }) {
     verdict,
     status: report.status ?? null,
     reason: rewritten ? null : (report.error?.code ?? report.decision?.reason ?? "unknown"),
+    ...(report.decision?.blockers && { blockers: report.decision.blockers }),
     topFinding: top?.code ?? null,
     bytesBefore,
     html: rewritten ? savings(bytesBefore, markdown ? report.markdown.htmlBytesAfter : report.decision.bytesAfter) : null,
@@ -489,8 +490,9 @@ const SEVERITIES = ["block", "review", "error", "bypass", "info"];
 /** Findings, bypass reasons and error codes by how many pages have them; info findings, which change no verdict, go last. */
 function countFindings(pages) {
   const counts = new Map();
-  for (const { verdict, reason, findings } of pages) {
-    for (const { code, severity } of [...findings, ...(reason === null ? [] : [{ code: reason, severity: verdict }])]) {
+  for (const { verdict, reason, blockers, findings } of pages) {
+    const reasons = blockers ?? (reason === null ? [] : [reason]);
+    for (const { code, severity } of [...findings, ...reasons.map(code => ({ code, severity: verdict }))]) {
       const key = `${severity} ${code}`;
       const entry = counts.get(key) ?? { code, severity, pages: 0 };
       entry.pages++;
@@ -636,7 +638,7 @@ function pagesSection(pages, markdown) {
     "Pages (most bytes saved first)",
     `${row("Verdict", "HTML", "Markdown")}Path`,
     ...pages.flatMap(page => {
-      const why = page.reason ?? page.topFinding;
+      const why = page.blockers?.join(", ") ?? page.reason ?? page.topFinding;
       const first = row(page.verdict, percent(page.html), percent(page.markdown));
       return wrap([clean(page.path), ...(why ? [`(${clean(why)})`] : [])], first, `${" ".repeat(first.length)}  `);
     }),

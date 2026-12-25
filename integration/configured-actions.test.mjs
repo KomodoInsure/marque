@@ -64,13 +64,12 @@ const pageOf = (head) => `<!doctype html><html lang="en"><head><meta charset="ut
 const SMALL_PAGE = pageOf("<!-- build 41 -->"); // Marque saves a few bytes, far fewer than any form needs
 const CLEAN_PAGE = pageOf(""); // nothing to remove at all
 /**
- * Ample room for compact HTML with forms. As Markdown the page is only just smaller than its compact HTML, and an action
- * names its endpoint twice there but once in a form, so with two long ones (the schema allows 255) it no longer is.
+ * Ample room for compact HTML with forms. Markdown alone has to escape all the brackets in the descriptions.
  */
 const HTML_ONLY_PAGE = pageOf(`<script>${"window.state = 1;".repeat(300)}</script>`);
 const LONG_PREFIX = `/api/${"product-availability-".repeat(10)}`;
 const HTML_ONLY_ACTIONS = ["desks", "chairs"].map((name) => (
-  { path: PAGE, title: `Find ${name}`, endpoint: LONG_PREFIX + name, fields: [{ name: "quantity", label: "Quantity", type: "number", required: true }] }));
+  { path: PAGE, title: `Find ${name}`, description: "[]".repeat(145), endpoint: LONG_PREFIX + name, fields: [{ name: "quantity", label: "Quantity", type: "number", required: true }] }));
 /**
  * Pages whose compact HTML cannot carry ACTION, by the reason core gives, while their Markdown can. With the action, that
  * Markdown is smaller than the page but larger than the compact HTML without it.
@@ -234,6 +233,25 @@ for (const name of NAMES) {
           assert.ok(bytes(body) < bytes(html), `${ua}: smaller than the compact HTML`);
         }
       }
+    });
+
+    test("a reader limited to the first 4 KiB can use the entire configured action", async (t) => {
+      // Keep enough real text to push a trailing action past even a 16 KiB window in both formats.
+      const intro = "Available in all stores. ".repeat(800);
+      const source = BLOATED_PRICING_HTML.replace("<body>", `<body><p>${intro}</p>`);
+      const host = await openHost(t, name, configured({ site: siteWith(source), markdown: true, markdownByAccept: true }));
+      for (const spec of [read(), readMarkdown(), readMarkdown({ ua: UNKNOWN_AGENT })]) {
+        const response = await host.visit(spec);
+        const markdown = spec.headers.accept === "text/markdown";
+        assert.equal(isMarkdown(response), markdown);
+        const body = await response.text();
+        assert.ok(bytes(body) > 16 * 1024 && body.includes(intro.trim()), "the rest of the page is preserved");
+        const prefix = Buffer.from(body).subarray(0, 4096).toString();
+        if (markdown) assertActions(parseMarkdownActions(prefix), name);
+        else assertHtmlActions(prefix, name);
+      }
+      const browser = await host.visit(read({ ua: CHROME }));
+      assert.equal(await browser.text(), source);
     });
 
     // 2. Originals and shared caches

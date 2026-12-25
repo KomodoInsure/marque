@@ -58,8 +58,8 @@ has the setup, how Production and Preview are kept apart, and the limits.
 
 ### Direct or durable
 
-The quick start and the Vercel option above are **direct**: one try with a few retries, then the event is
-gone. The two setups below are **durable**: they store the event first.
+The quick start and the Vercel option above use **direct delivery**. Once retries run out, the event is
+gone. The **durable** setups below store the event first.
 
 | | Direct | Queue or outbox |
 |---|---|---|
@@ -90,6 +90,31 @@ both sets of checks.
 
 [Move from a Postgres or Supabase outbox](../adapters/vercel/README.md#move-from-a-postgres-or-supabase-outbox) has
 every step, and how to go back.
+
+### From AWS through SQS
+
+The AWS stack can send events from its SQS consumer to PostHog without a separate collector.
+The reader waits only for the queue to accept the event. For a new stack, add these parameters
+to your usual deployment, substituting your site ID and the ARN of a Secrets Manager secret
+containing the plain-text project token.
+
+```text
+AnalyticsDurable=true
+AnalyticsDestination=posthog
+AnalyticsPostHogHost=https://us.i.posthog.com
+AnalyticsPostHogSiteId=example.com
+AnalyticsPostHogTokenSecretArn=<secret-arn>
+```
+
+Use `https://eu.i.posthog.com` for an EU project or your own HTTPS ingestion host for self-hosting. Leave both collector parameters empty.
+SQS retries failed records, keeping each event's PostHog UUID. Monitor the dead-letter queue.
+The consumer sends no worker heartbeat, so build the dashboard with `--no-worker-health`.
+Check a test event in the intended project before rollout and after every token change.
+An [intake acknowledgement](#what-this-cannot-tell-you) can remove a record from SQS even when it never appears in that project.
+
+For an existing stack, [drain before switching destinations](../adapters/aws/README.md#switch-destinations).
+Queued events go to whichever destination is configured when they are read. See the
+[AWS setup guide](../adapters/aws/README.md#deliver-to-posthog) for deployment and rollback.
 
 ### With a durable queue
 

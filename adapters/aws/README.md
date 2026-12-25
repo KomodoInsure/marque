@@ -32,7 +32,7 @@ CloudFront binds origin request policies to the behavior (never per origin), and
 | [`scripts/preload.mjs`](scripts/preload.mjs) | Optional offline generator of [preloaded pages](#preload-pages) |
 | [`cloudfront-viewer-request.mjs`](cloudfront-viewer-request.mjs) | Generates viewer-request code with reader regex and unsafe headers read from core, plus the conditional request headers |
 | [`handler.mjs`](handler.mjs) | Lambda Function URL payload 2.0 handler (see [`lambda-url-v2.contract.md`](lambda-url-v2.contract.md)) |
-| [`consumer.mjs`](consumer.mjs) | Optional second Lambda that delivers queued analytics events from SQS to your collector |
+| [`consumer.mjs`](consumer.mjs) | Optional second Lambda that delivers queued analytics events from SQS to your collector or to PostHog |
 | `*.fixtures.mjs`, `*.test.mjs` | Contract suites and package end-to-end suite ([`e2e-package.test.mjs`](e2e-package.test.mjs)) |
 
 ## Build, package, and test locally
@@ -600,11 +600,11 @@ A custom handler can pass `analytics` to `createHandler()`: a function that rece
 
 ## Durable analytics with SQS and optional SNS
 
-This is off by default. Turned on, the reader Lambda stores each event in an SQS queue, and a second Lambda ([`consumer.mjs`](consumer.mjs)) delivers it to your own HTTPS collector. Once SQS has confirmed an event, it survives collector outages, bad deploys, and expired tokens until its retention ends.
+This is off by default. When enabled, the reader Lambda sends events to SQS. A second Lambda ([`consumer.mjs`](consumer.mjs)) delivers them to your HTTPS collector or [straight to PostHog](#deliver-to-posthog). Once SQS accepts an event, it can retry outages and explicit refusals within its retention window. The queue removes a record once the destination acknowledges it.
 
 ```
 AnalyticsDurableTransport=sqs (default)
-  reader Lambda ─► AnalyticsQueue ─► consumer Lambda ─► your collector
+  reader Lambda ─► AnalyticsQueue ─► consumer Lambda ─► your collector, or PostHog
                         └─ after 5 failed receives ─► AnalyticsDeadLetterQueue
 
 AnalyticsDurableTransport=sns (opt-in, for more than one consumer)
@@ -618,6 +618,8 @@ Start with SQS. Choose SNS only if something else also needs the events. The que
 JSON lines keep working next to this, but both record the same requests. **Use one of them as the source for your counts**, or you count everything twice.
 
 ### Set it up
+
+These steps are for a collector, the default. For PostHog, follow [Deliver to PostHog](#deliver-to-posthog) instead of steps 1 and 2.
 
 You need a collector that stores an event before it answers `200`, `201`, or `204`, echoes the `Idempotency-Key` header, and drops repeats by that key. [`examples/analytics-collector/`](../../examples/analytics-collector/) is a small one. [What counts as delivered](../../analytics/README.md#what-counts-as-delivered) has the rules.
 
@@ -641,7 +643,7 @@ You need a collector that stores an event before it answers `200`, `201`, or `20
        "AnalyticsCollectorTokenSecretArn=$SECRET_ARN"
    ```
 
-   Add `'AnalyticsDurableTransport=sns'` for the fan-out. The template's `Rules` refuse `AnalyticsDurable=true` unless both the collector URL and the secret ARN are set.
+   Add `'AnalyticsDurableTransport=sns'` for the fan-out. The template's `Rules` refuse `AnalyticsDurable=true` unless both the collector URL and the secret ARN are set, or if any `AnalyticsPostHog*` parameter is.
 
 3. Create a CloudWatch alarm on `ApproximateNumberOfMessagesVisible` above 0 for `AnalyticsDeadLetterQueue`, and for `AnalyticsSubscriptionDeadLetterQueue` with SNS. The stack does not create one.
 
@@ -649,8 +651,12 @@ You need a collector that stores an event before it answers `200`, `201`, or `20
 | --- | --- | --- |
 | `AnalyticsDurable` | `false` | `true` creates the queues, the consumer, and their permissions |
 | `AnalyticsDurableTransport` | `sqs` | `sqs` or `sns` |
-| `AnalyticsCollectorUrl` | | Required. `https://`, without credentials |
-| `AnalyticsCollectorTokenSecretArn` | | Required. Full ARN of the secret |
+| `AnalyticsDestination` | `collector` | `collector` or `posthog` |
+| `AnalyticsCollectorUrl` | | Required for `collector`. `https://`, without credentials |
+| `AnalyticsCollectorTokenSecretArn` | | Required for `collector`. Full ARN of the secret |
+| `AnalyticsPostHogHost` | | Required for `posthog`. `https://us.i.posthog.com`, `https://eu.i.posthog.com` or your own |
+| `AnalyticsPostHogSiteId` | | Required for `posthog`. An ID you choose, such as `example.com` |
+| `AnalyticsPostHogTokenSecretArn` | | Required for `posthog`. Full ARN of the secret |
 | `AnalyticsEnqueueTimeoutMs` | 1000 | Longest a page waits for the queue, 50 to 3000 |
 | `AnalyticsQueueVisibilityTimeoutSeconds` | 180 | Wait before a failed event is retried. At least 180, because AWS recommends six times the consumer's 30-second timeout |
 | `AnalyticsQueueMaxReceiveCount` | 5 | Receives before an event goes to the dead-letter queue |
@@ -660,6 +666,52 @@ You need a collector that stores an event before it answers `200`, `201`, or `20
 With the defaults, an event that keeps failing reaches the dead-letter queue after about 15 minutes. Raise the visibility timeout or the receive count if your collector can be down for longer and you do not want to redrive.
 
 In this stack, the visibility timeout alone sets when SQS delivers a failed event again: the collector's `Retry-After` does not change it. If you build your own consumer with `createConsumerHandler()`, `changeVisibility` can set a delay for each event. See [the contract](lambda-url-v2.contract.md#consumer).
+
+### Deliver to PostHog
+
+With `AnalyticsDestination=posthog`, the consumer sends each event straight to PostHog's capture endpoint. You run no collector, and the reader, the queues, and both transports stay the same. [POSTHOG.md](../../analytics/POSTHOG.md) describes the events, the dashboard, and privacy.
+
+1. In AWS Secrets Manager, save the project token (usually `phc_...`) as plain text without a trailing newline. Set `SECRET_ARN` in your shell to the full ARN of that secret. The consumer rejects a personal API key (`phx_...`), a JSON object, an array or a quoted string as `invalid_token` before sending anything.
+
+2. Deploy to staging with the ingestion host for your project's region. The example uses PostHog US. Specify the host explicitly for every region.
+
+   ```sh
+   sam deploy --template-file dist/template.yaml --stack-name marque \
+     --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --resolve-s3 \
+     --parameter-overrides 'SiteOriginDomain=origin.example.com' 'ExistingDistributionId=E1234567890ABC' \
+       'AnalyticsDurable=true' 'AnalyticsDestination=posthog' 'AnalyticsEnv=test' \
+       'AnalyticsPostHogHost=https://us.i.posthog.com' \
+       'AnalyticsPostHogSiteId=example.com' \
+       "AnalyticsPostHogTokenSecretArn=$SECRET_ARN"
+   ```
+
+3. Create the dead-letter alarm from step 3 above. This consumer sends no `marque_worker_heartbeat`, so build the dashboard with `--no-worker-health`.
+4. **Verify delivery in the intended project before rollout.** Set `AnalyticsEnv=test` on staging. Send one reader request and find the corresponding `marque_reader_response` in PostHog with the expected `marque_site` and `marque_is_test=true`. Repeat after changing the token or host. [An intake acknowledgement](../../analytics/POSTHOG.md#what-this-cannot-tell-you) can empty the queue even if a valid-looking token points to the wrong project. The dead-letter alarm cannot detect this.
+
+| Setup | Parameters | Where events go |
+| --- | --- | --- |
+| Off (default) | `AnalyticsDurable=false`, whatever the others are | Nowhere, or JSON lines with `AnalyticsJson=true` |
+| Collector | `AnalyticsDurable=true` | SQS, or SNS and SQS, then your collector |
+| PostHog | `AnalyticsDurable=true`, `AnalyticsDestination=posthog` | SQS, or SNS and SQS, then PostHog |
+
+- **Choose one destination.** Deployment fails if a required setting is missing or if you supply settings for both destinations. If the variables conflict later, the consumer logs `config_invalid` and leaves the events in the queue for retry. It never falls back to the other destination. To feed both, use `AnalyticsDurableTransport=sns` and subscribe a queue and consumer of your own.
+- **SQS handles retries by default.** The consumer makes one PostHog request of at most 3 seconds per receive. After `AnalyticsQueueMaxReceiveCount` failed receives, SQS moves the event to the dead-letter queue. Setting `MARQUE_ANALYTICS_HTTP_MAX_RETRIES` on the consumer adds attempts within a receive. The collector keeps its default of one such retry.
+- **Retries keep the original event ID.** The PostHog `uuid` comes from the stored event key. Retries, SQS copies and redrives reuse it. PostHog merges duplicates in the background when the event name, date and `distinct_id` also match. You may see duplicates in recent counts. The site ID is part of `distinct_id`, so keep `AnalyticsPostHogSiteId`, the host and the project unchanged until you drain both the queue and its dead letters.
+- **Separate test and production events.** The consumer sends both kinds. Events carry the reader's `AnalyticsEnv` as `marque_environment`, and `marque_is_test` is true for `test`. Use `AnalyticsEnv=test` on staging and a separate PostHog project when available. Use `AnalyticsEnv=production` for live traffic.
+- **Event sources.** The reader can send responses, [agent observations](#opt-in-agent-routing) and [action exposures](#count-the-actions-that-readers-see). Your site records the other stages. See [how to send them to the same project](../../integration/ACTION_HANDOFF.md#what-the-numbers-mean).
+
+#### Switch destinations
+
+The queue does not know which destination an event was meant for, so whatever is still in it goes to the new one. An event the old destination stored, but did not confirm in time, would then be counted in both. Drain first:
+
+1. Follow steps 1 to 4 of [Drain before you turn it off](#drain-before-you-turn-it-off-or-delete-the-stack).
+2. Deploy with the new destination's parameters. CloudFormation remembers the old ones, so clear them explicitly when switching to PostHog with `'AnalyticsDestination=posthog' 'AnalyticsCollectorUrl=""' 'AnalyticsCollectorTokenSecretArn=""'`.
+3. If the reader function still has the temporary `MARQUE_ANALYTICS_ENABLED=false` override, remove it in the Lambda console.
+4. Send one reader request, and look for the event at the new destination.
+
+To go back, do the same with `'AnalyticsDestination=collector'`, the collector's two parameters, and `'AnalyticsPostHogHost=""' 'AnalyticsPostHogSiteId=""' 'AnalyticsPostHogTokenSecretArn=""'`. The queues stay in place either way. To stop at once, deploy with `AnalyticsDurable=false`, which needs no other change. Events still queued then wait in the old queues, as [described below](#drain-before-you-turn-it-off-or-delete-the-stack).
+
+Upgrading an existing stack changes nothing: `AnalyticsDestination` is `collector` until you set it. Before you return to a Marque version without this option, switch back to the collector.
 
 ### What the page waits for
 
@@ -686,13 +738,14 @@ Both lines hold fixed codes and counts only: no page, URL, ARN, token, key, mess
 
 | Consumer `code` or `reasons` entry | What to do |
 | --- | --- |
-| `auth_failed` | The collector refused the token. Update the secret. The consumer reads it again by itself, with no deployment |
+| `auth_failed` | The collector or PostHog refused the token. Update the secret. The consumer reads it again by itself, with no deployment |
 | `secret_unavailable` | Secrets Manager could not be read. Check the ARN and the KMS key |
 | `missing_token`, `invalid_token` | The secret is empty, or is not the plain token. Look for a trailing newline or JSON |
-| `unconfirmed_ack` | The endpoint answered `2xx` without echoing the `Idempotency-Key`. Check the URL |
-| `config_invalid` | A variable is missing (`missing` names it) or invalid |
+| `unconfirmed_ack` | The endpoint answered `2xx` without echoing the `Idempotency-Key`, or without PostHog's own confirmation. Check the URL or host |
+| `quota_limited` | Your PostHog project is over its event quota. Raise it, then redrive |
+| `config_invalid` | A variable is missing (`missing` names it), belongs to the other destination (`conflicting` names it), or is invalid |
 
-In every one of these cases the events stay in the queue. Delivery is at least once: a repeat carries the same `Idempotency-Key`, so your collector must remember keys for as long as an event can be redelivered, dead-letter retention included.
+In every one of these cases the events stay in the queue. Delivery is at least once: a repeat carries the same `Idempotency-Key`, or the same `uuid` in PostHog, so your collector must remember keys for as long as an event can be redelivered, dead-letter retention included.
 
 ### Permissions
 
@@ -703,7 +756,7 @@ Each function has one statement for each thing it uses, scoped to one resource. 
 | Reader, `sqs` | `sqs:SendMessage` | `AnalyticsQueue` |
 | Reader, `sns` | `sns:Publish` | `AnalyticsTopic` |
 | Consumer | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes` | `AnalyticsQueue` |
-| Consumer | `secretsmanager:GetSecretValue` | Your one secret |
+| Consumer | `secretsmanager:GetSecretValue` | The one secret of `AnalyticsDestination` |
 | SNS | `sqs:SendMessage`, only from this topic and account | `AnalyticsQueue` and `AnalyticsSubscriptionDeadLetterQueue` |
 
 The template declares the event source mapping itself. A SAM `Events:` trigger would attach a managed policy that can read and delete from every queue in the account.
@@ -734,7 +787,7 @@ move() {   # move <from-queue-url> <to-queue-url>; needs jq
 move "$(output AnalyticsSubscriptionDeadLetterQueueUrl)" "$(output AnalyticsQueueUrl)"
 ```
 
-If a copy stops halfway, run it again. An event that was copied twice keeps its key, so the collector stores it once.
+If a copy stops halfway, run it again. An event that was copied twice keeps its key, so the collector stores it once, and PostHog merges the two.
 
 ### Drain before you turn it off or delete the stack
 
@@ -762,6 +815,7 @@ Every step reverses cleanly with no cache invalidation because nothing Marque se
 - For the fastest rollback on option A, detach the `viewer-request` function association from the Marque behaviors so all traffic goes to your site origin.
 - For a full rollback on option A, delete the Marque exact-path behaviors (reverting those paths to `DefaultCacheBehavior`), remove origin `marque-reader-lambda`, and run `sam delete --stack-name marque`.
 - For option B, run `sam delete --stack-name marque-test` or `aws cloudformation delete-stack --stack-name marque-test`.
+- To stop only durable analytics, deploy with `AnalyticsDurable=false`. To go from PostHog back to your collector, [switch destinations](#switch-destinations).
 - To remove only the [site actions](#turn-them-off), deploy with `SiteActions=false`.
 - To turn off only the [page cache](#turn-the-cache-off) and its preloaded pages, deploy with `ReaderCache=false`.
 - For a bad Lambda release, redeploy the previous zip or template. The functions hold no state besides the optional page cache, which is only in the memory of a running instance.
@@ -794,7 +848,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 
 ## Unverified live AWS checks
 
-Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, 8 to 12 only with `AnalyticsDurable=true`, 13 with [agent routing](#opt-in-agent-routing), 14 with [site actions](#opt-in-site-actions), and 15 and 16 with the [page cache](#opt-in-page-cache).
+Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, 8 to 12 only with `AnalyticsDurable=true`, 13 with [agent routing](#opt-in-agent-routing), 14 with [site actions](#opt-in-site-actions), 15 and 16 with the [page cache](#opt-in-page-cache), and 17 with [PostHog](#deliver-to-posthog).
 
 1. Confirm the exact `requestContext.authorizer.iam` fields Lambda populates for OAC-signed calls (the handler requires any one non-empty field among `accountId`, `userArn`, `callerId`, `callerIdentity`, `userId`, or `accessKey`).
 2. Confirm whether Lambda strips `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` alongside `authorization` (the handler never relays them upstream either way).
@@ -812,3 +866,4 @@ Everything above is verified offline against models built from AWS documentation
 14. With `--actions`, confirm that `sam deploy` uploads `marque.actions.json` with the function, that a reader's copy of the page has the form while a browser's does not, that the form's endpoint answers without invoking the Lambda, and that `SiteActions=false` removes the form.
 15. With `ReaderCache=true` and `TimingSampleRate=1`, request a page twice as a reader and confirm that the second line says `hit` or `revalidated`, that your origin answers the Lambda's `If-None-Match` with `304`, and that `Max Memory Used` stays well below `ReaderMemorySize`.
 16. With `--preload`, confirm that `sam deploy` uploads `marque.preload.json` with the function, that the first request after a cold start says `"preloaded":true`, and that no `preload_rejected` line appears. Compare `Init Duration` and the first `Duration` with those of a build without it.
+17. With `AnalyticsDestination=posthog`, confirm that the stack refuses a nonempty collector parameter and that `'AnalyticsCollectorUrl=""'` clears it. [Verify receipt in the intended project](#deliver-to-posthog). On an isolated test stack, a malformed project secret should log `invalid_token` and leave the event queued. Restore the correct token, redrive if necessary and confirm the event in PostHog.

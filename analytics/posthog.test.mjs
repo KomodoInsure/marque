@@ -191,7 +191,8 @@ test("isValidPostHogHost accepts https, and loopback http only when asked", () =
 
 test("isValidPostHogProjectToken refuses personal API keys and unsafe text", () => {
   for (const good of [TOKEN, "x", "legacy-token", "a".repeat(4096)]) assert.equal(isValidPostHogProjectToken(good), true);
-  for (const bad of ["phx_personal", "phx_", "", " ", "a b", "a\n", "é", "a".repeat(4097), null, 1, ["x"]]) {
+  for (const bad of ["phx_personal", "phx_", "", " ", "a b", "a\n", "é", "a".repeat(4097), null, 1, ["x"],
+    JSON.stringify({ token: TOKEN }), JSON.stringify([TOKEN]), JSON.stringify(TOKEN)]) {
     assert.equal(isValidPostHogProjectToken(bad), false, inspect(bad).slice(0, 40));
   }
 });

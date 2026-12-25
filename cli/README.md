@@ -8,8 +8,9 @@ never writes to Git, and needs nothing beyond Node 22+.
 
 The same binary also has [`marque audit`](#marque-audit), which checks many pages
 and lists the paths to enroll, [`marque report`](#marque-report), which summarizes
-the analytics events a deployed adapter records, and
-[`marque measure`](#marque-measure), which measures what a live page serves.
+the analytics events a deployed adapter records,
+[`marque measure`](#marque-measure), which measures what a live page serves,
+and [`marque rehearse`](#marque-rehearse), which tests a task against a local site.
 
 ```sh
 marque check <http(s)-url> [options]
@@ -72,7 +73,7 @@ every assertion holds and nothing needs review.
 | `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (1 MiB) |
 | `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
 | `--accept <value>` | File mode only. Simulates the client's `Accept` header, in place of the one `--markdown` implies. Never sent anywhere, and never echoed in the report (see [Other agents](#other-agents)) |
-| `--actions <file>` | JSON array of your site's configured actions. Adds those for this path and checks that they arrive (see [Configured actions](#configured-actions)) |
+| `--actions <file>` | JSON array of your site's configured actions. Adds those for this path, checks that they arrive and says [how early](#how-early-an-action-is-complete) (see [Configured actions](#configured-actions)) |
 | `--markdown-by-accept` | Turns on core's `markdownByAccept`. Needs `--markdown` to serve Markdown to a client that is not a named reader (see [Other agents](#other-agents)) |
 | `--expect-text <text>` | Text that must survive the rewrite. Matches any substring of the visible text after the rewrite, with whitespace normalized |
 | `--forbid-text <text>` | Text that must not appear after the rewrite. Matches any substring of the visible text, with whitespace normalized. Best for unambiguous retired copy, because a short value can match inside another number or phrase |
@@ -127,11 +128,13 @@ see what a live page serves, use [`marque measure`](#marque-measure).
   matches what a reader sees, without Markdown syntax, link destinations or the
   `Source:` and `Canonical:` lines at the top. A title taken from `<title>`
   counts as text.
-- **Forms and tools.** The Markdown keeps visible `<label>` text and the copy
+- **Forms and tools.** The Markdown keeps visible button and label text and the copy
   around a form, and lists each form a reader can safely submit with `GET` in an
   `## Actions` section. It leaves out every other form, such as `POST` and
-  script-only ones, and the info finding `markdown_omits_forms` says how many
-  and why.
+  script-only ones. A notice names each visible form left out and points back
+  to the original HTML. Supply a public `--url` in file mode for a clickable link.
+  The default report shows the omitted count. The finding `markdown_omits_forms`
+  explains why under `--verbose`.
   `--expect-form` and `--expect-tool` still check the compact HTML, which a named
   reader can also get, so use `--expect-action` to check that the Markdown offers
   an action. For any other client, form and tool checks
@@ -298,7 +301,9 @@ the saved HTML, not what the live page serves.
 ### What is checked
 
 - Each action for this page must be in the compact HTML as a visible form, with
-  exactly the configured endpoint, fields and values. With `--markdown`, the served
+  exactly the configured endpoint, fields and values. For an added form,
+  `html_instruction_mismatch` means its visible instructions are missing or
+  disagree with the controls. With `--markdown`, the served
   Markdown must list it too. Otherwise the result is `blocked`, with the finding
   `configured_action_not_delivered` or `configured_action_not_in_markdown`. You
   don't need `--expect-action` for this. Attributes that claim a form came from
@@ -357,6 +362,50 @@ These reasons say why the compact HTML lacks an action. The Markdown may
 falls back, that is the compact HTML. If a configured action is missing from it, the
 check is `blocked` with `configured_action_not_delivered`. When the original page is
 kept, there is no preview.
+
+Some clients keep only prose. Marque also writes the GET path, field names,
+allowed values and defaults in an ordinary paragraph outside each added form.
+Review that paragraph in `--preview`. The byte counts below measure the form
+or Markdown entry before a client's own conversion.
+
+### How early an action is complete
+
+Some readers cut a long page short. When the check has a configured action for the
+page, or an `--expect-action`, the report says how many of them are complete in the
+first 4, 8 and 16 KiB (4,096, 8,192 and 16,384 bytes) of the page that is served:
+
+```text
+Action availability (served HTML, 25,816 bytes)
+  First 4 KiB    1 of 2 complete
+  First 8 KiB    1 of 2 complete
+  First 16 KiB   2 of 2 complete
+  Entry 1        /api/delivery: complete at byte 9,120
+```
+
+- The bytes are decoded UTF-8, after any `Content-Encoding`, of what this client
+  gets: the Markdown, or the compact HTML when Markdown falls back or isn't asked for.
+- A complete action includes every field and option. In HTML the check counts through
+  `</form>` and any later `<base>` tag that changes the endpoint. In Markdown it counts
+  through the last character of the entry. The first complete copy counts.
+- By default only actions that come after 4 KiB are listed. `--verbose` lists all.
+- It changes neither the result nor the exit code, and sends no request. It says where
+  the action is, not that a reader stops there, sees it or uses it.
+
+In `--json`, `actionAvailability` has `format`, `servedBytes`, `total`,
+`completeWithin` (a count for each size) and `actions`. Each of those has a `source`
+(`configured` or `expect-action`), its `index` in the file or among the
+`--expect-action` options, `target`, `status`, `completeAtBytes`, `within` and
+`reason`:
+
+| `status` | Meaning | `within` |
+| --- | --- | --- |
+| `complete` | The page has it, complete at `completeAtBytes` | `true` or `false` for each size |
+| `unavailable` | The page lacks it or has it changed, and `reason` says why | `false` |
+| `not_located` | The page has it, but where it is complete is not known, for example when a control outside the `<form>` belongs to it. It is not counted | `null` |
+
+An `--expect-action` that stands only for configured actions has no row of its own. One
+that stands for several forms is complete when all of them are. `actionAvailability` is
+`null` when no rewritten page is served, and left out when there is no action to look for.
 
 ### Roll back
 
@@ -485,6 +534,23 @@ Every printed string has control characters and ANSI escapes stripped.
 The rewritten page appears only when you ask for it with `--preview` or
 `--preview-out`.
 
+## Questions for the publisher
+
+A passing page can still leave an assistant guessing. For example, a page
+may list a base price and a mandatory fee without letting the buyer see the
+total before placing an order. `marque check` asks about likely gaps in the
+page's English text, including total price, required charges, safe retries,
+unconfirmed answers, price ranges, testable features and links to exceptions.
+It also calls out conditions in sidebars, prices under multiple rows of
+table headings, prices in hidden templates and claims in page descriptions
+or structured data. Some clients flatten tables or discard all but the main
+text. Put the amount, billing period and caveats together where possible.
+
+Treat these as prompts for review. They do not affect the verdict, exit code
+or enrollment recommendations. A question can miss context on another page.
+The absence of a question cannot establish that an order is safe. Test the
+actual path with [`marque rehearse`](REHEARSE.md).
+
 ## Report fields
 
 The default summary shows what you need to decide: status, cache headers, bytes
@@ -494,11 +560,19 @@ adds the recorded safe headers, asset labels and finding codes. `--json` always 
 `verdict`, `exitCode`, `mode`, `simulated`, `target { type, path }`,
 `status`, `responseHeaders`, `optimizedHeaders`,
 `decision { outcome, reason, bytesBefore, bytesAfter, bytesSaved, percentSaved }`,
-`assertions`, `findings`, `actions`, `removedAssets` (only after a rewrite),
-`configuredActions` (only with [`--actions`](#configured-actions)), and
+`assertions`, `findings`, `actions`, `questions` (only when a review question arises,
+each with `code` and `question`), `removedAssets` (only after a rewrite),
+`configuredActions` (only with [`--actions`](#configured-actions)),
+`actionAvailability` (only with an [action to look for](#how-early-an-action-is-complete)), and
 `nextAction`, a one-line next step. For `review` it names what to check for
 each review finding on the page. For `pass` it covers this exact path only:
-the checks verify markup, not live cache isolation or staging behavior.
+the checks cover markup. Verify live cache isolation and staging behavior separately.
+
+`decision.reason` remains the first reason for a bypass. If several response
+checks fail, `decision.blockers` lists all matching codes, including that first
+one. For example, a page may both set a cookie and lack public caching.
+The CLI does not read a skipped body to find more issues. With Markdown served,
+`decision.omittedForms` is present only when at least one visible form was left out.
 
 `status` and `responseHeaders` describe the response Marque checked. In file
 mode they are simulated. Both are `null` when no response arrived.
@@ -783,10 +857,24 @@ Recommended enrolled paths (1)
 positions of the `unmatched` entries. Each page has `path`, `verdict`, `status`,
 `reason` (for a bypass or an error), `topFinding`, `bytesBefore`, `html`, `markdown`
 (only with `--markdown`), `configuredActions` (counts, only with `--actions`) and
-`findings` as codes. Run `marque check` on one page for the full messages.
+`findings` as codes. When there's more than one response blocker, `blockers`
+lists them and each contributes once to `topFindings`. Run `marque check`
+on one page for the full messages.
 
 The [privacy rules](#privacy) of `marque check` apply. The report also leaves out origins,
 response headers, local file names and the URLs it skipped.
+
+## marque rehearse
+
+Try a task against a local test site and check the events it records. A run
+can fail for a missing lookup, a repeated booking or a final charge above a
+limit. Only use trusted test modules. The site and runner execute as Node code
+with your permissions. The [guide](REHEARSE.md) includes a working offline
+example and how to connect an assistant.
+
+```sh
+marque rehearse --task task.json --site site.mjs --runner runner.mjs --runs 3
+```
 
 ## marque measure
 

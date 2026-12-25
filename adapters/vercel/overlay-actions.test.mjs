@@ -51,9 +51,9 @@ const ABOUT = framerPage("About us", '<p class="framer-text">We make desks and c
 const plainPage = (head) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Products</title>${head}</head><body><h1>Products</h1><p>Every desk and chair ships from the nearest store.</p></body></html>`;
 /** Marque saves a few bytes here, far fewer than any form needs. */
 const SMALL_PAGE = plainPage("<!-- build 41 -->");
-/** An action says its endpoint twice in Markdown and once in a form, so with a long one and a single field this page's Markdown is the larger of the two. */
+/** Escaping a punctuation-heavy description makes the Markdown larger than the HTML with the same action. */
 const HTML_ONLY_PAGE = plainPage(`<script>${"window.state = 1;".repeat(300)}</script>`);
-const HTML_ONLY_ACTIONS = [{ ...ACTION, fields: ACTION.fields.slice(0, 1), endpoint: `/api/${"product-availability-".repeat(11)}lookup` }];
+const HTML_ONLY_ACTIONS = [{ ...ACTION, description: "[]".repeat(150), fields: ACTION.fields.slice(0, 1), endpoint: `/api/${"product-availability-".repeat(11)}lookup` }];
 
 const SELECTS = '<label>Product <select name="sku" required><option value="desk">Desk</option><option value="chair">Chair</option></select></label><label>Store <select name="store" required><option value="north">North</option><option value="south">South</option></select></label>';
 /** The same lookup as a person would write it on the page, for either action below. */

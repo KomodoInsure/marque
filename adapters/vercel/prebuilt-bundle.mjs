@@ -12,10 +12,10 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:z
 
 import { EVENT_ENVIRONMENTS, isSafeActionAlias, isSafeRoutePath } from "../../analytics/schema.mjs";
 import {
-  admitDeclaredActions, compareActionContracts, parseMarkdownActions, selectDeclaredActions, toDeclaredActionContracts,
+  actionProblem, htmlActionProblem, parseMarkdownActions, toDeclaredActionContracts,
 } from "../../core/actions.mjs";
 import { AGENT_FAMILIES } from "../../core/agents.mjs";
-import { extractActions, optimize, prepareActions } from "../../core/index.mjs";
+import { optimize, prepareActions } from "../../core/index.mjs";
 import { assertObservationOptions, assertSiteOrigin, normalizeAgentIpRanges } from "./contracts.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, compilePage } from "./prebuilt-runtime.mjs";
 import {
@@ -552,16 +552,6 @@ async function convertToMarkdown(compactHtml, htmlToMarkdown, { url, maxBytes, o
 
 const isServableText = (text) => typeof text === "string" && text.trim() !== "" && !text.includes("\0") && text.isWellFormed();
 
-/** The first way `found` differs from `expected`, whose every action must be there unchanged, or null. */
-function findActionProblem(expected, found) {
-  for (const action of expected) {
-    const problems = found.map((candidate) => compareActionContracts(action, candidate));
-    if (problems.includes(null)) continue;
-    return problems[found.findIndex(({ endpoint }) => endpoint === action.endpoint)] ?? "action_missing";
-  }
-  return null;
-}
-
 /**
  * convertToMarkdown() for a page with actions, whose Markdown must have every one of them unchanged. When it
  * cannot, the page keeps its compact HTML and `skippedReason` says why it has no Markdown.
@@ -609,24 +599,6 @@ export const hasActiveMetrics = ({ metrics, analytics, analyticsHttp, analyticsP
   metrics === true && (analytics === true || analyticsHttp === true || Boolean(analyticsPostHog));
 
 /**
- * Why an action that core left to a form of the page's own is not usable there, or null. Compact HTML has none of the
- * page's <style> elements, so only the original says whether such a form is shown. The actions core did add are left
- * out: the page's old styles say nothing about those.
- */
-function findNativeProblem(expected, selection, originalHtml) {
-  const native = extractActions(originalHtml, { url: selection.url });
-  const added = new Set(admitDeclaredActions(selection, native).contracts.map(({ endpoint }) => endpoint));
-  for (const action of expected.filter(({ endpoint }) => !added.has(endpoint))) {
-    const problem = findActionProblem([action], native.actions);
-    if (problem === null) continue;
-    const isHere = ({ endpoint }) => endpoint === action.endpoint;
-    const refused = native.actions.some(isHere) ? undefined : native.rejected.find((form) => form.visible && isHere(form));
-    return refused?.reason ?? problem;
-  }
-  return null;
-}
-
-/**
  * What optimizeEnrolledHtml() needs for a page's actions, or null for a page without any, which is then built
  * exactly as if the option did not exist. The page's URL is always the public one, never the probe's.
  */
@@ -639,12 +611,11 @@ function declareActions(actions, enrolledPath, origin) {
   return {
     actions: prepared,
     url,
-    checkHtml(html, originalHtml, { applied, skippedDuplicate }) {
-      const problem = findActionProblem(expected, extractActions(html, { url }).actions);
-      if (problem !== null || (skippedDuplicate === 0 && applied === expected.length)) return problem;
-      return findNativeProblem(expected, selectDeclaredActions({ actions: prepared, path: enrolledPath, url }), originalHtml);
+    checkHtml(html, originalHtml, snapshot) {
+      const options = { actions: prepared, path: enrolledPath, url };
+      return htmlActionProblem({ html, originalHtml, expected, options, snapshot });
     },
-    checkMarkdown: (text) => findActionProblem(expected, parseMarkdownActions(text)),
+    checkMarkdown: (text) => actionProblem(expected, parseMarkdownActions(text)),
   };
 }
 

@@ -1,6 +1,7 @@
 // Durable analytics on AWS, end to end and offline: the two packaged Lambdas, extracted outside the
 // checkout and configured by environment variables as template.yaml does, with in-memory SQS, SNS
-// and Secrets Manager between them, the real reference collector and the real `marque report`.
+// and Secrets Manager between them, and either the real reference collector and the real `marque
+// report`, or a stand-in for PostHog's capture endpoint.
 //
 // The fakes stand in for the AWS SDK that the Lambda runtime provides, and for the event source
 // mapping. They follow the documented behavior that matters here: visibility timeouts, receive
@@ -21,6 +22,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createOacSignedEvent } from "../adapters/aws/lambda-url-v2.fixtures.mjs";
 import { buildAwsPackage } from "../adapters/aws/scripts/build.mjs";
 import { parseEventLine } from "../analytics/index.mjs";
+import { toPostHogEvent } from "../analytics/posthog.mjs";
 import { parseQueueEnvelope } from "../analytics/queue.mjs";
 import { createCollectorServer } from "../examples/analytics-collector/collector.mjs";
 import { ENROLLED_PATHS, fetchOrigin, ORIGIN_URL } from "./site/origin.mjs";
@@ -30,6 +32,19 @@ const COLLECTOR_URL = "https://collector.example/v1/events";
 const SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:marque/CANARY-collector-AbCdEf";
 const TOKEN = "CANARY-token-1";
 const NEW_TOKEN = "CANARY-token-2";
+const POSTHOG_URL = "https://us.i.posthog.com/i/v0/e/";
+const PROJECT_TOKEN = "phc_CANARY-project";
+/** The consumer's variables for each AnalyticsDestination, as template.yaml sets them. */
+const DESTINATIONS = {
+  collector: {
+    MARQUE_ANALYTICS_DESTINATION: "collector", MARQUE_ANALYTICS_COLLECTOR_URL: COLLECTOR_URL, MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: SECRET_ARN,
+    MARQUE_ANALYTICS_POSTHOG_HOST: "", MARQUE_ANALYTICS_POSTHOG_SITE_ID: "", MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: "",
+  },
+  posthog: {
+    MARQUE_ANALYTICS_DESTINATION: "posthog", MARQUE_ANALYTICS_COLLECTOR_URL: "", MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: "",
+    MARQUE_ANALYTICS_POSTHOG_HOST: "https://us.i.posthog.com", MARQUE_ANALYTICS_POSTHOG_SITE_ID: "site.example", MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: SECRET_ARN,
+  },
+};
 const VISIBILITY_MS = 180_000; // AnalyticsQueueVisibilityTimeoutSeconds
 const [PRICING, GUIDE] = ENROLLED_PATHS;
 
@@ -172,19 +187,44 @@ class FakeSns {
   }
 }
 
+/** PostHog's capture endpoint. `accepted` holds every event it confirmed or stored, repeats included. */
+class FakePostHog {
+  accepted = [];
+  requests = 0;
+  /** Replaces the answer while set. It gets a function that stores the event and confirms it. */
+  gateway = null;
+
+  receive({ body }) {
+    this.requests++;
+    const { api_key: token, ...event } = JSON.parse(body);
+    const confirm = () => {
+      if (token !== PROJECT_TOKEN) return Response.json({ type: "authentication_error", detail: "CANARY" }, { status: 401 });
+      this.accepted.push(event);
+      return Response.json({ status: "Ok" });
+    };
+    return this.gateway ? this.gateway(confirm) : confirm();
+  }
+
+  /** What queries count once PostHog has merged repeats: those with the same uuid, name, distinct_id and time. */
+  events() {
+    return [...new Map(this.accepted.map(event => [JSON.stringify([event.uuid, event.event, event.distinct_id, event.timestamp]), event])).values()];
+  }
+}
+
 // --- The deployment under test ---------------------------------------------------------------
 
 /**
  * One deployed stack. `transport` is AnalyticsDurableTransport, or null for AnalyticsDurable=false.
- * Every console line is kept in `logs`. All fetches go to the Kestrel origin or the collector.
+ * `destination` is AnalyticsDestination, or null for a stack from before it existed. Every console line
+ * is kept in `logs`. All fetches go to the Kestrel origin, the collector or PostHog.
  */
-async function deploy(t, { transport = "sqs", maxReceiveCount = 5, env = {} } = {}) {
+async function deploy(t, { transport = "sqs", destination = null, maxReceiveCount = 5, env = {} } = {}) {
   const sqs = new FakeSqs();
   const deadLetter = sqs.create("marque-CANARY-dlq");
   const queue = sqs.create("marque-CANARY", { deadLetter, maxReceiveCount });
   const sns = new FakeSns();
   const secrets = {
-    value: TOKEN, reads: 0,
+    value: destination === "posthog" ? PROJECT_TOKEN : TOKEN, reads: 0,
     async getSecretValue({ SecretId }) {
       assert.equal(SecretId, SECRET_ARN);
       this.reads++;
@@ -192,7 +232,8 @@ async function deploy(t, { transport = "sqs", maxReceiveCount = 5, env = {} } = 
     },
   };
   const collector = { dataDir: mkdtempSync(join(tmp, "collector-")), token: TOKEN, running: null, gateway: null, requests: [] };
-  world = { sqs, sns, secrets, queue, deadLetter, collector, logs: [] };
+  const posthog = new FakePostHog();
+  world = { sqs, sns, secrets, queue, deadLetter, collector, posthog, logs: [] };
   Object.assign(collector, {
     async start(token = collector.token) {
       collector.token = token;
@@ -223,8 +264,9 @@ async function deploy(t, { transport = "sqs", maxReceiveCount = 5, env = {} } = 
     MARQUE_ANALYTICS_SQS_QUEUE_URL: transport === "sqs" ? queue.url : "",
     MARQUE_ANALYTICS_SNS_TOPIC_ARN: transport === "sns" ? sns.topicArn : "",
     MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS: transport ? "3000" : "",
-    MARQUE_ANALYTICS_COLLECTOR_URL: COLLECTOR_URL, MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: SECRET_ARN,
-    MARQUE_ANALYTICS_HTTP_MAX_RETRIES: "0", // SQS retries; the sink's own retries only cost test time
+    ...(destination ? DESTINATIONS[destination] : { MARQUE_ANALYTICS_COLLECTOR_URL: COLLECTOR_URL, MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: SECRET_ARN }),
+    // SQS retries. The HTTP sink's own retries only cost test time, and PostHog has none by default.
+    ...(destination === "posthog" ? {} : { MARQUE_ANALYTICS_HTTP_MAX_RETRIES: "0" }),
     // A new value for each test: both Lambdas start cold, as after a deployment.
     MARQUE_ANALYTICS_AWS_REGION: `test-${randomUUID()}`,
     ...env,
@@ -232,6 +274,7 @@ async function deploy(t, { transport = "sqs", maxReceiveCount = 5, env = {} } = 
   globalThis.fetch = async (url, init) => {
     const { origin, pathname } = new URL(url);
     if (origin === ORIGIN_URL) return fetchOrigin(new Request(url, init));
+    if (String(url) === POSTHOG_URL) return posthog.receive(init);
     assert.equal(String(url), COLLECTOR_URL, "nothing else is ever contacted");
     collector.requests.push(init.headers["Idempotency-Key"]);
     const forward = () => saved.fetch(collector.running.origin + pathname, init);
@@ -302,7 +345,7 @@ const diagnostics = source => world.logs.map(line => JSON.parse(line)).filter(en
 /** Fixed codes and counts only. */
 function assertCleanLogs() {
   for (const line of world.logs) {
-    assert.doesNotMatch(line, /CANARY|https?:|arn:|\d{12}|pricing|migration|kestrel|collector\.example|Claude|ChatGPT|idempotencyKey|messageId/i, line);
+    assert.doesNotMatch(line, /CANARY|https?:|arn:|\d{12}|pricing|migration|kestrel|collector\.example|posthog\.com|site\.example|phc_|Claude|ChatGPT|idempotencyKey|messageId/i, line);
   }
 }
 
@@ -604,6 +647,103 @@ describe("durable analytics on AWS, through the packaged Lambdas", () => {
     world.logs.length = 0;
     assert.equal(JSON.stringify(await visit()), expected);
     assert.deepEqual([queue.messages.length, world.logs], [1, []]);
+  });
+
+  for (const transport of ["sqs", "sns"]) {
+    test(`PostHog, without a collector: each event is counted once through an outage, a lost ACK, a copy and a redrive (${transport})`, LIMIT, async t => {
+      const { sqs, sns, queue, deadLetter, collector, posthog } = await deploy(t, { transport, destination: "posthog", maxReceiveCount: 2, env: { MARQUE_OBSERVE_AGENTS: "true" } });
+      if (transport === "sns") sns.subscribe(queue, null);
+      await visit(PRICING, { headers: { cookie: "session=CANARY" }, cookies: ["CANARY=1"], rawQueryString: "email=CANARY%40x.example" });
+      await visit(GUIDE, { reader: "ChatGPT-User" });
+      await visit(GUIDE, { reader: "GPTBot" });
+      assert.equal(posthog.requests, 0, "the reader never talks to PostHog");
+      const envelopes = queue.messages.map(({ body }) => parseQueueEnvelope(body).envelope);
+      const expected = await Promise.all(envelopes.map(({ event, idempotencyKey }) => toPostHogEvent(event, { siteId: "site.example", idempotencyKey })));
+      assert.deepEqual(expected.map(({ event }) => event), ["marque_reader_response", "marque_reader_response", "marque_agent_observation"]);
+
+      posthog.gateway = () => new Response(`CANARY ${POSTHOG_URL}`, { status: 503 });
+      assert.equal(await poll(), 3);
+      nextAttempt();
+      posthog.gateway = confirm => { confirm(); throw new TypeError("CANARY connection reset"); }; // stored, but never confirmed
+      assert.equal(await poll(), 3);
+      nextAttempt();
+      await drain();
+      assert.deepEqual([deadLetter.messages.length, posthog.requests, posthog.accepted.length], [3, 6, 3], "one request for each of two receives");
+
+      posthog.gateway = null;
+      const [copy] = deadLetter.messages;
+      sqs.redrive(deadLetter, queue);
+      sqs.store(queue, copy.body);
+      await drain();
+      assert.deepEqual([queue.messages.length, deadLetter.messages.length, posthog.accepted.length], [0, 0, 7]);
+      const byUuid = events => events.toSorted((a, b) => (a.uuid < b.uuid ? -1 : 1));
+      assert.deepEqual(byUuid(posthog.events()), byUuid(expected), "one event for each visit, however often it was sent");
+
+      assert.deepEqual(collector.requests, []);
+      assert.deepEqual(diagnostics("marque-analytics-consumer").map(({ code, failed, reasons }) => [code, failed, reasons]),
+        [["delivery_failed", 3, { server_error: 3 }], ["delivery_failed", 3, { network_error: 3 }]]);
+      assertCleanLogs();
+      assert.doesNotMatch(JSON.stringify(posthog.accepted), /CANARY|email|session|https?:|kestrel/i);
+    });
+  }
+
+  test("an intake acknowledgement removes the SQS record even if the intended project never sees it", LIMIT, async t => {
+    const { queue, deadLetter, posthog, secrets } = await deploy(t, { destination: "posthog" });
+    secrets.value = "phc_CANARY-other-project";
+    posthog.gateway = () => Response.json({ status: "Ok" }); // Accepted upstream, absent in this project.
+    await visit();
+    assert.equal(queue.messages.length, 1);
+    await poll();
+    assert.deepEqual([posthog.requests, posthog.events().length, queue.messages.length, deadLetter.messages.length], [1, 0, 0, 0]);
+    assert.deepEqual(diagnostics("marque-analytics-consumer"), []);
+    assertCleanLogs();
+  });
+
+  test("PostHog refuses the token, or the settings conflict: events wait, go nowhere else, and arrive after the fix", LIMIT, async t => {
+    const { queue, collector, posthog, secrets } = await deploy(t, { destination: "posthog" });
+    for (const path of [PRICING, GUIDE]) await visit(path);
+    const keys = queuedKeys(queue);
+
+    secrets.value = "phc_CANARY-revoked";
+    await poll();
+    const [refused] = diagnostics("marque-analytics-consumer");
+    assert.ok(refused.reasons.auth_failed >= 1 && refused.failed === 2);
+    nextAttempt();
+    secrets.value = PROJECT_TOKEN;
+    const sentBefore = posthog.requests;
+    // Settings of both destinations, of PostHog without choosing it, or not all of PostHog's: neither is contacted.
+    for (const env of [{ MARQUE_ANALYTICS_COLLECTOR_URL: COLLECTOR_URL }, { MARQUE_ANALYTICS_DESTINATION: "" }, { MARQUE_ANALYTICS_POSTHOG_SITE_ID: "" }]) {
+      Object.assign(process.env, env);
+      await poll();
+      Object.assign(process.env, DESTINATIONS.posthog);
+      nextAttempt();
+    }
+    assert.deepEqual([posthog.requests, collector.requests, queuedKeys(queue)], [sentBefore, [], keys]);
+    assert.deepEqual(diagnostics("marque-analytics-consumer").slice(1).map(({ code }) => code), Array(3).fill("config_invalid"));
+    await drain();
+    assert.deepEqual([posthog.accepted.length, posthog.events().length, collector.requests.length], [2, 2, 0]);
+    assertCleanLogs();
+  });
+
+  test("the rollout: off, collector, PostHog and back, with a drain before each switch, gives every event one destination", LIMIT, async t => {
+    const { queue, deadLetter, collector, posthog, secrets } = await deploy(t, { transport: null, destination: "posthog" });
+    await visit();
+    assert.deepEqual([queue.messages.length, posthog.requests, collector.requests.length], [0, 0, 0], "off, whatever the destination is");
+
+    process.env.MARQUE_ANALYTICS_DURABLE_MODE = "sqs";
+    process.env.MARQUE_ANALYTICS_SQS_QUEUE_URL = queue.url;
+    process.env.MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS = "3000";
+    const keys = {};
+    for (const [phase, destination] of ["collector", "posthog", "collector"].entries()) {
+      Object.assign(process.env, DESTINATIONS[destination]);
+      secrets.value = destination === "posthog" ? PROJECT_TOKEN : TOKEN;
+      for (let i = 0; i <= phase; i++) await visit();
+      keys[phase] = queuedKeys(queue);
+      await drain();
+    }
+    assert.deepEqual(collector.keys().sort(), [...keys[0], ...keys[2]].sort());
+    assert.deepEqual(posthog.accepted.map(({ uuid }) => uuid).sort(), [...keys[1]].sort(), "Marque's keys are UUIDs, and PostHog gets them as they are");
+    assert.deepEqual([keys[0].length, keys[1].length, keys[2].length, deadLetter.messages.length, world.logs], [1, 2, 3, 0, []]);
   });
 
   for (const transport of ["sqs", "sns"]) {

@@ -457,7 +457,7 @@ export function isSharedCacheable(response) {
   return d.has("public") && !d.has("private") && !d.has("no-store");
 }
 
-function canonicalQuery(querystring) {
+export function canonicalQuery(querystring) {
   if (isEmptyMap(querystring)) return "";
   if (typeof querystring === "string") return querystring;
   return Object.keys(querystring)

@@ -8,7 +8,7 @@ import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "no
 import path from "node:path";
 import { createActionExposureRecorder, createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
 import {
-  admitDeclaredActions, compareActionContracts, parseMarkdownActions, selectDeclaredActions, toDeclaredActionContracts,
+  actionProblem, htmlActionProblem, parseMarkdownActions, toDeclaredActionContracts,
 } from "../../core/actions.mjs";
 import { inspectHtml } from "../../core/html.mjs";
 import { extractActions, inspectRequestDelivery, isReader, optimize, optimizeHtml, prepareActions } from "../../core/index.mjs";
@@ -253,34 +253,6 @@ function isResponseLike(value) {
  */
 const DELIVERED = new Set(["applied", "applied_partial", "duplicate_native_action"]);
 
-/** Why `found`, read back from a finished variant, does not have every action of `expected` unchanged, or null when it does. */
-function actionProblem(expected, found) {
-  for (const action of expected) {
-    const problems = found.map(candidate => compareActionContracts(action, candidate));
-    if (problems.includes(null)) continue;
-    return problems[found.findIndex(({ endpoint }) => endpoint === action.endpoint)] ?? "action_missing";
-  }
-  return null;
-}
-
-/**
- * Why the page's own forms cannot stand in for the actions core left to them, or null when they can. They are read
- * from the original, because the compact page no longer has the CSS that says which are shown. Actions that core
- * added are not looked for here: that CSS is gone from the page they are on, so it says nothing about them.
- */
-function nativeFormProblem({ options, contracts }, originalHtml) {
-  const native = extractActions(originalHtml, { url: options.url });
-  const added = new Set(admitDeclaredActions(selectDeclaredActions(options), native).contracts.map(({ endpoint }) => endpoint));
-  for (const action of contracts) {
-    if (added.has(action.endpoint)) continue;
-    const problem = actionProblem([action], native.actions);
-    if (problem === null) continue;
-    const refused = native.rejected.find(({ visible, endpoint }) => visible && endpoint === action.endpoint);
-    return problem === "action_missing" ? (refused?.reason ?? problem) : problem;
-  }
-  return null;
-}
-
 /**
  * Compact HTML for a page with configured actions, or an error: a compact page without them is never served.
  * It is read back, so that what counts is what the file says, and it must be smaller than the original.
@@ -291,9 +263,7 @@ function checkActionPage(declared, { html, rawBytes, changed, originalHtml, deli
     const reasons = [snapshot?.reason, coreReason].filter(reason => reason && reason !== "optimized");
     throw fail([...new Set(reasons)].join(": ") || "unknown");
   }
-  let problem = actionProblem(declared.contracts, extractActions(html, { url: declared.options.url }).actions);
-  const isAllAdded = snapshot.skippedDuplicate === 0 && snapshot.applied === declared.contracts.length;
-  if (problem === null && !isAllAdded) problem = nativeFormProblem(declared, originalHtml);
+  const problem = htmlActionProblem({ html, originalHtml, expected: declared.contracts, options: declared.options, snapshot });
   if (problem !== null) throw fail(problem);
   if (Buffer.byteLength(html, "utf8") >= rawBytes) throw fail("over_budget");
   return { html, rawBytes, changed, originalHtml, delivered };

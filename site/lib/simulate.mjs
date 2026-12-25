@@ -83,11 +83,13 @@ export async function inspectPage({ html, url, markdown, markdownByAccept, clien
   const markdownBody = removal.compact === null ? null : htmlToMarkdown(removal.compact, { url, originalHtml: html, actions: list, path: pathname });
   const served = await serve({ html, url, client: CLIENTS[client], markdown, markdownByAccept, actions: list });
   const native = extractActions(html, { url });
-  let findings = [];
+  let findings = [], questions = [];
   try {
-    findings = analyzeHtml({ originalHtml: html, transformedHtml: removal.compact ?? html, baseUrl: url }).findings;
+    const review = analyzeHtml({ originalHtml: html, transformedHtml: removal.compact ?? html, baseUrl: url });
+    findings = review.findings;
+    questions = review.questions ?? [];
   } catch {
     // The findings come from the CLI's analyzer and are advice only.
   }
-  return { removal, compact, compactBytes: byteLength(compact), markdownBody, markdownBytes: markdownBody === null ? null : byteLength(markdownBody), served, native, findings };
+  return { removal, compact, compactBytes: byteLength(compact), markdownBody, markdownBytes: markdownBody === null ? null : byteLength(markdownBody), served, native, findings, questions };
 }

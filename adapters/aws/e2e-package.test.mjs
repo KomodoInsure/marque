@@ -105,7 +105,7 @@ const EXPECTED_BUNDLE = [
 ];
 /** The consumer never sees HTML, so it has no page optimizer. */
 const EXPECTED_CONSUMER_BUNDLE = [
-  "LICENSE", "analytics/aws.mjs", "analytics/http.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs",
+  "LICENSE", "analytics/aws.mjs", "analytics/http.mjs", "analytics/index.mjs", "analytics/posthog.mjs", "analytics/queue.mjs", "analytics/schema.mjs",
   "analytics/sinks.mjs", "consumer.mjs", "core/agents.mjs", "core/negotiation.mjs", "core/policy.mjs", "core/reader.mjs", "package.json",
 ];
 /** Independent literal regression list (not read from core). */
@@ -340,8 +340,8 @@ describe("1. isolated local build and artifacts", () => {
     assert.equal(CONSUMER_ZIP_NAME, "marque-analytics-consumer.zip");
     assert.deepEqual(build.consumer.stagedFiles, EXPECTED_CONSUMER_BUNDLE);
     assert.deepEqual(listFilesRecursive(p("consumer")), EXPECTED_CONSUMER_BUNDLE);
-    for (const absent of ["handler.mjs", "core/html.mjs", "core/optimize.mjs", "analytics/redis.mjs"]) assert.ok(!EXPECTED_CONSUMER_BUNDLE.includes(absent));
-    for (const absent of ["consumer.mjs", "analytics/http.mjs", "analytics/redis.mjs", "cache/redis.mjs", "cache/conformance.mjs"]) assert.ok(!EXPECTED_BUNDLE.includes(absent), `${absent} in the reader`);
+    for (const absent of ["handler.mjs", "core/html.mjs", "core/optimize.mjs", "analytics/redis.mjs", "analytics/posthog-dashboard.mjs"]) assert.ok(!EXPECTED_CONSUMER_BUNDLE.includes(absent));
+    for (const absent of ["consumer.mjs", "analytics/http.mjs", "analytics/posthog.mjs", "analytics/redis.mjs", "cache/redis.mjs", "cache/conformance.mjs"]) assert.ok(!EXPECTED_BUNDLE.includes(absent), `${absent} in the reader`);
     assert.ok(!EXPECTED_CONSUMER_BUNDLE.some((f) => f.startsWith("cache/")), "the consumer has no page cache");
     assert.equal(CONSUMER_PACKAGE_JSON.imports["#marque/cache"], undefined);
     assert.deepEqual(readFileSync(p("consumer", "consumer.mjs")), readFileSync(path.join(ADAPTER_DIR, "consumer.mjs")));
@@ -1359,6 +1359,10 @@ describe("3. rendered template.yaml structure", () => {
         ["http://collector.example/", "https://user:pw@collector.example/", "https://collector.example/#x", "https://a b.example/", "collector.example"]],
       ["AnalyticsCollectorTokenSecretArn", ["", arn, arn.replace("arn:aws:", "arn:aws-us-gov:")],
         ["a-plain-token", `${arn}*`, "*", "arn:aws:secretsmanager:us-east-1:123456789012:secret:*", "arn:aws:ssm:us-east-1:123456789012:parameter/x", ` ${arn}`]],
+      ["AnalyticsPostHogTokenSecretArn", ["", arn], ["phc_project", `${arn}*`, "*", "arn:aws:ssm:us-east-1:123456789012:parameter/x"]],
+      ["AnalyticsPostHogHost", ["", "https://us.i.posthog.com", "https://eu.i.posthog.com/", "https://proxy.example/ingest"],
+        ["us", "http://us.i.posthog.com", "https://user:pw@us.i.posthog.com", "https://us.i.posthog.com/?x", "https://us.i.posthog.com/#x", "https://a b.example", "https://us.i.posthog.com\\x"]],
+      ["AnalyticsPostHogSiteId", ["", "example.com", "a", "docs_site-1", "a".repeat(128)], ["Example.com", "https://example.com", "a..b", ".a", "a-", "a b", "a".repeat(129)]],
     ]) {
       assert.equal(scalar(parameter(name), "Default"), "''");
       for (const value of valid) assert.equal(parameterProblem(templateText, name, value), null, `${name}=${value}`);
@@ -1366,7 +1370,7 @@ describe("3. rendered template.yaml structure", () => {
     }
     // The token's value is never a parameter, a variable or a resolved reference.
     const names = [...block(templateText, /^Parameters:\s*$/).matchAll(/^  (\w+):\s*$/gm)].map((m) => m[1]);
-    assert.deepEqual(names.filter((n) => /token|secret|password|key/i.test(n)), ["AnalyticsCollectorTokenSecretArn"]);
+    assert.deepEqual(names.filter((n) => /token|secret|password|key/i.test(n)), ["AnalyticsCollectorTokenSecretArn", "AnalyticsPostHogTokenSecretArn"]);
     assert.doesNotMatch(templateText, /\{\{resolve:|NoEcho|SecretString:/);
   });
 
@@ -1386,15 +1390,48 @@ describe("3. rendered template.yaml structure", () => {
     for (const effect of [/MaxResponseBytes/, /502/, /OriginTimeoutMs/, /504/, /private, no-store/, /Marque-Origin-Fetch\/1/, /AWS WAF logs/]) assert.match(parameter("ObserveAgents"), effect);
   });
 
-  test("AnalyticsDurable=true is refused without the collector URL and the secret ARN", () => {
-    const rule = block(block(templateText, /^Rules:\s*$/), /^  DurableAnalyticsNeedsCollector:\s*$/);
-    assert.match(rule, /^    RuleCondition: !Equals \[!Ref AnalyticsDurable, 'true'\]$/m);
-    assert.deepEqual([...rule.matchAll(/^      - Assert: (.+)$/gm)].map((m) => m[1]), [
-      "!Not [!Equals [!Ref AnalyticsCollectorUrl, '']]", "!Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]",
-    ]);
+  test("AnalyticsDurable=true needs every setting of its one destination and refuses those of the other; false needs nothing", () => {
+    assert.deepEqual([scalar(parameter("AnalyticsDestination"), "Default"), listValues(parameter("AnalyticsDestination"), /^\s*AllowedValues:\s*$/)],
+      ["'collector'", ["'collector'", "'posthog'"]]);
+    const rules = block(templateText, /^Rules:\s*$/);
+    /** Whether CloudFormation would accept these parameters, judged by the two rules themselves. */
+    const accepts = (given) => {
+      const params = {
+        AnalyticsDurable: "true", AnalyticsDestination: "collector", AnalyticsCollectorUrl: "", AnalyticsCollectorTokenSecretArn: "",
+        AnalyticsPostHogHost: "", AnalyticsPostHogSiteId: "", AnalyticsPostHogTokenSecretArn: "", ...given,
+      };
+      const holds = (expression) => {
+        const [, not, equal, rest] = /^(!Not \[)?!Equals \[!Ref (\w+), '(\w*)'\]\]?$/.exec(expression) ?? assert.fail(expression);
+        return (params[equal] === rest) !== Boolean(not);
+      };
+      return ["DurableAnalyticsNeedsCollector", "DurableAnalyticsNeedsPostHog"].every((id) => {
+        const rule = block(rules, new RegExp(`^  ${id}:\\s*$`));
+        const [, first, second] = /^!And \[(!Equals \[.+?\]), (!Equals \[.+?\])\]$/.exec(scalar(rule, "RuleCondition"));
+        const assertions = [...rule.matchAll(/^      - Assert: (.+)$/gm)].map((m) => m[1]);
+        assert.equal(assertions.length, 5, id);
+        return !(holds(first) && holds(second)) || assertions.every(holds);
+      });
+    };
+    const collector = { AnalyticsCollectorUrl: "https://collector.example/", AnalyticsCollectorTokenSecretArn: "arn" };
+    const posthog = { AnalyticsPostHogHost: "https://us.i.posthog.com", AnalyticsPostHogSiteId: "example.com", AnalyticsPostHogTokenSecretArn: "arn" };
+    const toPostHog = { AnalyticsDestination: "posthog" };
+    assert.ok(accepts(collector), "a stack from before AnalyticsDestination existed");
+    assert.ok(accepts({ ...toPostHog, ...posthog }));
+    for (const [own, destination, other] of [[collector, {}, posthog], [posthog, toPostHog, collector]]) {
+      assert.ok(!accepts(destination), "nothing set");
+      for (const name of Object.keys(own)) assert.ok(!accepts({ ...destination, ...own, [name]: "" }), `without ${name}`);
+      for (const [name, value] of Object.entries(other)) assert.ok(!accepts({ ...destination, ...own, [name]: value }), `with ${name}`);
+      assert.ok(accepts({ ...destination, ...own, ...other, AnalyticsDurable: "false" }), "turning it off never needs another parameter");
+    }
+    assert.ok(!accepts(posthog), "PostHog settings alone do not choose PostHog");
     const conditions = block(templateText, /^Conditions:\s*$/);
     const all = (id) => listValues(conditions, new RegExp(`^  ${id}: !And$`));
-    assert.deepEqual(all("EnableDurableAnalytics"), ["!Equals [!Ref AnalyticsDurable, 'true']", "!Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]"]);
+    assert.deepEqual(all("EnableDurableAnalytics"), [
+      "!Equals [!Ref AnalyticsDurable, 'true']", "!Or [!Condition UsePostHogSecret, !Condition UseCollectorSecret]",
+    ]);
+    assert.deepEqual(all("UsePostHogSecret"), ["!Condition DeliverToPostHog", "!Not [!Equals [!Ref AnalyticsPostHogTokenSecretArn, '']]"]);
+    assert.deepEqual(all("UseCollectorSecret"), ["!Not [!Condition DeliverToPostHog]", "!Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]"]);
+    assert.equal(scalar(conditions, "DeliverToPostHog"), "!Equals [!Ref AnalyticsDestination, 'posthog']");
     assert.deepEqual(all("EnableDurableAnalyticsSns"), ["!Condition EnableDurableAnalytics", "!Equals [!Ref AnalyticsDurableTransport, 'sns']"]);
     assert.deepEqual(all("EnableDurableAnalyticsDirectSqs"), ["!Condition EnableDurableAnalytics", "!Equals [!Ref AnalyticsDurableTransport, 'sqs']"]);
   });
@@ -1414,7 +1451,10 @@ describe("3. rendered template.yaml structure", () => {
     const consumer = resource("AnalyticsConsumerFunction");
     for (const line of ["CodeUri: ./consumer", "Handler: consumer.handler", "Runtime: !Ref NodeRuntime"]) assert.ok(consumer.includes(`\n      ${line}\n`), line);
     assert.deepEqual(block(consumer, /^        Variables:\s*$/).trim().split("\n").map((l) => l.trim()), [
+      "MARQUE_ANALYTICS_DESTINATION: !Ref AnalyticsDestination",
       "MARQUE_ANALYTICS_COLLECTOR_URL: !Ref AnalyticsCollectorUrl", "MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: !Ref AnalyticsCollectorTokenSecretArn",
+      "MARQUE_ANALYTICS_POSTHOG_HOST: !Ref AnalyticsPostHogHost", "MARQUE_ANALYTICS_POSTHOG_SITE_ID: !Ref AnalyticsPostHogSiteId",
+      "MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: !Ref AnalyticsPostHogTokenSecretArn",
     ]);
     const outputs = block(templateText, /^Outputs:\s*$/) + "\n";
     const conditionOf = Object.fromEntries([...outputs.matchAll(/^  (Analytics\w+):\n    Condition: (\w+)$/gm)].map((m) => [m[1], m[2]]));
@@ -1481,7 +1521,9 @@ describe("3. rendered template.yaml structure", () => {
       ["ReaderAnalyticsSnsPolicy", "ReaderFunctionRole", ["Action: sns:Publish", "Resource: !Ref AnalyticsTopic"]],
       ["AnalyticsConsumerQueuePolicy", "AnalyticsConsumerFunctionRole",
         ["Action:", "- sqs:ReceiveMessage", "- sqs:DeleteMessage", "- sqs:GetQueueAttributes", "Resource: !GetAtt AnalyticsQueue.Arn"]],
-      ["AnalyticsConsumerSecretPolicy", "AnalyticsConsumerFunctionRole", ["Action: secretsmanager:GetSecretValue", "Resource: !Ref AnalyticsCollectorTokenSecretArn"]],
+      ["AnalyticsConsumerSecretPolicy", "AnalyticsConsumerFunctionRole", ["Action: secretsmanager:GetSecretValue", "Resource:",
+        "- !If [UsePostHogSecret, !Ref AnalyticsPostHogTokenSecretArn, !Ref 'AWS::NoValue']",
+        "- !If [UseCollectorSecret, !Ref AnalyticsCollectorTokenSecretArn, !Ref 'AWS::NoValue']"]],
     ]) {
       assert.deepEqual(statement(id), expected, id);
       assert.deepEqual(roleOf(id), [`!Ref ${role}`], id);
@@ -1774,8 +1816,41 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.deepEqual(result, { keys: ["stored-key-1"], response: { batchItemFailures: [] }, entrypoint: "function" });
     assert.deepEqual(files, EXPECTED_CONSUMER_BUNDLE.filter((f) => f.endsWith(".mjs") && files.includes(f)));
     for (const needed of ["consumer.mjs", "analytics/http.mjs", "analytics/queue.mjs", "analytics/aws.mjs"]) assert.ok(files.includes(needed), needed);
+    assert.ok(!files.includes("analytics/posthog.mjs"), "a destination nobody chose is never loaded");
     const [file, exportName] = scalar(resource("AnalyticsConsumerFunction"), "Handler").split(".");
     assert.deepEqual([`${file}.mjs`, exportName], ["consumer.mjs", "handler"]);
+  });
+
+  test("the extracted consumer loads PostHog only when it is the destination, and then from inside the zip", () => {
+    // Lambda's own SDK.
+    const sdk = "export class GetSecretValueCommand { constructor(input) { this.input = input; } } export class SecretsManagerClient { async send({ input }) { return { SecretString: globalThis.secrets[input.SecretId] }; } }";
+    const hook = `data:text/javascript,${encodeURIComponent(`export const resolve = async (specifier, context, next) => (specifier === "@aws-sdk/client-secrets-manager"
+      ? { url: ${JSON.stringify(`data:text/javascript,${encodeURIComponent(sdk)}`)}, format: "module", shortCircuit: true } : next(specifier, context));`)}`;
+    const arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:marque/token-AbCdEf";
+    const coldStart = (env) => runExtracted(consumerExtractDir, `
+      Object.assign(process.env, ${JSON.stringify(env)});
+      globalThis.secrets = { ${JSON.stringify(arn)}: "phc_project" };
+      const sent = [];
+      globalThis.fetch = async (url, { headers, body }) => {
+        sent.push([String(url), JSON.parse(body).event ?? "marque.response.v1"]);
+        return Response.json({ status: "Ok" }, { headers: { "Idempotency-Key": headers["Idempotency-Key"] ?? "none" } });
+      };
+      const { handler } = await load("consumer.mjs");
+      const { createQueueEnvelope, serializeQueueEnvelope } = await load("analytics/queue.mjs");
+      const event = { schema: "marque.response.v1", ts: "2026-12-21T17:51:16Z", environment: "test", adapter: "aws", page: "/pricing",
+        reader: "Claude-User", result: "compact", reason: "optimized", htmlBytesBefore: 2, htmlBytesAfter: 1 };
+      const body = serializeQueueEnvelope(createQueueEnvelope(event, { idempotencyKey: "stored-key-1" }));
+      return { sent, response: await handler({ Records: [{ messageId: "m1", receiptHandle: "r1", body }] }, { getRemainingTimeInMillis: () => 30000 }) };`, { hook });
+    const delivered = (...sent) => ({ sent: [sent], response: { batchItemFailures: [] } });
+    // As the template sets them: the other destination's variables exist, and are empty.
+    const unset = { MARQUE_ANALYTICS_COLLECTOR_URL: "", MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: "", MARQUE_ANALYTICS_POSTHOG_HOST: "", MARQUE_ANALYTICS_POSTHOG_SITE_ID: "", MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: "" };
+    const collector = coldStart({ ...unset, MARQUE_ANALYTICS_DESTINATION: "collector", MARQUE_ANALYTICS_COLLECTOR_URL: "https://collector.example/v1/events", MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: arn });
+    assert.deepEqual(collector.result, delivered("https://collector.example/v1/events", "marque.response.v1"));
+    assert.ok(!collector.files.includes("analytics/posthog.mjs"));
+    const posthog = coldStart({ ...unset, MARQUE_ANALYTICS_DESTINATION: "posthog", MARQUE_ANALYTICS_POSTHOG_HOST: "https://us.i.posthog.com", MARQUE_ANALYTICS_POSTHOG_SITE_ID: "example.com", MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: arn });
+    assert.deepEqual(posthog.result, delivered("https://us.i.posthog.com/i/v0/e/", "marque_reader_response"));
+    assert.deepEqual(posthog.files, [...collector.files, "analytics/posthog.mjs"].sort());
+    assert.ok(!posthog.seen.some(({ specifier }) => specifier.startsWith("../../")), "the checkout fallback is never tried");
   });
 
   test("action exposures, isolated end to end: extracted reader, its stdout and its queue, extracted consumer, collector", async () => {

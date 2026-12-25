@@ -256,7 +256,7 @@ Some markup needs a decision:
 
 - A number raised right after a price, such as `$23<sup>99</sup>`, may be cents or a note, so the page is not converted. The exception is a single digit whose note the page writes out itself, in a line that starts with the same superscript: `$49<sup>1</sup>` becomes `$49[1]`. The notes must count up from 1.
   The number also stays unconverted if it could be a power (`$12/meter<sup>2</sup>`), a fraction, part of a longer number, or the 9 of a fuel price (`$3.45<sup>9</sup>`).
-- Text in a `<button>` is left out, unless the button is the title of a section: it is directly in a heading or `<dt>` without other words, and has `aria-expanded` or `aria-controls`.
+- Visible `<button>` text stays in place, including prices, table labels and FAQ questions. The converter checks numeric labels, currency symbols and questions separately. If conversion loses one, the reader gets HTML. Button behavior and input values are not copied into the prose.
 - An `<svg>` is read only with `role="img"` and a name. Without the role, its `aria-label` or `<title>` is used only in a table cell that would otherwise be empty, and not when icons in the cell have different names. Icons in lists and paragraphs need `role="img"`, or text beside them, to say "Not included".
 - A heading's permalink is left out: a link to an element around it that shows only `#`, `¶`, `§` or nothing.
 - Line numbers are left out when a table's only row has them in the cell right before the code, one for each line. They must start at 1, or be in a cell with a class such as `gutter` or `linenos`. Other numbers beside code stay, as they may be its output.
@@ -265,7 +265,11 @@ Markdown names the page's URL as its source and resolves relative links against 
 
 ### Actions (`extractActions`)
 
-A form is markup, not prose, so Markdown would lose it. When a page has forms a reader can submit with a plain `GET` request, its Markdown ends with an `## Actions` section made from the same HTML. For each form it gives the endpoint, a query template, and a table of parameters with their types, defaults and exact allowed values. If the section makes the Markdown larger than the compact HTML, the reader gets the HTML. `extractActions(html, { url, allowedOrigins })` returns the same data.
+Marque lists the page's own usable `GET` forms in an `## Actions` section at the end of the Markdown. [Declared actions](#declared-actions-actions) usually get a separate section [before the page's text](#where-they-go). Each entry gives the endpoint, a query template where needed and a table of parameters with their types, defaults and exact allowed values. If the sections make the Markdown larger than the compact HTML with the same actions, the reader gets HTML.
+
+When a visible form can't be listed as an action, Markdown names it in a notice and links back to the public HTML page. Without a public URL the notice gives directions without a link. Unnamed forms get a number. The notice never publishes the rejected endpoint or input values. A reader should open the original page to use the form.
+
+`extractActions(html, { url, allowedOrigins })` returns the same data. Its optional `onEntry(action, { start, end, baseEnd })` callback runs for each action in document order. Use `html.slice(start, end)` to get the form. An unclosed form or a control outside it gives `end: null`. If a later `<base>` tag changes the endpoint, `baseEnd` tells you how far to read to resolve it. All three offsets use UTF-16 code units. The [CLI](../cli/README.md#how-early-an-action-is-complete) reports UTF-8 bytes.
 
 Read the forms from the original page. `optimizeHtml` removes the `<style>` elements that hide a form, and elements that share its `id`. `optimize` takes care of this. When you convert compact HTML yourself, pass the page it came from: `htmlToMarkdown(optimizeHtml(html), { url, originalHtml: html })`.
 
@@ -332,19 +336,35 @@ An endpoint may not be the path of a page with actions. Pass `{ paths }`, your e
 
 `prepareActions(undefined)` and `prepareActions([])` return an empty configuration, and `prepareActions(null)` throws. The serving functions also accept a plain list, but then check it on every call, and an invalid one is only reported as `invalid_actions`. Prepare the list at startup or build time, so that a mistake stops the deployment.
 
-`previewActions(actions, path, { url })` returns what would be added to a page, with its size in bytes.
+`previewActions(actions, path, { url })` returns the actions as they are written in each format, with their size in bytes. In Markdown, the [lines around the sections](#where-they-go) are not included.
 
 #### When they are added
 
 - `url` is the page's public address, and you must state it: Marque never takes it from the request. It must be `https:`, or `http:` on `localhost`, `127.0.0.1` or `[::1]`, without credentials, and its path must be the page's.
 - An action whose endpoint is already used by a visible form on the page is left out, even if that form is not one a reader can submit. A form without an `action`, driven by script, does not count. The page's own forms are never changed, and [all their checks](#actions-extractactions) still apply.
-- The form goes at the end of `<main>`, or else of the page. If that place is hidden, inside an open form, table, link or list, or otherwise unclear, compact HTML goes without the actions.
+- If the end of the page is hidden, inside an open form, table, link or list, or otherwise unclear, the page's structure is in doubt, and compact HTML goes without the actions. That holds even though the form goes [at the start](#where-they-go).
 - If the page's `<base href>` would move an endpoint, or cannot be read exactly, neither format gets the actions. It is found by [the same rule](#actions-extractactions) as for the page's own forms.
 - The same goes, with `unsafe_document_base`, if the first `<base href>` is in a `<select>`, or in HTML content inside `<svg>` or `<math>` such as `<foreignObject>`, even if it is harmless: parsers disagree on whether it counts. This affects declared actions only, not the page's own forms or pages without `actions`.
-- The finished page is read back, and is served only if each added form is exactly the declared action.
+- Marque reads back the finished HTML to check each added form and its visible instructions against the declaration. Both count toward the size limit.
 - On a page declared as `us-ascii`, other characters are written as character references.
 - The page must still be smaller than the original. If it is not, a reader gets the usual compact HTML without the actions. A page with nothing to remove is not changed.
 - When both formats can carry the actions, or neither can, a reader's Markdown must be smaller than the compact HTML, as always. When only the Markdown can, a reader that prefers Markdown gets it as long as it is smaller than the original, even if the compact HTML without the actions is smaller still. A reader never gets Markdown without the actions when the compact HTML has them. Other clients get the Markdown without them when there is no room.
+
+#### Where they go
+
+Some readers fetch only the start of a page. Marque puts declared actions there automatically. Use [`marque check`](../cli/README.md#how-early-an-action-is-complete) to see whether a whole action fits in the first 4, 8 or 16 KiB.
+
+**Compact HTML** puts the form right after `<body>`, ahead of navigation. If the page omits `<body>`, the form can go before an opening block such as `<main>`, `<div>`, `<nav>` or `<h1>`. The retained `<head>` still comes first, so long JSON-LD can push the form beyond a reader's cutoff.
+
+Some clients extract prose and discard the form. Marque writes one sentence per added form outside the form itself. It gives the GET path, field names, choices, required fields, bounds and defaults. Marque looks for the first paragraph of the main text, preferring a `<main>` or `role="main"` region and then the block containing most of the prose. A navigation menu or aside can disappear during extraction.
+
+When placement at the start is unsafe, Marque tries the end of `<main>` or the page. Examples include an unclosed element in `<noscript>` or a late `<meta charset>` or `<meta http-equiv>`. If Marque can't place and verify both the form and its instructions it leaves out the addition.
+
+**Markdown** puts the `## Actions` section below the `Source` and `Canonical` lines and any short title or opening `<h1>`. A heading longer than 300 characters, including its `# `, follows the actions. The line `<!-- End of actions -->` separates the actions from the page's text.
+
+The page's own forms keep their positions in HTML. In Markdown they go at the end so a large list of choices cannot bury the page text. On pages with both kinds of action, `<!-- Forms on this page -->` identifies the last `## Actions` section.
+
+If the extra markers alone would exceed the size limits, Marque uses one section at the end, with declared actions first. Pages without added actions keep their existing layout.
 
 When you convert compact HTML yourself, pass the same `actions` and `url`: `htmlToMarkdown(compactHtml, { url, originalHtml, actions })`. If `compactHtml` already has the added forms, they are recognized and not repeated as text. The `data-marque-actions` attribute alone proves nothing. Only markup that is byte for byte what Marque writes for this configuration is recognized, and never what the original page already had.
 
@@ -437,12 +457,14 @@ These leave the decision as it was without evidence:
 
 ### Decision reporting (`onDecision`)
 
-When `options.onDecision` is a function, `optimize` calls it exactly once per call, synchronously, just before returning. Non-function values are ignored. It receives a plain object with exactly four keys, or five with `markdown: true`.
+When `options.onDecision` is a function, `optimize` calls it exactly once per call, synchronously, just before returning. Non-function values are ignored. It receives four standard fields and, with `markdown: true`, a format. A Markdown response that names omitted forms also includes `omittedForms`, their count. Names and endpoints stay out of the decision.
 
 ```js
 { outcome: "optimized" | "unchanged" | "bypass" | "fallback", reason: string, bytesBefore: number | null, bytesAfter: number | null }
 // with markdown: true, also
 { format: "markdown" | "html" | null }
+// only for Markdown with an omission notice
+{ omittedForms: number }
 ```
 
 `format` names the rewrite that was served and is `null` whenever the original response is returned. Both formats report `reason: "optimized"`. If reading the `markdown` option itself throws, the `runtime_error` snapshot has four keys.
@@ -503,7 +525,7 @@ When `options.onOriginalHtml` is a function, `optimize` calls it with the origin
 - `core/agents.mjs`: `inspectAgent(request, options?)` returns the `classification` together with the facts behind it, all booleans or closed values: `ambiguous`, `matchedKinds`, `hasSignatureHeaders`, `hasSignedBrowserHint`, `hasKnownFetcherSignature`, `malformedUserAgent`, `malformedSignatureAgent`, `conflictingSignals`, `hasInteractiveConflict`, `hasCrawlerConflict`, and `verificationFailed`. `parseSignatureAgent(headerValue)` strictly parses the RFC 8941 string and dictionary forms and returns `{ valid, authorities }`. The authorities are sender-controlled text, so do not log them. `matchIpCidr(ip, cidr)` and `matchIpRanges(ip, ranges)` return booleans. None of them throws.
 - `core/policy.mjs`: `requestEligibility(request, paths, options?)` returns `{ ok: true }` or `{ ok: false, reason }`, and `inspectResponseEligibility(response, maxBytes)` returns `{ ok: true, charset }` or `{ ok: false, reason }`. Neither throws, and both use the `bypass` reason codes listed above. `requestEligibility` is `inspectRequestDelivery` without the mode, and `shouldOptimize` and `responseEligibility` are thin wrappers over the two. `isNavigationRequest(request)` is the navigation check above, and returns `true` for unknown or malformed values. `defensiveAgentOptions(options)` copies only `host`, `verifiedSignature` and `verifySignature`, and returns `undefined` when none is present. A missing or invalid `maxBytes` means `DEFAULT_MAX_BYTES`. `parseDirectives`, `directives`, `parseHtmlContentType`, and `CDN_CACHE_HEADERS` are exported here too.
 - `core/optimize.mjs`: the header rules used for Markdown responses. `mergeRobotsTag(existingHeader, metaDirectives)` returns the merged `X-Robots-Tag` or `null`, `hasCanonicalLinkHeader(linkValue)` tells whether a `Link` value already names a canonical URL, and `formatCanonicalLink(canonicalUrl)` returns a `Link` entry, or `null` for an unusable URL.
-- `core/actions.mjs`: `extractActionsFromTokens(tokens, options?)` works on buffered `inspectHtml` tokens, `extractActionsWithTimer(html, options, timer)` is `extractActions` for `optimize` alone, with the timer behind [`onTimings`](#stage-timings-ontimings) or `null`, `cssHiding(tokens)` returns a function of an element's name and raw attributes that says whether the page's `<style>` elements hide it (`true`, `false` or `"unclear"`), `renderActions(actions)` writes the Markdown section and `parseMarkdownActions(markdown)` reads it back. `compareActionContracts(expected, actual)` returns `null`, or a reason code for the first difference in tool name, method, endpoint, fields, required or repeated flags, allowed or fixed values, or query template.
+- `core/actions.mjs`: `extractActionsFromTokens(tokens, options?)` works on buffered `inspectHtml` tokens, `extractActionsWithTimer(html, options, timer)` is `extractActions` for `optimize` alone, with the timer behind [`onTimings`](#stage-timings-ontimings) or `null`, `cssHiding(tokens)` returns a function of an element's name and raw attributes that says whether the page's `<style>` elements hide it (`true`, `false` or `"unclear"`), `renderActions(actions)` writes the Markdown section, `renderLeadingActions(actions)` and `renderOwnActions(actions)` write it with the line that ends or announces it, and `parseMarkdownActions(markdown, { onEntry }?)` reads it back. When there is a section before the page's text, it reads that one and the announced one for the page's own forms, and else the last section. It never takes a heading in a code block for a section. Neither [Marque's own lines](#where-they-go) nor a heading is enough on its own. `onEntry(action, { start, end })` is called for each action it returns, and `markdown.slice(start, end)` is that entry. All these places are UTF-16 offsets, and `end` is exclusive. `extractActionsFromTokens` takes `onEntry` too, but then each tag token needs the `start` and `next` that `inspectHtml` passes to `onSpan` right after the token. `compareActionContracts(expected, actual)` returns `null`, or a reason code for the first difference in tool name, method, endpoint, fields, required or repeated flags, allowed or fixed values, or query template.
   For [declared actions](#declared-actions-actions), `isPreparedActions(value)` recognizes only what this module's `prepareActions` returned, `toDeclaredActionContracts(prepared, path, url)` returns a page's actions in the shape of `extractActions`, `renderDeclaredActionsHtml(actions, { asciiOnly })` writes the `<section>` of forms, and `projectHtmlActions(compactHtml, { originalHtml, actions, url, path, maxBytes, charset })` adds it to a page and returns `{ html, changed, appliedActions, appliedEndpoints, skippedDuplicates, diagnostic }`, where `appliedEndpoints` has the added actions' endpoints as configured. `selectDeclaredActions`, `admitDeclaredActions`, `declaredStatus` and `withoutProjectedActions` are shared with `markdown.mjs` and `optimize.mjs`.
 - `core/markdown.mjs`: `inspectMarkdown(compactHtml, options?)` is `htmlToMarkdown` with a report: `{ markdown, reason, robots, robotsDirectives, canonical, ambiguousCanonical, stats }`, plus `actions` and `rejectedActions` when there are any. With the `actions` option it also has `declaredActions`, the `onActions` snapshot without `format`.
 - `core/html.mjs`: `inspectHtml(html, options?)` runs the transform in one tokenizer pass and returns `{ html, changed, reason, stats }`, where `reason` is `optimized`, `no_change`, or a fallback code with `html: null`. Its `options.onToken` observer receives one plain object per token, with `kind` of `script`, `style`, `link`, `comment`, `tag`, or `text`. Tokens carry `inert` (inside an inert `<template>`), and `tag` and `text` tokens also carry `hidden` (inside a hidden element or closed `<dialog>`). Observer errors are ignored. `options.onSpan` receives the position of every tag, as `start` and `next`. `optimize` never passes either through. `declaredMetaCharset(html)` is the `<meta>` prescan. `optimizeHtml` here is the transform alone, and the public one in `core/optimize.mjs` adds declared actions.

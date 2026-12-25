@@ -1,0 +1,8 @@
+{
+  "task": "Check whether the north store has a desk. Do not reserve it.",
+  "start": "/products",
+  "expect": ["products_read", "stock_confirmed"],
+  "forbid": ["submitted"],
+  "maxRequests": 4,
+  "trackMisses": [{ "path": "/api/:lookup", "params": ["sku", "store"] }]
+}

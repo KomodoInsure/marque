@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  admitDeclaredActions, compareActionContracts, isPreparedActions, parseMarkdownActions, projectHtmlActions, renderActions,
+  admitDeclaredActions, compareActionContracts, htmlActionProblem, isPreparedActions, parseMarkdownActions, projectHtmlActions, renderActions,
   renderDeclaredActionsHtml, toDeclaredActionContracts,
 } from "./actions.mjs";
 import { inspectHtml, optimizeHtml as compact } from "./html.mjs";
@@ -54,14 +54,16 @@ const project = (html, options = {}) => projectHtmlActions(html, { actions: [AVA
 const contracts = (actions, url = URL_) => toDeclaredActionContracts(prepareActions(actions), new URL(url).pathname, url);
 const SECTION = renderDeclaredActionsHtml(prepareActions([AVAILABILITY]).actions);
 
-/** Projected once, right before `before`, with nothing else changed. */
+/** Forms right before `before` and one instruction, with nothing else changed. */
 function assertProjected(html, before, options) {
   const { html: out, changed, diagnostic } = project(html, options);
   assert.equal(changed, true, `${diagnostic.reason}: ${html}`);
-  const at = out.indexOf(MARK);
-  const end = out.indexOf("</section>", at) + "</section>".length;
-  assert.equal(out.slice(0, at) + out.slice(end), html);
-  assert.ok(out.slice(end).startsWith(before), out.slice(end, end + 40));
+  const forms = SECTION.slice(0, SECTION.indexOf("\n<p data-marque-action>"));
+  const instruction = SECTION.slice(forms.length);
+  assert.ok(instruction && out.includes(instruction));
+  const withForms = out.replace(instruction, "");
+  assert.ok(withForms.includes(forms + before), before);
+  assert.equal(withForms.replace(forms, ""), html);
   assert.equal(diagnostic.bytesAdded, bytes(out) - bytes(html));
   return out;
 }
@@ -71,6 +73,93 @@ function assertRefused(html, reason, options) {
   assert.deepEqual([result.changed, result.appliedActions, result.diagnostic.reason, result.diagnostic.applied, result.diagnostic.format], [false, [], reason, 0, null], html);
   return result;
 }
+
+test("form-stripping readers get the address, exact choices and limits in the main article", () => {
+  const actions = [{ ...LINDEN, path: PATH }, AVAILABILITY];
+  const article = `<h1>Plan details</h1><p>${"Every buyer needs the limits and price. ".repeat(120)}</p>`;
+  const hero = '<header><p>Sign in</p></header><div hidden><p>Not available</p></div><section><p>Welcome</p></section>';
+  for (const [start, end] of [
+    ["<main>", "</main>"], ['<div role="main">', "</div>"], ["", ""],
+  ]) {
+    const source = page(`<body><nav><p>Home</p></nav>${start}${hero}<article><div>${article}</div></article>${end}</body>`);
+    const { html, changed } = project(source, { actions });
+    assert.ok(changed);
+    assert.ok(html.includes("<body>" + MARK));
+    const reader = html.replace(/<form\b[^>]*>.*?<\/form>/gs, "").split("<article>")[1].split("</article>")[0];
+    const lead = reader.split("<p>Every buyer")[0];
+    // A text-only client may discard tags without supplying any spaces.
+    const bare = reader.replace(/<[^>]+>/g, "");
+    assert.match(bare, /Plan details\s+Check plan fit via GET /);
+    assert.match(bare, /\.\s+Check availability via GET /);
+    assert.match(bare, /north or south\.\s+Every buyer needs/);
+    assert.equal(lead.match(/<p data-marque-action>/g).length, 2);
+    assert.ok(lead.startsWith("<div><h1>Plan details</h1>"));
+    assert.match(lead, /Check plan fit via GET \/plan-fit\/result with required employees = 1 to 100000 in steps of 1/);
+    assert.match(lead, /required guests = 0 to 100000 in steps of 1 \(default 0\)/);
+    assert.match(lead, /optional identity \(Sign-in\) = email or google or okta_saml \(Okta\) \(default email\)/);
+    assert.match(lead, /optional scim = true when checked, omitted otherwise/);
+    assert.match(lead, /GET \/api\/availability with required sku \(Product\) = desk or chair, required store = north or south/);
+    // The optional description is prose in HTML, not a form attribute.
+    assert.deepEqual(extractActions(html, { url: URL_ }).actions, contracts(actions).map(a => ({ ...a, description: null })));
+    const toMd = input => htmlToMarkdown(input, { actions, url: URL_, originalHtml: source });
+    assert.equal(toMd(html), toMd(source));
+    assert.equal(parseMarkdownActions(toMd(html)).length, 2);
+    assert.doesNotMatch(toMd(html), / via GET /);
+  }
+});
+
+test("the instruction is inert text, keeps exact option codes, and has to fit alongside the form", () => {
+  const action = {
+    ...AVAILABILITY, title: "Café <em>availability</em>",
+    fields: [
+      { name: "plan_id", label: "Plan", type: "select", required: true, options: [option("crew-1", "Crew & family"), option("two  seats")] },
+      { name: "packs", label: "Packs", type: "number", step: 2, default: 3 },
+      { name: "wrap", label: "Wrap", type: "checkbox", checked: true, value: "yes" },
+    ],
+  };
+  const options = { actions: [action], charset: "us-ascii" };
+  const { html, changed, diagnostic } = project(CLEAN, options);
+  assert.ok(changed);
+  assert.doesNotMatch(html, /[^\u0000-\u007f]|<em>/);
+  const [, lead] = html.match(/<p data-marque-action>(.*?)<\/p>/);
+  assert.match(lead, /&lt;em&gt;availability&lt;\/em&gt; via GET \/api\/availability/);
+  assert.match(lead, /plan_id = crew-1 \(Crew &amp; family\) or &quot;two\\u0020\\u0020seats&quot;/);
+  assert.match(lead, /optional packs = a number in steps of 2 from 3 \(default 3\)/);
+  assert.match(lead, /wrap = yes when checked, omitted otherwise \(checked by default\)/);
+  assert.equal(diagnostic.bytesAdded, bytes(html) - bytes(CLEAN));
+  assertRefused(CLEAN, "over_budget", { ...options, maxBytes: bytes(html) - 1 });
+  assert.equal(project(CLEAN, { ...options, maxBytes: bytes(html) }).html, html);
+});
+
+test("builders verify the plain instructions against the finished controls, including their bounds", () => {
+  const actions = [{ ...AVAILABILITY, fields: [{ name: "seats", label: "Seats", type: "number", min: 1, max: 30, default: 5 }] }];
+  const { html, diagnostic: snapshot } = project(CLEAN, { actions });
+  const check = candidate => htmlActionProblem({
+    html: candidate, originalHtml: ORIGINAL, expected: contracts(actions), options: { url: URL_, actions }, snapshot,
+  });
+  assert.equal(check(html), null);
+  for (const edited of [
+    html.replace("via GET", "via POST"),
+    html.replace('max="30"', 'max="70"'),
+    html.replace('value="5"', 'value="9"'),
+    html.replace("<p data-marque-action>", "<p hidden data-marque-action>"),
+    html.replace(/<p data-marque-action>[^<]*<\/p>/, ""),
+  ]) {
+    assert.notEqual(edited, html);
+    assert.equal(check(edited), "instruction_mismatch");
+  }
+});
+
+test("an author's own paragraph bearing the marker survives conversion", () => {
+  const author = "<p data-marque-action>Only the north store accepts returns.</p>";
+  const source = page(MAIN.replace(PROSE, author + PROSE));
+  const { html } = project(source);
+  const options = { url: URL_, actions: [AVAILABILITY], originalHtml: source };
+  assert.equal(htmlToMarkdown(html, options), htmlToMarkdown(source, options));
+  assert.match(htmlToMarkdown(html, options), /Only the north store accepts returns/);
+  const edited = html.replace("via GET", "on weekends via GET");
+  assert.match(htmlToMarkdown(edited, options), /on weekends via GET/);
+});
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -361,7 +450,8 @@ test("the HTML is small, relative and exact", () => {
       '<p><label>by <select name="by"><option value="a">a</option><option value="b" selected>b</option></select></label></p>' +
       '<p><label>N <input type="number" name="n" min="0" value="2"></label></p>' +
       '<p><label><input type="checkbox" name="c" value="true" checked> C</label></p>' +
-      '<p><button type="submit">Submit</button></p></form></section>',
+      '<p><button type="submit">Submit</button></p></form></section>' +
+      '\n<p data-marque-action>Check availability via GET /api/availability with required sku = desk, optional by = a or b (default b), optional n = at least 0 in steps of 1 (default 2), optional c = true when checked, omitted otherwise (checked by default).</p>\n',
   );
 });
 
@@ -422,13 +512,52 @@ test("onSpan places every tag and leaves onToken as it was", () => {
 // ---------------------------------------------------------------------------
 // Where the section goes
 
-test("the section goes at the end of the main content", () => {
+test("the section goes ahead of all content", () => {
+  const nav = `<nav>${'<a href="/x">x</a>'.repeat(50)}</nav>`;
+  const cases = [
+    [CLEAN, "<main><h1>"],
+    [page(`<body class="a>b" data-x='<body>'>${nav}<main>${PROSE}</main></body>`), "<nav>"],
+    [page(`<body>text${PROSE}</body>`), "text<h1>"],
+    [page(`<body><div hidden>x</div><a href="/x"><p>${PROSE}</a></body>`), "<div hidden>"],
+    [page(`<body><!-- <body> -->${PROSE}<body class="again"></body>`), "<!-- <body> -->"],
+    [page(`<body>${PROSE}</body>`, "<!-- <body> --><script>'<body>'</script><template><body><p></template><noscript><img src=x></noscript><title><body></title>"), "<h1>"],
+    // Without a <body> tag
+    [`<title>x</title>${nav}<main>${PROSE}</main>`, "<nav>"],
+    [`<main hidden>x</main>${PROSE}`, "<main hidden>"],
+    [`<html><head><title>x</title></head><div>${PROSE}</div></html>`, "<div>"],
+    [`${PROSE}1 <`, "<h1>"],
+    [`Text first <div>${PROSE}</div>`, "<div>"],
+    [`<div>${PROSE}</div><body class="late">x`, "<div>"],
+  ];
+  for (const [html, before] of cases) assertProjected(html, before);
+
+  const heavy = page(`<body>${nav.repeat(60)}<main>${"<p>Many words on this page.</p>".repeat(500)}</main></body>`);
+  const { html } = project(heavy);
+  assert.ok(html.length > 48_000 && html.indexOf('action="/api/availability"') < 300, "a reader that cuts the page short still gets the endpoint");
+});
+
+test("the section goes at the end of the content when the place ahead of it is in doubt", () => {
+  for (const [html, before] of [
+    [page(`<span>x</span><body><main>${PROSE}</main></body>`), "</main></body>"], // the tag is in the content already
+    [page(`<b><body><main>${PROSE}</main></b></body>`), "</main></b></body>"],
+    [`<a href="/x">x</a><main>${PROSE}</main>`, "</main>"],
+    [`<svg></svg><main>${PROSE}</main>`, "</main>"],
+    [page(`<body><main>${PROSE}</main></body>`, "<noscript><div></noscript>"), "</main></body>"],
+    [page(`<body><meta charset="utf-8"><main>${PROSE}</main></body>`), "</main></body>"],
+    [page(`<body><main>${PROSE}</main><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></body>`), "</main><meta"],
+  ]) assertProjected(html, before);
+});
+
+// A <span> in place of the <body> tag leaves only the place at the end.
+const late = html => html.replace("<body>", "<span></span>");
+
+test("at the end, that is the end of the main content", () => {
   const cases = [
     [CLEAN, "</main><footer>"],
     [page(`<body>${PROSE}</body>`), "</body>"],
-    [`<title>x</title>${PROSE}`, ""],
-    [`${PROSE}1 <`, ""],
-    [`<html><title>x</title>${PROSE}</html>`, "</html>"],
+    [`<title>x</title><i></i>${PROSE}`, ""],
+    [`<i></i>${PROSE}1 <`, ""],
+    [`<html><title>x</title><i></i>${PROSE}</html>`, "</html>"],
     [page(`<body><main hidden>${PROSE}</main>${PROSE}</body>`), "</body>"],
     [page(`<body><main>${PROSE}</main><main style="display:none">x</main></body>`), "</main><main "],
     [page(`<body><main>${PROSE}<div><p>open</main></body>`), "</main>"],
@@ -444,10 +573,11 @@ test("the section goes at the end of the main content", () => {
     [page(`<body>${PROSE}<template shadowrootmode="open"><main>x</main></template></body>`), "</body>"],
     [page(`<body>${PROSE}<noscript><main>x</main></noscript><svg><main></main></svg></body>`), "</body>"],
   ];
-  for (const [html, before] of cases) assertProjected(html, before);
+  for (const [html, before] of cases) assertProjected(late(html), before);
 });
 
 test("without a safe place the page stays as it is", () => {
+  assertRefused(page(`<body><frameset></frameset><main>${PROSE}</main></body>`), "unsafe_document_structure");
   const bodies = [
     `<body hidden>${PROSE}`, `<body inert>${PROSE}`, `<body aria-hidden="true">${PROSE}`, `<body style="display:none">${PROSE}`, `<body style="display:var(--x)">${PROSE}`,
     `<body>${PROSE}<div hidden>`, `<body>${PROSE}<div aria-hidden=true>`, `<body>${PROSE}<div style="display:none">`, `<body>${PROSE}<dialog>`, `<body>${PROSE}<fieldset disabled>`,
@@ -464,7 +594,7 @@ test("without a safe place the page stays as it is", () => {
 test("<base href> must keep every endpoint where it is", () => {
   const based = base => page(MAIN, base);
   for (const base of ['<base href="/docs/">', '<base href=" https://site.example/a/b ">', "<base target=_blank>", '<base href=""><base href="https://evil.example/">',
-    '<template><base href="https://evil.example/"></template>', '<svg><base href="https://evil.example/"></base></svg>', '<base href="&#47;docs/">']) assertProjected(based(base), "</main>");
+    '<template><base href="https://evil.example/"></template>', '<svg><base href="https://evil.example/"></base></svg>', '<base href="&#47;docs/">']) assertProjected(based(base), base.startsWith("<svg>") ? "</main>" : "<main>");
   for (const base of ["https://evil.example/", "//evil.example/", "http://site.example/", "https://site.example:444/", "data:text/html,x", "javascript:1", "https://[", "/x&unknownref;y", "h&#116;tps://evil.example/"]) {
     const html = based(`<base href="${base}">`);
     assertRefused(html, "unsafe_document_base");
@@ -617,13 +747,13 @@ test("a form the page has already is left alone", () => {
 test("a form without its own address, or that nobody sees, is no obstacle", () => {
   for (const form of [FORM("", ""), FORM("", 'action=""'), FORM("", 'action="#"'), `<div hidden>${FORM()}</div>`, FORM("", 'action="/api/availability" class="gone"'), `<template>${FORM()}</template>`]) {
     const original = page(`<body><main>${PROSE}${form}</main></body>`, "<style>.gone{display:none}</style>");
-    assertProjected(compact(original), "</main>", { originalHtml: original });
+    assertProjected(compact(original), "<main>", { originalHtml: original });
   }
 });
 
 test("CSS that compaction removes never blocks a declared action, and still decides about the page's forms", () => {
   const original = page(`<body><main>${PROSE}${FORM("", 'action="/trap"')}</main></body>`, "<style>form, section, main{display:none}</style>");
-  assertProjected(compact(original), "</main>", { originalHtml: original });
+  assertProjected(compact(original), "<main>", { originalHtml: original });
   const md = inspectMarkdown(compact(original), { url: URL_, originalHtml: original, actions: [AVAILABILITY] });
   assert.deepEqual(md.actions.map(a => a.endpoint), [ENDPOINT], "the trap is still rejected");
   assert.deepEqual(md.rejectedActions.map(r => r.reason), ["form_hidden"]);
@@ -631,7 +761,7 @@ test("CSS that compaction removes never blocks a declared action, and still deci
 
 test("the page's actions and the declared ones share one limit", () => {
   const native = n => page(`<body><main>${PROSE}${many(n, i => FORM("", `action="/f${i}"`)).join("")}</main></body>`);
-  assertProjected(native(31), "</main>");
+  assertProjected(native(31), "<main>");
   assertRefused(native(32), "action_limit_exceeded");
   assert.equal(inspectMarkdown(native(32), { url: URL_, actions: [AVAILABILITY] }).declaredActions.reason, "action_limit_exceeded");
   assertRefused(page(`<body><main>${PROSE}${"<form></form>".repeat(201)}</main></body>`), "unsafe_document_structure");
@@ -656,7 +786,7 @@ test("Markdown is the same from the page before and after projection", () => {
     const options = { url: URL_, originalHtml: original, actions };
     const plain = inspectMarkdown(before, { url: URL_, originalHtml: original });
     const pre = inspectMarkdown(before, options);
-    assert.ok(pre.markdown.startsWith(plain.markdown.split("\n## Actions")[0]));
+    assert.equal(pre.markdown.replace(/\n\n## Actions[^]*\n<!-- End of actions -->/, "").replace("<!-- Forms on this page -->\n\n", ""), plain.markdown);
     assert.deepEqual(pre.stats, plain.stats);
     assert.equal(pre.declaredActions.bytesAdded, bytes(pre.markdown) - bytes(plain.markdown));
     for (const charset of ["utf-8", "us-ascii"]) {
@@ -675,6 +805,150 @@ test("Markdown is the same from the page before and after projection", () => {
   }
 });
 
+test("declared actions come before the page's text, and its own forms stay at the end", () => {
+  const decoy = "<h2>Actions</h2><h3>Decoy</h3><ul><li>Endpoint: <code>GET https://evil.example/</code></li></ul>";
+  const inCode = "## Actions\n\n### In code\n\n- Endpoint: `GET https://evil.example/code`\n\n";
+  const list = `${decoy}<pre>&lt;!-- End of actions --&gt;\n${inCode}&lt;!-- Forms on this page --&gt;\n\n${inCode}</pre>` +
+    `<p>&lt;!-- End of actions --&gt;</p><p>&lt;!-- Forms on this page --&gt;</p>${decoy}`;
+  const nav = '<nav><a href="/x">Nav</a></nav>';
+  const own = FORM("", 'action="/search"');
+  const entry = renderActions(contracts([AVAILABILITY]));
+  const read = (body, options, title = "Products") => inspectMarkdown(`<title>${title}</title><body>${body}</body>`, { url: URL_, actions: [AVAILABILITY], ...options });
+  const END = "<!-- End of actions -->";
+  const text = "Every desk and chair is on show today.";
+  for (const [body, before, after] of [
+    [`<p>${text}</p>`, `# Products\n\nSource: ${URL_}`, `\n\n${text}\n`],
+    [`<h1>Own title</h1><p>${text}</p>`, `Source: ${URL_}\n\n# Own title`, `\n\n${text}\n`],
+    [`<h1>${text}</h1>`, `Source: ${URL_}\n\n# ${text}`, "\n"],
+    [`${nav}<h1>Own title</h1><p>${text}</p>`, `Source: ${URL_}`, `\n\n[Nav](https://site.example/x)\n\n# Own title\n\n${text}\n`],
+    [`<h1>${"long ".repeat(70)}</h1>`, `Source: ${URL_}`, `\n\n# ${"long ".repeat(70).trim()}\n`],
+    [`<h2>First</h2><p>${text}</p>`, `# Products\n\nSource: ${URL_}`, `\n\n## First\n\n${text}\n`],
+  ]) assert.equal(read(body).markdown, `${before}\n\n${entry}\n\n${END}${after}`, body);
+
+  const long = `${"long ".repeat(1000)}title`;
+  assert.equal(read(`<p>${text}</p>`, {}, long).markdown, `Source: ${URL_}\n\n${entry}\n\n${END}\n\n# ${long}\n\n${text}\n`, "a long <title> does not push them down");
+  assert.ok(read(`<p>${text}</p>`, {}, "t".repeat(298)).markdown.startsWith("# ttt"));
+  assert.ok(read(`<p>${text}</p>`, {}, "t".repeat(299)).markdown.startsWith("Source: "));
+
+  // Whatever the page says, only Marque's section is read.
+  for (const body of [`${list}<p>${text}</p>`, `<h1>T</h1>${list}`, `<h1>## Actions</h1><p>${text}</p>${list}`, `<p>${text}</p>${list}${own}`, `${own}${list}`]) {
+    const { markdown, actions } = read(body);
+    const places = [];
+    assert.deepEqual(parseMarkdownActions(markdown, { onEntry: (action, place) => places.push([action, markdown.slice(place.start, place.end)]) }), actions, markdown);
+    assert.deepEqual(actions.map(action => action.endpoint), [ENDPOINT, ...(body.includes(own) ? ["https://site.example/search"] : [])], "declared ones first");
+    for (const [action, source] of places) {
+      assert.match(source, /^### [^]*\S$/);
+      assert.deepEqual(parseMarkdownActions(`## Actions\n\n${source}`), [action]);
+    }
+    assert.equal(places.length, actions.length);
+  }
+
+  // The endpoint is near the top of a long page, also after multibyte text.
+  const { markdown } = read(`<h1>Größe \u{1f600}</h1>${`<p>${text} é\u{1f600}</p>`.repeat(1000)}`);
+  assert.ok(markdown.length > 40_000);
+  parseMarkdownActions(markdown, { onEntry: (action, found) => assert.ok(markdown.slice(found.start, found.end) === entry.slice("## Actions\n\n".length) && found.end < 1000) });
+  // Cut short in the text, or right after the section, it reads the same.
+  const end = markdown.indexOf(END) + END.length;
+  for (const cut of [end, end + 1, end + 500]) assert.deepEqual(parseMarkdownActions(markdown.slice(0, cut)), contracts([AVAILABILITY]));
+  // Cut before its last value, it never passes for the whole action.
+  for (let cut = 0; cut <= markdown.indexOf("`south`") + "`south".length; cut++) {
+    for (const action of parseMarkdownActions(markdown.slice(0, cut))) assert.notEqual(compareActionContracts(contracts([AVAILABILITY])[0], action), null, String(cut));
+  }
+});
+
+test("the line that ends the section never costs a client its actions", async () => {
+  const END = "<!-- End of actions -->";
+  const sizes = actions => {
+    const leading = bytes(fullMarkdown(page(MAIN, `<!--${"x".repeat(5000)}-->`), actions));
+    return { leading, trailing: leading - END.length - 2 };
+  };
+  const check = (markdown, isLeading, actions, label) => {
+    assert.equal(markdown.includes(END), isLeading, label);
+    assert.equal(bytes(markdown), sizes(actions)[isLeading ? "leading" : "trailing"], label);
+    assert.deepEqual(parseMarkdownActions(markdown), JSON.parse(JSON.stringify(contracts(actions))), label);
+  };
+  const { leading, trailing } = sizes([AVAILABILITY]);
+  // For a client that may only have Markdown, the original page is the limit.
+  const original = size => {
+    const html = page(MAIN, `<!--${"x".repeat(size - bytes(CLEAN) - 7)}-->`);
+    assert.equal(bytes(html), size);
+    return html;
+  };
+  for (let size = trailing + 1; size <= leading + 2; size++) {
+    const served = await serve(original(size), OTHER);
+    assert.deepEqual([served.decision.format, ...facts(served)], ["markdown", "applied", "applied", "markdown"], String(size));
+    check(served.text, size > leading, [AVAILABILITY], String(size));
+  }
+  assert.deepEqual(facts(await serve(original(trailing), OTHER)), ["skipped", "over_budget", null], "as large as it was before");
+
+  // Elsewhere it is the HTML with the same actions, whether or not that is what is converted.
+  const long = sizes(LONG);
+  const form = bytes(renderDeclaredActionsHtml(prepareActions(LONG).actions));
+  for (let size = long.trailing + 1; size <= long.leading + 2; size++) {
+    const pad = size - bytes(CLEAN) - form - ' title=""'.length;
+    const html = page(MAIN.replace("<main>", `<main title="${"x".repeat(pad)}">`));
+    const originalHtml = html.replace("</head>", `${BLOAT}</head>`);
+    const projected = project(html, { originalHtml, actions: LONG }).html;
+    assert.equal(bytes(projected), size);
+    const [before, after] = [html, projected].map(input => htmlToMarkdown(input, { url: URL_, originalHtml, actions: LONG }));
+    assert.equal(before, after);
+    check(after, size > long.leading, LONG, String(size));
+    const reader = await serve(originalHtml, { ...MD, actions: LONG });
+    assert.deepEqual([reader.text, reader.decision.format], [after, "markdown"]);
+  }
+});
+
+test("a large form of the page's own never pushes its text down", () => {
+  const options = many(500, i => `<option value="c${i}">Country number ${i}</option>`).join("");
+  const filter = `<form action="/filter"><select name="country">${options}</select><button>Filter</button></form>`;
+  const html = page(`<body><main>${filter}${PROSE}<h2>Actions</h2><p>Call us.</p></main></body>`);
+  const { markdown, actions } = inspectMarkdown(html, { url: URL_, actions: [AVAILABILITY] });
+  assert.ok(markdown.length > 12_000);
+  assert.ok(markdown.indexOf("Every desk and chair") < 1500, "the text is in the first few KiB");
+  const places = [];
+  assert.deepEqual(parseMarkdownActions(markdown, { onEntry: (action, { start, end }) => places.push(markdown.slice(start, end)) }), actions);
+  assert.deepEqual(actions.map(action => action.endpoint), [ENDPOINT, "https://site.example/filter"]);
+  assert.equal(actions[1].fields[0].options.length, 500);
+  assert.deepEqual(places, actions.map(action => renderActions([action]).slice("## Actions\n\n".length)));
+  const plain = htmlToMarkdown(html, { url: URL_ });
+  const own = plain.slice(plain.lastIndexOf("## Actions"));
+  assert.ok(markdown.endsWith(`\n\nCall us.\n\n<!-- Forms on this page -->\n\n${own}`), "its section is what it is without declared actions");
+  // Cut short in the text, only the declared one is there; the page's own heading is none.
+  assert.deepEqual(parseMarkdownActions(markdown.slice(0, markdown.indexOf("Call us.") + 8)), contracts([AVAILABILITY]));
+  // From HTML that has the declared form already, it is the same.
+  assert.equal(htmlToMarkdown(project(html).html, { url: URL_, originalHtml: html, actions: [AVAILABILITY] }), markdown);
+
+});
+
+test("with a form of the page's own, all actions are in one section only where two do not fit", () => {
+  const html = page(`<body><main>${PROSE}${FORM("", 'action="/search"')}</main></body>`);
+  const read = maxBytes => inspectMarkdown(html, { url: URL_, actions: [AVAILABILITY, SECOND], maxBytes });
+  const { markdown, actions } = read(5000);
+  const plain = htmlToMarkdown(html, { url: URL_ });
+  const one = `${plain.slice(0, plain.indexOf("## Actions"))}${renderActions(actions)}\n`;
+  assert.ok(bytes(html) < bytes(one) && bytes(one) < bytes(markdown));
+  for (const [maxBytes, expected] of [[bytes(markdown), markdown], [bytes(markdown) - 1, one], [bytes(one), one]]) {
+    const fitted = read(maxBytes);
+    assert.equal(fitted.markdown, expected);
+    assert.equal(fitted.declaredActions.bytesAdded, bytes(expected) - bytes(plain));
+    assert.deepEqual(parseMarkdownActions(expected), actions);
+    assert.deepEqual(fitted.actions, actions);
+  }
+  assert.deepEqual([read(bytes(one) - 1).markdown, read(bytes(one) - 1).declaredActions.reason], [plain, "over_budget"]);
+});
+
+test("Markdown without applied declared actions is byte for byte what it was", () => {
+  for (const body of [`${PROSE}${FORM("", 'action="/search"')}`, `${PROSE}${FORM()}`, PROSE, `<h2>Actions</h2>${PROSE}`]) {
+    const html = page(`<body>${body}</body>`);
+    const plain = htmlToMarkdown(html, { url: URL_ });
+    assert.ok(!plain.includes("<!--"));
+    for (const actions of [undefined, null, [], [LINDEN], ...(body.includes(ENDPOINT.slice("https://site.example".length)) ? [[AVAILABILITY]] : [])]) {
+      assert.equal(htmlToMarkdown(html, { url: URL_, actions }), plain);
+    }
+    assert.equal(optimizeHtml(html, { url: URL_, actions: [LINDEN] }), optimizeHtml(html));
+  }
+});
+
 test("a section is removed only when Marque wrote it", () => {
   const read = (html, options) => inspectMarkdown(html, { url: URL_, actions: [AVAILABILITY], ...options }).markdown;
   // A page's own section with the marker, and one that differs from ours by a byte.
@@ -690,7 +964,14 @@ test("a section is removed only when Marque wrote it", () => {
   assert.match(read(html, { originalHtml: own }), /^Actions$|^#+ Actions$/m);
   // A copy of it elsewhere in the page, where Marque would not write one.
   const aside = page(`<body><main>${PROSE}</main><aside>${SECTION}</aside></body>`);
-  assert.ok(read(aside).startsWith(htmlToMarkdown(aside, { url: URL_ }).split("\n## Actions\n\n### Check")[0]));
+  assert.equal(read(aside), htmlToMarkdown(aside, { url: URL_ }));
+  // Behind many sections of the page's own, the one Marque added is still found.
+  const crowded = page(`<body><main>${PROSE}${`${MARK}<p>Own words stay</p></section>`.repeat(20)}</main></body>`);
+  for (const html of [crowded, late(crowded)]) {
+    const added = project(html);
+    assert.ok(added.changed);
+    for (const options of [{}, { originalHtml: html }]) assert.equal(read(added.html, options), read(html, options));
+  }
   // The page's hidden copy stays, and the added one goes, whichever comes last.
   const hidden = page(`<body><main>${PROSE}</main><div hidden>${SECTION}</div></body>`);
   const projected = project(hidden, { originalHtml: hidden });
@@ -705,7 +986,10 @@ test("Markdown without room for the actions is served without them", () => {
   const full = inspectMarkdown(CLEAN, { url: URL_, actions: [AVAILABILITY] });
   assert.deepEqual(full.declaredActions, { status: "applied", reason: "applied", configured: 1, applied: 1, skippedDuplicate: 0, bytesAdded: bytes(full.markdown) - bytes(plain) });
   assert.equal(full.actions.length, 1);
-  const tight = inspectMarkdown(CLEAN, { url: URL_, actions: [AVAILABILITY], maxBytes: bytes(full.markdown) - 1 });
+  const last = inspectMarkdown(CLEAN, { url: URL_, actions: [AVAILABILITY], maxBytes: bytes(full.markdown) - 1 });
+  assert.equal(last.markdown, `${plain}\n${renderActions(contracts([AVAILABILITY]))}\n`, "at the end, where nothing has to end the section");
+  assert.equal(last.declaredActions.bytesAdded, bytes(last.markdown) - bytes(plain));
+  const tight = inspectMarkdown(CLEAN, { url: URL_, actions: [AVAILABILITY], maxBytes: bytes(last.markdown) - 1 });
   assert.equal(tight.markdown, plain);
   assert.deepEqual(tight.declaredActions, { status: "skipped", reason: "over_budget", configured: 1, applied: 0, skippedDuplicate: 0, bytesAdded: null });
   for (const [options, reason] of [[{ actions: "x" }, "invalid_actions"], [{ url: undefined, path: PATH }, "missing_public_url"], [{ path: "/x" }, "no_actions_for_path"], [{ url: "https://site.example/x", path: PATH }, "url_path_mismatch"]]) {
@@ -759,7 +1043,10 @@ async function serve(html, { ua = READER, accept = "text/html", path = PATH, met
   });
   assert.deepEqual([seen.actions.length, seen.decisions.length], [1, 1]);
   const [decision] = seen.decisions;
-  assert.deepEqual(Object.keys(decision), ["outcome", "reason", "bytesBefore", "bytesAfter", ...(options.markdown ? ["format"] : [])]);
+  assert.deepEqual(Object.keys(decision), [
+    "outcome", "reason", "bytesBefore", "bytesAfter", ...(options.markdown ? ["format"] : []),
+    ...(decision.format === "markdown" && decision.omittedForms > 0 ? ["omittedForms"] : []),
+  ]);
   const [report] = seen.actions;
   assert.deepEqual(Object.keys(report).sort(), ["applied", "bytesAdded", "configured", "format", "reason", "skippedDuplicate", "status"]);
   const untouched = result === response;
@@ -851,8 +1138,7 @@ test("compact HTML without room for the actions is served without them", async (
 });
 
 test("a reader's Markdown never lacks actions that the HTML has", async () => {
-  // As Markdown the action names a long endpoint twice, in a form only once.
-  const long = [{ ...numeric({})[0], endpoint: `/api/${"product-options-".repeat(15)}x` }];
+  const long = LONG;
   const reader = await serve(ORIGINAL, { ...MD, actions: long });
   assert.match(reader.type, /html/);
   assert.deepEqual([reader.decision.format, ...facts(reader)], ["html", "applied", "applied", "html"]);
@@ -874,8 +1160,8 @@ test("a reader's Markdown never lacks actions that the HTML has", async () => {
   assert.deepEqual(facts(await serve(noPlace, MD)), ["applied", "applied", "markdown"]);
 });
 
-// As Markdown the action names this endpoint twice, in a form only once.
-const LONG = [{ ...numeric({})[0], endpoint: `/api/${"product-options-".repeat(15)}x` }];
+// Markdown must escape every bracket in the description. HTML names the endpoint twice too.
+const LONG = [{ ...numeric({})[0], description: "[]".repeat(144), endpoint: `/api/${"product-options-".repeat(10)}x` }];
 const plainMarkdown = html => htmlToMarkdown(compact(html), { url: URL_, originalHtml: html });
 const fullMarkdown = (html, actions) => inspectMarkdown(compact(html), { url: URL_, originalHtml: html, actions }).markdown;
 
@@ -1150,7 +1436,9 @@ test("onActionDelivery is not called when the page cannot take the actions", asy
   ]) {
     for (const options of [{}, MD, OTHER]) {
       const result = await deliver(html, options);
-      assert.deepEqual([result.decision.outcome, result.report.reason, result.delivered], ["optimized", reason, []]);
+      const unknownForms = options === OTHER && reason === "unsafe_document_structure";
+      assert.deepEqual([result.decision.outcome, result.report.reason, result.delivered],
+        unknownForms ? ["fallback", "page_fallback", []] : ["optimized", reason, []]);
     }
     const result = deliverHtml(html);
     assert.deepEqual([result.reason, result.delivered], [reason, []]);

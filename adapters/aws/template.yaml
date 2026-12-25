@@ -265,7 +265,8 @@ Parameters:
       - 'true'
     Description: >-
       true = also store each analytics event in an SQS queue that a consumer Lambda delivers to
-      AnalyticsCollectorUrl. Creates the queues, the consumer and their permissions. Off by default.
+      AnalyticsDestination. Creates the queues, the consumer and their permissions. Off by default, and
+      false turns it off whatever the destination's parameters are.
   AnalyticsDurableTransport:
     Type: String
     Default: 'sqs'
@@ -283,22 +284,59 @@ Parameters:
     Description: >-
       Longest a finished page waits for its analytics event to be queued (ms). The page is then
       served unchanged and the event may be lost.
+  AnalyticsDestination:
+    Type: String
+    Default: 'collector'
+    AllowedValues:
+      - 'collector'
+      - 'posthog'
+    Description: >-
+      Only with AnalyticsDurable. Where the consumer delivers events: collector = your own HTTPS
+      collector, posthog = a PostHog project. One stack has one destination: the parameters of the
+      other one must be empty.
   AnalyticsCollectorUrl:
     Type: String
     Default: ''
     AllowedPattern: '^$|^https://[^\s#@/?]+([/?][^\s#]*)?$'
     ConstraintDescription: empty, or an https:// URL without credentials or a fragment
     Description: >-
-      Required with AnalyticsDurable. HTTPS collector that receives each event. Never put
-      credentials in it.
+      Required with AnalyticsDurable and AnalyticsDestination=collector. HTTPS collector that receives
+      each event. Never put credentials in it.
   AnalyticsCollectorTokenSecretArn:
     Type: String
     Default: ''
     AllowedPattern: '^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^\s*?]+$'
     ConstraintDescription: empty, or the full ARN of one Secrets Manager secret
     Description: >-
-      Required with AnalyticsDurable. ARN of the secret whose plain SecretString is the
-      collector's bearer token (not JSON, no trailing newline).
+      Required with AnalyticsDurable and AnalyticsDestination=collector. ARN of the secret whose plain
+      SecretString is the collector's bearer token (not JSON, no trailing newline).
+  AnalyticsPostHogHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://[^\s#@/?\\]+(/[^\s#@?\\]*)?$'
+    ConstraintDescription: empty, or an https:// URL without credentials, a query or a fragment
+    Description: >-
+      Required with AnalyticsDurable and AnalyticsDestination=posthog. PostHog's ingestion host for your
+      project's region: https://us.i.posthog.com or https://eu.i.posthog.com, or your own.
+  AnalyticsPostHogSiteId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^(?!.*\.\.)[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$'
+    ConstraintDescription: >-
+      empty, or up to 128 lowercase letters, digits, dots, underscores and hyphens, starting and ending
+      with a letter or digit, without two dots in a row
+    Description: >-
+      Required with AnalyticsDurable and AnalyticsDestination=posthog. An ID you choose for this site,
+      such as example.com. Every event carries it as marque_site. Keep it, so that your charts continue.
+  AnalyticsPostHogTokenSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^\s*?]+$'
+    ConstraintDescription: empty, or the full ARN of one Secrets Manager secret
+    Description: >-
+      Required with AnalyticsDurable and AnalyticsDestination=posthog. ARN of the secret whose plain
+      SecretString is the project token (not JSON, no trailing newline). A personal API key (phx_) is
+      refused.
   AnalyticsQueueVisibilityTimeoutSeconds:
     Type: Number
     Default: 180
@@ -361,22 +399,47 @@ Rules:
       - Assert: !Or [!Equals [!Ref AnalyticsJson, 'true'], !Equals [!Ref AnalyticsDurable, 'true']]
         AssertDescription: ActionIds needs AnalyticsJson=true or AnalyticsDurable=true
   DurableAnalyticsNeedsCollector:
-    RuleCondition: !Equals [!Ref AnalyticsDurable, 'true']
+    RuleCondition: !And [!Equals [!Ref AnalyticsDurable, 'true'], !Equals [!Ref AnalyticsDestination, 'collector']]
     Assertions:
       - Assert: !Not [!Equals [!Ref AnalyticsCollectorUrl, '']]
         AssertDescription: AnalyticsDurable=true needs AnalyticsCollectorUrl
       - Assert: !Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]
         AssertDescription: AnalyticsDurable=true needs AnalyticsCollectorTokenSecretArn
+      - Assert: !Equals [!Ref AnalyticsPostHogHost, '']
+        AssertDescription: AnalyticsPostHogHost needs AnalyticsDestination=posthog
+      - Assert: !Equals [!Ref AnalyticsPostHogSiteId, '']
+        AssertDescription: AnalyticsPostHogSiteId needs AnalyticsDestination=posthog
+      - Assert: !Equals [!Ref AnalyticsPostHogTokenSecretArn, '']
+        AssertDescription: AnalyticsPostHogTokenSecretArn needs AnalyticsDestination=posthog
+  DurableAnalyticsNeedsPostHog:
+    RuleCondition: !And [!Equals [!Ref AnalyticsDurable, 'true'], !Equals [!Ref AnalyticsDestination, 'posthog']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AnalyticsPostHogHost, '']]
+        AssertDescription: AnalyticsDestination=posthog needs AnalyticsPostHogHost
+      - Assert: !Not [!Equals [!Ref AnalyticsPostHogSiteId, '']]
+        AssertDescription: AnalyticsDestination=posthog needs AnalyticsPostHogSiteId
+      - Assert: !Not [!Equals [!Ref AnalyticsPostHogTokenSecretArn, '']]
+        AssertDescription: AnalyticsDestination=posthog needs AnalyticsPostHogTokenSecretArn
+      - Assert: !Equals [!Ref AnalyticsCollectorUrl, '']
+        AssertDescription: AnalyticsCollectorUrl must be empty with AnalyticsDestination=posthog
+      - Assert: !Equals [!Ref AnalyticsCollectorTokenSecretArn, '']
+        AssertDescription: AnalyticsCollectorTokenSecretArn must be empty with AnalyticsDestination=posthog
 
 Conditions:
   CreateNewDistribution: !Equals [!Ref ExistingDistributionId, '']
   HasOriginPathPrefix: !Not [!Equals [!Ref OriginPathPrefix, '']]
   ForwardViewerHost: !Equals [!Ref SiteHostHeader, viewer]
-  # The rule above already refuses 'true' without a secret ARN. Repeating it here lets cfn-lint, which
-  # does not read Rules, see that the consumer's secret policy never has an empty Resource.
+  DeliverToPostHog: !Equals [!Ref AnalyticsDestination, 'posthog']
+  # The same two conditions gate the queue and its consumer's access to the selected secret.
+  UsePostHogSecret: !And
+    - !Condition DeliverToPostHog
+    - !Not [!Equals [!Ref AnalyticsPostHogTokenSecretArn, '']]
+  UseCollectorSecret: !And
+    - !Not [!Condition DeliverToPostHog]
+    - !Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]
   EnableDurableAnalytics: !And
     - !Equals [!Ref AnalyticsDurable, 'true']
-    - !Not [!Equals [!Ref AnalyticsCollectorTokenSecretArn, '']]
+    - !Or [!Condition UsePostHogSecret, !Condition UseCollectorSecret]
   EnableDurableAnalyticsSns: !And
     - !Condition EnableDurableAnalytics
     - !Equals [!Ref AnalyticsDurableTransport, 'sns']
@@ -556,7 +619,7 @@ Resources:
 
   # ---------------------------------------------------------------------------------------
   # Durable analytics. Nothing below exists unless AnalyticsDurable is true.
-  #   sqs: ReaderFunction -> AnalyticsQueue -> AnalyticsConsumerFunction -> your collector
+  #   sqs: ReaderFunction -> AnalyticsQueue -> AnalyticsConsumerFunction -> your collector, or PostHog
   #   sns: ReaderFunction -> AnalyticsTopic -> AnalyticsQueue -> (the same)
   # SQS moves an event that keeps failing to AnalyticsDeadLetterQueue. Turning AnalyticsDurable
   # off, or replacing a queue, keeps the old queues and the events in them: delete them yourself.
@@ -690,7 +753,7 @@ Resources:
     Type: AWS::Serverless::Function
     Condition: EnableDurableAnalytics
     Properties:
-      Description: Marque analytics consumer (SQS to your HTTPS collector)
+      Description: Marque analytics consumer (SQS to your HTTPS collector or PostHog)
       CodeUri: ./consumer
       Handler: consumer.handler
       Runtime: !Ref NodeRuntime
@@ -702,8 +765,12 @@ Resources:
         LogFormat: Text
       Environment:
         Variables:
+          MARQUE_ANALYTICS_DESTINATION: !Ref AnalyticsDestination
           MARQUE_ANALYTICS_COLLECTOR_URL: !Ref AnalyticsCollectorUrl
           MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN: !Ref AnalyticsCollectorTokenSecretArn
+          MARQUE_ANALYTICS_POSTHOG_HOST: !Ref AnalyticsPostHogHost
+          MARQUE_ANALYTICS_POSTHOG_SITE_ID: !Ref AnalyticsPostHogSiteId
+          MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: !Ref AnalyticsPostHogTokenSecretArn
 
   # Not a SAM `Events:` trigger: that attaches AWSLambdaSQSQueueExecutionRole, which can read and
   # delete from every queue in the account.
@@ -739,7 +806,7 @@ Resources:
       FunctionResponseTypes:
         - ReportBatchItemFailures
 
-  # The DurableAnalyticsNeedsCollector rule guarantees the ARN is set.
+  # The DurableAnalyticsNeeds* rules guarantee the ARN is set.
   AnalyticsConsumerSecretPolicy:
     Type: AWS::IAM::Policy
     Condition: EnableDurableAnalytics
@@ -752,7 +819,9 @@ Resources:
         Statement:
           - Effect: Allow
             Action: secretsmanager:GetSecretValue
-            Resource: !Ref AnalyticsCollectorTokenSecretArn
+            Resource:
+              - !If [UsePostHogSecret, !Ref AnalyticsPostHogTokenSecretArn, !Ref 'AWS::NoValue']
+              - !If [UseCollectorSecret, !Ref AnalyticsCollectorTokenSecretArn, !Ref 'AWS::NoValue']
 
   AnalyticsConsumerLogGroup:
     Type: AWS::Logs::LogGroup
@@ -800,7 +869,7 @@ Outputs:
     Value: !GetAtt AnalyticsDeadLetterQueue.Arn
   AnalyticsConsumerFunctionArn:
     Condition: EnableDurableAnalytics
-    Description: Lambda that delivers queued events to the collector
+    Description: Lambda that delivers queued events to the collector or PostHog
     Value: !GetAtt AnalyticsConsumerFunction.Arn
   AnalyticsTopicArn:
     Condition: EnableDurableAnalyticsSns

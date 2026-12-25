@@ -57,7 +57,7 @@ const PROSE = "<p>Compare desks and chairs for your office. Each listing include
 /** A page as Framer publishes it: much style, script and nested markup around little text. */
 const framer = ({ head = "", body = PROSE, title = "Products" } = {}) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>${title}</title><meta name="generator" content="Framer 7d1a2c">
-<style data-framer-css-ssr>${Array.from({ length: 40 }, (_, i) => `.framer-${i}{display:flex;padding:${i}px}`).join("")}</style>${head}
+<style data-framer-css-ssr>${Array.from({ length: 64 }, (_, i) => `.framer-${i}{display:flex;padding:${i}px}`).join("")}</style>${head}
 <script type="module" src="https://framerusercontent.com/sites/x/script_main.mjs"></script></head>
 <body><div id="main" data-framer-hydrate-v2="{}"><main class="framer-72rtr7" data-framer-root=""><h1 class="framer-text framer-styles-preset-1x">${title}</h1>${body}
 ${"<div class=\"framer-1spacer-container\" data-framer-name=\"Spacer\"><div class=\"framer-1spacer\"></div></div>".repeat(12)}</main></div>
@@ -67,10 +67,15 @@ const PAGES = { [PAGE]: framer(), [OTHER]: framer({ title: "Pricing", body: "<p>
 /** Marque saves a few bytes here, far fewer than any form needs. */
 const SMALL = `<!doctype html><html><head><title>Products</title><!-- build 41 --></head><body><h1>Products</h1>${PROSE}</body></html>`;
 const CLEAN = SMALL.replace("<!-- build 41 -->", "");
-/** Room for compact HTML with a form, but with a long endpoint, which Markdown names twice, its Markdown is not smaller. */
+/** The description needs extra escaping in Markdown, making it larger than the HTML with the form. */
 const HTML_ONLY = `<!doctype html><html><head><title>Products</title><script>${"window.state = 1;".repeat(400)}</script></head><body><h1>Products</h1>${PROSE}</body></html>`;
 const LONG_ENDPOINT = `/api/${"product-availability-".repeat(11)}lookup`;
-const LONG = [{ ...ACTION, endpoint: LONG_ENDPOINT }];
+const LONG = [{ ...ACTION, description: "[]".repeat(150), endpoint: LONG_ENDPOINT, fields: [ACTION.fields[2]] }];
+function assertLongForm(html, label) {
+  const expected = expectedAction(LONG_ENDPOINT);
+  const { actions, rejected } = extractActions(html, { url: ORIGIN + PAGE });
+  assert.deepEqual([actions.length, rejected, actions[0]?.endpoint, actions[0]?.fields], [1, [], expected.endpoint, [expected.fields[2]]], label);
+}
 
 const bytes = (text) => Buffer.byteLength(text, "utf8");
 const request = (p, ua = READER, headers = {}) => new Request(ORIGIN + p, { headers: { "user-agent": ua, ...headers } });
@@ -583,10 +588,10 @@ describe("static actions: Markdown that cannot have the action", () => {
       assert.deepEqual(markdownSkipped, [{ path: PAGE, reason: "the Markdown is not smaller than the compact HTML" }]);
       const after = await files();
       assert.deepEqual(Object.keys(after), ["pricing/index.html", "pricing/index.md", "products/index.html"]);
-      assertHtml(after["products/index.html"], "kept", LONG_ENDPOINT);
+      assertLongForm(after["products/index.html"], "kept");
     });
     await withHandlers({ ...PAGES, [PAGE]: HTML_ONLY }, options({ actions: LONG, markdown: true, markdownByAccept: true }), async (name, handle) => {
-      assertHtml(await (await handle(request(PAGE, READER, MARKDOWN))).text(), name, LONG_ENDPOINT);
+      assertLongForm(await (await handle(request(PAGE, READER, MARKDOWN))).text(), name);
       assert.equal(await (await handle(request(PAGE, UNNAMED, MARKDOWN))).text(), HTML_ONLY, `${name}: never compact HTML`);
     });
   });

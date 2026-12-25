@@ -107,6 +107,10 @@ Off by default on every adapter. You list read-only `GET` endpoints on your own 
 
 `undefined` and `[]` change nothing. `null` and any other invalid configuration throw a `TypeError`.
 
+Marque places configured lookups near the start of the reader response where possible. Compact HTML includes a GET form and a sentence outside the form that describes the request. This lets a client discard forms and still use the lookup. Markdown puts the query template near the title.
+
+Check [how early each action is complete](../cli/README.md#how-early-an-action-is-complete) in both formats. A long document head or a large form can push it past a reader's limit. Rebuild precomputed pages and AWS preloads when upgrading. Change the version of any shared cache that holds these pages so readers receive the new instructions. The [buyer handoff guide](ACTION_HANDOFF.md) covers what your site does after the lookup.
+
 ### The actions file
 
 The configuration is a JSON array of plain objects, and an unknown key is an error. The `actions` option takes the same array.
@@ -293,10 +297,10 @@ Conditional requests (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmo
 
 ### Optional durable analytics
 
-`AnalyticsDurable=true` (off by default) adds a queue and a second Lambda to the stack. It requires `AnalyticsCollectorUrl` and `AnalyticsCollectorTokenSecretArn`.
+`AnalyticsDurable=true` (off by default) adds a queue and a second Lambda to the stack. Choose one destination. The default `AnalyticsDestination=collector` requires `AnalyticsCollectorUrl` and `AnalyticsCollectorTokenSecretArn`. For [PostHog](../analytics/POSTHOG.md#from-aws-through-sqs), set `AnalyticsDestination=posthog` and supply the project's ingestion host, site ID and token secret ARN. Leave the collector settings empty.
 
 - **Transport.** The reader Lambda sends each event straight to an SQS queue (`AnalyticsDurableTransport=sqs`, the default) or publishes it to an SNS topic that fans out to that queue and any subscription you add (`AnalyticsDurableTransport=sns`).
-- **Consumer.** A separate SQS-triggered Lambda ([`adapters/aws/consumer.mjs`](../adapters/aws/consumer.mjs), packaged as `dist/marque-analytics-consumer.zip`) delivers batches to `AnalyticsCollectorUrl` with a bearer token from Secrets Manager. Events it cannot deliver return to the queue, then move to a dead-letter queue.
+- **Consumer.** A separate SQS-triggered Lambda ([`adapters/aws/consumer.mjs`](../adapters/aws/consumer.mjs), packaged as `dist/marque-analytics-consumer.zip`) reads the destination's token from Secrets Manager and sends each event. Only failed records return to the queue for another try. SQS moves repeated failures to the dead-letter queue.
 - **Effect on serving.** The reader Lambda waits up to `AnalyticsEnqueueTimeoutMs` (default `1000` ms) for SQS or SNS to confirm the event. If that fails or times out, it serves the page unchanged and the event may be lost.
 - **Not verified live.** Offline tests run the SQS code with stand-in clients. Check IAM, SQS, SNS, and Secrets Manager permissions on a real AWS deployment.
 

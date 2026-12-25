@@ -50,13 +50,10 @@ const HTML = pageOf(`${CANONICAL}<meta name="robots" content="noindex, follow"><
 const OTHER_HTML = pageOf(LARGE_SCRIPT, "<h1>Pricing</h1><p>Starter is $19 per seat per month, billed monthly.</p>");
 /** Marque saves few bytes here in either format, far fewer than any action needs. */
 const SMALL_HTML = pageOf("<!-- build 41 -->", TEXT);
-/**
- * There is room for compact HTML with actions. As Markdown the page is only just smaller than that, and an action
- * names its endpoint twice there but once in a form, so with two long ones the Markdown is larger.
- */
+/** Two descriptions with escaped brackets make Markdown larger than compact HTML with the same actions. */
 const HTML_ONLY = pageOf(LARGE_SCRIPT, TEXT);
 const LONG_ACTIONS = ["stock", "quotes"].map((name) => ({
-  path: PATH, title: `Find ${name}`, endpoint: `/api/${"product-availability-".repeat(10)}${name}`,
+  path: PATH, title: `Find ${name}`, description: "[]".repeat(145), endpoint: `/api/${"product-availability-".repeat(10)}${name}`,
   fields: [{ name: "count", label: "Count", type: "number", required: true }],
 }));
 /** Compact HTML is no problem here, but core cannot tell whether the price has cents or a footnote, so there is no Markdown. */
@@ -66,7 +63,6 @@ const CLEAN_LONG = pageOf("", `${TEXT}<ul>${Array.from({ length: 300 }, (_, i) =
 const CLEAN_SMALL = pageOf("", TEXT);
 
 const bytesOf = (text) => Buffer.byteLength(text);
-const countOf = (text, part) => text.split(part).length - 1;
 
 const MD = { accept: "text/markdown" };
 const READER = { "user-agent": "Claude-User/1.0", accept: "text/html" };
@@ -177,9 +173,16 @@ function assertMarkdown(result, label, { original = HTML, native = true, ...acti
   const actions = parseMarkdownActions(result.body);
   assertAction(actions, label, action);
   assert.equal(actions.length, native ? 2 : 1, `${label}: with the page's own form`);
-  assert.equal(countOf(result.body, "\n## Actions\n"), 1, `${label}: one section`);
-  const [prose] = result.body.split("\n## Actions\n");
-  for (const text of [TITLE, "Store", "North"]) assert.ok(!prose.includes(text), `${label}: "${text}" is in the section only`);
+  const sections = result.body.split("\n## Actions\n");
+  assert.equal(sections.length, native ? 3 : 2, `${label}: only the page's own form gets a second section`);
+  const [intro, leading, own = ""] = sections;
+  const [configured, prose] = leading.split("<!-- End of actions -->");
+  assert.match(prose, /Standing desks and task chairs/, label);
+  assert.equal(own.includes("/search"), native, label);
+  for (const text of [TITLE, "Store", "North"]) {
+    assert.ok(configured.includes(text), `${label}: "${text}" is in the leading section`);
+    assert.ok(![intro, prose, own].some(part => part.includes(text)), `${label}: "${text}" is in that section only`);
+  }
 }
 
 const hasAction = ({ body }) => body !== null && (body.includes(ENDPOINT) || body.includes(TITLE));
@@ -321,7 +324,7 @@ describe("vercel dynamic actions: who gets what", () => {
     }
   });
 
-  each("with Markdown on, a reader that prefers it gets the action in one section, and the head's rules as headers", async (name) => {
+  each("with Markdown on, a reader that prefers it gets the configured action before the prose and the head's rules as headers", async (name) => {
     const result = await configured(name, { markdown: true }).get(READER_MD);
     assertMarkdown(result, name);
     assert.equal(result.headers.get("link"), `<${SITE_ORIGIN}${PATH}>; rel="canonical"`);

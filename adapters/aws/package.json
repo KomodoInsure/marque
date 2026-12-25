@@ -13,6 +13,7 @@
     "#marque/core/policy": "./core/policy.mjs",
     "#marque/analytics": "./analytics/index.mjs",
     "#marque/analytics/http": "./analytics/http.mjs",
+    "#marque/analytics/posthog": "./analytics/posthog.mjs",
     "#marque/analytics/queue": "./analytics/queue.mjs",
     "#marque/analytics/aws": "./analytics/aws.mjs",
     "#marque/cache": "./cache/index.mjs"

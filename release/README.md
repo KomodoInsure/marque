@@ -24,8 +24,8 @@ npm pack                          # optional: marque-0.4.0.tgz in the current di
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`, `audit.mjs`,
-`report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`, `README.md`,
-`MEASURE.md`),
+`report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`,
+`rehearse.mjs`, `rehearse-worker.mjs`, `README.md`, `MEASURE.md`, `REHEARSE.md`),
 the Markdown converter (`core/markdown.mjs`), the form reader and configured actions (`core/actions.mjs`), the `Accept` negotiation module
 (`core/negotiation.mjs`), agent detection (`core/agents.mjs`) and
 their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `declared-actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`,
@@ -65,8 +65,12 @@ the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and P
 `integration/check-markdown.test.mjs`, agent observation on every adapter,
 `integration/agent-observation.test.mjs`, the agent flags of `marque check`,
 `integration/check-agents.test.mjs`, `marque audit`, `integration/audit.test.mjs`, `marque check --actions`,
-`integration/check-configured-actions.test.mjs`, configured actions on every adapter,
-`integration/configured-actions.test.mjs`, action events in `marque report`,
+`integration/check-configured-actions.test.mjs`, the action positions in short reads,
+`integration/check-action-availability.test.mjs`, configured actions on every adapter,
+`integration/configured-actions.test.mjs`, the [buyer handoff](../integration/ACTION_HANDOFF.md)
+(`integration/action-handoff.test.mjs` and `integration/fixtures/action-handoff-site.mjs`),
+the [offline stock rehearsal](../cli/REHEARSE.md) and `integration/rehearse.test.mjs`,
+action events in `marque report`,
 `integration/report-actions.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
 (`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md` and the
@@ -190,7 +194,7 @@ The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICEN
 `analytics/*.mjs` (`index`, `schema`, `sinks`, `http`, `queue`, `redis`, `aws`, `postgres`, `ingress`,
 `posthog`), `analytics/README.md`,
 `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/*.mjs`,
-`cli/README.md`, `cli/MEASURE.md`, the five Vercel overlay modules (`adapters/vercel/overlay.mjs`,
+`cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, the five Vercel overlay modules (`adapters/vercel/overlay.mjs`,
 `adapters/vercel/prebuilt-bundle.mjs`, `adapters/vercel/prebuilt-runtime.mjs`, `adapters/vercel/rewrites.mjs`,
 `adapters/vercel/contracts.mjs`) and their guide `adapters/vercel/PREBUILT-ACTIONS.md`, and the host icons and their credits, listed by exact name in
 `package.json` (`assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
@@ -372,7 +376,9 @@ committed yet are included and nothing else is:
 - `integration/`, including `analytics-queue.test.mjs`, the opt-in live suite
   `analytics-queue-redis.live.mjs`, `aws-queue.test.mjs`, `analytics-overlay-postgres-posthog.test.mjs`,
   `analytics-vercel-posthog-direct.test.mjs`, `agent-observation.test.mjs`, `check-agents.test.mjs`,
-  `check-configured-actions.test.mjs`, `configured-actions.test.mjs` and `report-actions.test.mjs`
+  `check-configured-actions.test.mjs`, `check-action-availability.test.mjs`, `configured-actions.test.mjs`,
+  `ACTION_HANDOFF.md`, `action-handoff.test.mjs`, `fixtures/action-handoff-site.mjs`, `rehearse.test.mjs`,
+  `fixtures/stock-site.mjs`, `fixtures/stock-task.json`, `fixtures/text-reader.mjs` and `report-actions.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
 - `examples/agent-observation/`: only `README.md`, `schema.mjs`, `handler.mjs`, `server.mjs` and
   `observation.test.mjs`, by exact name. Trial outputs, manifests and logs never ship

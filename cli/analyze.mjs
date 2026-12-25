@@ -25,8 +25,8 @@
 //     counter evidence loses the script that would have counted it up.
 
 import {
-  compareActionContracts, controlRole, cssHiding, extractActionsFromTokens, hidesElement, parseMarkdownActions, prepareActions, previewActions,
-  submitProblem,
+  MARKDOWN_ACTION_MARKERS, compareActionContracts, controlRole, cssHiding, extractActionsFromTokens, hidesElement, parseMarkdownActions, prepareActions, previewActions,
+  inconsistentInstructions, submitProblem,
 } from "../core/actions.mjs";
 import { NO_METADATA, OpenElements, decodeAttribute, decodeText, hasUnknownReference, inspectHtml } from "../core/html.mjs";
 
@@ -80,6 +80,7 @@ const LARGE_JSON = 1024; // bytes of application/json that look like page state 
 const REGISTRATION_INLINE = /\bregisterTool\b|\bmodelContext\b/;
 const REGISTRATION_SRC = /(?:^|[/_.-])tools?(?:\.[\w-]+)*\.[cm]?js$|webmcp|model-?context/i;
 const SUSPENSE_SCRIPT = /\$R[CSXR]\s*[(=]/;
+const AMOUNT = /(?:\p{Sc}|\b(?:usd|eur|gbp))\s?\d|\d\s?(?:\p{Sc}|usd\b|eur\b|gbp\b)/iu;
 const PRICE_TOKENS =
   /[$€£¥]\s?\d|\d\s?(?:USD|EUR|GBP)\b|\/\s?(?:mo|month|yr|year|seat|user)\b|\bseats?\b|\bplans?\b|\btiers?\b|\bfree\b|\bannual(?:ly)?\b|\bmonthly\b|\blegacy\b|\bretired\b|\bdiscontinued\b|\bper (?:month|year|user|seat)\b/i;
 const MAX_UNPARSED_HIDING = 20; // distinct unparsed hiding rules kept per document
@@ -725,6 +726,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
   const elementText = (el, max, separator = "") =>
     el.charsTo - el.charsFrom > max * 2 ? null : normalizeText(runs.slice(el.from, el.to).join(separator));
   doc.content = {
+    body: () => normalizeText(runs.join(" ")),
     // Runs are spaced apart: `<b>0K</b><i>users</i>` reads as two words.
     text: (el, max) => elementText(el, max, " "),
     before: (z) => runs.slice(Math.max(0, z.from - 2), z.from).join(""),
@@ -772,6 +774,14 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
     el.to = runs.length;
     el.charsTo = runChars;
     if (el.to > el.from) {
+      if (el.readerLink && !stack.some(parent => parent.name === "aside") &&
+          /\b(?:exceptions?|exclusions?|special cases?|restrictions?)\b/i.test(elementText(el, 180) ?? "")) {
+        doc.content.hasExceptionLink = true;
+      }
+      if (el.name === "aside" && /\b(?:except|exceptions?|exclusions?|restrictions?|fees?|surcharge|subject to|only applies|not included|ineligible)\b/i.test(elementText(el, 2000, " ") ?? "")) {
+        doc.content.asideCaveat = true;
+      }
+      if (el.name === "thead" && el.rows > 1) doc.content.groupedHeaders = true;
       if (responsive) recordCopy(el);
       if (NOT_COUNTER.has(el.name)) lastLiteralFrom = el.from;
       recordZero(el);
@@ -853,6 +863,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
 
   const onText = (t) => {
     const raw = t.text;
+    if (inert && raw && !quiet && AMOUNT.test(decodeText(raw))) doc.content.templatePrice = true;
     if (!raw || inert || quiet) return;
     if (inHead) {
       if (!/\S/.test(raw)) return;
@@ -882,6 +893,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
     if (inert) return;
     const { kind, type } = scriptType(attrs);
     if (kind === "jsonld") {
+      if (/"(?:price|lowPrice|highPrice)"\s*:\s*"?\d/i.test(t.content ?? "")) doc.content.offerMetadata = true;
       doc.jsonLdCount++;
       doc.scripts.push({ label: `script[type=application/ld+json]#${++jsonLdN}`, kind, srcPath: null });
       return;
@@ -977,6 +989,12 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
     if (name === "meta") {
       const metaName = (attrs.get("name") ?? "").trim().toLowerCase();
       if (metaName === "agent:endpoint" || metaName === "agent:instructions") doc.hasAgentSearchMeta = true;
+      if (metaName === "description" || attrs.get("property")?.toLowerCase() === "og:description") {
+        const description = decodeAttribute(attrs.get("content") ?? "");
+        if (AMOUNT.test(description) || /\b(?:top pick|is (?:our|the) best|we recommend)\b/i.test(description)) {
+          doc.content.offerMetadata = true;
+        }
+      }
       return;
     }
     if (inHead && !HEAD_OK.has(name)) inHead = false;
@@ -1016,9 +1034,15 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
     const disabled = attrs.has("disabled") || disabledSets > 0;
 
     if (!quiet && !inHead) {
+      if (name === "tr" && !effHidden && stack.at(-1)?.name === "thead") {
+        const head = stack.at(-1);
+        head.rows = (head.rows ?? 0) + 1;
+      }
       if (name === "a" && attrs.has("href")) {
         const raw = attrs.get("href");
-        doc.links.push({ raw, key: resolveKey(raw, baseUrl), usable: !effHidden && !inertHref(raw) });
+        const link = { raw, key: resolveKey(raw, baseUrl), usable: !effHidden && !inertHref(raw) };
+        el.readerLink = link.usable && link.key;
+        doc.links.push(link);
       }
       if (name === "form") {
         const method = decodeAttribute(attrs.get("method") ?? "get").trim().toUpperCase().replace(/[^A-Z]/g, "").slice(0, 16) || "GET";
@@ -1475,7 +1499,8 @@ function checkAction(spec, { original, forms, readCompact, configured, configure
 
 /**
  * What analyzeHtml() knows about a page's actions, for compareMarkdownActions()
- * only: { expected, configured, addedInHtml, readOriginal(), readCompact() }.
+ * and locateActions() only: { expected, configured, addedInHtml, raw, readOriginal(),
+ * readCompact(), isHidden(name, attrs) }.
  * It holds page content and full URLs, so it is kept beside the result, where no
  * report or JSON can pick it up.
  */
@@ -1618,10 +1643,18 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   // ---- the site's configured actions
   let configuredProblems = [];
   let addedInHtml = [];
+  let raw = null; // both pages read without the original's CSS
   if (configuredActions.length > 0) {
     const withoutCss = { doc: orig, tokens: original.tokens.filter((t) => t.kind !== "style") };
-    const raw = { original: readActions(withoutCss, { url: base }), compact: readActions(compact, { url: base }) };
+    raw = { original: readActions(withoutCss, { url: base }), compact: readActions(compact, { url: base }) };
     ({ problems: configuredProblems, added: addedInHtml } = checkConfigured(configuredActions, { readOriginal, readCompact, raw, coreAppliedHtml }));
+    // A publisher's hand-written equivalent need not carry our instructions.
+    // For a generated form the CLI knows whether core actually injected it.
+    if (coreAppliedHtml || transformedHtml.includes("<p data-marque-action")) {
+      for (const action of inconsistentInstructions(compact.tokens, addedInHtml, raw.compact.actions)) {
+        configuredProblems[configuredActions.indexOf(action)] = "html_instruction_mismatch";
+      }
+    }
     findings.push(...configuredFindings(configuredActions, configuredProblems, base, "configured_action_not_delivered", "compact HTML"));
   }
 
@@ -1876,12 +1909,65 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     visibleCharsBefore: orig.visibleChars,
     visibleCharsAfter: trans.visibleChars,
   });
+  const questions = publisherQuestions(orig);
+  if (questions.length) analysis.questions = questions;
   if (configuredActions.length > 0) analysis.configuredActions = configuredProblems;
   actionState.set(analysis, {
-    expected: expectedActions, base, readOriginal, readCompact,
-    configured: configuredActions, addedInHtml,
+    expected: expectedActions, base, readOriginal, readCompact, isHidden,
+    configured: configuredActions, addedInHtml, raw,
   });
   return analysis;
+}
+
+// These are prompts for the publisher, not evidence of what a server does.
+// Work from the original page, outside navigation and hidden content. Neither
+// inserted action descriptions nor a successful conversion answer a question.
+function publisherQuestions({ content, forms }) {
+  const questions = [];
+  const ask = (code, question) => questions.push({ code, question });
+  const text = content.body().toLowerCase();
+  const post = forms.some(f => f.visible && f.method === "POST");
+  const checkout = /\b(?:place|confirm|submit|complete|review) (?:the |my |your |an )?(?:order|purchase|booking|payment)\b|\b(?:buy now|pay now|order now|checkout)\b/.test(text);
+  if (checkout) {
+    if (!/\b(?:grand total|final total|total due|order total|total (?:with|including)|maximum (?:total|charge)|price cap|do not exceed|review (?:your )?(?:total|order) before)\b/.test(text)) {
+      ask("order_total", "Can a buyer see the final total before committing, or set a limit the server enforces?");
+    }
+    if (/\b(?:freight|shipping|delivery|tax(?:es)?|surcharges?|fees?|estimated|typically|usually)\b/.test(text)) {
+      ask("mandatory_charges", "Does the estimate include every mandatory charge, including shipping, taxes and fees?");
+    }
+    if (post && !/\b(?:idempoten(?:t|cy)|safe to (?:retry|resubmit|resend)|never creates? a second|returns? the original order|check (?:the |your )?order status before|repeat (?:this|the) request)\b/.test(text)) {
+      ask("safe_retry", "If the reply is lost, how can a buyer check the order or repeat the request without creating a second order?");
+    }
+  }
+  if (post && /\b(?:yes\s+no|no\s+yes|i certify|i attest)\b/.test(text) &&
+      !/\b(?:not confirmed|unknown|save (?:as |a )?draft|finish later|applicant (?:can|will) answer)\b/.test(text)) {
+    ask("unconfirmed_answers", "Can someone who lacks an answer choose “not confirmed” or save a draft for the applicant?");
+  }
+  if (/\b(?:contact (?:our )?sales|contact us for a quote|request (?:a )?quote|talk to sales|call for pric(?:e|ing))\b/.test(text) &&
+      !AMOUNT.test(text)) {
+    ask("price_range", "Can a buyer check a price or range, or get a quote without speaking to sales?");
+  }
+  if (/\b(?:features?|integrations?|capabilities)\b/.test(text) &&
+      /\b(?:seamless(?:ly)?|best.in.class|leading|wherever|effortless(?:ly)?|all.in.one)\b/.test(text)) {
+    ask("feature_evidence", "Which specific tasks, integrations and limits can a buyer verify from this page?");
+  }
+  if (!content.hasExceptionLink && /\b(?:refunds?|return policy|returns|cancellation policy|restocking fee|eligibility rules)\b/.test(text) &&
+      /(?:\d\s?%|\b(?:days|fee|except|exclusions?|exceptions?|eligible|non.refundable)\b)/.test(text)) {
+    ask("linked_exceptions", "Does each rule link directly to its exceptions where the buyer reads it?");
+  }
+  if (content.asideCaveat) {
+    ask("aside_caveat", "If a reader skips the sidebar, can it still find the conditions next to the offer or rule?");
+  }
+  if (content.groupedHeaders && AMOUNT.test(text)) {
+    ask("price_headers", "Can a reader match each price to its billing period if it keeps only one row of table headings?");
+  }
+  if (content.offerMetadata) {
+    ask("metadata_facts", "Can a reader verify the price or recommendation in the main text without the page description or structured data?");
+  }
+  if (content.templatePrice) {
+    ask("template_price", "Could a reader that includes hidden template text mistake a sample or expired price for the current offer?");
+  }
+  return questions;
 }
 
 const LIMIT_REASONS = new Set(["limit_exceeded", "too_many_actions"]);
@@ -1963,6 +2049,125 @@ export function compareMarkdownActions({ analysis, markdown }) {
     ...(configured.length > 0 && {
       configuredActions: problems,
       findings: configuredFindings(configured, problems, base, "configured_action_not_in_markdown", "Markdown"),
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Where actions end in the served page
+
+/** The first 4, 8 and 16 KiB, in decoded UTF-8 bytes. */
+export const ACTION_WINDOWS = Object.freeze([4096, 8192, 16384]);
+
+/**
+ * Finds the first complete copy of an action in served HTML. The page is tokenized
+ * once, and core reads its forms once or, for an action core added whose copy the
+ * original's CSS seems to hide, twice. Core also reads the tokens of each window, so
+ * that an action counts only when that much of the page has it by itself.
+ */
+function htmlLocator(html, bytesAt, { base, isHidden, raw }) {
+  const tokens = [];
+  inspectHtml(html, {
+    maxBytes: Number.MAX_SAFE_INTEGER,
+    minTextLength: 1,
+    onToken(t) {
+      if (t.kind !== "comment") tokens.push(t);
+    },
+    // Core asks for the place of a tag on its token. This comes right after onToken().
+    onSpan({ start, next }) {
+      Object.assign(tokens.at(-1), { start, next });
+    },
+  });
+  const views = { css: { url: base, isHidden }, raw: { url: base } };
+  const read = new Map();
+  /** The actions of the page, or of what one window has of it, with their places. */
+  const entriesIn = (view, window) => {
+    const key = `${view} ${window}`;
+    if (!read.has(key)) {
+      let count = tokens.length;
+      if (window !== undefined) {
+        // No byte offset is below its character offset, so this stops soon after the window.
+        const after = tokens.findIndex((t) => t.next > window);
+        if (after !== -1) count = after;
+        while (count > 0 && (tokens[count - 1].next === undefined || bytesAt(tokens[count - 1].next) > window)) count--;
+      }
+      const entries = [];
+      extractActionsFromTokens(tokens.slice(0, count), {
+        ...views[view],
+        onEntry: (action, { start, end, baseEnd }) => entries.push({ action, start, end: baseEnd ?? end }),
+      });
+      read.set(key, entries);
+    }
+    return read.get(key);
+  };
+  const copiesIn = (view, contract, window) => entriesIn(view, window).filter(({ action }) => compareActionContracts(contract, action) === null);
+
+  return (contract, isConfigured) => {
+    let view = "css";
+    let copies = copiesIn(view, contract);
+    if (copies.length === 0 && isConfigured && raw) {
+      // As in checkConfigured(). If the original had copies too, all hidden, nothing says which one was added.
+      if (raw.original.actions.some((x) => compareActionContracts(contract, x) === null)) return null;
+      view = "raw";
+      copies = copiesIn(view, contract);
+    }
+    // Without a place for each copy, a later one can't be called the first.
+    if (copies.length === 0 || copies.some(({ end }) => !Number.isSafeInteger(end))) return null;
+    const { start, end } = copies.reduce((a, b) => (b.end < a.end ? b : a));
+    const at = bytesAt(end);
+    const complete = ACTION_WINDOWS.every(window => at > window || copiesIn(view, contract, window).some(x => x.start === start && x.end === end));
+    return complete ? { at } : null;
+  };
+}
+
+/** The same for served Markdown: core says where each entry of its section ends. */
+function markdownLocator(markdown, bytesAt) {
+  const entries = [];
+  parseMarkdownActions(markdown, { onEntry: (action, { end }) => entries.push({ action, end }) });
+  return (contract) => {
+    const ends = entries.filter(({ action }) => compareActionContracts(contract, action) === null).map(({ end }) => end);
+    return ends.length > 0 && ends.every(Number.isSafeInteger) ? { at: bytesAt(Math.min(...ends)) } : null;
+  };
+}
+
+/**
+ * How early the actions a check is about are complete in the page that is served:
+ * `output`, as `format` "html" or "markdown". `analysis` is the very object
+ * analyzeHtml() returned. `problems` has for each configured action null, or why the
+ * served page lacks it, and `assertions` are the final expect-action results.
+ *
+ * Returns { configured, expected }, in those orders. Each has `status`,
+ * `completeAtBytes`, `within` (window -> boolean) and `reason`. The status is
+ * "complete", "unavailable" when the page lacks the action, or "not_located" when it
+ * has it but core can't say where it ends: then `within` has null for each window,
+ * never false. An expected action that stands for several is complete when all are,
+ * and is null when it only stands for configured ones, which are listed already.
+ * `byteOffset` is the size of what decoding left out before `output`, a BOM.
+ * @param {{ analysis: object, output: string, format: string, problems: (string | null)[], assertions: object[], byteOffset?: number }} input
+ */
+export function locateActions({ analysis, output, format, problems, assertions, byteOffset = 0 }) {
+  const state = actionState.get(analysis);
+  const bytesAt = (offset) => byteOffset + Buffer.byteLength(output.slice(0, offset), "utf8");
+  let locate;
+  const find = (contract, isConfigured) => {
+    locate ??= format === "markdown" ? markdownLocator(output, bytesAt) : htmlLocator(output, bytesAt, state);
+    return locate(contract, isConfigured);
+  };
+  const describe = (status, at, reason) => ({
+    status,
+    completeAtBytes: at,
+    within: Object.fromEntries(ACTION_WINDOWS.map((window) => [window, status === "not_located" ? null : at !== null && at <= window])),
+    reason,
+  });
+  const place = (found) =>
+    found.includes(null) ? describe("not_located", null, "position_unknown") : describe("complete", Math.max(...found.map(({ at }) => at)), null);
+  return {
+    configured: state.configured.map((action, i) => (problems[i] === null ? place([find(action, true)]) : describe("unavailable", null, problems[i]))),
+    expected: assertions.map(({ ok, reason }, i) => {
+      const { native, declared } = state.expected[i];
+      if (native.length === 0 && declared.length > 0) return null;
+      if (!ok) return describe("unavailable", null, reason);
+      return place([...native.map((x) => find(x, false)), ...declared.map((x) => find(x, true))]);
     }),
   };
 }
@@ -2131,6 +2336,8 @@ function readMarkdown(markdown) {
 
   const text = [];
   const links = [];
+  let actions = []; // the text of a section before the page's own, kept apart so that it never splits that
+  let actionsAt = -1;
   let fence = null;
   for (const line of lines) {
     if (fence) {
@@ -2140,13 +2347,19 @@ function readMarkdown(markdown) {
       else text.push(code);
       continue;
     }
+    if (line === MARKDOWN_ACTION_MARKERS.native) continue;
+    if (line === MARKDOWN_ACTION_MARKERS.heading && actionsAt === -1) actionsAt = text.length;
+    if (line === MARKDOWN_ACTION_MARKERS.end) {
+      if (actionsAt !== -1) actions = text.splice(actionsAt);
+      continue;
+    }
     const [prefix] = MD_CONTAINER.exec(line);
     const rest = line.slice(prefix.length);
     const mark = MD_FENCE.exec(rest)?.[1];
     if (mark) fence = { mark, quotes: prefix.split(">").length - 1 };
     else if (!MD_RULE.test(rest)) text.push(inlineMarkdownText(rest.replace(/^#{1,6} /, ""), links));
   }
-  return { text: normalizeText(text.join("\n")), links, canonical };
+  return { text: normalizeText([...text, ...actions].join("\n")), links, canonical };
 }
 
 /** resolveKey() that ignores whether a character core encodes in link destinations is encoded. */

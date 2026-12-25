@@ -1,11 +1,12 @@
 // Marque AWS analytics consumer: an SQS-triggered Lambda that delivers queued
-// marque.queue.v1 events to your HTTPS collector (../../analytics/http.mjs).
+// marque.queue.v1 events to one destination: your HTTPS collector (../../analytics/http.mjs), or
+// a PostHog project (../../analytics/posthog.mjs) with MARQUE_ANALYTICS_DESTINATION=posthog.
 // Runtime: nodejs22.x / nodejs24.x, ESM, no dependencies.
 //
 // Lambda handler string: consumer.handler (zip root). The event source mapping needs
 // FunctionResponseTypes: [ReportBatchItemFailures].
 //
-// Every record that is not confirmed by the collector is reported as failed, so SQS keeps it,
+// Every record that is not confirmed by the destination is reported as failed, so SQS keeps it,
 // also when the configuration or the token is missing. No URL, token, ARN, header, body or
 // error text is ever logged or thrown.
 
@@ -23,12 +24,23 @@ async function loadModules() {
   }
 }
 
+/** Loaded only when PostHog is the destination. */
+async function loadPostHog() {
+  try {
+    return await import("#marque/analytics/posthog");
+  } catch (packaged) {
+    if (!RESOLUTION_ERRORS.has(packaged?.code)) throw packaged;
+    return import("../../analytics/posthog.mjs");
+  }
+}
+
 const [{ createHttpSink, isValidBearerToken }, { createQueueDeliverer }, { createSqsBatchHandler }] = await loadModules();
 
 export const CONSUMER_DEFAULTS = Object.freeze({
   httpTimeoutMs: 3_000,
   httpMaxRetries: 1,
   httpMaxTotalMs: 6_000,
+  posthogMaxRetries: 0, // SQS is the retry loop
   concurrency: 4,
   minRemainingMs: 2_000,
   cacheTtlMs: 300_000,
@@ -104,7 +116,7 @@ function orAborted(promise, signal) {
 }
 
 // ---------------------------------------------------------------------------
-// Collector token from Secrets Manager
+// Destination token from Secrets Manager
 // ---------------------------------------------------------------------------
 
 /** The import() is directly inside a try, so that a bundler that cannot resolve it treats it as optional. */
@@ -117,11 +129,11 @@ async function loadSecretsManagerSdk() {
 }
 
 /**
- * Reads the collector's bearer token from a secret whose plain SecretString is the token. It is
+ * Reads the destination's token from a secret whose plain SecretString is the token. It is
  * used exactly as stored: one with a trailing newline or a space is invalid, never repaired.
  *
  * The token is cached for `cacheTtlMs`. If it cannot be read again after that, it stays in use:
- * the collector has not refused it. invalidate() (after a 401 or 403) makes the next getToken() read
+ * the destination has not refused it. invalidate() (after a 401 or 403) makes the next getToken() read
  * the secret again, so a rotated token is picked up. If that read fails, the refused token is
  * dropped. Secrets Manager is called at most once per `refreshCooldownMs`.
  * @param {object} options
@@ -133,6 +145,7 @@ async function loadSecretsManagerSdk() {
  * @param {string} [options.region] default: the SDK's own, from AWS_REGION
  * @param {string} [options.endpoint] default: the SDK's own, from AWS_ENDPOINT_URL and so on
  * @param {boolean} [options.allowLoopbackHttp] also allow an http: loopback `endpoint`
+ * @param {(value: unknown) => boolean} [options.isValidToken] default: a bearer token
  * @param {number} [options.cacheTtlMs]
  * @param {number} [options.refreshCooldownMs]
  * @param {() => number} [options.now] epoch milliseconds
@@ -150,6 +163,7 @@ export function createSecretsManagerTokenProvider(options) {
   if (endpoint !== undefined) checkEndpoint(endpoint, allowLoopbackHttp === true);
   const Command = optionalFunction(options, "GetSecretValueCommand");
   const loadSdk = optionalFunction(options, "loadSecretsSdk") ?? loadSecretsManagerSdk;
+  const isValidToken = optionalFunction(options, "isValidToken") ?? isValidBearerToken;
   const cacheTtlMs = durationOption(options, "cacheTtlMs");
   const refreshCooldownMs = durationOption(options, "refreshCooldownMs");
   const now = optionalFunction(options, "now") ?? (() => Date.now());
@@ -181,7 +195,7 @@ export function createSecretsManagerTokenProvider(options) {
     return client.send(new (Command ?? sdk.GetSecretValueCommand)(params), sendOptions);
   }
 
-  /** A failed read. A token the collector refused is never used again. */
+  /** A failed read. A token the destination refused is never used again. */
   function keepOnlyUnrefused(failure) {
     reason = failure;
     if (stale) token = undefined;
@@ -195,7 +209,7 @@ export function createSecretsManagerTokenProvider(options) {
     } catch {
       return keepOnlyUnrefused("secret_unavailable"); // never the error: its message holds the ARN
     }
-    if (!isValidBearerToken(secret)) {
+    if (!isValidToken(secret)) {
       return keepOnlyUnrefused(secret === undefined || secret === null || secret === "" ? "missing_token" : "invalid_token");
     }
     token = secret;
@@ -256,14 +270,20 @@ function countsOf({ total, failed, acknowledged = 0, result = null }) {
  * Production factory. Validates once and throws a TypeError with a fixed message, which never
  * quotes a URL, token or ARN.
  * @param {object} deps
- * @param {string | URL | (() => string)} deps.collectorUrl HTTPS, without credentials or a fragment
+ * @param {string | URL | (() => string)} [deps.collectorUrl] HTTPS, without credentials or a fragment. Required
+ *   without createSink, and refused with it: a consumer has one destination
+ * @param {(options: object) => Function} [deps.createSink] another destination. Gets the token(), limits, clock and
+ *   onError that createHttpSink() would, and returns the sink:
+ *   `(options) => createPostHogSink({ ...options, host, siteId })`
+ * @param {(value: unknown) => boolean} [deps.isValidToken] what a token of that destination looks like, such as
+ *   isValidPostHogProjectToken. Default: a bearer token
  * @param {string} [deps.secretArn] one of secretArn, token or getToken is required. `token` wins over
  *   `getToken`, which wins over `secretArn`
  * @param {string} [deps.token]
  * @param {(context: { signal: AbortSignal }) => string | Promise<string>} [deps.getToken] called for each batch
  * @param {boolean} [deps.allowLoopbackHttp] also allow http: to loopback, for local tests
- * @param {boolean} [deps.requireAckHeader] default true: the collector must echo the Idempotency-Key
- * @param {number} [deps.httpTimeoutMs] createHttpSink() timeoutMs; httpMaxRetries, httpMaxTotalMs,
+ * @param {boolean} [deps.requireAckHeader] default true: the collector must echo the Idempotency-Key. Not for createSink
+ * @param {number} [deps.httpTimeoutMs] the sink's timeoutMs; httpMaxRetries, httpMaxTotalMs,
  *   httpBaseDelayMs and httpMaxDelayMs likewise
  * @param {number} [deps.concurrency] and stopOnDefer, unwrapSnsEnvelope, expectedTopicArn, maxBatchDurationMs,
  *   minRemainingMs, defaultRetryDelayMs, maxRetryDelayMs, changeVisibility, onBatchResult: createSqsBatchHandler()
@@ -279,6 +299,9 @@ function countsOf({ total, failed, acknowledged = 0, result = null }) {
 export function createConsumerHandler(deps) {
   if (deps === null || typeof deps !== "object") throw new TypeError("marque: analytics consumer options must be an object");
   const { collectorUrl, token: fixedToken, allowLoopbackHttp = false, concurrency = CONSUMER_DEFAULTS.concurrency } = deps;
+  const createSink = optionalFunction(deps, "createSink");
+  if (createSink && collectorUrl !== undefined && collectorUrl !== null) fail("collectorUrl", 'left out with "createSink"');
+  const isValidToken = optionalFunction(deps, "isValidToken") ?? isValidBearerToken;
   const minRemainingMs = durationOption(deps, "minRemainingMs");
   const now = optionalFunction(deps, "now");
   const onDelivery = optionalFunction(deps, "onDelivery");
@@ -289,19 +312,17 @@ export function createConsumerHandler(deps) {
   let getToken = optionalFunction(deps, "getToken");
   let provider = null;
   if (fixedToken !== undefined && fixedToken !== null) {
-    if (!isValidBearerToken(fixedToken)) fail("token", "visible ASCII without spaces");
+    if (!isValidToken(fixedToken)) fail("token", "a valid token: visible ASCII without spaces");
     getToken = () => fixedToken;
   } else if (!getToken) {
     provider = createSecretsManagerTokenProvider({ ...deps, now });
     getToken = provider.getToken;
   }
 
-  let currentToken; // createHttpSink() reads it synchronously, so each batch resolves it first
-  const sink = createHttpSink({
-    url: collectorUrl,
+  let currentToken; // the sink reads it synchronously, so each batch resolves it first
+  const sinkOptions = {
     token: () => currentToken,
     allowLoopbackHttp,
-    requireAckHeader: deps.requireAckHeader ?? true,
     timeoutMs: deps.httpTimeoutMs ?? CONSUMER_DEFAULTS.httpTimeoutMs,
     maxRetries: deps.httpMaxRetries ?? CONSUMER_DEFAULTS.httpMaxRetries,
     maxTotalMs: deps.httpMaxTotalMs ?? CONSUMER_DEFAULTS.httpMaxTotalMs,
@@ -312,7 +333,10 @@ export function createConsumerHandler(deps) {
     sleep: deps.sleep,
     random: deps.random,
     onError: ({ reason }) => { if (reason === "auth_failed") provider?.invalidate(); },
-  });
+  };
+  const sink = createSink
+    ? createSink(sinkOptions)
+    : createHttpSink({ ...sinkOptions, url: collectorUrl, requireAckHeader: deps.requireAckHeader ?? true });
   const deliverer = createQueueDeliverer({
     sink,
     maxDeliveries: null, // the queue's RedrivePolicy counts deliveries and dead-letters
@@ -363,7 +387,7 @@ export function createConsumerHandler(deps) {
         controller.abort();
       });
       if (expired) return { reason: "secret_unavailable" };
-      if (isValidBearerToken(value)) return { token: value };
+      if (isValidToken(value)) return { token: value };
       if (value !== undefined && value !== null && value !== "") return { reason: "invalid_token" };
       return { reason: provider?.lastReason() ?? "missing_token" };
     } catch {
@@ -396,12 +420,31 @@ function integerEnv(value, min, max) {
   return number >= min && number <= max ? number : undefined;
 }
 
+/** Each destination and the variables it requires. */
+const DESTINATION_ENV = Object.freeze({
+  collector: ["MARQUE_ANALYTICS_COLLECTOR_URL", "MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN"],
+  posthog: ["MARQUE_ANALYTICS_POSTHOG_HOST", "MARQUE_ANALYTICS_POSTHOG_SITE_ID", "MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN"],
+});
+
+/** The destination, null for an unknown one, with the variables it lacks and those that belong to another. */
+function readDestination(env) {
+  const name = env.MARQUE_ANALYTICS_DESTINATION || "collector";
+  if (!Object.hasOwn(DESTINATION_ENV, name)) return { destination: null, missing: [], conflicting: [] };
+  const { [name]: own, ...others } = DESTINATION_ENV;
+  return { destination: name, missing: own.filter((key) => !env[key]), conflicting: Object.values(others).flat().filter((key) => env[key]) };
+}
+
 /**
- * createConsumerHandler() options from the environment. A number that is out of range takes its default.
- *   MARQUE_ANALYTICS_COLLECTOR_URL               required, https://
- *   MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN  required; the secret's plain text is the bearer token
+ * The consumer's options from the environment. A number that is out of range takes its default. An unknown
+ * destination, or a setting of the one not chosen, throws a TypeError: events never go to a destination by guess.
+ *   MARQUE_ANALYTICS_DESTINATION                 "collector" (default) or "posthog"
+ *   MARQUE_ANALYTICS_COLLECTOR_URL               collector: required, https://
+ *   MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN  collector: required; the secret's plain text is the bearer token
+ *   MARQUE_ANALYTICS_POSTHOG_HOST                posthog: required, such as https://us.i.posthog.com
+ *   MARQUE_ANALYTICS_POSTHOG_SITE_ID             posthog: required, an ID you chose, such as example.com
+ *   MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN    posthog: required; the secret's plain text is the project token
  *   MARQUE_ANALYTICS_HTTP_TIMEOUT_MS             default 3000, one attempt
- *   MARQUE_ANALYTICS_HTTP_MAX_RETRIES            default 1, 0..5
+ *   MARQUE_ANALYTICS_HTTP_MAX_RETRIES            default 1, or 0 for posthog, where SQS alone retries; 0..5
  *   MARQUE_ANALYTICS_HTTP_MAX_TOTAL_MS           default 6000, all attempts for one event
  *   MARQUE_ANALYTICS_CONSUMER_CONCURRENCY        default 4, 1..10
  *   MARQUE_ANALYTICS_MIN_REMAINING_MS            default 2000, Lambda time kept back to report failures
@@ -410,14 +453,24 @@ function integerEnv(value, min, max) {
  *   MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP         exactly "true": http: to loopback, for local tests
  *   MARQUE_ANALYTICS_AWS_REGION                  optional, for Secrets Manager
  *   MARQUE_ANALYTICS_AWS_ENDPOINT                optional, for Secrets Manager
+ * @returns {object} createConsumerHandler() options, with `posthog: { host, siteId }` in place of `collectorUrl` for PostHog
  */
 export function consumerConfigFromEnv(env = process.env) {
+  const { destination, conflicting } = readDestination(env);
+  if (destination === null) throw new TypeError('marque: MARQUE_ANALYTICS_DESTINATION must be "collector" or "posthog"');
+  if (conflicting.length > 0) throw new TypeError(`marque: analytics destination "${destination}" does not use ${conflicting.join(", ")}`);
   const unwrapSnsEnvelope = env.MARQUE_ANALYTICS_UNWRAP_SNS === "true";
   return {
-    collectorUrl: env.MARQUE_ANALYTICS_COLLECTOR_URL || undefined,
-    secretArn: env.MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN || undefined,
+    ...(destination === "posthog" ? {
+      posthog: { host: env.MARQUE_ANALYTICS_POSTHOG_HOST || undefined, siteId: env.MARQUE_ANALYTICS_POSTHOG_SITE_ID || undefined },
+      secretArn: env.MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN || undefined,
+    } : {
+      collectorUrl: env.MARQUE_ANALYTICS_COLLECTOR_URL || undefined,
+      secretArn: env.MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN || undefined,
+    }),
     httpTimeoutMs: integerEnv(env.MARQUE_ANALYTICS_HTTP_TIMEOUT_MS, 1, 30_000) ?? CONSUMER_DEFAULTS.httpTimeoutMs,
-    httpMaxRetries: integerEnv(env.MARQUE_ANALYTICS_HTTP_MAX_RETRIES, 0, 5) ?? CONSUMER_DEFAULTS.httpMaxRetries,
+    httpMaxRetries: integerEnv(env.MARQUE_ANALYTICS_HTTP_MAX_RETRIES, 0, 5) ??
+      (destination === "posthog" ? CONSUMER_DEFAULTS.posthogMaxRetries : CONSUMER_DEFAULTS.httpMaxRetries),
     httpMaxTotalMs: integerEnv(env.MARQUE_ANALYTICS_HTTP_MAX_TOTAL_MS, 1, 60_000) ?? CONSUMER_DEFAULTS.httpMaxTotalMs,
     concurrency: integerEnv(env.MARQUE_ANALYTICS_CONSUMER_CONCURRENCY, 1, 10) ?? CONSUMER_DEFAULTS.concurrency,
     minRemainingMs: integerEnv(env.MARQUE_ANALYTICS_MIN_REMAINING_MS, 0, 900_000) ?? CONSUMER_DEFAULTS.minRemainingMs,
@@ -429,9 +482,19 @@ export function consumerConfigFromEnv(env = process.env) {
   };
 }
 
-const REQUIRED_ENV = ["MARQUE_ANALYTICS_COLLECTOR_URL", "MARQUE_ANALYTICS_COLLECTOR_TOKEN_SECRET_ARN"];
+async function createHandlerFromEnv(env) {
+  const { posthog, ...config } = consumerConfigFromEnv(env);
+  if (!posthog) return createConsumerHandler(config);
+  const { createPostHogSink, isValidPostHogProjectToken } = await loadPostHog();
+  return createConsumerHandler({
+    ...config,
+    isValidToken: isValidPostHogProjectToken,
+    createSink: (options) => createPostHogSink({ ...options, ...posthog }),
+  });
+}
+
 const ENV_KEYS = [
-  ...REQUIRED_ENV, "MARQUE_ANALYTICS_HTTP_TIMEOUT_MS", "MARQUE_ANALYTICS_HTTP_MAX_RETRIES",
+  "MARQUE_ANALYTICS_DESTINATION", ...Object.values(DESTINATION_ENV).flat(), "MARQUE_ANALYTICS_HTTP_TIMEOUT_MS", "MARQUE_ANALYTICS_HTTP_MAX_RETRIES",
   "MARQUE_ANALYTICS_HTTP_MAX_TOTAL_MS", "MARQUE_ANALYTICS_CONSUMER_CONCURRENCY", "MARQUE_ANALYTICS_MIN_REMAINING_MS",
   "MARQUE_ANALYTICS_UNWRAP_SNS", "MARQUE_ANALYTICS_EXPECTED_TOPIC_ARN", "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP",
   "MARQUE_ANALYTICS_AWS_REGION", "MARQUE_ANALYTICS_AWS_ENDPOINT",
@@ -441,24 +504,21 @@ let cached = { key: null, handler: null };
 /**
  * Lambda entrypoint (`consumer.handler`). Configuration is read from process.env on first use, and
  * again only if it changes. A bad one never throws and never deletes a message: each batch logs one
- * config_invalid line, with the names of missing variables, and stays in the queue.
+ * config_invalid line, with the names of missing and conflicting variables, and stays in the queue.
  */
 export async function handler(event, context = undefined) {
   const key = JSON.stringify(ENV_KEYS.map((name) => process.env[name] ?? null));
   if (cached.key !== key) {
-    cached = { key, handler: null };
-    try {
-      cached.handler = createConsumerHandler(consumerConfigFromEnv(process.env));
-    } catch {
-      // Reported below, for every batch.
-    }
+    cached = { key, handler: createHandlerFromEnv(process.env).catch(() => null) }; // null is reported below, for every batch
   }
-  if (!cached.handler) {
+  const consume = await cached.handler;
+  if (!consume) {
     const ids = recordIds(event);
+    const { missing, conflicting } = readDestination(process.env);
     writeLog(defaultLog, "config_invalid", {
-      ...countsOf({ total: ids.length, failed: ids.length }), missing: REQUIRED_ENV.filter((name) => !process.env[name]),
+      ...countsOf({ total: ids.length, failed: ids.length }), missing, ...(conflicting.length > 0 ? { conflicting } : {}),
     });
     return keepAll(ids);
   }
-  return cached.handler(event, context);
+  return consume(event, context);
 }

@@ -264,7 +264,7 @@ test("page metadata counts in hidden elements, as for crawlers, though their tex
     assert.deepEqual(inspect(`<div ${attrs}><p>LEAK${metadata}LEAK</p></div>`), [["noindex"], URL_], attrs);
   }
   assert.deepEqual(inspect(`<dialog>LEAK${metadata}</dialog>`), [["noindex"], URL_]);
-  assert.deepEqual(inspect(`<button>LEAK${metadata}</button>`), [["noindex"], URL_]);
+  assert.deepEqual(inspect(`<button hidden>LEAK${metadata}</button>`), [["noindex"], URL_]);
   assert.deepEqual(inspect('<div hidden><base href="/docs/"><link rel="canonical" href="a"></div>'), [[], "https://aster.example/docs/a"]);
   assert.equal(inspectMarkdown(page(`<link rel="canonical" href="/a"><div hidden><link rel="canonical" href="/b"></div><p>${FILLER}</p>`), { url: URL_ }).ambiguousCanonical, true);
   // Inert, unscripted and foreign content says nothing about the page, hidden or not.
@@ -815,14 +815,14 @@ test("a hidden body fails closed", () => {
   assert.equal(inspectMarkdown(`<body style="display:none"><h1>Top</h1><p>${FILLER}</p></body>`).reason, "poor_conversion");
 });
 
-test("form controls and their values are dropped; labels, headings and prose in forms stay", () => {
+test("labels, buttons, headings and prose stay without exposing input values", () => {
   eq(
     `<form action="/LEAK"><h2>Ask</h2><label for="q">Your question</label><textarea id="q" placeholder="LEAK">LEAK</textarea><label for="f">
         Attach your policy or contract (PDF, DOC, or TXT \u2014 4&nbsp;MB max)
       </label> <input id="f" type="file" name="LEAK"><label>Plan <input value="LEAK"></label><label hidden>LEAK</label><label aria-hidden="true">LEAK</label>
-      <select><optgroup label="LEAK"><option>LEAK<option>LEAK</optgroup></select><datalist><option>LEAK</datalist><button><span>LEAK</span></button>
+      <select><optgroup label="LEAK"><option>LEAK<option>LEAK</optgroup></select><datalist><option>LEAK</datalist><button value="LEAK"><span>Ask now</span></button>
       <p>No mailing list.</p></form><p>after</p>`,
-    "## Ask\n\nYour question Attach your policy or contract (PDF, DOC, or TXT \u2014 4 MB max) Plan\n\nNo mailing list.\n\nafter",
+    "## Ask\n\nYour question Attach your policy or contract (PDF, DOC, or TXT \u2014 4 MB max) Plan Ask now\n\nNo mailing list.\n\nafter",
   );
   for (const attrs of ["hidden", "inert", 'aria-hidden="true"', 'style="display:none"', 'style="visibility:hidden"']) {
     eq(`<form><label ${attrs}>LEAK</label><div ${attrs}><label>LEAK</label></div><p>shown</p></form>`, "shown");
@@ -844,10 +844,10 @@ test("a label keeps its own text and never what was entered, chosen or suggested
 test("a control between two texts keeps them apart", () => {
   eq('<form><label>First</label><input><label>Last</label><textarea></textarea><label>Plan<select><option>LEAK</select></label><label>Seats</label></form>', "First Last Plan Seats");
   eq("<label>Yes</label><label>No</label>", "Yes No");
-  eq("<form>Name<input>Email<input>, optional<button>LEAK</button></form>", "Name Email, optional");
+  eq("<form>Name<input>Email<input>, optional<button>Save</button></form>", "Name Email, optional Save");
   eq('<p>un<input type="hidden" value="LEAK">split, un<input hidden>split</p>', "unsplit, unsplit");
   eq("<ol><li>a</li><input><li>b</li></ol>", "1. a\n2. b");
-  eq('<a href="/x"><h3>Title</h3><button>LEAK</button></a>', "### [Title](https://aster.example/x)");
+  eq('<a href="/x"><h3>Title</h3><button>Details</button></a>', "[Title Details](https://aster.example/x)");
 });
 
 test("visually hidden text and Declarative Shadow DOM are content", () => {
@@ -874,7 +874,7 @@ test("a form a reader can submit is listed after the page, and its prose stays i
 
 # Top
 
-Query
+Query Search
 
 ${FILLER}
 
@@ -904,7 +904,7 @@ test("Linden Vale's plan-fit form survives Markdown and stays smaller than compa
   assert.equal(htmlToMarkdown(compact, { url }), markdown);
 });
 
-test("other forms add nothing to the Markdown and are reported beside it", () => {
+test("each omitted visible form points back to HTML without publishing an endpoint", () => {
   const form = (attrs, body = "<input name=q><button>Go</button>") => `<form ${attrs}>${body}</form>`;
   for (const [html, reason] of [
     [form('action="/x" method="post"'), "unsupported_method"],
@@ -915,7 +915,15 @@ test("other forms add nothing to the Markdown and are reported beside it", () =>
     [form('action="/x" hidden'), "form_hidden"],
   ]) {
     const result = inspectMarkdown(page(`<h1>Top</h1>${html}<p>${FILLER}</p>`), { url: URL_ });
-    assert.equal(result.markdown, `Source: ${URL_}\n\n# Top\n\n${FILLER}\n`, reason);
+    if (reason === "form_hidden") {
+      assert.equal(result.markdown, `Source: ${URL_}\n\n# Top\n\n${FILLER}\n`);
+      assert.equal(result.omittedForms, undefined);
+    } else {
+      assert.equal(result.omittedForms, 1, reason);
+      assert.ok(result.markdown.includes(`[original HTML page](${URL_})`), reason);
+      assert.match(result.markdown, /Markdown omits form 1/);
+      assert.doesNotMatch(result.markdown, /LEAK|\/x\b|other\.example|csrf_token|## Actions/);
+    }
     assert.deepEqual([result.actions, result.rejectedActions.map(r => r.reason)], [undefined, [reason]]);
   }
 });
@@ -923,10 +931,32 @@ test("other forms add nothing to the Markdown and are reported beside it", () =>
 test("actions change neither the stats nor the quality check, and count towards maxBytes", () => {
   const html = body => page(`<h1>Top</h1><p>${FILLER}</p>${body}`);
   const { stats } = inspectMarkdown(html(SEARCH), { url: URL_ });
-  assert.deepEqual(stats, { visibleCharsBefore: 39, visibleCharsAfter: 39, headings: 1, links: 0, tables: 0, hasCanonical: false });
+  assert.deepEqual(stats, { visibleCharsBefore: 45, visibleCharsAfter: 45, headings: 1, links: 0, tables: 0, hasCanonical: false });
   assert.equal(inspectMarkdown(page(`<div inert>${FILLER}</div>${SEARCH}`), { url: URL_ }).reason, "poor_conversion");
   const input = html(SEARCH);
   assert.equal(inspectMarkdown(input, { url: `${URL_}${"x".repeat(100)}`, maxBytes: input.length }).reason, "output_too_large");
+});
+
+test("one notice names each unavailable form and leads to the source, without suggesting a submission", () => {
+  const body = [
+    SEARCH,
+    '<form method="post" action="/secret"><h2>Review &amp; order</h2><input type="hidden" name="token" value="SECRET"><button>Buy</button></form>',
+    '<form hidden method="post" aria-label="Hidden signup"><button>Subscribe</button></form>',
+    '<form action="https://other.example/submit" aria-label="Choose [plan]"><button>Next</button></form>',
+    '<form method="post" toolname="private_tool" action="/submit"><input type="submit" value="private_value"></form>',
+  ].join("");
+  const html = page(`<p>${FILLER}</p>${body}`, '<title>Plans</title><link rel="canonical" href="https://other.example/canonical">');
+  const result = inspectMarkdown(html, { url: "https://aster.example/plans(1)#here" });
+  assert.equal(result.omittedForms, 3);
+  assert.equal(result.actions.length, 1);
+  assert.deepEqual(parseMarkdownActions(result.markdown), result.actions);
+  assert.ok(result.markdown.includes("Markdown omits form 1 (Review & order), form 2 (Choose \\[plan\\]), form 3."));
+  assert.ok(result.markdown.includes("[original HTML page](https://aster.example/plans%281%29)"));
+  assert.ok(result.markdown.indexOf("Markdown omits") < result.markdown.indexOf(FILLER));
+  assert.doesNotMatch(result.markdown, /\/secret|\/submit|SECRET|Subscribe|Hidden signup|private_tool|private_value|token|POST/);
+  const anonymous = inspectMarkdown(page(`<p>${FILLER}</p><form method="post"><button>Order</button></form>`));
+  assert.match(anonymous.markdown, /omits form 1 \(Order\).*Open the original HTML page/);
+  assert.doesNotMatch(anonymous.markdown, /https?:|undefined|null/);
 });
 
 test("forms that CSS hides never reach the Markdown, from the original or the compact page", () => {
@@ -1001,7 +1031,7 @@ test("size limits: input, output, depth and tokens", () => {
 });
 
 test("poor_conversion: too little of the page is left", () => {
-  for (const body of [`<div aria-hidden="true">${FILLER}</div>`, `<div inert>${FILLER}</div><p>Hi</p>`, `<form><button>${FILLER}</button></form>`, `<svg><text>${FILLER}</text></svg>`]) {
+  for (const body of [`<div aria-hidden="true">${FILLER}</div>`, `<div inert>${FILLER}</div><p>Hi</p>`, `<form><textarea>${FILLER}</textarea></form>`, `<svg><text>${FILLER}</text></svg>`]) {
     const result = inspectMarkdown(page(body), { url: URL_ });
     assert.deepEqual([result.markdown, result.reason], [null, "poor_conversion"], body);
   }
@@ -1085,16 +1115,42 @@ test("a change inside a word or number stays in one piece", () => {
   eq("<p><del>5%</del><sup>2</sup></p>", "~~5%~~^2");
 });
 
-test("the button that opens a section is its title, any other button is a widget", () => {
+test("button text also survives beside other labels and headings", () => {
   eq('<h3><button aria-expanded="false">Can I <b>cancel</b>?</button></h3><p>Yes.</p>', "### Can I **cancel**?\n\nYes.");
   eq('<dl><dt><button aria-controls="a"><span>Refunds?</span></button></dt><dd>30 days</dd></dl>', "- **Refunds?** 30 days");
-  eq("<h3>Plans <button>LEAK</button></h3>", "### Plans");
-  eq('<p>Menu: <button aria-expanded="false">LEAK</button> none</p>', "Menu: none");
-  eq('<h3>Filters <button aria-expanded="false" aria-controls="f">LEAK</button></h3>', "### Filters");
-  eq('<h3><button aria-expanded="false">LEAK</button><span>Filters</span></h3>', "### Filters");
-  eq('<dl><dt>Size<button aria-controls="a">LEAK</button>in cm</dt><dd>12</dd></dl>', "- **Size in cm:** 12");
+  eq("<h3>Plans <button>From $15</button></h3>", "### Plans From $15");
+  eq('<p>Menu: <button aria-expanded="false">Trial</button> none</p>', "Menu: Trial none");
+  eq('<h3>Filters <button aria-expanded="false" aria-controls="f">Show</button></h3>', "### Filters Show");
+  eq('<h3><button aria-expanded="false">Show</button><span>Filters</span></h3>', "### Show Filters");
+  eq('<dl><dt>Size<button aria-controls="a">Details</button>in cm</dt><dd>12</dd></dl>', "- **Size Details in cm:** 12");
   eq('<h3>01 <button aria-expanded="false">Can I cancel?</button></h3>', "### 01 Can I cancel?"); // a number is no title
   eq('<h3><button aria-expanded="true" hidden>LEAK</button></h3><p>x</p>', "x");
+});
+
+test("visible buttons carry prices, codes, add-on names and table labels", () => {
+  eq('<button type="button" name="hidden_key" value="LEAK" onclick="LEAK()"><b>$39</b>/month</button> per team', "**$39**/month per team");
+  eq('<p>Card<button><code>0000 0000 0000 0001</code></button>declined</p>', "Card `0000 0000 0000 0001` declined");
+  eq('<button>Archive<span hidden>LEAK</span></button>+$9', "Archive +$9");
+  eq('<table><tr><th>Feature<th>Limit<tr><td><button>Packages</button><td>2 GB</table>', "| Feature | Limit |\n| --- | --- |\n| Packages | 2 GB |");
+  for (const attrs of ["hidden", "inert", 'aria-hidden="true"', 'style="display:none"', 'style="visibility:hidden"']) {
+    eq(`<button ${attrs}>$987?</button><button>Apply</button>`, "Apply");
+  }
+});
+
+test("a short, lost price, number or question still vetoes Markdown on a long page", () => {
+  // Footnote references are normally replaced by the note number.
+  const input = label => page(`<p>${FILLER.repeat(200)}</p><a role="doc-noteref" href="#n"><button>${label}</button></a><p role="doc-footnote" id="n">Conditions</p>`);
+  for (const label of ["$45", "9 kg", "Can I cancel?", "有効ですか？", "متاح؟"]) {
+    const result = inspectMarkdown(input(label), { url: URL_ });
+    assert.equal(result.reason, "poor_conversion", label);
+    assert.equal(result.markdown, null);
+    assert.ok(result.stats.visibleCharsAfter > result.stats.visibleCharsBefore * 0.99);
+  }
+  assert.equal(inspectMarkdown(input("Details"), { url: URL_ }).reason, "ok");
+  const repeated = input("$45").replace("<p>", '<p>Another plan also costs $45. <a href="/$45">Details</a> ');
+  assert.equal(inspectMarkdown(repeated, { url: URL_ }).reason, "poor_conversion");
+  const nested = page(`<p>${FILLER}</p><button>Plan <button>Save $45</button></button>`);
+  assert.equal(inspectMarkdown(nested, { url: URL_ }).reason, "poor_conversion");
 });
 
 test("an <svg> that names itself fills a table cell that would be empty, and nothing else", () => {

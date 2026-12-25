@@ -52,6 +52,7 @@
     "!cli/*.test.mjs",
     "cli/README.md",
     "cli/MEASURE.md",
+    "cli/REHEARSE.md",
     "CONTRIBUTING.md",
     "assets/hosts/README.md",
     "assets/hosts/aws.svg",

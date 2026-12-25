@@ -1,6 +1,6 @@
 # Read-only actions in prebuilt and overlay builds
 
-A page may offer a lookup that only works with JavaScript, such as a stock check. A reader that fetches the page's HTML cannot use it, and often cannot see it. `actions` lets you declare that lookup as a plain `GET` request. The build adds it to the page's compact HTML as a `<form method="get">`, and to its Markdown as an entry under `## Actions`.
+A page may offer a lookup that only works with JavaScript, such as a stock check. If the server also accepts a plain `GET`, describe it in `actions`. The build adds a form to compact HTML and spells out the address, fields and allowed values in the page text for clients that discard forms. The same lookup appears under `## Actions` in Markdown. Rebuild the site to update both versions.
 
 Only readers that get a compact page see it. Your static files stay byte for byte as they are. The option is off by default, and with it off the build output does not change.
 

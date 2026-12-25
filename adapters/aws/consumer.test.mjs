@@ -1,6 +1,7 @@
 // The SQS analytics consumer: the token from Secrets Manager, delivery through the real HTTP sink
-// to a loopback collector, and the environment-configured Lambda entrypoint. Offline: every AWS
-// client is a fake, and only 127.0.0.1 is contacted. integration/aws-queue.test.mjs runs the
+// to a loopback collector, the environment-configured Lambda entrypoint, and PostHog as the
+// destination, through the real PostHog sink and a fake fetch. Offline: every AWS client is a fake,
+// and only 127.0.0.1 is contacted. integration/aws-queue.test.mjs runs the
 // packaged consumer end to end.
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,7 +12,9 @@ import { inspect } from "node:util";
 import {
   CONSUMER_DEFAULTS, consumerConfigFromEnv, createConsumerHandler, createSecretsManagerTokenProvider, handler as envHandler,
 } from "./consumer.mjs";
+import { derivePostHogEventUuid } from "../../analytics/posthog.mjs";
 import { createQueueEnvelope, serializeQueueEnvelope } from "../../analytics/queue.mjs";
+import { createActionEvent } from "../../analytics/schema.mjs";
 
 const SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:marque/CANARY-secret-AbCdEf";
 const TOKEN = "CANARY-token-old";
@@ -35,7 +38,7 @@ after(async () => {
 /** Nothing private: no secret, URL, ARN, page, key, message ID, receipt, body or error text. */
 function assertClean(value, label = "") {
   const text = typeof value === "string" ? value : inspect(value, { depth: 10 });
-  assert.doesNotMatch(text, /CANARY|https?:\/\/|arn:aws|127\.0\.0\.1|123456789012|\/pricing|stored-key|message-|receipt-|Claude|marque\.(response|queue)/, label);
+  assert.doesNotMatch(text, /CANARY|https?:\/\/|arn:aws|127\.0\.0\.1|123456789012|\/pricing|stored-key|message-|receipt-|Claude|site\.example|ph[cx]_|marque\.(response|queue)/, label);
 }
 
 function configError(fn, label) {
@@ -301,6 +304,10 @@ describe("createConsumerHandler", () => {
     }
     configError(() => createConsumerHandler({ collectorUrl: good.collectorUrl }), "no token source");
     configError(() => createConsumerHandler({ collectorUrl: good.collectorUrl, secretArn: "CANARY" }), "a bad ARN");
+    const createSink = () => async () => assert.fail("not used");
+    configError(() => createConsumerHandler({ ...good, createSink }), "two destinations");
+    for (const bad of ["CANARY", () => undefined]) configError(() => createConsumerHandler({ token: TOKEN, createSink: bad }), "not a sink");
+    configError(() => createConsumerHandler({ token: TOKEN, createSink, isValidToken: () => false }), "not a token of that destination");
   });
 
   test("both handlers take at most one declared argument, as Lambda expects of an async handler", () => {
@@ -608,5 +615,210 @@ describe("handler(event) configured from the environment", () => {
     const unwrapping = consumerConfigFromEnv({ MARQUE_ANALYTICS_UNWRAP_SNS: "true", MARQUE_ANALYTICS_EXPECTED_TOPIC_ARN: topic });
     assert.deepEqual([unwrapping.unwrapSnsEnvelope, unwrapping.expectedTopicArn], [true, topic]);
     for (const value of ["TRUE", "1", ""]) assert.equal(consumerConfigFromEnv({ MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP: value }).allowLoopbackHttp, false);
+  });
+
+  // --- PostHog -----------------------------------------------------------------------------
+
+  const PROJECT_TOKEN = "phc_CANARY-project";
+  const POSTHOG_ENV = {
+    MARQUE_ANALYTICS_DESTINATION: "posthog", MARQUE_ANALYTICS_POSTHOG_HOST: "https://eu.i.posthog.com",
+    MARQUE_ANALYTICS_POSTHOG_SITE_ID: "site.example", MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: SECRET_ARN,
+  };
+  const COLLECTOR_ENV = { [URL_VAR]: "https://collector.example/CANARY", [ARN_VAR]: SECRET_ARN };
+  const FAILED = { ...LOG, code: "delivery_failed", total: 1, delivered: 0, failed: 1, retried: 0, deferred: 0, deadLettered: 0 };
+
+  /** Answer every fetch of the test with `state.respond(body, init)`, by default PostHog's own confirmation. */
+  function startPostHog(t) {
+    const state = { respond: () => Response.json({ status: "Ok" }), requests: [] };
+    const realFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = realFetch; });
+    globalThis.fetch = async (url, init) => {
+      assert.equal(String(url), "https://eu.i.posthog.com/i/v0/e/", "nothing else is ever contacted");
+      state.requests.push(init.body);
+      return state.respond(JSON.parse(init.body), init);
+    };
+    return state;
+  }
+
+  /** Deliver one batch with the environment `env`, and return the parsed log lines. */
+  async function consumeWith(env, batch, expected) {
+    const lines = await withEnv(env, async () => assert.deepEqual(await envHandler(batch, remaining(30_000)), expected));
+    return lines.map(([level, text]) => { assert.equal(level, "error"); assertClean(text.replaceAll(/MARQUE_\w+/g, ""), text); return JSON.parse(text); });
+  }
+  /** Each call is a new environment to the handler, as after a deployment: no token is cached from another test. */
+  const posthogEnv = (overrides = {}) => ({ ...POSTHOG_ENV, MARQUE_ANALYTICS_AWS_REGION: `test-${process.hrtime.bigint()}`, ...overrides });
+
+  test("one destination: a missing, foreign or unknown setting keeps every record and sends nothing", async (t) => {
+    const { requests } = startPostHog(t);
+    const { MARQUE_ANALYTICS_DESTINATION: _, ...settings } = POSTHOG_ENV;
+    const names = Object.keys(settings);
+    const collectorNames = [URL_VAR, ARN_VAR];
+    for (const [env, missing, conflicting] of [
+      [{ MARQUE_ANALYTICS_DESTINATION: "posthog" }, names],
+      ...names.map((name) => [{ ...POSTHOG_ENV, [name]: "" }, [name]]),
+      // Settings of PostHog without choosing it: neither PostHog nor the collector is guessed.
+      [settings, collectorNames, names],
+      [{ ...COLLECTOR_ENV, ...settings }, [], names],
+      ...names.map((name) => [{ ...COLLECTOR_ENV, MARQUE_ANALYTICS_DESTINATION: "collector", [name]: settings[name] }, [], [name]]),
+      [{ ...POSTHOG_ENV, ...COLLECTOR_ENV }, [], collectorNames],
+      ...collectorNames.map((name) => [{ ...POSTHOG_ENV, [name]: COLLECTOR_ENV[name] }, [], [name]]),
+      ...["PostHog", "posthog ", "collector,posthog", "constructor", "CANARY"].map((value) => [{ ...POSTHOG_ENV, MARQUE_ANALYTICS_DESTINATION: value }, []]),
+      [{ ...POSTHOG_ENV, MARQUE_ANALYTICS_POSTHOG_HOST: "http://eu.i.posthog.com" }, []],
+      [{ ...POSTHOG_ENV, MARQUE_ANALYTICS_POSTHOG_HOST: "https://u:CANARY@eu.i.posthog.com" }, []],
+      [{ ...POSTHOG_ENV, MARQUE_ANALYTICS_POSTHOG_SITE_ID: "https://site.example/CANARY" }, []],
+      [{ ...POSTHOG_ENV, MARQUE_ANALYTICS_POSTHOG_TOKEN_SECRET_ARN: PROJECT_TOKEN }, []], // the token in place of its secret
+    ]) {
+      const label = inspect(env);
+      assert.deepEqual(await consumeWith(env, batchOf("a", "b"), failing("a", "b")),
+        [{ ...FAILED, code: "config_invalid", total: 2, failed: 2, missing, ...(conflicting ? { conflicting } : {}) }], label);
+    }
+    configError(() => consumerConfigFromEnv({ ...POSTHOG_ENV, ...COLLECTOR_ENV }), "conflict");
+    configError(() => consumerConfigFromEnv({ MARQUE_ANALYTICS_DESTINATION: "CANARY" }), "unknown destination");
+    assert.equal(requests.length, 0);
+    // The default, named or not, is the collector.
+    assert.deepEqual(consumerConfigFromEnv({ ...COLLECTOR_ENV, MARQUE_ANALYTICS_DESTINATION: "collector" }), consumerConfigFromEnv(COLLECTOR_ENV));
+  });
+
+  test("PostHog gets each kind of event once, as its own event, named by the stored key", TIMEOUT, async (t) => {
+    const posthog = startPostHog(t);
+    const log = provideSdk(t, () => ({ SecretString: PROJECT_TOKEN }));
+    const { ts, environment, adapter, page } = event;
+    const agent = { schema: "marque.agent.v1", family: "GPTBot", kind: "training", verification: "claimed", prefersMarkdown: false };
+    const observation = {
+      schema: "marque.agent_observation.v1", ts, environment, adapter, page, agent, format: "html", result: "original", reason: "crawler_not_eligible",
+      htmlBytesBefore: null, htmlBytesAfter: null,
+    };
+    const action = (stage, reader, format, outcome) => createActionEvent({ ts, environment, adapter, page, action: "check_stock", stage, reader, format, outcome });
+    const events = {
+      response: event, observation,
+      exposure: action("exposure", "Claude-User", "html"), invocation: action("invocation"), outcome: action("outcome", null, null, "success"), conversion: action("conversion"),
+    };
+    const uuidKey = "0B6E1F52-7C1D-4E0A-9B52-3F1C8D2A6E44";
+    const batch = { Records: Object.entries(events).map(([id, value]) => record(id, {
+      body: serializeQueueEnvelope(createQueueEnvelope(value, { idempotencyKey: id === "response" ? uuidKey : keyOf(id) })),
+    })) };
+    const env = posthogEnv();
+    for (let delivery = 0; delivery < 2; delivery++) assert.deepEqual(await consumeWith(env, structuredClone(batch), failing()), [], "a clean batch is silent");
+    assert.equal(log.requests.length, 1, "the token is cached across invocations");
+
+    const [first, replayed] = [posthog.requests.slice(0, 6), posthog.requests.slice(6)];
+    assert.deepEqual(replayed.toSorted(), first.toSorted(), "a replay sends the same bytes, UUID and timestamp included");
+    const byUuid = new Map(first.map((body) => JSON.parse(body)).map((sent) => [sent.uuid, sent]));
+    assert.equal(byUuid.size, 6);
+    for (const [id, name, source, own] of [
+      ["response", "marque_reader_response", "Claude-User", { marque_reader: "Claude-User", marque_result: "compact", marque_html_bytes_saved: 6412 - 2345 }],
+      ["observation", "marque_agent_observation", "agent:GPTBot", { marque_agent_family: "GPTBot", marque_reason: "crawler_not_eligible" }],
+      ["exposure", "marque_action", "action:exposure", { marque_action: "check_stock", marque_action_stage: "exposure", marque_reader: "Claude-User" }],
+      ["invocation", "marque_action", "action:invocation", { marque_action_stage: "invocation" }],
+      ["outcome", "marque_action", "action:outcome", { marque_action_stage: "outcome", marque_action_outcome: "success" }],
+      ["conversion", "marque_action", "action:conversion", { marque_action_stage: "conversion" }],
+    ]) {
+      const sent = byUuid.get(id === "response" ? uuidKey.toLowerCase() : await derivePostHogEventUuid(keyOf(id)));
+      assert.deepEqual([sent.event, sent.distinct_id, sent.api_key, sent.timestamp], [name, `marque:v1:site.example:production:${source}`, PROJECT_TOKEN, ts], id);
+      for (const [key, value] of Object.entries({ marque_schema: events[id].schema, marque_site: "site.example", marque_page: page, $process_person_profile: false, ...own })) {
+        assert.equal(sent.properties[key], value, `${id} ${key}`);
+      }
+    }
+  });
+
+  test("AnalyticsEnv reaches PostHog as the event's own environment, never the consumer's guess", TIMEOUT, async (t) => {
+    const posthog = startPostHog(t);
+    provideSdk(t, () => ({ SecretString: PROJECT_TOKEN }));
+    // Both at once, as in a queue that still holds events from before AnalyticsEnv changed.
+    const batch = { Records: ["production", "test"].map((environment) => record(environment, {
+      body: serializeQueueEnvelope(createQueueEnvelope({ ...event, environment }, { idempotencyKey: keyOf(environment) })),
+    })) };
+    assert.deepEqual(await consumeWith(posthogEnv(), batch, failing()), []);
+    assert.deepEqual(posthog.requests.map((body) => JSON.parse(body)).map(({ distinct_id, properties }) => [distinct_id, properties.marque_environment, properties.marque_is_test]).sort(), [
+      ["marque:v1:site.example:production:Claude-User", "production", false], ["marque:v1:site.example:test:Claude-User", "test", true],
+    ]);
+  });
+
+  test("PostHog failures: only a confirmed event leaves the queue, after one attempt for each receive", TIMEOUT, async (t) => {
+    const posthog = startPostHog(t);
+    provideSdk(t, () => ({ SecretString: PROJECT_TOKEN }));
+    const env = posthogEnv(); // without MARQUE_ANALYTICS_HTTP_MAX_RETRIES
+    const json = (status, body) => () => Response.json(body, { status, headers: { "x-canary": "CANARY" } });
+    for (const [respond, reason, action] of [
+      [json(503, { detail: "CANARY" }), "server_error", "retried"],
+      [json(429, {}), "rate_limited", "retried"],
+      [() => { throw new TypeError("CANARY connection reset"); }, "network_error", "retried"],
+      [json(200, { status: "Ok", quota_limited: ["events"] }), "quota_limited", "deferred"],
+      [json(200, {}), "unconfirmed_ack", "deferred"],
+      [() => new Response("<title>CANARY login</title>"), "unconfirmed_ack", "deferred"],
+      [json(400, { type: "validation_error", detail: "CANARY" }), "client_error", null], // a bad event: dead-lettered by SQS
+      [json(404, {}), "client_error", "deferred"],
+      [json(302, {}), "redirect_not_allowed", "deferred"],
+    ]) {
+      posthog.requests.length = 0;
+      posthog.respond = respond;
+      const [line, ...rest] = await consumeWith(env, batchOf("a"), failing("a"));
+      assert.deepEqual([line, rest], [{ ...FAILED, ...(action ? { [action]: 1 } : {}), reasons: { [reason]: 1 } }, []]);
+      assert.equal(posthog.requests.length, 1, `${reason}: SQS is the retry loop`);
+    }
+    assert.deepEqual([consumerConfigFromEnv(POSTHOG_ENV).httpMaxRetries, consumerConfigFromEnv(COLLECTOR_ENV).httpMaxRetries], [0, 1], "the collector keeps its own");
+
+    // Only an operator who asks for it gets more, with the same bytes each time.
+    posthog.requests.length = 0;
+    posthog.respond = json(503, {});
+    await consumeWith(posthogEnv({ MARQUE_ANALYTICS_HTTP_MAX_RETRIES: "1" }), batchOf("a"), failing("a"));
+    assert.deepEqual([posthog.requests.length, new Set(posthog.requests).size], [2, 1]);
+
+    // One bad event, or one that keeps failing, never holds back the others.
+    posthog.respond = ({ uuid }) => (uuid === down ? new Response(null, { status: 503 }) : Response.json({ status: "Ok" }));
+    const down = await derivePostHogEventUuid(keyOf("down"));
+    const [line] = await consumeWith(env, batchOf("ok", "down", record("poison", { body: "{CANARY" }), "ok2"), failing("down", "poison"));
+    assert.deepEqual([line.total, line.delivered, line.reasons], [4, 2, { server_error: 1, invalid_json: 1 }]);
+  });
+
+  test("a PostHog that never answers ends at the attempt's timeout, and before Lambda's", TIMEOUT, async (t) => {
+    const posthog = startPostHog(t);
+    provideSdk(t, () => ({ SecretString: PROJECT_TOKEN }));
+    // Neither the request nor, once it answered, its body.
+    for (const respond of [never, () => new Response(new ReadableStream({ start() {} }))]) {
+      posthog.respond = respond;
+      posthog.requests.length = 0;
+      const [line] = await consumeWith(posthogEnv({ MARQUE_ANALYTICS_HTTP_TIMEOUT_MS: "20", MARQUE_ANALYTICS_HTTP_MAX_RETRIES: "1" }), batchOf("a"), failing("a"));
+      assert.deepEqual([line.code, line.reasons, posthog.requests.length], ["delivery_failed", { timeout: 1 }, 2]);
+    }
+    posthog.respond = ({ uuid }) => (uuid === hangs ? never() : Response.json({ status: "Ok" }));
+    const hangs = await derivePostHogEventUuid(keyOf("hangs"));
+    const env = posthogEnv({ MARQUE_ANALYTICS_MIN_REMAINING_MS: "20", MARQUE_ANALYTICS_HTTP_TIMEOUT_MS: "1000", MARQUE_ANALYTICS_HTTP_MAX_RETRIES: "0" });
+    const lines = await withEnv(env, async () => assert.deepEqual(await envHandler(batchOf("ok", "hangs"), remaining(220)), failing("hangs")));
+    assertClean(lines[0][1]);
+    const { code, total, delivered } = JSON.parse(lines[0][1]);
+    assert.deepEqual([code, total, delivered], ["deadline_exceeded", 2, 1]);
+  });
+
+  test("the project token: a personal API key is never sent, and a refused one is read again", TIMEOUT, async (t) => {
+    const posthog = startPostHog(t);
+    const secret = { value: "phx_CANARY-personal" };
+    const { requests: reads } = provideSdk(t, () => ({ SecretString: secret.value }));
+    let offset = 0;
+    const realNow = Date.now;
+    t.mock.method(Date, "now", () => realNow() + offset);
+    const nextRead = () => { offset += CONSUMER_DEFAULTS.refreshCooldownMs; };
+    const env = posthogEnv({ MARQUE_ANALYTICS_CONSUMER_CONCURRENCY: "1" });
+
+    const invalid = { ...FAILED, code: "invalid_token" };
+    const invalidSecrets = [secret.value, `${PROJECT_TOKEN}\n`, JSON.stringify({ token: PROJECT_TOKEN }), JSON.stringify([PROJECT_TOKEN]), JSON.stringify(PROJECT_TOKEN)];
+    for (const value of invalidSecrets) {
+      secret.value = value;
+      assert.deepEqual(await consumeWith(env, batchOf("a"), failing("a")), [invalid]);
+      nextRead();
+    }
+    assert.deepEqual([posthog.requests.length, reads.length], [0, invalidSecrets.length], "a bad secret is not cached for cacheTtlMs");
+
+    secret.value = PROJECT_TOKEN;
+    const rotated = "phc_CANARY-rotated";
+    let accepted = rotated;
+    posthog.respond = ({ api_key }) => (api_key === accepted ? Response.json({ status: "Ok" })
+      : Response.json({ type: "authentication_error", detail: "CANARY" }, { status: 400 }));
+    const [line] = await consumeWith(env, batchOf("a", "b"), failing("a", "b"));
+    assert.deepEqual([line.reasons, posthog.requests.length], [{ auth_failed: 1, batch_aborted_on_defer: 1 }, 1], "the first refusal stops the batch");
+    secret.value = rotated;
+    nextRead();
+    assert.deepEqual(await consumeWith(env, batchOf("a", "b"), failing()), []);
+    assert.deepEqual(posthog.requests.map((body) => JSON.parse(body).api_key), [PROJECT_TOKEN, rotated, rotated]);
   });
 });

@@ -3,6 +3,7 @@
 // Core only ever deletes, so its compact HTML is the original with ranges left out.
 // This finds those ranges from core's own tokens and then checks them: what is left
 // must equal the compact HTML exactly, or `exact` is false and nothing is claimed.
+import { projectedParts, selectDeclaredActions } from "../../core/actions.mjs";
 import { commentEnd, inspectHtml } from "../../core/html.mjs";
 
 export const KINDS = Object.freeze({
@@ -94,37 +95,36 @@ export function describeRemoval(html) {
 }
 
 /**
- * The segments of describeRemoval() with what core added for a configured action, as a segment of
- * kind "added". Core puts it in one place, so `served` must be the kept parts with one insertion.
- * @param {{ kind: string | null, text: string }[]} segments
- * @param {string} served the compact HTML with the action
- * @returns {{ kind: string | null, text: string }[] | null} null when `served` is anything else
+ * Mark the form and its plain-text instructions in the source comparison.
+ * Core checks both pieces and their positions against the exact kept HTML.
  */
-export function markAddition(segments, served) {
+export function markAddition(segments, served, options) {
   const kept = segments.filter(({ kind }) => kind === null).map(({ text }) => text).join("");
-  const extra = served.length - kept.length;
-  if (extra < 0) return null;
-  if (extra === 0) return served === kept ? segments : null;
-  let at = 0;
-  while (at < kept.length && kept[at] === served[at]) at++;
-  if (served.slice(at + extra) !== kept.slice(at)) return null;
-  // The same bytes can be cut out one place earlier when the text around them repeats: start at a tag.
-  while (at > 0 && served[at] !== "<" && served[at - 1] === served[at + extra - 1]) at--;
-  const added = { kind: "added", text: served.slice(at, at + extra) };
+  if (served === kept) return segments;
+  const parts = projectedParts(served, selectDeclaredActions(options), kept);
+  if (!parts || parts.page !== kept) return null;
+  const additions = [
+    { at: parts.formsAt, text: parts.forms },
+    { at: parts.lead, text: parts.instructions },
+  ].sort((a, b) => a.at - b.at);
   const marked = [];
-  let left = at;
-  let isPlaced = false;
+  let offset = 0;
   for (const segment of segments) {
-    if (isPlaced || segment.kind !== null || segment.text.length < left) {
+    if (segment.kind !== null) {
       marked.push(segment);
-      if (!isPlaced && segment.kind === null) left -= segment.text.length;
       continue;
     }
-    marked.push({ kind: null, text: segment.text.slice(0, left) }, added, { kind: null, text: segment.text.slice(left) });
-    isPlaced = true;
+    let left = 0;
+    while (additions.length && additions[0].at <= offset + segment.text.length) {
+      const { at, text } = additions.shift();
+      if (at > offset + left) marked.push({ kind: null, text: segment.text.slice(left, at - offset) });
+      marked.push({ kind: "added", text });
+      left = at - offset;
+    }
+    if (left < segment.text.length) marked.push({ kind: null, text: segment.text.slice(left) });
+    offset += segment.text.length;
   }
-  if (!isPlaced) return null;
-  return marked.filter(({ text }) => text !== "");
+  return additions.length === 0 ? marked : null;
 }
 
 /** A rough size in tokens: four bytes each. Real tokenizers differ by model and by text. */

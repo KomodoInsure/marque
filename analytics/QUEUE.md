@@ -365,7 +365,9 @@ export const handler = createSqsBatchHandler({ sink }); // returns { batchItemFa
   drivers for `createQueueSink`.
 
 Marque's [AWS template](../adapters/aws/template.yaml) sets up all of this with
-`AnalyticsDurable=true`. The
+`AnalyticsDurable=true`. The consumer sends events to your HTTPS collector by default.
+Set [`AnalyticsDestination=posthog`](./POSTHOG.md#from-aws-through-sqs) to send them to
+PostHog without a collector. The
 [AWS durable analytics guide](../adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns)
 has the steps.
 

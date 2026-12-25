@@ -15,6 +15,7 @@ Markdown lives in `core/` under the same rules. `core/negotiation.mjs` decides w
 Operators can also configure actions: read-only `GET` endpoints on their own site that Marque describes on enrolled pages. Marque never calls them. Keep these rules:
 
 - **Core validates and renders.** `prepareActions` and `previewActions` in `core/actions.mjs` use Web APIs only. An adapter passes the configuration through and never writes its own validator or markup.
+- **Keep actions usable after text extraction.** Generate the visible instructions, GET form and Markdown entry from the same declaration. Verify the result against the finished page. The [stock rehearsal](cli/REHEARSE.md) exercises a client that drops forms and cuts the text short. Model runners and test sites belong outside the serving path.
 - **Off means unchanged.** With `actions` left out, `undefined` or `[]`, default serving stays exactly as it is. `null` is an error. `marque.response.v1` and `marque.agent_observation.v1` do not change either way.
 - **The public origin is explicit.** Require `url` or `siteOrigin` even without Markdown. Never fall back to a private backend origin or the `Host` header.
 - **The result is always strictly smaller than the original.** When compact HTML cannot carry the action (`over_budget`, `unsafe_document_structure` and so on), hosts that render per request serve HTML readers the ordinary compact HTML without it, or the original if that is not smaller either, and `optimize()` tells `onActions` why. Builds fail instead, and leave no variant without the action.

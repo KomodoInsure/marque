@@ -1,6 +1,6 @@
 import {
-  admitDeclaredActions, declaredStatus, extractActionsFromTokens, extractActionsWithTimer, hidesElement, renderActions, selectDeclaredActions,
-  withoutProjectedActions,
+  admitDeclaredActions, declaredStatus, extractActionsFromTokens, extractActionsWithTimer, hidesElement, renderActions, renderDeclaredActionsHtml,
+  renderFormNotice, renderLeadingActions, renderOwnActions, selectDeclaredActions, withoutProjectedActions,
 } from "./actions.mjs";
 import {
   BLOCK, DEFAULT_MIN_TEXT_LENGTH, FOREIGN_HTML, HEADINGS, NO_METADATA, OpenElements, SCOPE, SKIPPED, VOID_ELEMENTS as VOID, cleanText,
@@ -23,6 +23,7 @@ const MAX_COLSPAN = 32;
 const MAX_PADDED_COLUMNS = 64; // wider tables are not padded, and ignore rowspan
 const MAX_EMPHASIS_ROUNDS = 8;
 const MAX_INLINE_WORK = 4_000_000; // segments moved and nodes visited for inline content, nested elements included
+const MAX_TOP_TITLE = 300; // characters with its "# "; a longer one comes after declared actions
 
 const words = list => new Set(list.split(" "));
 
@@ -225,16 +226,6 @@ function distinctCanonicals(hrefs, base) {
 /** Whether an element hides its subtree, see hidesElement(). */
 const selfHidden = node => hidesElement(node.name, name => (node.attrs[name] === undefined ? undefined : decodeAttribute(node.attrs[name])));
 
-/**
- * Whether a <button> may be the title of a section it opens and closes, as in the usual
- * accordion markup: "<h3><button aria-expanded="false">Can I cancel?</button></h3>".
- * Any other button is a widget, and its text is no prose. See also dropSectionWidgets().
- */
-const isSectionTitle = (name, attrs, parent) =>
-  name === "button" &&
-  (HEADINGS.has(parent.name) || parent.name === "dt") &&
-  (attrs["aria-expanded"] !== undefined || attrs["aria-controls"] !== undefined);
-
 /** Whether an element announces changes: its label describes a state, not the page. */
 const isLive = node => node.attrs["aria-live"] !== undefined || node.name === "output" || LIVE_ROLES.has(token(node, "role"));
 
@@ -269,7 +260,7 @@ const GAP = { ...makeNode("#gap", {}, null), drop: true };
  */
 function buildTree(tokens, stats) {
   const root = makeNode("#root", {}, null);
-  const doc = { root, title: "", canonicals: [], robots: [], baseHref: undefined, ambiguousBase: false };
+  const doc = { root, buttons: [], title: "", canonicals: [], robots: [], baseHref: undefined, ambiguousBase: false };
   const open = new OpenElements(root);
   const { stack } = open;
   let titleNode = null;
@@ -345,7 +336,15 @@ function buildTree(tokens, stats) {
     if (name === "title" && parent.name === "svg" && !selfHidden(node)) parent.title ??= node;
     // Declarative Shadow DOM renders without script; any other <template> is inert.
     const inertTemplate = name === "template" && !/^(?:open|closed)$/i.test(attrs.shadowrootmode ?? "");
-    const skipped = SKIPPED.has(name) && !isSectionTitle(name, attrs, parent);
+    // A button can hold the only price, FAQ question or column label. Render
+    // its visible children as prose, never its value, handler or form target.
+    const skipped = SKIPPED.has(name) && name !== "button";
+    if (name === "button" && !hidden) {
+      // Nested controls are ambiguous. Never measure their same text once per
+      // level of nesting or let one control stand in for the other.
+      if (stack.some(ancestor => ancestor.name === "button")) throw new Bail("poor_conversion");
+      doc.buttons.push(node);
+    }
     if (skipped || name === "title" || inertTemplate || hidden) node.skip = true;
     if (!node.skip) attach(parent, node);
     stack.push(node);
@@ -415,17 +414,26 @@ function isPermalink(node) {
   return false;
 }
 
-const hasLetters = node => node.children.some(child => (isText(child) ? /\p{L}/u.test(child) : !child.drop && hasLetters(child)));
-
-/** Leave out the buttons of a heading or <dt> that has words of its own: "<h3>Filters <button aria-expanded="false">Show</button></h3>". */
-function dropSectionWidgets(node, stats) {
-  const isButton = child => !isText(child) && child.name === "button";
-  if (!node.children.some(isButton) || !node.children.some(child => (isText(child) ? /\p{L}/u.test(child) : !isButton(child) && !child.drop && hasLetters(child)))) return;
-  node.children = node.children.map(child => {
-    if (!isButton(child)) return child;
-    stats.visibleCharsBefore -= countVisible(textOf(child));
-    return GAP;
-  });
+// A single missing price can be far less than 1% of a page. Check these labels
+// separately, before adding any generated text. Search in order so duplicates
+// each need a match and a long page is never rescanned once per button.
+const buttonText = text => text.replace(/[\s\\*_`~[\]()|#\u200b\u2060\ufeff]/gu, "");
+function keptButtons(body, labels, notes) {
+  if (labels.size === 0) return true;
+  const moved = new Set(notes.map(note => note.definition));
+  const rendered = buttonText(body);
+  let from = 0;
+  for (const [button, label] of labels) {
+    // A price elsewhere (even in an href) cannot replace a button hidden by
+    // a footnote reference or other dropped subtree. Definitions move intact.
+    for (let node = button; node && !moved.has(node); node = node.parent) {
+      if (node.drop || node.ref !== null) return false;
+    }
+    const start = rendered.indexOf(label, from);
+    if (start < 0) return false;
+    from = start + label.length;
+  }
+  return true;
 }
 
 /**
@@ -443,7 +451,6 @@ function nameLabelled(node, base, stats) {
     node.drop = true;
     return false;
   }
-  if (HEADINGS.has(node.name) || node.name === "dt") dropSectionWidgets(node, stats);
   let visible = node.ref !== null || (node.name === "img" && !isBlank(cleanText(node.attrs.alt ?? "")));
   for (const child of node.children) {
     if (isText(child)) visible ||= !isBlank(child.replace(ZERO_WIDTH, ""));
@@ -703,7 +710,7 @@ function inlineAll(children, ctx) {
     if (segs.length === 0) continue;
     if (child.labelled || (previous !== null && mayNeedGap(previous, child.name))) out.push({ k: "gap" });
     append(out, segs);
-    if (child.labelled) out.push({ k: "gap" });
+    if (child.labelled || child.name === "button") out.push({ k: "gap" });
     previous = child.name;
   }
   return out;
@@ -1595,11 +1602,13 @@ function provenance(sourceUrl, canonical) {
  *
  * `stats` is complete for "ok", "output_too_large" and "poor_conversion".
  * visibleCharsAfter excludes provenance lines, a title taken from <title>, link
- * destinations and the "## Actions" section.
+ * destinations, form notices and any generated "## Actions" sections.
  *
  * `actions` and `rejectedActions` are extractActions()'s two lists for the page's
  * forms. Each is present only when it is not empty and the reason is "ok". The
- * actions are also what the "## Actions" section at the end of the Markdown says.
+ * actions match the generated "## Actions" sections in reading order.
+ * `omittedForms` is the number of visible forms named in an omission notice,
+ * present only when such a notice was included.
  *
  * `options.originalHtml` is the page `compactHtml` was made from. Its forms are the
  * ones that are read, because optimizeHtml() removes <style> elements that hide a
@@ -1608,7 +1617,9 @@ function provenance(sourceUrl, canonical) {
  *
  * `options.actions`, when not undefined or null, are declared actions: a list or
  * prepareActions()'s result. Those for `options.path`, by default the path of
- * `options.url`, are listed after the page's own. The result then also has
+ * `options.url`, are listed first, in a section of their own before the page's text and
+ * below its title and address. Only when that would make the Markdown too large, and one
+ * section would not, are they in the section at the end. The result then also has
  * `declaredActions`, `{ status, reason, configured, applied, skippedDuplicate,
  * bytesAdded }`. Whatever is wrong with them, the Markdown is what it is without
  * them. A section that projectHtmlActions() added to `compactHtml` is not read as
@@ -1679,6 +1690,11 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     if (overflow) return result(null, "too_many_tokens");
 
     const doc = buildTree(tokens, stats);
+    const labels = new Map();
+    for (const button of doc.buttons) {
+      const label = textOf(button);
+      if (/[\p{N}\p{Sc}?？؟]/u.test(label)) labels.set(button, buttonText(label));
+    }
     robotsDirectives = effectiveRobots(doc.robots);
     const base = documentBase(doc, sourceUrl);
     const canonicals = distinctCanonicals(doc.canonicals, base);
@@ -1701,31 +1717,72 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     }
     const body = joinBlocks(blocks);
     stats.visibleCharsAfter = countVisible(body) - env.destinationChars;
-    if (stats.visibleCharsAfter < minText || stats.visibleCharsAfter < stats.visibleCharsBefore * 0.7) {
+    if (stats.visibleCharsAfter < minText || stats.visibleCharsAfter < stats.visibleCharsBefore * 0.7 || !keptButtons(body, labels, notes)) {
       return result(null, "poor_conversion");
     }
 
-    const title = env.hasH1 ? [] : headingBlock(1, [text(doc.title, ctx)], stats);
-    const markdown = [title[0]?.text, provenance(sourceUrl, canonical), body].filter(Boolean).join("\n\n") + "\n";
-    // Forms are widgets, not prose, so the tree drops them. Those a reader can
-    // submit with a plain GET request are listed after the page.
+    const title = env.hasH1 ? undefined : headingBlock(1, [text(doc.title, ctx)], stats)[0];
+    const address = provenance(sourceUrl, canonical);
+    const document = parts => parts.filter(Boolean).join("\n\n") + "\n";
+    const plain = notice => document([title?.text, address, notice, body]);
+    // Visible button text stays in place. Plain GET contracts go after the
+    // article. Announce other forms early so the reader needn't guess a target.
     const actionOptions = { url: sourceUrl, allowedOrigins: options?.allowedOrigins, maxBytes };
     const hasForm = tokens.some(t => t.kind === "tag" && t.name === "form");
-    if (!hasForm && selection?.reason !== null) return utf8Exceeds(markdown, maxBytes) ? result(null, "output_too_large") : result(markdown, "ok");
+    if (!hasForm && selection?.reason !== null) {
+      const markdown = plain();
+      return utf8Exceeds(markdown, maxBytes) ? result(null, "output_too_large") : result(markdown, "ok");
+    }
+
+    /**
+     * The Markdown with the declared actions before the page's text, below its address and
+     * title, and its own forms at the end. The title is <title>'s, or a heading that starts
+     * the text. A long one would push the actions down, so it comes after them.
+     * If only the extra section markers prevent delivery, keep a single section at the end.
+     */
+    const withDeclared = (contracts, own, declared, notice, markdown) => {
+      const isTop = block => block?.type === "h" && block.text.startsWith("# ") && block.text.length <= MAX_TOP_TITLE;
+      const section = renderLeadingActions(contracts);
+      const ownSection = own.length > 0 ? renderOwnActions(own) : "";
+      let leading;
+      if (isTop(title)) leading = document([title.text, address, section, notice, body, ownSection]);
+      else if (!title && isTop(blocks[0])) {
+        const heading = blocks[0].text;
+        leading = document([address, heading, section, notice, body.slice(heading.length + 2), ownSection]);
+      } else leading = document([address, section, notice, title?.text, body, ownSection]);
+
+      // A string's UTF-16 length is a lower bound on its UTF-8 bytes. On a typical
+      // page the early version already fits, so avoid serializing the other layouts.
+      const leadingBytes = utf8Bytes(leading);
+      const original = typeof options.originalHtml === "string" ? options.originalHtml : null;
+      if (leadingBytes <= maxBytes && leadingBytes < page.length && (original === null || leadingBytes < original.length)) return leading;
+      const trailing = `${markdown}\n${renderActions([...contracts, ...own])}\n`;
+      const trailingBytes = utf8Bytes(trailing);
+      const limits = [maxBytes + 1];
+      if (original !== null) limits.push(utf8Bytes(original));
+      const pageBytes = utf8Bytes(page);
+      for (const asciiOnly of [false, true]) limits.push(pageBytes + utf8Bytes(renderDeclaredActionsHtml(declared, { asciiOnly })));
+      return limits.some(limit => trailingBytes < limit && leadingBytes >= limit) ? trailing : leading;
+    };
 
     const addActions = () => {
       const native =
         hasForm && typeof options?.originalHtml === "string"
           ? (readNative ? readNative() : extractActionsWithTimer(options.originalHtml, actionOptions, timer))
           : extractActionsFromTokens(tokens, actionOptions);
+      // An incomplete inventory cannot certify that no form was silently lost.
+      if (hasForm && native.reason !== "ok") return result(null, "poor_conversion");
       const { rejected } = native;
+      const omitted = rejected.filter(form => form.visible);
+      const notice = renderFormNotice(omitted, sourceUrl && linkDestination(sourceUrl));
+      const markdown = plain(notice);
       let { actions } = native;
       const withActions = list => markdown + (list.length > 0 ? `\n${renderActions(list)}\n` : "");
       let complete = withActions(actions);
       if (utf8Exceeds(complete, maxBytes)) return result(null, "output_too_large");
       if (selection?.reason === null) {
         const { reason, declared, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, doc.baseHref, doc.ambiguousBase);
-        const extended = reason === null ? withActions([...actions, ...contracts]) : "";
+        const extended = reason === null ? withDeclared(contracts, actions, declared, notice, markdown) : "";
         const problem = reason ?? (utf8Exceeds(extended, maxBytes) ? "over_budget" : null);
         const counts = { configured: selection.declared.length, skippedDuplicate };
         if (problem !== null) declaredActions = declaredStatus(problem, counts);
@@ -1733,7 +1790,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
           const bytesAdded = utf8Bytes(extended) - utf8Bytes(complete);
           declaredActions = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", { ...counts, applied: contracts.length, bytesAdded });
           appliedEndpoints = declared.map(action => action.endpoint);
-          actions = [...actions, ...contracts];
+          actions = [...contracts, ...actions];
           complete = extended;
         }
       }
@@ -1741,6 +1798,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
         ...result(complete, "ok"),
         ...(actions.length > 0 && { actions }),
         ...(rejected.length > 0 && { rejectedActions: rejected }),
+        ...(omitted.length > 0 && { omittedForms: omitted.length }),
       };
     };
     return timer === null ? addActions() : timer.run("actions", addActions);
@@ -1761,8 +1819,8 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
  * is output of optimizeHtml(), pass the page it was made from as
  * `options.originalHtml`: only that page's <style> elements say which forms are hidden.
  *
- * `options.actions` adds actions declared for `options.path`, by default the path of
- * `options.url`, which must then be the page's public URL. When they cannot be
+ * `options.actions` adds actions declared for `options.path`, before the page's text.
+ * The path is by default that of `options.url`, which must then be the page's public URL. When they cannot be
  * added, the Markdown is what it is without them; inspectMarkdown() says why.
  * @param {string} compactHtml output of optimizeHtml(), or the original page
  * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string, actions?: object[] | object | null, path?: string }} [options]

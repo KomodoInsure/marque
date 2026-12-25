@@ -104,7 +104,10 @@ function draw() {
 
   const findings = result.findings.filter(({ severity }) => severity !== "info");
   const notFitting = result.served.actionStatus.reason === "over_budget" ? [el("li", {}, "The action doesn't fit. With it, the page would be as large as the original, so it is served without it.")] : [];
-  $("findings").replaceChildren(...findings.map(({ message }) => el("li", {}, message)), ...notFitting);
+  const omitted = result.served.decision.omittedForms;
+  const notices = omitted ? [el("li", {}, `Markdown leaves out ${omitted} visible ${omitted === 1 ? "form" : "forms"}. Open the original HTML to use ${omitted === 1 ? "it" : "them"}.`)] : [];
+  $("findings").replaceChildren(...findings.map(({ message }) => el("li", {}, message)), ...notFitting,
+    ...notices, ...result.questions.map(({ question }) => el("li", {}, question)));
   $("findings").hidden = $("findings").childElementCount === 0;
   showPane("before");
   showPane("after");

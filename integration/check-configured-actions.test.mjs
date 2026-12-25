@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { inspectHtml } from "../core/html.mjs";
-import { optimize } from "../core/index.mjs";
+import { optimize, previewActions } from "../core/index.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
 import { analyzeHtml, compareMarkdownActions, readConfiguredActions } from "../cli/analyze.mjs";
 import { DEFAULT_TIMEOUT_MS, DEFAULT_USER_AGENT, EXIT_CODES, HELP, check, runCheck } from "../cli/check.mjs";
@@ -524,11 +524,24 @@ describe("configured actions in compact HTML and Markdown", () => {
     }
   });
 
-  test("an added form counts unless core says it added none, also next to a hidden copy", () => {
+  test("a generated form needs matching visible instructions, including next to a hidden copy", () => {
     for (const original of [PLAIN, page(DESK_FORM, ".desk-form{display:none}")]) {
       const input = { originalHtml: original, transformedHtml: compactWith(original, ACTION_FORM), baseUrl: TARGET, configuredActions: [CONTRACT] };
       const results = [undefined, true, false].map(coreAppliedHtml => analyzeHtml({ ...input, coreAppliedHtml }).configuredActions);
-      assert.deepEqual(results, [[null], [null], ["html_action_missing"]]);
+      assert.deepEqual(results, [[null], ["html_instruction_mismatch"], ["html_action_missing"]]);
+      const { html } = previewActions([ACTION], PATH, { url: TARGET });
+      const run = text => analyzeHtml({ ...input, transformedHtml: compactWith(original, text), coreAppliedHtml: true, assertions: { expectAction: [ENDPOINT] } });
+      assert.deepEqual(run(html).configuredActions, [null]);
+      for (const changed of [
+        html.replace("desk or chair", "desk or stool"), html.replace("via GET", "via POST"),
+        html.replace("data-marque-action>", "data-marque-action hidden>"),
+        html.replace("required sku", "optional sku"), html.replace(" via GET /api/", " via GET /old/"),
+      ]) {
+        assert.notEqual(changed, html);
+        const analysis = run(changed);
+        assert.deepEqual(analysis.configuredActions, ["html_instruction_mismatch"]);
+        assert.equal(analysis.assertions[0].ok, false);
+      }
     }
   });
 
@@ -692,7 +705,7 @@ describe("--actions: whole checks", () => {
   test("when only the Markdown has no room for the action, the fallback says so", async () => {
     // Short relative links make Markdown, which has full URLs, almost as large as the HTML.
     const links = n => `<p>${'<a href="/a">a</a> '.repeat(n)}</p>`;
-    const html = page(links(40)).replace("window.state=1;".repeat(80), "x".repeat(550));
+    const html = page(links(60)).replace("window.state=1;".repeat(80), "x".repeat(710));
     const args = ["--markdown", "--max-bytes", String(Buffer.byteLength(html)), "--actions", await actionsFile([ACTION])];
     const { code, report } = await runFile(html, ["--json", ...args]);
     assert.equal(code, EXIT_CODES.review);
@@ -822,9 +835,9 @@ describe("--actions: whole checks", () => {
     const file = await actionsFile(actions);
     // Without a <meta charset>, only the header says that added text must be escaped.
     const body = "<main><h1>Regionen</h1><p>Wir zeigen Tische und Regale in jeder Region.</p></main>";
-    const ascii = `<!doctype html><html lang="en"><head><title>Regionen</title><style>/*${"x".repeat(402)}*/</style></head><body>${body}</body></html>`;
-    const html = ascii.replace("x".repeat(402), "x".repeat(402 - (Buffer.byteLength(ascii) - 540)));
-    assert.equal(Buffer.byteLength(html), 540);
+    const budget = previewActions(actions, PATH, { url: TARGET }).htmlBytes + 1;
+    const html = `<!doctype html><html lang="en"><head><title>Regionen</title><style>/*${"x".repeat(budget - 19)}*/</style></head><body>${body}</body></html>`;
+    assert.equal(Buffer.byteLength(html) - Buffer.byteLength(compactOf(html)), budget);
     const headers = { "content-type": "text/html; charset=us-ascii", "cache-control": "public, max-age=300" };
     const viaFile = args => runFile(html, ["--header", "Content-Type: text/html; charset=us-ascii", "--json", "--actions", file, ...args]);
     const viaUrl = args => run([TARGET, "--json", "--actions", file, ...args], async () => new Response(html, { headers }));

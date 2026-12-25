@@ -378,47 +378,65 @@ export function parseHtmlContentType(value) {
  * @returns {{ ok: true, charset: string | null } | { ok: false, reason: string }}
  */
 export function inspectResponseEligibility(response, maxBytes) {
+  const first = responseChecks(response, maxBytes).next();
+  return first.done ? { ok: true, charset: first.value } : deny(first.value);
+}
+
+/** For publisher diagnostics only. A single header can fail several checks.
+ * Never read a byte, return a header value or change the serving decision. */
+export function responseBlockers(response, maxBytes) {
+  return [...new Set(responseChecks(response, maxBytes))];
+}
+
+// Core stops at the first denial, even for a response with throwing getters.
+// The CLI can keep going through exactly the same checks before discarding it.
+function* responseChecks(response, maxBytes) {
   try {
-    if (!response || typeof response !== "object" || !response.headers) return deny("invalid_response");
-    if (response.status !== 200) return deny("status_not_200");
+    if (!response || typeof response !== "object" || !response.headers) {
+      yield "invalid_response";
+      return;
+    }
+    if (response.status !== 200) yield "status_not_200";
     const h = response.headers;
     // Same normalisation as optimize(): a missing or invalid cap falls back to
     // the default instead of failing open.
     const cap = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_BYTES;
 
     const type = parseHtmlContentType(h.get("content-type"));
-    if (!type) return deny("not_html");
-    if (type.charset === "unsupported") return deny("unsupported_charset");
+    if (!type) yield "not_html";
+    else if (type.charset === "unsupported") yield "unsupported_charset";
 
-    if (h.has("set-cookie")) return deny("response_set_cookie");
-    if (h.has("signature") || h.has("signature-input")) return deny("response_signed");
+    if (h.has("set-cookie")) yield "response_set_cookie";
+    if (h.has("signature") || h.has("signature-input")) yield "response_signed";
 
     // Forbidden directives are checked before `public`, so `private, no-store`
     // reports the stronger reason.
     const cc = parseDirectives(h.get("cache-control"));
-    if (cc.malformed) return deny("cache_control_malformed");
-    if (FORBIDDEN_DIRECTIVES.some(d => cc.names.has(d))) return deny("cache_control_forbidden");
-    if (!cc.names.has("public")) return deny("cache_control_not_public");
+    if (cc.malformed) yield "cache_control_malformed";
+    else {
+      if (FORBIDDEN_DIRECTIVES.some(d => cc.names.has(d))) yield "cache_control_forbidden";
+      if (!cc.names.has("public")) yield "cache_control_not_public";
+    }
 
     for (const name of CDN_CACHE_HEADERS) {
       const cdn = parseDirectives(h.get(name));
-      if (cdn.malformed) return deny("cdn_cache_control_malformed");
-      if (FORBIDDEN_DIRECTIVES.some(d => cdn.names.has(d))) return deny("cdn_cache_control_forbidden");
+      if (cdn.malformed) yield "cdn_cache_control_malformed";
+      else if (FORBIDDEN_DIRECTIVES.some(d => cdn.names.has(d))) yield "cdn_cache_control_forbidden";
     }
 
     const length = h.get("content-length");
     if (length !== null) {
-      if (!/^\s*\d+\s*$/.test(length)) return deny("content_length_invalid");
-      if (Number(length) > cap) return deny("too_large");
+      if (!/^\s*\d+\s*$/.test(length)) yield "content_length_invalid";
+      else if (Number(length) > cap) yield "too_large";
     }
 
     // Content-Encoding is not checked here: fetch() in Workers, Node and Bun
     // decodes bodies transparently but keeps the header. Raw compressed bytes
     // are caught later by sniffing the body.
-    if (response.bodyUsed || !response.body || response.body.locked) return deny("body_unavailable");
-    return { ok: true, charset: type.charset };
+    if (response.bodyUsed || !response.body || response.body.locked) yield "body_unavailable";
+    return type?.charset;
   } catch {
-    return deny("invalid_response");
+    yield "invalid_response";
   }
 }
 

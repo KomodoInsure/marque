@@ -64,9 +64,9 @@ const ABOUT = framerPage("About us", "<p class=\"framer-text\">We make desks and
 const plainPage = (head, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Products</title>${head}</head><body>${body}</body></html>`;
 const SHORT_BODY = "<h1>Products</h1><p>Every desk and chair ships from the nearest store.</p>";
 
-/** An action says its endpoint twice in Markdown and once in a form, so with a long one and a single field this page's Markdown is the larger of the two. */
+/** Escaping a punctuation-heavy description makes the Markdown larger than the HTML with the same action. */
 const HTML_ONLY_PAGE = plainPage(`<script>${"window.state = 1;".repeat(300)}</script>`, SHORT_BODY);
-const HTML_ONLY_ACTIONS = [{ ...ACTION, fields: ACTION.fields.slice(0, 1), endpoint: `/api/${"product-availability-".repeat(11)}lookup` }];
+const HTML_ONLY_ACTIONS = [{ ...ACTION, description: "[]".repeat(150), fields: ACTION.fields.slice(0, 1), endpoint: `/api/${"product-availability-".repeat(11)}lookup` }];
 
 /** Pages that cannot be compact HTML with the action, by why. */
 const UNDELIVERABLE = {
@@ -312,11 +312,13 @@ describe("vercel prebuilt actions: serving", () => {
   });
 
   test("a page that already has one of its two actions gets the other", async () => {
-    const actions = [ACTION, { ...ACTION, title: "Check shipping", endpoint: "/api/shipping" }];
+    const shipping = { ...ACTION, title: "Check shipping", endpoint: "/api/shipping" };
+    const actions = [ACTION, shipping];
     const site = writeSite({ "products/index.html": framerPage("Products", PROSE + NATIVE_FORM) });
     const router = await createOutputRouter((await build({ staticDir: site, actions, markdown: true })).dir);
-    assertHtmlAction((await ask(router, PAGE)).text, actions);
-    assertActions(parseMarkdownActions((await ask(router, PAGE, { accept: ACCEPT.markdown })).text), actions);
+    // The new lookup comes first. The existing form stays with the page.
+    assertHtmlAction((await ask(router, PAGE)).text, [shipping, ACTION]);
+    assertActions(parseMarkdownActions((await ask(router, PAGE, { accept: ACCEPT.markdown })).text), [shipping, ACTION]);
   });
 
   test("a form of the page's own that uses the endpoint in another way is refused", async () => {

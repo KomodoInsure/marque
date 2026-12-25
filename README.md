@@ -60,7 +60,11 @@ nginx and Caddy serve compact HTML only. [Routing by host](integration/ADAPTER_R
 
 ## Optional configured actions
 
-If your site already has a public, same-origin, read-only `GET` endpoint, such as a stock lookup, you can show assistants how to use it. Describe it once in a JSON file, and Marque adds a form to the compact HTML and a query template to the Markdown on the pages you choose. Your site provides and runs the endpoint. Marque never creates or calls it. This is off by default, and browsers and crawlers still get your normal pages unchanged.
+If your site has a public, read-only `GET` endpoint on the same origin, you can show assistants how to use it. Marque adds a form to compact HTML and a query template to Markdown on the pages you choose. Your site runs the endpoint. Marque never creates or calls it.
+
+Some assistants discard forms before reading a page. Marque also puts the instructions in the page text so those readers can still check stock, for example.
+
+> Check availability via GET /api/availability with required sku (Product) = desk or chair, required store = north or south.
 
 Save this as `actions.json`, or copy [`examples/configured-actions/actions.json`](examples/configured-actions/actions.json) from the source tree, and change it to match your endpoint:
 
@@ -88,6 +92,12 @@ node cli/check.mjs check --file products.html --public --url https://example.com
 # Markdown
 node cli/check.mjs check --file products.html --public --url https://example.com/products --actions actions.json --markdown --expect-action GET:/api/availability --preview
 ```
+
+Some readers only see the start of a long page. Marque puts configured actions near the top when the page structure allows it. Both checks show how many complete actions fit in the first 4, 8 and 16 KiB. Add `--verbose` for [the byte where each action ends](cli/README.md#how-early-an-action-is-complete).
+
+If you want clients outside the reader list to receive actions when they explicitly prefer Markdown, enable [Markdown by request](#optional-support-for-other-agents) as well. Both settings are opt-in.
+
+If a lookup can lead to a booking or order, return a link to a page where the buyer reviews the total and confirms. [Check the handoff](integration/ACTION_HANDOFF.md) and [rehearse a buyer task](cli/REHEARSE.md) against a test site. The rehearsal checks the site's records, including whether anything was booked twice.
 
 | Host | How to turn it on |
 | --- | --- |
@@ -162,7 +172,7 @@ Reporting is off by default. Turn it on to count compact, original, and error re
 | Logs or your host's analytics | You want the simplest setup | JSON lines (`jsonLog: true`, or `AnalyticsJson=true` on AWS), a custom callback, Cloudflare Workers Analytics Engine, or nginx and Caddy logs converted with `access-log.mjs` |
 | Your HTTPS collector | You can accept losing some events in an outage | `marque/analytics/http` with the [example collector](examples/analytics-collector/README.md). Retries are limited, and nothing is queued locally. |
 | Your Redis or Valkey | Events must survive a collector outage | Run the [ingress and worker](examples/analytics-queue/README.md) from `examples/analytics-queue/`. A Node server can add events to the queue directly. Edge hosts, such as Vercel with `--analytics-http`, send them to `ingress.mjs`. By default `worker.mjs` retries a temporary collector failure for roughly a day, while `createQueueWorker` in your own code stops after 5 deliveries. The [queue guide](analytics/QUEUE.md) covers sizing and dead letters. |
-| AWS queue | You run on AWS and want the same durability | [`AnalyticsDurable=true`](adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) on the AWS adapter, or `marque/analytics/aws` in your own code. Uses SQS by default, or SNS fan-out to SQS with `AnalyticsDurableTransport=sns`. A separate Lambda delivers batches to your HTTPS collector. |
+| AWS queue | You run on AWS and want the same durability | [`AnalyticsDurable=true`](adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) on the AWS adapter, or `marque/analytics/aws` in your own code. Uses SQS by default, with optional SNS fan-out. The stack's consumer Lambda delivers events to your HTTPS collector or [straight to PostHog](analytics/POSTHOG.md#from-aws-through-sqs). |
 | Your Postgres | You already run Postgres, or your site is serverless | [`marque/analytics/postgres`](analytics/QUEUE.md#postgres-outbox-and-authenticated-ingress) stores events until a cron job forwards them. `marque/analytics/ingress` is the authenticated endpoint that Edge hosts send to. |
 | PostHog | You already have a PostHog project | [`marque/analytics/posthog`](analytics/POSTHOG.md), straight from your server or behind a queue. Vercel static and overlay builds can also [send directly](adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog) with `--analytics-posthog` or `analyticsPostHog`, with no database or cron job. |
 

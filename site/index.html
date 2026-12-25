@@ -123,7 +123,7 @@
 </div>
 <div class="extras">
 <div class="extra rise"><div><h3>Markdown, for clients that ask</h3>
-<p>An assistant whose <code>Accept</code> header prefers <code>text/markdown</code> gets Markdown, when the page converts cleanly and gets smaller. Otherwise it gets compact HTML.</p>
+<p>An assistant whose <code>Accept</code> header prefers <code>text/markdown</code> gets Markdown, when the page converts cleanly and gets smaller. Otherwise it gets compact HTML. Markdown keeps button text such as plan prices. When it leaves out a visible form, it points the reader back to the original page.</p>
 <p>With <code>markdownByAccept</code>, a client Marque has no name for can get Markdown too. That includes a crawler that isn't on Marque's list. Page loads in a browser and the listed crawlers always get the original.</p></div>
 <pre data-ui tabindex="0" aria-label="A request for Markdown and the headers of its answer">curl {{canonical}} \
   -H 'User-Agent: Claude-User/1.0' \
@@ -135,7 +135,7 @@ cache-control: private, no-store
 vary: Accept, User-Agent
 x-content-type-options: nosniff</pre></div>
 <div class="extra flip rise"><div><h3>Actions your site already has</h3>
-<p>If you have a public, read-only GET endpoint, such as a stock check, describe it once. Marque adds a plain form to the compact HTML, and this to the Markdown.</p>
+<p>If you have a public, read-only GET endpoint, such as a stock check, describe it once. Marque adds a form to compact HTML and spells out the address and allowed values in the page text, so readers that skip forms can still use it. Markdown gets the query template shown here.</p>
 <p>Your site runs the endpoint. Marque never calls it, and browsers never see the form. <a href="/api/plan-estimate?plan=team&amp;seats=10">Ask this one for ten Team seats</a>.</p></div>
 <pre data-ui tabindex="0" aria-label="The configured action as Markdown">{{action.markdown}}</pre></div>
 <div class="extra rise"><div><h3>Counts for other agents</h3>

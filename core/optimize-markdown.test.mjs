@@ -859,12 +859,12 @@ test("onTimings keeps the time of work that ended in a fallback, an error or a l
   assert.equal(large.decision.format, "html");
   assert.deepEqual(spansOf(large), converted);
 
-  // Too many CSS rules: nothing is known about the form, and the page is served without it.
+  // Too many CSS rules to inventory the forms safely. Keep the HTML.
   const styled = formPage(".z{display:none}".repeat(20_001));
   const stages = ["compact", null, "markdown", "actions", "css", "actions", "markdown"];
   const limited = await time(request(), styled);
-  assert.equal(limited.decision.format, "markdown");
-  assert.doesNotMatch(await limited.result.text(), /## Actions/);
+  assert.equal(limited.decision.format, "html");
+  assert.match(await limited.result.text(), /<form/);
   assert.deepEqual(spansOf(limited), stages);
   const declared = await time(forHtml(), styled, DECLARED);
   assert.equal(declared.decision.format, "html");

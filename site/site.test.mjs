@@ -131,12 +131,18 @@ describe("what each client gets", () => {
     const actions = JSON.parse((await get("/actions.json")).body);
     const stated = Number(html.match(/data-compact="([\d,]+)"/)[1].replaceAll(",", ""));
     const { body } = await serve({ html, url: `${site.url}/`, client: CLIENTS.reader, markdown: true, actions });
-    const segments = markAddition(describeRemoval(html).segments, body);
+    const original = describeRemoval(html).segments;
+    const options = { actions, url: `${site.url}/` };
+    const segments = markAddition(original, body, options);
+    assert.ok(segments);
+    assert.equal(markAddition(original, body.replace("via GET", "via POST"), options), null);
     const shown = segments.filter(({ kind }) => kind === null || kind === "added").map(({ text }) => text).join("");
     assert.equal(shown, body);
     assert.equal(Buffer.byteLength(shown), stated);
     const added = segments.filter(({ kind }) => kind === "added");
-    assert.equal(added.length, 1);
+    assert.equal(added.length, 2);
+    assert.ok(added[0].text.includes("<form"));
+    assert.ok(added[1].text.includes(`via GET ${ESTIMATE}`));
     assert.ok(added[0].text.startsWith("<") && added[0].text.includes(ESTIMATE), added[0].text.slice(0, 80));
     assert.equal(segments.filter(({ kind }) => kind !== "added").map(({ text }) => text).join(""), html);
   });
@@ -298,6 +304,16 @@ describe("files over HTTP", () => {
 });
 
 describe("the playground", () => {
+  test("a buyer can see which form was withheld and what to ask before checkout", async () => {
+    const html = `<!doctype html><html><head><title>Shop</title><style>${"p{margin:0}".repeat(120)}</style></head>
+      <body><main><h1>Order a desk</h1><p>We deliver the desk to your home. Delivery fees apply.</p>
+      <form method="post" action="/orders" aria-label="Buy a desk"><button>Place order</button></form></main></body></html>`;
+    const preview = await inspectPage({ html, url: "https://example.com/shop", markdown: true });
+    assert.equal(preview.served.decision.omittedForms, 1);
+    assert.match(preview.served.body, /Markdown omits form 1 \(Buy a desk\)/);
+    assert.deepEqual(preview.questions.map(q => q.code), ["order_total", "mandatory_charges", "safe_retry"]);
+  });
+
   test("core does with each sample what the sample says", async () => {
     assert.ok(PRESETS.length >= 5);
     for (const { id, html, url, path, actions, expect } of PRESETS) {

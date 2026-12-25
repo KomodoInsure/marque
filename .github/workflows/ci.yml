@@ -89,7 +89,7 @@ jobs:
           if grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"; then
             echo "tarball contains unexpected adapter files"; exit 1
           fi
-          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md; do
+          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md package/cli/REHEARSE.md package/cli/rehearse.mjs package/cli/rehearse-worker.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
@@ -231,6 +231,9 @@ jobs:
           ./node_modules/.bin/marque audit --help | grep -q 'marque audit'
           ./node_modules/.bin/marque report --help | grep -q 'marque report'
           ./node_modules/.bin/marque measure --help | grep -q 'marque measure'
+          fixtures="$GITHUB_WORKSPACE/integration/fixtures"
+          ./node_modules/.bin/marque rehearse --task "$fixtures/stock-task.json" \
+            --site "$fixtures/stock-site.mjs" --runner "$fixtures/text-reader.mjs" --runs 2
           printf '%s\n' "$event" | ./node_modules/.bin/marque report --json > report.json
           node -e '
             const report = JSON.parse(require("fs").readFileSync("report.json", "utf8"));

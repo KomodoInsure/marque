@@ -230,6 +230,9 @@ function resultSection(r, headers, verbose) {
   if (markdown && isNum(r.markdown.htmlBytesAfter)) {
     pairs.push(["Compact HTML", `${fmtInt(r.markdown.htmlBytesAfter)} (${r.markdown.htmlPercentSaved}% smaller)`]);
   }
+  if (markdown && d.omittedForms > 0) {
+    pairs.push(["Omitted", `${plural(d.omittedForms, "visible form")} in Markdown. Open the original HTML to use ${d.omittedForms === 1 ? "it" : "them"}.`]);
+  }
   if (rewritten) {
     // Text, kept and removed items describe the compact HTML that Markdown is made from.
     if (isNum(before)) pairs.push([markdown ? "HTML text" : "Text length", before === after ? `${fmtInt(after)} chars (unchanged)` : `${change(before, after)} chars`]);
@@ -274,6 +277,28 @@ function configuredSection(r, verbose) {
   return table("Configured actions", pairs);
 }
 
+// --- Where actions are complete (only with --actions or --expect-action)
+
+/** How many actions the first bytes of the served page have complete, and by default only the ones that come later. */
+function availabilitySection(r, verbose) {
+  const a = r.actionAvailability;
+  if (!a) return [];
+  const windows = Object.entries(a.completeWithin);
+  const pairs = windows.map(([bytes, count]) => [`First ${Number(bytes) / 1024} KiB`, `${fmtInt(count)} of ${fmtInt(a.total)} complete`]);
+  const [[smallest]] = windows;
+  // Without --verbose, the sections on configured actions and assertions say why one is unavailable.
+  const entries = list(a.actions).filter(x => verbose || (x.status !== "unavailable" && x.within[smallest] !== true));
+  const shown = verbose ? entries : entries.slice(0, MAX_ENTRIES);
+  for (const x of shown) {
+    const why = x.reason ? ` (${clean(x.reason).replaceAll("_", " ").replace("html", "HTML")})` : "";
+    const place = x.status === "complete" ? `complete at byte ${fmtInt(x.completeAtBytes)}` : x.status === "unavailable" ? `unavailable${why}` : "position unknown, not counted";
+    pairs.push([x.source === "configured" ? `Entry ${x.index}` : `Expected ${x.index}`, `${clean(x.target)}: ${place}`]);
+  }
+  if (entries.length > shown.length) pairs.push(["More", `${fmtInt(entries.length - shown.length)} more with --verbose`]);
+  const served = a.format === "markdown" ? "Markdown" : r.markdown?.requested ? "HTML, the Markdown fallback" : "HTML";
+  return table(`Action availability (served ${served}, ${plural(a.servedBytes, "byte")})`, pairs);
+}
+
 // --- Assertions
 
 function assertionSection(r, verbose) {
@@ -302,6 +327,32 @@ function assertionSection(r, verbose) {
 // --- Findings and next step
 
 const EMPTY_MOUNT = "App mount is empty without JavaScript. Confirm key text with --expect-text.";
+const RESPONSE_PROBLEMS = {
+  invalid_response: "The response could not be inspected.",
+  status_not_200: "The response status must be 200.",
+  not_html: "The response must be text/html.",
+  unsupported_charset: "The page needs UTF-8 or US-ASCII.",
+  response_set_cookie: "The origin sends Set-Cookie. Check for a cookie-free public version.",
+  response_signed: "The response is signed and must stay intact.",
+  cache_control_malformed: "Cache-Control is malformed.",
+  cache_control_forbidden: "Cache-Control contains private, no-store or no-transform.",
+  cache_control_not_public: "Cache-Control lacks public. Only mark content public if it is identical for everyone.",
+  cdn_cache_control_malformed: "A CDN cache header is malformed.",
+  cdn_cache_control_forbidden: "A CDN cache header forbids rewriting.",
+  content_length_invalid: "Content-Length is invalid.",
+  too_large: "Content-Length exceeds --max-bytes.",
+  body_unavailable: "There is no readable body.",
+};
+
+function otherBlockers(decision, verbose) {
+  const others = list(decision?.blockers).slice(1);
+  if (!others.length) return [];
+  return ["Other blockers", ...others.flatMap(code => {
+    const message = RESPONSE_PROBLEMS[code] ?? clean(code);
+    return wrap(verbose ? `${message} [${clean(code)}]` : message, "  - ", "    ");
+  })];
+}
+
 /** Default text for findings whose own message lists selectors or scripts. */
 const REVIEW_TEXT = {
   unparsed_inline_hiding_css: "Removed style blocks contain CSS hiding rules Marque can't evaluate.",
@@ -394,7 +445,12 @@ export function formatHuman(r, { verbose = false } = {}) {
   sections.push(agentSection(r.agent), responseSection(r, headers, verbose));
   const optimized = verbose && headerMap(r.optimizedHeaders);
   if (optimized) sections.push(table("Local rewrite headers (simulated preview, not deployed)", allHeaderRows(optimized)));
-  sections.push(resultSection(r, headers, verbose), configuredSection(r, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));
+  sections.push(resultSection(r, headers, verbose), configuredSection(r, verbose), availabilitySection(r, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));
+  sections.push(otherBlockers(r.decision, verbose));
+  if (list(r.questions).length) {
+    sections.push(["Questions for the publisher (do not affect the verdict)", ...r.questions.flatMap(({ code, question }) =>
+      wrap(clean(question) + (verbose ? ` [${clean(code)}]` : ""), "  - ", "    "))]);
+  }
   if (r.nextAction) sections.push(["Next", ...wrap(nextText(r, verbose), "  ")]);
   if (!verbose && headers) {
     const more = isRewritten(r.decision) ? "more headers, removed scripts, and finding codes" : "more headers and details";

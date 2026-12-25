@@ -8,8 +8,10 @@ import { access, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as core from "../core/index.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
+import { responseBlockers } from "../core/policy.mjs";
 import {
-  STRUCTURAL_CHECK_ONLY, analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, isPlaceholderHost, readConfiguredActions, redactUrlPath,
+  ACTION_WINDOWS, STRUCTURAL_CHECK_ONLY, analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, isPlaceholderHost, locateActions,
+  readConfiguredActions, redactUrlPath,
 } from "./analyze.mjs";
 import { formatHuman, formatJson, sanitize } from "./format.mjs";
 import { extractSafeHeaders } from "./headers.mjs";
@@ -47,6 +49,8 @@ export const HELP = `Usage:
   marque audit --urls <file> | --sitemap <url-or-file> | --dir <path> --public
                                   Check many pages and list the paths to enroll (see marque audit --help)
   marque measure <url> [--rounds N] [--json]   Measure live bytes & TTFB (3 requests/round; see cli/MEASURE.md)
+  marque rehearse --task task.json --site site.mjs --runner runner.mjs
+                                  Check that an assistant can finish a task on a test site (see marque rehearse --help)
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
 would request it, and reports whether enrolling that exact path is safe.
@@ -360,7 +364,7 @@ const NEXT_ACTIONS = {
   status_not_200: `Skipped by policy: only 200 responses are rewritten; ${LEAVE}`,
   not_html: `Skipped by policy: the response is not text/html; ${LEAVE}`,
   unsupported_charset: `Skipped: only UTF-8 / US-ASCII pages are rewritten; ${LEAVE}`,
-  response_set_cookie: `Skipped by policy: the response sets a cookie (personalized); ${LEAVE}`,
+  response_set_cookie: "Skipped by policy: the origin sends Set-Cookie. Use a cookie-free public response or a static build. Keep personalized paths unenrolled.",
   response_signed: `Skipped by policy: signed responses are never rewritten; ${LEAVE}`,
   cache_control_malformed: `Skipped by policy: Cache-Control is malformed; fix the header or ${LEAVE}`,
   cache_control_forbidden: `Skipped by policy: Cache-Control forbids the rewrite (private / no-store / no-transform); ${LEAVE}`,
@@ -655,6 +659,41 @@ function recordDelivery(report, left, html, markdown) {
   });
 }
 
+/**
+ * Fill in report.actionAvailability: how early in the page that is served each
+ * configured or expected action is complete. It only describes the page and never
+ * changes the verdict, so a failure here leaves it null.
+ */
+function recordAvailability(report, { analysis, problems, output, format }) {
+  const entries = (report.configuredActions?.entries ?? []).filter(entry => entry.status !== "not_matched");
+  const assertions = report.assertions.filter(a => a.kind === "expect-action");
+  const servedBytes = report.decision.bytesAfter;
+  let located;
+  try {
+    const byteOffset = servedBytes - Buffer.byteLength(output, "utf8"); // of a BOM, which decoding dropped
+    located = locateActions({ analysis, output, format, problems: problems ?? [], assertions, byteOffset });
+  } catch {
+    return;
+  }
+  if (located.configured.length !== entries.length || located.expected.length !== assertions.length) return;
+  const configured = located.configured.map((found, i) => {
+    const { index, endpoint, status, reason } = entries[i];
+    // Core's own account says more than that the action is missing.
+    const useReason = found.status === "unavailable" && status === "not_delivered" && reason && !(format === "markdown" && reason.startsWith("html_"));
+    const cause = useReason ? reason : found.reason;
+    return { source: "configured", index, target: endpoint, ...found, reason: cause };
+  });
+  const expected = located.expected.flatMap((found, index) => (found === null ? [] : [{ source: "expect-action", index, target: assertions[index].target, ...found }]));
+  const actions = [...configured, ...expected];
+  report.actionAvailability = {
+    format,
+    servedBytes,
+    total: actions.length,
+    completeWithin: Object.fromEntries(ACTION_WINDOWS.map(window => [window, actions.filter(x => x.within[window] === true).length])),
+    actions,
+  };
+}
+
 function baseReport(plan) {
   return {
     tool: "marque check",
@@ -796,6 +835,8 @@ export async function check(plan, io = {}) {
   }
   const page = pageOptions(plan, configured);
   report.findings = noMatchFindings(report);
+  // It stays null unless a rewritten page is served.
+  if (configured.contracts.length > 0 || plan.assertions?.expectAction?.length > 0) report.actionAvailability = null;
 
   let response;
   let originalBytes = null;
@@ -864,6 +905,12 @@ export async function check(plan, io = {}) {
     result = response;
   }
   const rewritten = result !== response;
+  if (!rewritten && coreDecision?.outcome === "bypass") {
+    // Capture independent response problems before release cancels the body.
+    // Retain the primary reason, including a refusal on the request side.
+    const reasons = new Set([coreDecision.reason, ...responseBlockers(response, plan.maxBytes)]);
+    if (reasons.size > 1) coreDecision.blockers = [...reasons];
+  }
   if (!rewritten) release(); // never read an ineligible body
 
   let transformedOutput = null;
@@ -881,8 +928,10 @@ export async function check(plan, io = {}) {
     decision = {
       outcome: String(coreDecision.outcome ?? "unknown"),
       reason: String(coreDecision.reason ?? "unspecified"),
+      ...(coreDecision.blockers && { blockers: coreDecision.blockers }),
       bytesBefore: typeof coreDecision.bytesBefore === "number" ? coreDecision.bytesBefore : null,
       bytesAfter: typeof coreDecision.bytesAfter === "number" ? coreDecision.bytesAfter : null,
+      ...(coreDecision.format === "markdown" && coreDecision.omittedForms > 0 && { omittedForms: coreDecision.omittedForms }),
       source: "core",
     };
   } else {
@@ -924,6 +973,7 @@ export async function check(plan, io = {}) {
   }
   const originalHtml = new TextDecoder("utf-8").decode(originalBytes);
   let analysis;
+  let htmlAnalysis;
   try {
     let transformedHtml = transformedOutput;
     if (plan.markdown) {
@@ -933,7 +983,8 @@ export async function check(plan, io = {}) {
       }));
     }
     const input = { assertions: plan.assertions, baseUrl: plan.url.href };
-    analysis = analyzeHtml({ originalHtml, transformedHtml, ...input, configuredActions: configured.contracts, coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined });
+    htmlAnalysis = analyzeHtml({ originalHtml, transformedHtml, ...input, configuredActions: configured.contracts, coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined });
+    analysis = htmlAnalysis;
     recordDelivery(report, htmlActions, analysis.configuredActions);
     if (plan.markdown) analysis = withMarkdown(analysis, report, markdownServed ? transformedOutput : null, input);
     if (markdownServed) recordDelivery(report, htmlActions, analysis.configuredActions, analysis.configuredInMarkdown);
@@ -947,6 +998,13 @@ export async function check(plan, io = {}) {
   report.actions = analysis?.actions ?? null;
   report.removedAssets = analysis?.removedAssets ?? null;
   report.stats = analysis?.stats ?? null;
+  if (htmlAnalysis.questions) report.questions = htmlAnalysis.questions;
+  if (report.actionAvailability === null) recordAvailability(report, {
+    analysis: htmlAnalysis,
+    problems: markdownServed ? analysis.configuredInMarkdown : analysis.configuredActions,
+    output: transformedOutput,
+    format: markdownServed ? "markdown" : "html",
+  });
 
   // Re-derive the verdict defensively: the strictest signal wins.
   let verdict = analysis?.status === "blocked" ? "blocked" : analysis?.status === "review" ? "review" : "pass";
@@ -1210,8 +1268,12 @@ export async function runCheck(argv, io = {}) {
   return report.exitCode;
 }
 
-/** `marque` entry: `audit`, `report` and `measure` are loaded only when asked for; all else is `check`. */
+/** Load each subcommand only when requested. Default to `check`. */
 export async function runCli(argv, io = {}) {
+  if (argv[0] === "rehearse") {
+    const { runRehearse } = await import("./rehearse.mjs");
+    return runRehearse(argv.slice(1), io);
+  }
   if (argv[0] === "audit") {
     const { runAudit } = await import("./audit.mjs");
     return runAudit(argv.slice(1), io);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { shouldOptimize } from "./index.mjs";
 import {
   parseDirectives, directives, responseEligibility, CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, UNSAFE_REQUEST_HEADERS,
-  requestEligibility, inspectResponseEligibility, inspectRequestDelivery, DELIVERY_MODES, defensiveAgentOptions,
+  requestEligibility, inspectResponseEligibility, responseBlockers, inspectRequestDelivery, DELIVERY_MODES, defensiveAgentOptions,
   isNavigationRequest,
 } from "./policy.mjs";
 
@@ -381,6 +381,27 @@ test("inspectResponseEligibility: eligible responses report the charset", () => 
   assertResponse(page({ "Content-Type": 'text/html; charset="us-ascii"' }), 1e6, { ok: true, charset: "us-ascii" }, "ascii");
   assertResponse(page({ "Content-Length": "8" }), 8, { ok: true, charset: null }, "length at cap");
   assertResponse(page({ "Surrogate-Control": 'max-age=600, content="ESI/1.0"' }), 1e6, { ok: true, charset: null }, "cdn ok");
+});
+
+test("the publisher can inspect every independent refusal without changing the first denial", () => {
+  const response = page({
+    "Set-Cookie": "session=PRIVATE", "Cache-Control": "private, no-store", Signature: "PRIVATE",
+    "CDN-Cache-Control": "no-transform", "Surrogate-Control": "private", "Content-Length": "400",
+  }, { status: 403 });
+  assert.deepEqual(responseBlockers(response, 32), [
+    "status_not_200", "response_set_cookie", "response_signed", "cache_control_forbidden",
+    "cache_control_not_public", "cdn_cache_control_forbidden", "too_large",
+  ]);
+  assert.equal(response.bodyUsed, false);
+  assert.deepEqual(inspectResponseEligibility(response, 32), { ok: false, reason: "status_not_200" });
+  assert.deepEqual(responseBlockers(page()), []);
+  assert.deepEqual(responseBlockers(page({ "Cache-Control": '"bad', "Content-Length": "1e20" }), 32),
+    ["cache_control_malformed", "content_length_invalid"]);
+  let tried = false;
+  const early = { status: 302, headers: { get() { tried = true; throw Error("unavailable"); } } };
+  assert.equal(inspectResponseEligibility(early).reason, "status_not_200");
+  assert.equal(tried, false);
+  assert.deepEqual(responseBlockers(early), ["status_not_200", "invalid_response"]);
 });
 
 test("inspectResponseEligibility: invalid_response, including throwing getters", () => {

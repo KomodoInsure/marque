@@ -305,6 +305,21 @@ describe("--urls", () => {
     assert.ok(!(out + (await audit(["--urls", list], io)).out).includes("private-host"));
   });
 
+  test("an audit counts every independent blocker once per page", async () => {
+    const list = await tempFile([SITE + "/one", SITE + "/two"].join("\n"));
+    const io = { fetch: async () => new Response(PASS_HTML, { headers: { "content-type": "text/html", "set-cookie": SECRET } }) };
+    const { report, out } = await audit(["--urls", list, "--json"], io);
+    assert.equal(report.counts.bypass, 2);
+    assert.ok(!out.includes(SECRET));
+    for (const page of report.pages) {
+      assert.equal(page.reason, "response_set_cookie");
+      assert.deepEqual(page.blockers, ["response_set_cookie", "cache_control_not_public"]);
+    }
+    for (const code of report.pages[0].blockers) assert.equal(report.topFindings.find(f => f.code === code)?.pages, 2);
+    const human = await audit(["--urls", list], io);
+    assert.match(flat(human.out), /\/one \(response_set_cookie, cache_control_not_public\)/);
+  });
+
   test("token-like, long and malformed paths are withheld", async () => {
     const token = "0123456789abcdef0123456789abcdef";
     const list = await tempFile([`/ok`, `/share/${token}`, `/${"long-".repeat(40)}`, `/a//b`].map(p => SITE + p).join("\n"));

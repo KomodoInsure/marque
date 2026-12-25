@@ -639,20 +639,22 @@ function readForms(tokens, isHidden) {
       // The first one with an address counts, also in content that is not shown.
       if (frame.metadata && page.baseHref === undefined && Object.hasOwn(t.attrs, "href")) {
         page.baseHref = get("href");
+        page.baseEnd = t.next;
         page.hasUnknownBase = hasUnknownReference(t.attrs.href);
       }
       return;
     }
     if (!frame.skip) {
       applyHiding(frame, parent);
-      onElement(name, get, parent, frame, t.attrs);
+      onElement(name, get, parent, frame, t);
     }
     if (VOID_ELEMENTS.has(name) || (frame.foreign && t.selfClosing)) return;
     open.stack.push(frame);
     if (open.stack.length > MAX_DEPTH) throw new Limit("too_deep");
   };
 
-  const onElement = (name, get, parent, frame, attrs) => {
+  const onElement = (name, get, parent, frame, token) => {
+    const { attrs } = token;
     if (BLOCK.has(name) || name === "br" || controlRole(name) !== null) for (const sink of parent.sinks) feed(sink, " ");
     const collect = () => {
       const sink = makeSink();
@@ -669,7 +671,7 @@ function readForms(tokens, isHidden) {
         if (page.forms.length === MAX_FORMS) throw new Limit("too_many_forms");
         const form = {
           get, hidden: frame.hidden, unclear: frame.unclear, shadow: frame.shadow, nested: false, controls: [], heading: null, legend: null,
-          flaw: hasUnknownAttribute(attrs, FORM_ATTRS) ? "ambiguous_character_reference" : null,
+          flaw: hasUnknownAttribute(attrs, FORM_ATTRS) ? "ambiguous_character_reference" : null, token, endToken: null,
         };
         page.forms.push(form);
         if (form.shadow) return; // reported, but not read
@@ -733,6 +735,7 @@ function readForms(tokens, isHidden) {
     if (page.controls.length === MAX_CONTROLS) throw new Limit("too_many_controls");
     const type = asciiLower(get("type") ?? "");
     const control = {
+      token,
       role,
       type: name === "input" ? (INPUT_TYPES.has(type) ? type : "text") : name,
       get,
@@ -795,7 +798,10 @@ function readForms(tokens, isHidden) {
       if (t.name === "form") {
         // Elements left open inside a form stay open, so a stray </form> never ends a hidden <div>.
         const k = open.stack.findLastIndex(frame => frame.name === "form");
-        if (!top.shadow && !top.skip) current = null;
+        if (!top.shadow && !top.skip) {
+          if (current) current.endToken = t;
+          current = null;
+        }
         if (k > 0) open.stack.splice(k, 1);
       } else open.end(t.name);
     }
@@ -1213,13 +1219,14 @@ function uriTemplate(endpoint, fields) {
 
 const toolnameOf = form => /^[\w.-]{1,128}$/.exec(form.get("toolname")?.trim() ?? "")?.[0] ?? null;
 
-function titleOf(form, endpoint) {
+function titleOf(form, endpoint, publicLabelOnly = false) {
   const submit = form.controls.find(c => c.role === "submit" && !c.hidden && !c.disabled);
   return (
     display(form.get("aria-label") ?? "", 120) ||
     display(form.legend?.text ?? "", 120) ||
     display(form.heading?.text ?? "", 120) ||
-    display((submit && submitText(submit)) ?? "", 120) ||
+    display((submit && (!publicLabelOnly || submit.type === "button") && submitText(submit)) || "", 120) ||
+    (publicLabelOnly && "Form") ||
     toolnameOf(form) ||
     display(endpoint ?? "Form", 120)
   );
@@ -1246,14 +1253,42 @@ function refusalOf(form, method, address) {
   return controls.some(c => c.unclear && !c.hidden && (c.role === "field" || c.role === "submit")) ? "form_visibility_unclear" : null;
 }
 
+/** Where a form is in its page, see extractActions(). */
+function placeOf({ token, endToken, controls, get }, baseEnd, addresses, endpoint) {
+  const start = token.start ?? null;
+  const end = endToken?.next ?? null;
+  const isWhole = start !== null && end !== null && controls.every(c => c.token.start > start && c.token.next < end);
+  if (!isWhole) return { start, end: null };
+  if (baseEnd > end) {
+    // A short read ending at </form> would still resolve relative URLs against the document.
+    const earlier = resolveEndpoint(get("action"), { ...addresses, base: addresses.document });
+    if (earlier.reason !== null || earlier.endpoint !== endpoint) return { start, end, baseEnd };
+  }
+  return { start, end };
+}
+
+/** Tell a caller's `onEntry` where each action is. Its errors change nothing. */
+function reportEntries(onEntry, entries) {
+  for (const { action, place } of entries) {
+    try {
+      onEntry(action, place);
+    } catch {
+      // The actions are the result; this only says where they are.
+    }
+  }
+}
+
 /**
  * extractActions() for a page that is already tokenized. `tokens` are
- * inspectHtml()'s, of which comments may be left out. `timer` is optimize()'s
+ * inspectHtml()'s, of which comments may be left out. For `options.onEntry` tag
+ * tokens need the `start` and `next` that inspectHtml() gives `onSpan` right after
+ * each token; without them no place is known. `timer` is optimize()'s
  * alone, and measures how long the page's <style> elements take to read.
  */
 export function extractActionsFromTokens(tokens, options, timer = null) {
   const actions = [];
   const rejected = [];
+  const entries = typeof options?.onEntry === "function" ? [] : null; // where each action is, only when asked for
   const result = reason => ({ actions, rejected, reason });
   try {
     if (!tokens.some(t => t.kind === "tag" && t.name === "form" && !t.inert)) return result("ok");
@@ -1272,23 +1307,29 @@ export function extractActionsFromTokens(tokens, options, timer = null) {
       const method = (form.get("method") ?? "").trim().toUpperCase().replace(/[^A-Z]/g, "").slice(0, 16) || "GET";
       const address = resolveEndpoint(form.get("action"), addresses);
       const { endpoint } = address;
-      const title = titleOf(form, endpoint);
       const toolname = toolnameOf(form);
       let reason = refusalOf(form, method, address);
       if (reason === null && actions.length === MAX_ACTIONS) reason = "too_many_actions";
       if (reason === null) {
         try {
           const fields = describeFields(form);
+          const title = titleOf(form, endpoint);
           const description = display(form.get("tooldescription") ?? "", MAX_DESCRIPTION) || null;
-          actions.push({ title, toolname, description, method, endpoint, uriTemplate: uriTemplate(endpoint, fields), fields });
+          const action = { title, toolname, description, method, endpoint, uriTemplate: uriTemplate(endpoint, fields), fields };
+          actions.push(action);
+          entries?.push({ action, place: placeOf(form, page.baseEnd, addresses, endpoint) });
           continue;
         } catch (error) {
           if (!(error instanceof Refusal)) throw error;
           ({ reason } = error);
         }
       }
+      // An omission notice may quote this name. Never use an endpoint, an
+      // input's value or a machine tool name in place of a public label.
+      const title = titleOf(form, null, true);
       rejected.push({ reason, title, toolname, method, endpoint, visible: !form.hidden });
     }
+    if (entries !== null) reportEntries(options.onEntry, entries);
     return result("ok");
   } catch (error) {
     actions.length = rejected.length = 0;
@@ -1297,7 +1338,7 @@ export function extractActionsFromTokens(tokens, options, timer = null) {
 }
 
 /** A page's tokens but its comments, inspectHtml()'s reason, and whether there were too many tokens to keep. */
-function readTokens(html, maxBytes) {
+function readTokens(html, maxBytes, withPlaces = false) {
   const tokens = [];
   let overflow = false;
   const { reason } = inspectHtml(html, {
@@ -1308,6 +1349,12 @@ function readTokens(html, maxBytes) {
       if (tokens.length < MAX_TOKENS) tokens.push(t);
       else overflow = true;
     },
+    // It follows the token of the same tag.
+    ...(withPlaces && {
+      onSpan({ start, next }) {
+        if (!overflow) Object.assign(tokens[tokens.length - 1], { start, next });
+      },
+    }),
   });
   return { tokens, reason, overflow };
 }
@@ -1340,8 +1387,13 @@ function readTokens(html, maxBytes) {
  * root-relative actions are resolved. `isHidden(name, attrs)` may report elements
  * hidden by something this module does not read, such as an external stylesheet,
  * with true or "unclear"; `attrs` holds the raw attribute values.
+ *
+ * `onEntry(action, { start, end, baseEnd })` is called for each of `actions`, in their order,
+ * so that html.slice(start, end) is its <form> element. `end` is null when that is
+ * not the whole form: it is never closed, or a control elsewhere belongs to it.
+ * `baseEnd` is present only when a later <base> changes the endpoint.
  * @param {string} html
- * @param {{ url?: string | URL | null, allowedOrigins?: string[], maxBytes?: number, isHidden?: (name: string, attrs: Record<string, string>) => boolean | "unclear" }} [options]
+ * @param {{ url?: string | URL | null, allowedOrigins?: string[], maxBytes?: number, isHidden?: (name: string, attrs: Record<string, string>) => boolean | "unclear", onEntry?: (action: object, place: { start: number, end: number | null, baseEnd?: number }) => void }} [options]
  */
 export function extractActions(html, options) {
   return extractActionsWithTimer(html, options, null);
@@ -1351,7 +1403,7 @@ export function extractActions(html, options) {
 export function extractActionsWithTimer(html, options, timer) {
   const fail = reason => ({ actions: [], rejected: [], reason });
   try {
-    const { tokens, reason, overflow } = readTokens(html, options?.maxBytes);
+    const { tokens, reason, overflow } = readTokens(html, options?.maxBytes, typeof options?.onEntry === "function");
     if (UNREADABLE.has(reason)) return fail(reason);
     return overflow ? fail("too_many_tokens") : extractActionsFromTokens(tokens, options, timer);
   } catch {
@@ -1367,6 +1419,14 @@ export function extractActionsWithTimer(html, options, timer) {
 // invisible character, or starting with a quote) is written as a JSON string.
 
 const HEADING = "## Actions";
+// With declared actions a page has them in a section before its text, which the first line
+// ends, and its own forms in a last section, which the second line announces.
+// core/markdown.mjs escapes "<!" in the page's text, so outside a code block only Marque
+// writes these lines.
+const END_OF_SECTION = "<!-- End of actions -->";
+const OWN_FORMS = "<!-- Forms on this page -->";
+// Shared with the CLI's text checks. Neither comment is part of the page's visible text.
+export const MARKDOWN_ACTION_MARKERS = Object.freeze({ heading: HEADING, end: END_OF_SECTION, native: OWN_FORMS });
 const COLUMNS = ["Parameter", "Label", "Type", "Required", "Default", "Values"];
 const TABLE_HEADER = `| ${COLUMNS.join(" | ")} |`;
 const TABLE_RULE = `|${" --- |".repeat(COLUMNS.length)}`;
@@ -1382,6 +1442,17 @@ const uncode = text => (text[0] === '"' ? JSON.parse(text) : text);
 
 const escapeInline = text => text.replace(/[\\`*_[\]<>|~#]|&(?=#?[a-zA-Z0-9]+;)/g, "\\$&");
 const unescapeInline = text => text.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+
+/** A way back to the actual page. Never turn a refused form into an action. */
+export function renderFormNotice(forms, pageUrl) {
+  if (!forms.length) return "";
+  const labels = forms.map(({ title }, i) => {
+    const name = title === "Form" ? "" : ` (${escapeInline(title)})`;
+    return `form ${i + 1}${name}`;
+  });
+  const page = pageUrl ? `[original HTML page](${pageUrl})` : "original HTML page";
+  return `Markdown omits ${labels.join(", ")}. Open the ${page} in a browser to use ${forms.length === 1 ? "it" : "them"}.`;
+}
 
 function valuesCell(field) {
   if (!field.options) return "";
@@ -1422,6 +1493,11 @@ export function renderActions(actions) {
   return [HEADING, ...new Set(actions.map(renderAction))].join("\n\n");
 }
 
+/** The section of declared actions that comes before the page's text, with the line that ends it. */
+export const renderLeadingActions = actions => `${renderActions(actions)}\n\n${END_OF_SECTION}`;
+/** The section of the page's own forms that ends a page with such a section, with the line that announces it. */
+export const renderOwnActions = actions => `${OWN_FORMS}\n\n${renderActions(actions)}`;
+
 const CODE = "`([^`]*)`";
 const readCodes = cell => [...cell.matchAll(new RegExp(CODE, "g"))].map(m => uncode(m[1]));
 const OPTION = /(?:^|, )(?:\*((?:\\.|[^*\\])*)\*: )?`([^`]*)`(?:: ((?:\\.|[^`*\\])*?))?(?=, [`*]|$)/g;
@@ -1457,21 +1533,68 @@ function readRow(line) {
 }
 
 /**
- * The actions in the last "## Actions" section of a Markdown page, in the shape
- * extractActions() returns. An entry that cannot be read is left out, so a
- * damaged one never passes for the original. `uriTemplate` is null when the entry
- * has fields but no query template, or one for another method. Never throws.
- * @param {string} markdown
+ * Where the entries of the page's "## Actions" sections are, as { from, to }. The
+ * first is before the page's text: the one that END_OF_SECTION ends. Then a second
+ * counts only right after OWN_FORMS. Without such a first one it is the last section
+ * alone. A heading in a code block is none.
  */
-export function parseMarkdownActions(markdown) {
-  const lines = typeof markdown === "string" ? markdown.split("\n") : [];
-  const start = lines.lastIndexOf(HEADING);
-  if (start === -1) return [];
-  const actions = [];
-  const entries = lines.slice(start + 1).join("\n").split(/^### /m).slice(1);
-  for (const entry of entries) {
+function findSections(markdown) {
+  const end = markdown.length;
+  let leading = null;
+  let own = null;
+  let last = null;
+  let candidate = -1; // the start of what may turn out to be the leading section
+  let isAnnounced = false; // only blank lines since OWN_FORMS
+  let fence = 0; // the length of the open code fence
+  for (let at = 0; at <= end; ) {
+    const newline = markdown.indexOf("\n", at);
+    const next = newline === -1 ? end : newline;
+    const line = markdown.slice(at, next);
+    const ticks = line.startsWith("```") ? /^(`+)([^`]*)$/.exec(line) : null;
+    if (fence > 0) {
+      if (ticks && ticks[1].length >= fence && ticks[2].trim() === "") fence = 0;
+    } else {
+      if (ticks) {
+        fence = ticks[1].length;
+        candidate = -1; // no section has code blocks
+      } else if (line === HEADING) {
+        last = { from: Math.min(next + 1, end), to: end };
+        if (isAnnounced) own = last;
+        candidate = last.from;
+      } else if (line === END_OF_SECTION && candidate !== -1) {
+        leading ??= { from: candidate, to: at };
+        candidate = -1;
+      }
+      isAnnounced = line === OWN_FORMS || (isAnnounced && line === "");
+    }
+    at = next + 1;
+  }
+  return (leading === null ? [last] : [leading, own]).filter(section => section !== null);
+}
+
+/**
+ * The actions in the "## Actions" sections of a Markdown page, in the shape
+ * extractActions() returns. When the page has declared actions, those are the section
+ * Marque puts before the page's text and the one it adds for the page's own forms, else
+ * only the last section. An entry that cannot be read
+ * is left out, so a damaged one never passes for the original. `uriTemplate` is null
+ * when the entry has fields but no query template, or one for another method. Never throws.
+ *
+ * `options.onEntry(action, { start, end })` is called for each of them, in their order:
+ * markdown.slice(start, end) is the entry from its "### " to its last character.
+ * @param {string} markdown
+ * @param {{ onEntry?: (action: object, place: { start: number, end: number }) => void }} [options]
+ */
+export function parseMarkdownActions(markdown, options) {
+  const found = [];
+  const places = (typeof markdown === "string" ? findSections(markdown) : []).flatMap(section => {
+    const starts = [...markdown.slice(section.from, section.to).matchAll(/^### /gm)].map(match => section.from + match.index);
+    return starts.map((start, i) => ({ start, end: starts[i + 1] ?? section.to }));
+  });
+  for (const place of places) {
+    while (markdown[place.end - 1] === "\n") place.end--;
     try {
-      const [heading, ...rest] = entry.split("\n");
+      const [heading, ...rest] = markdown.slice(place.start + "### ".length, place.end).split("\n");
       const [, title, tool] = /^(.*?)(?: \(`([^`]*)`\))?$/.exec(heading);
       const bullets = new Map();
       const table = [];
@@ -1489,7 +1612,7 @@ export function parseMarkdownActions(markdown) {
       let uriTemplate = null;
       if (template) uriTemplate = template[1] === method ? template[2] : null;
       else if (rows.length === 0 && !bullets.has("Query template")) uriTemplate = endpoint; // nothing to fill in
-      actions.push({
+      const action = {
         title: unescapeInline(title),
         toolname: tool === undefined ? null : uncode(tool),
         description: description === undefined ? null : unescapeInline(description),
@@ -1497,12 +1620,14 @@ export function parseMarkdownActions(markdown) {
         endpoint,
         uriTemplate,
         fields: rows.map(readRow),
-      });
+      };
+      found.push({ action, place });
     } catch {
       // Not an entry renderAction() wrote.
     }
   }
-  return actions;
+  if (typeof options?.onEntry === "function") reportEntries(options.onEntry, found);
+  return found.map(({ action }) => action);
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,9 +1930,11 @@ function renderControl(field, escape) {
   return `<p><label>${label} <select ${name}${required}>${options.join("")}</select></label></p>`;
 }
 
+const endpointPath = action => action.endpoint[0] === "/" ? action.endpoint : new URL(action.endpoint).pathname;
+
 function renderForm(action, asciiOnly) {
   const escape = text => escapeHtml(text, asciiOnly);
-  const endpoint = action.endpoint[0] === "/" ? action.endpoint : new URL(action.endpoint).pathname;
+  const endpoint = endpointPath(action);
   const description = action.description ? `<p>${escape(action.description)}</p>` : "";
   const controls = action.fields.map(field => renderControl(field, escape)).join("");
   return (
@@ -1816,13 +1943,125 @@ function renderForm(action, asciiOnly) {
   );
 }
 
+// Plain text survives readers that discard every form, attribute and link target.
+// Keep machine values distinct from their display names. Quote punctuation and
+// preserve significant spaces that HTML rendering would otherwise collapse.
+function literal(value) {
+  if (/^[\p{L}\p{N}._~-]+$/u.test(value)) return value;
+  return JSON.stringify(value).replace(/^" +| +"$| {2,}/g, part => part.replaceAll(" ", "\\u0020"));
+}
+
+function describeChoice(field) {
+  const { name, label, type, required } = field;
+  const initial = field.default ?? field.defaultValue;
+  const redundant = name.toLowerCase().replace(/_id$/, "") === label.toLowerCase();
+  const key = (required ? "required " : "optional ") + name + (redundant ? "" : ` (${label})`);
+  if (type === "checkbox") {
+    return `${key} = ${literal(field.value)} when checked${required ? "" : ", omitted otherwise"}${field.checked ? " (checked by default)" : ""}`;
+  }
+  const fallback = initial == null ? "" : ` (default ${literal(String(initial))})`;
+  if (type === "select") {
+    const choices = field.options.map(({ value, label }) => literal(value) + (value.toLowerCase() === label.toLowerCase() ? "" : ` (${label})`));
+    return `${key} = ${choices.join(" or ")}${fallback}`;
+  }
+  const { min, max, step = 1 } = field;
+  const range = min != null ? (max != null ? `${min} to ${max}` : `at least ${min}`) : max != null ? `at most ${max}` : "a number";
+  // A number input's steps start at min, then its initial value, then zero.
+  const base = min == null ? ` from ${initial ?? 0}` : "";
+  return `${key} = ${range} in steps of ${step}${base}${fallback}`;
+}
+
+function instructionText(action) {
+  return `${action.title} via GET ${endpointPath(action)} with ${action.fields.map(describeChoice).join(", ")}.`;
+}
+
+function renderInstruction(action, asciiOnly) {
+  // Some text extractors concatenate adjacent nodes, even across block tags.
+  return `\n<p data-marque-action>${escapeHtml(instructionText(action), asciiOnly)}</p>\n`;
+}
+
 /**
- * Declared actions, or their contracts, as one <section> of plain GET forms. No
- * element has an id. With `asciiOnly`, other characters are numeric references.
+ * Which injected contracts lack a visible instruction matching the form?
+ * Read back the actual text, ignoring attributes, scripts, hidden content and
+ * instructions inside forms. Native duplicates need no generated instruction.
  */
+export function inconsistentInstructions(tokens, injected, forms) {
+  if (!injected.length) return [];
+  const lines = new Set();
+  let inForm = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind !== "tag" || t.inert) continue;
+    if (t.name === "form") inForm = !t.end;
+    if (inForm || t.name !== "p" || t.end || !Object.hasOwn(t.attrs, "data-marque-action")) continue;
+    const text = tokens[i + 1], end = tokens[i + 2];
+    if (text?.kind === "text" && text.nonChrome && end?.kind === "tag" && end.end && end.name === "p") {
+      lines.add(decodeText(text.text));
+    }
+  }
+  return injected.filter(expected => {
+    const line = instructionText(expected);
+    return !lines.has(line) || !forms.some(form => {
+      if (form.endpoint !== expected.endpoint || compareActionContracts(expected, form) !== null) return false;
+      // The general comparison ignores labels, numeric bounds and defaults.
+      // The instruction promises all three.
+      try { return instructionText(form) === line; } catch { return false; }
+    });
+  });
+}
+
+/** First declared action missing or changed in a finished HTML or Markdown file. */
+export function actionProblem(expected, found) {
+  for (const action of expected) {
+    const matches = found.filter(candidate => candidate.endpoint === action.endpoint);
+    if (!matches.length) return "action_missing";
+    const problems = matches.map(candidate => compareActionContracts(action, candidate));
+    if (!problems.includes(null)) return problems[0];
+  }
+  return null;
+}
+
+/**
+ * Static builders must verify the actual bytes they are about to publish. For
+ * injected forms the instructions must still match. For a pre-existing form,
+ * only the original with its styles can tell us whether it really was visible.
+ */
+export function htmlActionProblem({ html, originalHtml, expected, options, snapshot }) {
+  const { url, maxBytes } = options;
+  const { tokens, reason, overflow } = readTokens(html, maxBytes);
+  if (overflow || UNREADABLE.has(reason)) return "action_missing";
+  const found = extractActionsFromTokens(tokens, { url }).actions;
+  const problem = actionProblem(expected, found);
+  if (problem !== null) return problem;
+
+  let injected = expected;
+  if (snapshot.skippedDuplicate !== 0 || snapshot.applied !== expected.length) {
+    const native = extractActions(originalHtml, { url, maxBytes });
+    injected = admitDeclaredActions(selectDeclaredActions(options), native).contracts;
+    const added = new Set(injected.map(action => action.endpoint));
+    for (const action of expected) {
+      if (added.has(action.endpoint)) continue;
+      const issue = actionProblem([action], native.actions);
+      if (issue === null) continue;
+      if (issue !== "action_missing") return issue;
+      return native.rejected.find(form => form.visible && form.endpoint === action.endpoint)?.reason ?? issue;
+    }
+  }
+  return inconsistentInstructions(tokens, injected, found).length ? "instruction_mismatch" : null;
+}
+
+function renderParts(actions, asciiOnly) {
+  return {
+    forms: SECTION_START + actions.map(action => renderForm(action, asciiOnly)).join("") + SECTION_END,
+    instructions: actions.map(action => renderInstruction(action, asciiOnly)).join(""),
+  };
+}
+
+/** Preview both pieces together. On a page the instructions go in the main text. */
 export function renderDeclaredActionsHtml(actions, options) {
   if (actions.length === 0) return "";
-  return SECTION_START + actions.map(action => renderForm(action, options?.asciiOnly === true)).join("") + SECTION_END;
+  const { forms, instructions } = renderParts(actions, options?.asciiOnly === true);
+  return forms + instructions;
 }
 
 /** A declared action exactly as extractActions() describes its form. */
@@ -1928,26 +2167,65 @@ export function declaredStatus(reason, { configured = 0, applied = 0, skippedDup
 // Open elements a section must not be put into, besides SKIPPED ones: it would change their meaning or not be shown.
 const CLOSED_TO_SECTIONS = new Set("a caption details dl label menu ol plaintext summary table tbody td template tfoot th thead tr ul".split(" "));
 
+// What may come before a page's content without being part of it.
+const BEFORE_CONTENT = new Set("base basefont bgsound head html link meta noframes noscript script style template title".split(" "));
+// Elements a section can precede when a page has no <body> tag. Like the section, they start the body and close nothing.
+const FIRST_CONTENT = new Set(
+  ("address article aside blockquote center details dialog dir div dl fieldset figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr main menu " +
+    "nav ol p pre search section table ul").split(" "),
+);
+
+// A reader that extracts the article often drops the page header and even the
+// first child of <main> (a hero). Follow the majority of the prose through its
+// wrappers, then use the first paragraph there or in its first prose section.
+// Count text once, and roll totals up once, even for deeply nested documents.
+const PROSE_BLOCKS = new Set(["#root", "main", "article", "section", "div"]);
+function leadOf(blocks) {
+  let main = null;
+  for (let i = blocks.length - 1; i > 0; i--) {
+    const child = blocks[i];
+    const { parent } = child;
+    parent.size += child.size;
+    if (child.size >= (parent.largest?.size ?? 0)) parent.largest = child;
+    if (child.paragraph !== undefined) parent.firstChildParagraph = child.paragraph;
+    if (child.main && child.size >= (main?.size ?? 0)) main = child;
+  }
+  let block = main ?? blocks[0];
+  while (block.largest && block.largest.size > block.size / 2) block = block.largest;
+  return block.paragraph ?? block.firstChildParagraph ?? block.start;
+}
+
 /**
- * Where a section can be added to a page, or -1, the raw <base href> in effect, and
- * whether an earlier one is in <select> or in HTML inside <svg> or <math>, where
- * parsers disagree on whether it counts.
- * It goes before the last </main> where a section is shown and keeps its meaning,
- * else before such a </body>, else before </html> or at the end if those are left out.
+ * Where a section can be added to a page, best place first, the raw <base href> in
+ * effect, and whether an earlier one is in <select> or in HTML inside <svg> or <math>,
+ * where parsers disagree on whether it counts.
+ *
+ * The best place is ahead of all content, so that a reader that cuts the page short
+ * still gets the section: right after the <body> tag, or before the first element when
+ * that tag is left out. The other one is before the last </main> where a section is shown
+ * and keeps its meaning, else before such a </body>, else before </html> or at the end if
+ * those are left out. A page without this second place has none: its structure is in doubt.
  * Follows readForms() in what is open, and html.mjs in what is a tag at all.
  */
 function surveyPage(html, maxBytes) {
-  const root = { name: "#root", foreign: false, skip: false, shadow: false, blocks: false, metadata: true, inertBase: false, ambiguousBase: false };
+  const blocks = [{ size: 0 }];
+  const root = { name: "#root", foreign: false, skip: false, shadow: false, blocks: false, metadata: true, inertBase: false, ambiguousBase: false, prose: blocks[0] };
   const open = new OpenElements(root);
   const forms = new Set(); // the open form, by whether <noscript> or the like is around it
   const ends = new Map(); // "main", "body" or "html" -> the last end tag with room before it
   const seen = new Set();
   let baseHref;
   let ambiguousBase = false;
+  let first; // the place ahead of all content, or -1; undefined before any content
   const hasRoom = () => forms.size === 0 && !open.stack.some(frame => frame.blocks);
 
-  const onStart = ({ name, attrs, selfClosing }) => {
+  const onStart = ({ name, attrs, selfClosing, start, next }) => {
     const get = key => (Object.hasOwn(attrs, key) ? decodeAttribute(attrs[key]) : undefined);
+    if (first === undefined && open.stack.length === 1 && !BEFORE_CONTENT.has(name)) {
+      first = !hasRoom() ? -1 : name === "body" ? next : FIRST_CONTENT.has(name) ? start : -1;
+    }
+    // Text before a <frameset> makes a browser ignore it. A <meta> that names the encoding counts only near the start.
+    if (name === "frameset" || (name === "meta" && first !== undefined && (Object.hasOwn(attrs, "charset") || Object.hasOwn(attrs, "http-equiv")))) first = -1;
     const isHidden = hidesElement(name, get) || inlineHiding(get("style")) === "unclear" || (Object.hasOwn(attrs, "style") && hasUnknownReference(attrs.style));
     if (name === "html" || name === "body") root.blocks ||= isHidden;
     if (name === "html" || name === "body" || name === "head") return;
@@ -1962,6 +2240,14 @@ function surveyPage(html, maxBytes) {
     if (name === "template") frame.shadow = true;
     if (NO_METADATA.has(name)) frame.metadata = false;
     frame.blocks = isHidden || SKIPPED.has(name) || CLOSED_TO_SECTIONS.has(name) || (name === "fieldset" && get("disabled") !== undefined);
+    if (frame.blocks || name === "form" || name === "nav" || name === "aside" || name === "header" || name === "footer") frame.prose = null;
+    if (frame.prose && forms.size === 0 && PROSE_BLOCKS.has(open.top.name)) {
+      if (name === "p") frame.prose.paragraph ??= start;
+      if (PROSE_BLOCKS.has(name)) {
+        frame.prose = { size: 0, start: next, parent: frame.prose, main: name === "main" || get("role") === "main" };
+        blocks.push(frame.prose);
+      }
+    }
     if (name === "base" && baseHref === undefined && Object.hasOwn(attrs, "href")) {
       if (!frame.inertBase && frame.ambiguousBase) ambiguousBase = true;
       if (frame.metadata) baseHref = attrs.href;
@@ -1979,17 +2265,29 @@ function surveyPage(html, maxBytes) {
       seen.add(name);
       if (hasRoom()) ends.set(name, span.start);
     }
+    if (name === "noscript" && open.top.name !== name) first ??= -1; // without script, what it left open may be around the page
     if (name !== "form") return open.end(name);
     if (!open.top.foreign && !open.top.shadow) forms.delete(open.top.skip);
     const k = open.stack.findLastIndex(frame => frame.name === name);
     if (k > 0) open.stack.splice(k, 1);
   };
 
-  const isReadable = inspectHtml(html, { maxBytes, minTextLength: 1, onSpan }).html !== null;
+  const onToken = token => {
+    if (token.kind === "text" && token.nonChrome && open.top.prose) open.top.prose.size += token.text.trim().length;
+  };
+  const isReadable = inspectHtml(html, { maxBytes, minTextLength: 1, onSpan, onToken }).html !== null;
   let at = ends.get("main") ?? ends.get("body") ?? (seen.has("body") ? undefined : ends.get("html"));
   // A final "</" is text, and would make a comment of the next tag.
   if (at === undefined && !seen.has("body") && !seen.has("html") && hasRoom() && !html.endsWith("</")) at = html.length;
-  return { at: isReadable && !root.blocks ? (at ?? -1) : -1, baseHref, ambiguousBase };
+  const places = isReadable && !root.blocks && at !== undefined ? [...new Set([first ?? -1, at])].filter(place => place !== -1) : [];
+  const lead = first === -1 || places.length === 0 ? undefined : leadOf(blocks);
+  return { places, lead, baseHref, ambiguousBase };
+}
+
+/** Two independent positions in the unmodified source. Never split or move page content. */
+function insertParts(html, formsAt, lead = formsAt, { forms, instructions }) {
+  if (lead < formsAt) return html.slice(0, lead) + instructions + html.slice(lead, formsAt) + forms + html.slice(formsAt);
+  return html.slice(0, formsAt) + forms + html.slice(formsAt, lead) + instructions + html.slice(lead);
 }
 
 /** Whether <base href> leaves every endpoint where the public URL has it. */
@@ -2056,21 +2354,25 @@ export function projectHtmlActions(compactHtml, options, readNative) {
     const { reason, declared, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, page.baseHref, page.ambiguousBase);
     skippedDuplicates = skippedDuplicate;
     if (reason !== null) return unchanged(reason);
-    if (page.at === -1) return unchanged("unsafe_document_structure");
+    if (page.places.length === 0) return unchanged("unsafe_document_structure");
 
     const asciiOnly = (charset ?? declaredMetaCharset(source)) === "us-ascii";
-    const section = renderDeclaredActionsHtml(declared, { asciiOnly });
-    const html = compactHtml.slice(0, page.at) + section + compactHtml.slice(page.at);
-    if (utf8Bytes(html) > maxBytes) return unchanged("over_budget");
-    const { tokens, reason: outcome, overflow } = readTokens(html, maxBytes);
-    const isReadable = !overflow && (outcome === "no_change" || outcome === "optimized");
-    const found = isReadable ? extractActionsFromTokens(tokens, { url }).actions : [];
-    if (!contracts.every(expected => found.some(action => compareActionContracts(expected, action) === null))) return unchanged("unsafe_document_structure");
+    const parts = renderParts(declared, asciiOnly);
+    const bytesAdded = utf8Bytes(parts.forms) + utf8Bytes(parts.instructions);
+    if (utf8Bytes(compactHtml) + bytesAdded > maxBytes) return unchanged("over_budget");
+    const addAt = place => insertParts(compactHtml, place, page.lead, parts);
+    const place = page.places.find(candidate => {
+      const { tokens, reason: outcome, overflow } = readTokens(addAt(candidate), maxBytes);
+      const isReadable = !overflow && (outcome === "no_change" || outcome === "optimized");
+      const found = isReadable ? extractActionsFromTokens(tokens, { url }).actions : [];
+      return isReadable && inconsistentInstructions(tokens, contracts, found).length === 0;
+    });
+    if (place === undefined) return unchanged("unsafe_document_structure");
     const applied = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", {
-      configured, applied: contracts.length, skippedDuplicate, bytesAdded: utf8Bytes(section),
+      configured, applied: contracts.length, skippedDuplicate, bytesAdded,
     });
     return {
-      html, changed: true, appliedActions: contracts, appliedEndpoints: declared.map(action => action.endpoint), skippedDuplicates,
+      html: addAt(place), changed: true, appliedActions: contracts, appliedEndpoints: declared.map(action => action.endpoint), skippedDuplicates,
       diagnostic: { ...applied, format: "html" },
     };
   } catch {
@@ -2078,39 +2380,69 @@ export function projectHtmlActions(compactHtml, options, readNative) {
   }
 }
 
-const MAX_SECTIONS = 8; // sections looked at in one page
+const MAX_SECTIONS = 4; // sections looked at from either end of a page
+
+/** The places of the first and the last sections in a page, the last one first. */
+function sectionPlaces(html) {
+  const places = new Set();
+  for (let at = html.length, looked = 0; at > 0 && looked < MAX_SECTIONS; looked++) {
+    at = html.lastIndexOf(SECTION_START, at - 1);
+    if (at !== -1) places.add(at);
+  }
+  for (let at = -1, looked = 0; looked < MAX_SECTIONS; looked++) {
+    at = html.indexOf(SECTION_START, at + 1);
+    if (at === -1) break;
+    places.add(at);
+  }
+  return places;
+}
 
 /** The section Marque would write at `at` for these forms, some of which may be left out, or null. */
-function readSection(html, at, forms) {
+function readSection(html, at, renderings) {
   let end = at + SECTION_START.length;
-  for (const form of forms) if (html.startsWith(form, end)) end += form.length;
-  return end > at + SECTION_START.length && html.startsWith(SECTION_END, end) ? html.slice(at, end + SECTION_END.length) : null;
+  let instructions = "";
+  for (const { form, instruction } of renderings) {
+    if (!html.startsWith(form, end)) continue;
+    end += form.length;
+    instructions += instruction;
+  }
+  return instructions && html.startsWith(SECTION_END, end) ? { end: end + SECTION_END.length, instructions } : null;
 }
 
 /**
- * A page without the section projectHtmlActions() added to it, for a caller that has
- * only the finished HTML. The marker attribute proves nothing, as any page may
- * contain it. A section is removed only when it is, byte for byte, what Marque
- * writes for the selected actions, and
- * - with `originalHtml`, the page has exactly one more of it than the original, or
- * - without, it is where Marque would put it on the page that remains.
+ * The unmodified page and both additions, or null if they do not match. Marker
+ * attributes prove nothing. Match both pieces byte for byte for the same subset
+ * of actions, and check both insertion points against the remaining page.
+ * With an original, require that we recover it (or its compact copy) exactly.
  */
-export function withoutProjectedActions(html, { declared }, originalHtml, maxBytes) {
-  if (typeof html !== "string" || !html.includes(SECTION_START)) return html;
-  // As compaction leaves it: a comment removed from the original's own section must not make that one look added.
+export function projectedParts(html, { declared }, originalHtml, maxBytes) {
+  if (typeof html !== "string" || !html.includes(SECTION_START)) return null;
   const original = typeof originalHtml === "string" ? (inspectHtml(originalHtml, { maxBytes, minTextLength: 1 }).html ?? originalHtml) : null;
-  const count = (page, section) => page.split(section).length - 1;
-  const renderings = [false, true].map(asciiOnly => declared.map(action => renderForm(action, asciiOnly)));
-  let last = null;
-  let at = html.length;
-  for (let looked = 0; looked < MAX_SECTIONS && at > 0; looked++) {
-    at = html.lastIndexOf(SECTION_START, at - 1);
-    if (at === -1) break;
-    const section = readSection(html, at, renderings[0]) ?? readSection(html, at, renderings[1]);
-    if (section === null || (original !== null && count(html, section) !== count(original, section) + 1)) continue;
-    const rest = html.slice(0, at) + html.slice(at + section.length);
-    if (surveyPage(rest, maxBytes).at === at) return rest;
-    if (original !== null) last ??= rest;
+  if (html === original || html === originalHtml) return null;
+  const renderings = [false, true].map(asciiOnly => declared.map(action => ({
+    form: renderForm(action, asciiOnly), instruction: renderInstruction(action, asciiOnly),
+  })));
+  for (const at of sectionPlaces(html)) {
+    for (const rendering of renderings) {
+      const section = readSection(html, at, rendering);
+      if (!section) continue;
+      const { end, instructions } = section;
+      const rest = html.slice(0, at) + html.slice(end);
+      for (const lead of new Set([rest.indexOf(instructions), rest.lastIndexOf(instructions)])) {
+        if (lead === -1 || (lead < at && lead + instructions.length > at)) continue;
+        const page = rest.slice(0, lead) + rest.slice(lead + instructions.length);
+        if (original !== null && page !== original && page !== originalHtml) continue;
+        const place = lead < at ? at - instructions.length : at;
+        const survey = surveyPage(page, maxBytes);
+        if (survey.places.includes(place) && (survey.lead ?? place) === lead) {
+          return { page, formsAt: place, forms: html.slice(at, end), lead, instructions };
+        }
+      }
+    }
   }
-  return last ?? html;
+  return null;
+}
+
+export function withoutProjectedActions(html, selection, originalHtml, maxBytes) {
+  return projectedParts(html, selection, originalHtml, maxBytes)?.page ?? html;
 }
