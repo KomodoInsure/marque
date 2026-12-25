@@ -34,6 +34,8 @@ const PREFORMATTED = words("pre listing");
 const CODE = words("code kbd samp tt");
 
 const ROW_GROUPS = words("tbody tfoot thead");
+const CELLS = words("td th");
+const TABLE = words("table");
 
 // Skipped elements that role="img" can turn into a labelled picture.
 const GRAPHICS = words("svg math canvas object");
@@ -66,6 +68,7 @@ const SPACES = /[\t\n\f\r \u00a0\u2028\u2029]+/g;
 const isSpace = c => c !== "" && "\t\n\f\r \u00a0\u2028\u2029".includes(c);
 const collapse = s => s.replace(SPACES, " ");
 const isBlank = s => !/\S/.test(s);
+const ZERO_WIDTH = /[\u200b\u2060\ufeff]/g;
 
 const isPunct = c => /[\p{P}\p{S}]/u.test(c);
 const isSurrogate = c => c >= "\ud800" && c <= "\udfff";
@@ -220,6 +223,16 @@ function distinctCanonicals(hrefs, base) {
 /** Whether an element hides its subtree, see hidesElement(). */
 const selfHidden = node => hidesElement(node.name, name => (node.attrs[name] === undefined ? undefined : decodeAttribute(node.attrs[name])));
 
+/**
+ * Whether a <button> is the title of a section it opens and closes, as in the usual
+ * accordion markup: "<h3><button aria-expanded="false">Can I cancel?</button></h3>".
+ * Any other button is a widget, and its text is no prose.
+ */
+const isSectionTitle = (name, attrs, parent) =>
+  name === "button" &&
+  (HEADINGS.has(parent.name) || parent.name === "dt") &&
+  (attrs["aria-expanded"] !== undefined || attrs["aria-controls"] !== undefined);
+
 /** Whether an element announces changes: its label describes a state, not the page. */
 const isLive = node => node.attrs["aria-live"] !== undefined || node.name === "output" || LIVE_ROLES.has(token(node, "role"));
 
@@ -317,6 +330,7 @@ function buildTree(tokens, stats) {
     }
     // Only its accessible name can be rendered, see nameLabelled().
     if (!hidden && GRAPHICS.has(name) && token(node, "role") === "img") attach(parent, node);
+    else if (!hidden && name === "svg" && !parentIsForeign && attrs.role === undefined && open.findOpen(CELLS, TABLE) !== -1) attach(parent, node);
     if (name === "svg" || name === "math") {
       node.foreign = true;
       node.ambiguousBase = false;
@@ -328,7 +342,8 @@ function buildTree(tokens, stats) {
     if (name === "title" && parent.name === "svg" && !selfHidden(node)) parent.title ??= node;
     // Declarative Shadow DOM renders without script; any other <template> is inert.
     const inertTemplate = name === "template" && !/^(?:open|closed)$/i.test(attrs.shadowrootmode ?? "");
-    if (SKIPPED.has(name) || name === "title" || inertTemplate || hidden) node.skip = true;
+    const skipped = SKIPPED.has(name) && !isSectionTitle(name, attrs, parent);
+    if (skipped || name === "title" || inertTemplate || hidden) node.skip = true;
     if (!node.skip) attach(parent, node);
     stack.push(node);
     if (stack.length > MAX_DEPTH) throw new Bail("too_deep");
@@ -381,32 +396,72 @@ function textOf(node) {
 const hasText = (node, except = () => false) =>
   node.children.some(child => (isText(child) ? !isBlank(child) : !child.drop && !except(child) && hasText(child, except)));
 
+const showsPicture = node =>
+  node.children.some(child => !isText(child) && !child.drop && (child.name === "img" || token(child, "role") === "img" || showsPicture(child)));
+
+/**
+ * Whether an <a> is the link sign of the section around it, which documentation
+ * generators add to every heading: it leads to an element that contains it, and
+ * shows nothing, a zero-width space or one of "#", "\u00b6" and "\u00a7".
+ */
+function isPermalink(node) {
+  if (node.name !== "a" || node.ref !== null) return false;
+  const target = fragmentOf(node);
+  if (target === "" || !/^[#\u00b6\u00a7]?$/.test(textOf(node).replace(ZERO_WIDTH, "").trim()) || showsPicture(node)) return false;
+  for (let up = node.parent; up !== null; up = up.parent) if (attr(up, "id") === target) return true;
+  return false;
+}
+
 /**
  * Give elements that show only a picture their explicit accessible name as text:
  * links (an icon in a call to action) and role="img" (a check mark in a table).
  * Visible content always wins, and the label of a live region is never used.
+ * An <svg> without role="img" is taken for decoration, except when it names itself
+ * and is all a table cell shows: left out, "Included" and "Not included" would both
+ * be an empty cell.
  * Returns whether the node has any content.
  */
 function nameLabelled(node, base, stats) {
   if (CODE.has(node.name) || PREFORMATTED.has(node.name)) return hasText(node); // a label is not code
+  if (isPermalink(node)) {
+    node.drop = true;
+    return false;
+  }
   let visible = node.ref !== null || (node.name === "img" && !isBlank(cleanText(node.attrs.alt ?? "")));
   for (const child of node.children) {
-    if (isText(child)) visible ||= !isBlank(child);
+    if (isText(child)) visible ||= !isBlank(child.replace(ZERO_WIDTH, ""));
     else if (!child.drop && nameLabelled(child, base, stats)) visible = true;
   }
   if (visible) return true;
   const isImage = token(node, "role") === "img";
-  if (!node.live && (isImage || (node.name === "a" && resolveUrl(node.attrs.href, base, false) !== null))) {
-    const label = collapse(cleanText(node.attrs["aria-label"] ?? "")).trim() || (node.title === null ? "" : collapse(textOf(node.title)).trim());
-    if (label !== "") {
-      node.children = [label];
-      node.labelled = true;
-      stats.visibleCharsBefore += countVisible(label);
-      return true;
-    }
-  }
+  if ((isImage || (node.name === "a" && resolveUrl(node.attrs.href, base, false) !== null)) && showLabel(node, stats)) return true;
+  if (CELLS.has(node.name) && showUnmarkedGraphics(node, stats)) return true;
   if (GRAPHICS.has(node.name)) node.drop = true;
   return false;
+}
+
+/** Give a node its accessible name as its only content. Returns whether it has one that may be used. */
+function showLabel(node, stats) {
+  if (node.live) return false;
+  const label = collapse(cleanText(node.attrs["aria-label"] ?? "")).trim() || (node.title === null ? "" : collapse(textOf(node.title)).trim());
+  if (label === "") return false;
+  node.children = [label];
+  node.labelled = true;
+  stats.visibleCharsBefore += countVisible(label);
+  return true;
+}
+
+/** Name every <svg> below a node that shows nothing else. Returns whether any has a name. */
+function showUnmarkedGraphics(node, stats) {
+  let shown = false;
+  for (const child of node.children) {
+    if (isText(child) || child.name === "table") continue;
+    if (child.name === "svg" && showLabel(child, stats)) {
+      child.drop = false;
+      shown = true;
+    } else if (!child.drop && showUnmarkedGraphics(child, stats)) shown = true;
+  }
+  return shown;
 }
 
 // ---------------------------------------------------------------------------
@@ -528,8 +583,7 @@ function hoist(segs) {
   let to = segs.length;
   for (; from < to; from++) {
     const seg = segs[from];
-    if (seg.k === "gap") continue;
-    if (seg.k === "raised") {
+    if (seg.k === "gap" || seg.k === "raised") {
       lead.push(seg);
       continue;
     }
@@ -547,7 +601,11 @@ function hoist(segs) {
   }
   for (; to > from; to--) {
     const seg = segs[to - 1];
-    if (seg.k === "gap" || seg.k === "raised") continue;
+    if (seg.k === "raised") continue;
+    if (seg.k === "gap") {
+      trail.push(seg);
+      continue;
+    }
     if (seg.k === "t") {
       let n = seg.v.length;
       while (n > 0 && isSpace(seg.v[n - 1])) n--;
@@ -572,6 +630,18 @@ function wrap(mark, segs) {
   lead.push({ k: "c", v: mark, pair });
   return append(lead, trail);
 }
+
+/**
+ * Keep a struck figure apart from its neighbours: "<span>$19</span><s>$29</s>" is
+ * not "$19$29". Next to a word or digit its delimiters would have no effect, and an
+ * old price would read as a current one.
+ */
+function struck(node, segs) {
+  const shown = textOf(node).trim();
+  if (!/\d/.test(shown) && !isPunct(firstOf(shown)) && !isPunct(lastChar(shown))) return segs;
+  return [{ k: "gap" }, ...segs, { k: "gap" }];
+}
+const firstOf = s => s[0] ?? "";
 
 /** Elements that look separate on the page even with no whitespace between their tags. */
 function mayNeedGap(left, right) {
@@ -638,14 +708,14 @@ function inlineNode(node, ctx) {
     case "del":
     case "s":
     case "strike":
-      return ctx.del ? inlineAll(node.children, ctx) : wrap("~~", inlineAll(node.children, { ...ctx, del: true, flat: true }));
+      return ctx.del ? inlineAll(node.children, ctx) : struck(node, wrap("~~", inlineAll(node.children, { ...ctx, del: true, flat: true })));
     case "q":
       return [text('"', ctx), ...inlineAll(node.children, ctx), text('"', ctx)]; // browsers draw these quotes
     case "sup": {
       // "10<sup>2</sup>" is not 102. Ordinals and marks (1st, TM) read fine as plain text.
       const value = textOf(node).trim();
       if (/^(?:[-+\u2212]?\d[\d.,]*|[-+\u2212]?[knxy])$/.test(value) && isTextOnly(node, ctx)) {
-        return [{ k: "raised" }, { k: "sup", v: value, b: ctx.link }];
+        return [{ k: "raised", note: ctx.env.notes.has(value) ? value : null }, { k: "sup", v: value, b: ctx.link }];
       }
       const segs = inlineAll(node.children, ctx);
       return value === "" ? segs : append([{ k: "raised" }], segs);
@@ -753,6 +823,46 @@ function startsWithDigit(segs, from) {
   return false;
 }
 
+/**
+ * The notes a page writes out itself, such as "<p><sup>1</sup> Billed annually.</p>":
+ * the digits of superscripts that start a line of text. Only an unbroken run from 1
+ * counts, so a stray "2" proves nothing.
+ */
+function writtenNotes(root) {
+  const found = new Set();
+  let lineStart = true;
+  let marker = null; // the superscript that started this line
+  const visit = node => {
+    for (const child of node.children) {
+      if (isText(child)) {
+        if (isBlank(child)) continue;
+        if (marker !== null && /\p{L}/u.test(child)) found.add(marker);
+        lineStart = false;
+        marker = null;
+        continue;
+      }
+      if (child.drop) continue;
+      if (child.name === "sup") {
+        const value = textOf(child).trim();
+        marker = lineStart && /^[1-9]$/.test(value) ? value : null;
+        lineStart = false;
+        continue;
+      }
+      const breaks = child.name === "br" || BLOCK.has(child.name);
+      if (breaks) [lineStart, marker] = [true, null];
+      visit(child);
+      if (breaks) [lineStart, marker] = [true, null];
+    }
+  };
+  visit(root);
+  const notes = new Set();
+  for (let n = 1; found.has(String(n)); n++) notes.add(String(n));
+  return notes;
+}
+
+/** Whether the digit raised after this price could still be an exponent: "$10<sup>6</sup>" or "3m<sup>2</sup>". */
+const mayBePower = (price, digit) => digit !== "1" && (/(?:^|[^\d.,])10 ?$/.test(price) || /m ?$/i.test(price));
+
 const NO_GAP_AFTER = /[([{\u201c\u2018"'/\u2014\u2013\p{Sc}-]/u;
 const NO_GAP_BEFORE = /[.,;:!?)\]}\u201d\u2019"'/%\u2026\u00b0\u2122\u00ae]/;
 const needsGap = (left, right) =>
@@ -764,7 +874,8 @@ const needsGap = (left, right) =>
  * a heading, list, quote, rule, fence or table is escaped at line starts.
  *
  * Throws when a number is raised right after a price: "$23<sup>99</sup>" may be
- * cents or a footnote, and neither "$2399" nor "$23^99" is what the page says.
+ * cents or a footnote, and neither "$2399" nor "$23^99" is what the page says. A
+ * single digit that the page explains in a note of its own is that note: "$23[1]".
  */
 function serialize(segs, block) {
   // Collapse whitespace across segments; `space` also holds at a line start.
@@ -774,6 +885,7 @@ function serialize(segs, block) {
   let recent = ""; // the end of the text on this line
   let opened = false; // directly after the "[" of a link
   const nextVisible = lookAhead(segs);
+  let noted = false; // the next superscript refers to a note
   const pushText = (v, b) => {
     pieces.push({ k: "t", v, b });
     last = v[v.length - 1];
@@ -797,9 +909,17 @@ function serialize(segs, block) {
         if (!space && needsGap(last, nextVisible(i + 1))) pushText(" ", false);
         break;
       case "raised":
-        if (MAY_BE_PRICE.test(recent) && PRICE_END.test(recent) && startsWithDigit(segs, i + 1)) throw new Bail("ambiguous_price_superscript");
+        if (MAY_BE_PRICE.test(recent) && PRICE_END.test(recent) && startsWithDigit(segs, i + 1)) {
+          noted = typeof seg.note === "string" && !mayBePower(recent, seg.note);
+          if (!noted) throw new Bail("ambiguous_price_superscript");
+        }
         break;
       case "sup": {
+        if (noted) {
+          noted = false;
+          pushText(`[${seg.v}]`, seg.b);
+          break;
+        }
         const starts = space || opened;
         pushText(starts ? seg.v : `^${seg.v}`, seg.b);
         if (starts && isWordChar(nextVisible(i + 1))) pushText(" ", seg.b);
@@ -1210,6 +1330,30 @@ function renderDefinitions(node, ctx) {
   return listBlock(items, ctx);
 }
 
+/** The text of the only thing in a node when that is a <pre>, or null. */
+function lonePre(node) {
+  const content = contentOf(node);
+  if (content.length !== 1 || isText(content[0])) return null;
+  return PREFORMATTED.has(content[0].name) ? textOf(content[0]) : lonePre(content[0]);
+}
+const isGutter = code => /^\d+(?:\s+\d+)*$/.test(code) && code.split(/\s+/).every((n, i, all) => i === 0 || Number(n) === Number(all[i - 1]) + 1);
+
+/**
+ * The cells to show when a table only sets code beside its line numbers, as Chroma,
+ * Rouge and Pygments do, or null. In a table cell the code would be one line.
+ */
+function listingCells(rows, stats) {
+  if (rows.length !== 1 || rows[0].some(cell => cell.name === "th")) return null;
+  const codes = rows[0].map(lonePre);
+  if (codes.includes(null) || !codes.some(code => code.trim().includes("\n"))) return null;
+  const isNumbers = codes.map(code => isGutter(code.trim()));
+  if (isNumbers.every(Boolean)) return rows[0];
+  return rows[0].filter((_, i) => {
+    if (isNumbers[i]) stats.visibleCharsBefore -= countVisible(codes[i]);
+    return !isNumbers[i];
+  });
+}
+
 const span = (node, name, max) => {
   const value = Number.parseInt(node.attrs[name] ?? "", 10);
   return value > 0 ? Math.min(value, max) : 1;
@@ -1266,6 +1410,12 @@ function renderTable(node, ctx) {
   const role = token(node, "role");
   if (role === "presentation" || role === "none" || allRows.every(row => row.length <= 1 && row[0]?.name !== "th")) {
     for (const row of allRows) for (const cell of row) append(blocks, renderBlocks(cell.children, ctx));
+    return blocks;
+  }
+
+  const listing = listingCells(allRows.filter(row => row.length > 0), ctx.env.stats);
+  if (listing !== null) {
+    for (const cell of listing) append(blocks, renderBlocks(cell.children, ctx));
     return blocks;
   }
 
@@ -1447,9 +1597,10 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     ambiguousCanonical = canonicals.length > 1;
     stats.hasCanonical = canonical !== null;
 
-    const env = { base, stats, maxBytes, hasH1: false, destinationChars: 0, work: 0 };
+    const env = { base, stats, maxBytes, hasH1: false, destinationChars: 0, work: 0, notes: new Set() };
     const ctx = { env, link: false, flat: false, cell: false, strong: false, em: false, del: false };
     const notes = linkFootnotes(doc.root);
+    env.notes = writtenNotes(doc.root);
     nameLabelled(doc.root, base, stats);
     for (const { definition } of notes) nameLabelled(definition, base, stats);
     const rendered = renderBlocks(doc.root.children, ctx);

@@ -1065,6 +1065,65 @@ test("gaps, rules, footnote boxes and nested inline elements take linear time, o
 });
 
 // ---------------------------------------------------------------------------
+// Markup that real site builders and component libraries send
+
+test("a struck price stays struck and apart from the current one", () => {
+  eq("<p><span>$24</span><s>$30</s><span>per user</span></p>", "$24 ~~$30~~ per user");
+  eq("<p>Was<s>$29</s>, now $19</p>", "Was ~~$29~~, now $19");
+  eq('<p><a href="/x"><del>$30</del><span>$20</span></a></p>', "[~~$30~~ $20](https://aster.example/x)");
+  eq("<p>(<strike>$5</strike>)</p>", "(~~$5~~)");
+  eq("<p>un<del>der</del>stand</p>", "un~~der~~stand"); // part of a word
+});
+
+test("the button that opens a section is its title, any other button is a widget", () => {
+  eq('<h3><button aria-expanded="false">Can I <b>cancel</b>?</button></h3><p>Yes.</p>', "### Can I **cancel**?\n\nYes.");
+  eq('<dl><dt><button aria-controls="a"><span>Refunds?</span></button></dt><dd>30 days</dd></dl>', "- **Refunds?** 30 days");
+  eq("<h3>Plans <button>LEAK</button></h3>", "### Plans");
+  eq('<p>Menu: <button aria-expanded="false">LEAK</button> none</p>', "Menu: none");
+  eq('<h3><button aria-expanded="true" hidden>LEAK</button></h3><p>x</p>', "x");
+});
+
+test("an <svg> that names itself fills a table cell that would be empty, and nothing else", () => {
+  const cell = (html, attrs = "") => md(`<table><tr><th>a<th>b<tr><td>x<td${attrs}>${html}</table>`).split("\n").at(-1);
+  assert.equal(cell('<svg aria-label="Not included"></svg>'), "| x | Not included |");
+  assert.equal(cell("<span><svg><title>Included</title><path/></svg></span>"), "| x | Included |");
+  for (const html of [
+    '<svg aria-label="LEAK" aria-hidden="true"></svg>', '<svg aria-label="LEAK" role="presentation"></svg>', '<svg aria-label="LEAK" hidden></svg>',
+    '<span hidden><svg aria-label="LEAK"></svg></span>', '<output><svg aria-label="LEAK"></svg></output>', "<svg><path/></svg>",
+  ]) assert.equal(cell(html), "| x |  |", html);
+  assert.equal(cell('<svg aria-label="LEAK"></svg>', " aria-live=polite"), "| x |  |");
+  assert.equal(cell('10 <svg aria-label="LEAK"></svg>'), "| x | 10 |");
+  eq('<p>Fast <svg aria-label="LEAK"></svg></p>', "Fast");
+});
+
+test("the link sign of a heading is left out, any other link to the page stays", () => {
+  eq('<h2 id="a">A<a href="#a" aria-label="Direct link to A">\u200b</a></h2>', "## A");
+  eq('<section id="s"><h2>S<a class="anchor" href="#s">\u00b6</a></h2></section>', "## S");
+  eq('<h2 id="b"><a href="#b">B</a></h2>', "## [B](https://aster.example/pricing/#b)");
+  eq('<a href="#z" aria-label="Jump to plans"><svg></svg></a>', "[Jump to plans](https://aster.example/pricing/#z)");
+  eq('<div id="f"><a href="#f"><img src="/i.png" alt="Chart"></a></div>', "[![Chart](https://aster.example/i.png)](https://aster.example/pricing/#f)");
+});
+
+test("a digit raised after a price is a note only when the page writes that note out", () => {
+  const note = "<p><sup>1</sup> Billed yearly</p>";
+  eq(`<p>$49<sup>1</sup></p>${note}`, "$49[1]\n\n1 Billed yearly");
+  eq("<p>$49<sup>2</sup></p><small><sup>1</sup>Net<br><sup>2</sup>Per seat</small>", "$49[2]\n\n1 Net\n2 Per seat");
+  for (const body of [
+    "<p>$49<sup>1</sup></p>", `<p>$23<sup>99</sup></p>${note}`, `<p>$49<sup>2</sup></p>${note}`, // no such note
+    "<p>$49<sup>2</sup></p><p><sup>2</sup> Billed yearly</p>", // the notes do not start at 1
+    `<p>$49<sup>1</sup></p><p>See <sup>1</sup> above</p>`, `<p>$49<sup>1</sup></p><p><sup>1</sup></p>`, // not a note
+    `<p>$49<sup>1</sup></p><div hidden>${note}</div>`,
+    `<p>$10<sup>2</sup></p>${note}<p><sup>2</sup> Net</p>`, `<p>$3m<sup>2</sup></p>${note}<p><sup>2</sup> Net</p>`, // maybe a power
+  ]) assert.equal(inspectMarkdown(page(`<h1>Top</h1>${body}<p>${FILLER}</p>`), { url: URL_ }).reason, "ambiguous_price_superscript", body);
+});
+
+test("a table of code beside its line numbers is a code block without the numbers", () => {
+  eq("<table><tr><td><pre>1\n2</pre></td><td><pre><code>if (a) {\n  b()</code></pre></td></tr></table>", "```\nif (a) {\n  b()\n```");
+  eq("<table><tr><td><pre>a</pre></td><td><pre>b</pre></td></tr></table>", "|  |  |\n| --- | --- |\n| `a` | `b` |");
+  eq("<table><tr><td>Example</td><td><pre>a\nb</pre></td></tr></table>", "|  |  |\n| --- | --- |\n| Example | `a b` |");
+});
+
+// ---------------------------------------------------------------------------
 // A whole page
 
 test("a representative page", () => {

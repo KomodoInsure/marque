@@ -252,6 +252,12 @@ Every request, response, and HTML check still runs first, so this option alone n
 
 Otherwise the reader gets the compact HTML, or the original response if there was nothing to remove. A page with nothing to remove can still be served as smaller Markdown.
 
+Some markup needs a decision:
+
+- A number raised right after a price, such as `$23<sup>99</sup>`, may be cents or a note, so the page is not converted. The exception is a single digit whose note the page writes out itself, in a line that starts with the same superscript: `$49<sup>1</sup>` becomes `$49[1]`. The notes must count up from 1.
+- Text in a `<button>` is left out, unless the button opens a section: it is directly in a heading or `<dt>` and has `aria-expanded` or `aria-controls`.
+- An `<svg>` is read only with `role="img"` and a name. Without the role, its `aria-label` or `<title>` is used only in a table cell that would otherwise be empty. Icons in lists and paragraphs need `role="img"`, or text beside them, to say "Not included".
+
 Markdown names the page's URL as its source and resolves relative links against it. That URL is `request.url` unless you pass `options.url`. If your adapter's request points at a private origin host, pass the public page URL, or `null` to leave out the `Source:` line and keep links root-relative (`/guides/migration`). An invalid `url` acts like `null` and never falls back to `request.url`.
 
 ### Actions (`extractActions`)
