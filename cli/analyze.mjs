@@ -234,9 +234,18 @@ const UA_EQUIVALENT = new Set([
   "input[type=hidden]", "[type=hidden]", "[hidden]:not([hidden=until-found])",
   "[hidden]:where(:not([hidden=until-found]))", // Tailwind's reset
 ]);
-// Selectors of a box that holds no text of the page, such as a scrollbar, a <summary> marker or generated
-// content. The pseudo-elements left out stand for real content.
-const PSEUDO_BOX = /(?:::(?!slotted\b|part\b|details-content\b)[\w-]+|:(?:before|after))(?::[\w-]+)*$/i;
+// Pseudo-elements that stand for content of the page. Any other is a box without any, such as a scrollbar,
+// a <summary> marker or generated content.
+const CONTENT_PSEUDO = new Set(["slotted", "part", "details-content"]);
+// Values of display that show an element. A value a browser does not know has no effect, and var() may be anything.
+const SHOWN_DISPLAY = new Set((
+  "block inline inline-block flex inline-flex grid inline-grid contents flow-root list-item run-in table inline-table table-row table-cell " +
+  "table-row-group table-header-group table-footer-group table-column table-column-group table-caption ruby ruby-base ruby-text math " +
+  "-webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex initial inherit unset revert"
+).split(" "));
+const DISPLAY_PAIR = /^(?:(?:block|inline|run-in) (?:flow|flow-root|table|flex|grid|ruby|math)|(?:flow|flow-root|table|flex|grid|ruby|math) (?:block|inline|run-in)|(?:(?:block|inline|flow|flow-root) )*list-item(?: (?:block|inline|flow|flow-root))*)$/;
+// Comments, strings and unquoted URLs. An unclosed string ends with its line, the others with the style sheet.
+const CSS_TOKEN = /\/\*[^]*?(?:\*\/|$)|"(?:\\[^]|[^"\\\n])*"?|'(?:\\[^]|[^'\\\n])*'?|\burl\(\s*(?!["'\s])(?:\\[^]|[^)\\])*/gi;
 const MAX_NESTING = 8; // nested blocks read before giving up on a rule
 const MAX_SELECTOR = 1000; // characters; longer ones are taken to match something
 // Media queries that apply only to print never hide anything on screen.
@@ -286,14 +295,17 @@ function parseEscapedSelector(sel) {
 function hidingEffect(body) {
   const effect = { display: null, vis: null, important: new Set() };
   for (const d of body.split(";")) {
-    const decl = d.trim().toLowerCase();
-    const m = /^(display|visibility)\s*:\s*([a-z-]+)/.exec(decl);
+    const m = /^(display|visibility)\s*:\s*([^!]*)(!\s*important$)?/.exec(d.trim().toLowerCase());
     if (!m) continue;
     const property = m[1] === "display" ? "display" : "vis";
-    const important = /!\s*important$/.test(decl);
-    const value = property === "display"
-      ? (m[2] === "none" ? "hide" : "show")
-      : m[2] === "hidden" || m[2] === "collapse" ? "hide" : m[2] === "visible" ? "show" : null;
+    const important = m[3] !== undefined;
+    const set = m[2].trim().replace(/\s+/g, " ");
+    let value = null;
+    if (property === "display") {
+      if (/^none\b/.test(set)) value = "hide";
+      else if (SHOWN_DISPLAY.has(set) || DISPLAY_PAIR.test(set)) value = "show";
+    } else if (/^(?:hidden|collapse)\b/.test(set)) value = "hide";
+    else if (set === "visible") value = "show";
     if (value === null || (effect.important.has(property) && !important)) continue;
     effect[property] = value;
     if (important) effect.important.add(property);
@@ -351,12 +363,16 @@ function scanMediaBody(body, cond, hides, shows) {
   }
 }
 
-/** Every ".class", "#id" and "[attribute" on the page's elements, in lowercase, to tell which selectors can match one. */
+/**
+ * Every ".class", "#id" and "[attribute" on the page's elements, in lowercase, to tell which
+ * selectors can match one. Null when a class or id has a character reference core does not know.
+ */
 function pageFeatures(tokens) {
   const features = new Set();
   for (const t of tokens) {
     if (t.kind !== "tag" || t.end || t.inert) continue;
     for (const [name, value] of Object.entries(t.attrs)) {
+      if ((name === "id" || name === "class") && hasUnknownReference(value)) return null;
       features.add(`[${name}`);
       if (name === "id") features.add(`#${decodeAttribute(value).toLowerCase()}`);
       else if (name === "class") for (const c of decodeAttribute(value).toLowerCase().split(/[\t\n\f\r ]+/)) features.add(`.${c}`);
@@ -365,13 +381,53 @@ function pageFeatures(tokens) {
   return features;
 }
 
-const SELECTOR_FEATURE = /([.#])((?:\\(?:[0-9a-fA-F]{1,6}\s?|[^\n])|[\w\u00a0-\uffff-])+)|\[\s*([\w-]+)/g;
 const unescapeCss = (name) =>
   name.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g, (_, hex, ch) => {
     if (hex === undefined) return ch;
     const cp = parseInt(hex, 16);
     return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
   });
+
+// Each escape can be read in one way only, so that a mismatch is found in linear time.
+const CSS_NAME = String.raw`(?:\\(?:(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{1,5}(?![0-9a-fA-F]))\s?|[^\n0-9a-fA-F])|[\w\u00a0-\uffff-])+`;
+const CSS_STRING = String.raw`"(?:\\[^]|[^"\\\n])*"|'(?:\\[^]|[^'\\\n])*'`;
+const SELECTOR_PART = new RegExp(
+  `(?<space>[\\s>+~]+)|(?<sign>[.#])(?<name>${CSS_NAME})|\\[\\s*(?<attribute>${CSS_NAME})\\s*(?:[~|^$*]?=\\s*(?:${CSS_STRING}|${CSS_NAME})\\s*(?:[is]\\s*)?)?\\]` +
+    `|(?<colons>::?)(?<pseudo>${CSS_NAME})|(?<open>\\()|\\*|(?<type>${CSS_NAME})`,
+  "yi",
+);
+const IN_PARENTHESES = new RegExp(`${CSS_STRING}|\\\\[^]|[^"'\\\\]`, "y");
+
+/**
+ * What the last compound of a selector asks of the element it hides: `features` as in
+ * pageFeatures(), and whether it is a pseudo-element's box. What is in parentheses may be
+ * an alternative or a negation, and is skipped. Null when anything in it is not understood.
+ */
+function selectorSubject(sel) {
+  let subject = { features: [], isBox: false };
+  for (let at = 0; at < sel.length; ) {
+    SELECTOR_PART.lastIndex = at;
+    const groups = SELECTOR_PART.exec(sel)?.groups;
+    if (groups === undefined) return null;
+    at = SELECTOR_PART.lastIndex;
+    if (groups.space) subject = { features: [], isBox: false };
+    else if (groups.name) subject.features.push((groups.sign + unescapeCss(groups.name)).toLowerCase());
+    else if (groups.attribute) subject.features.push(`[${unescapeCss(groups.attribute)}`.toLowerCase());
+    else if (groups.pseudo) {
+      const name = groups.pseudo.toLowerCase();
+      if (groups.colons === "::" ? !CONTENT_PSEUDO.has(name) : name === "before" || name === "after") subject.isBox = true;
+    } else if (groups.open) {
+      for (let depth = 1; depth > 0; at = IN_PARENTHESES.lastIndex) {
+        IN_PARENTHESES.lastIndex = at;
+        const [part] = IN_PARENTHESES.exec(sel) ?? [];
+        if (part === undefined) return null;
+        if (part === "(") depth++;
+        else if (part === ")") depth--;
+      }
+    }
+  }
+  return subject;
+}
 
 /**
  * Whether a hiding rule with this selector surely hides no text of the page: it
@@ -382,23 +438,11 @@ const unescapeCss = (name) =>
 function isHarmless(selector, features) {
   const sel = selector.trim();
   if (sel.length > MAX_SELECTOR) return false;
-  if (PSEUDO_BOX.test(sel) || UA_EQUIVALENT.has(sel.toLowerCase().replace(/\s+/g, " ").replace(/["']/g, ""))) return true;
-  if (sel.includes("&")) return false;
-  // Only the last compound names the hidden element. What is in parentheses may be an alternative or a negation.
-  let depth = 0;
-  let subject = "";
-  for (let k = 0; k < sel.length; k++) {
-    const c = sel[k];
-    if (c === "\\") {
-      const [escape] = /^\\(?:[0-9a-fA-F]{1,6}\s?|[^])?/.exec(sel.slice(k, k + 9));
-      if (depth === 0) subject += escape;
-      k += escape.length - 1;
-    } else if (c === "(") depth++;
-    else if (c === ")") depth--;
-    else if (depth === 0) subject = /[\s>+~]/.test(c) && !/\[[^\]]*$/.test(subject) ? "" : subject + c;
-  }
-  const named = [...subject.matchAll(SELECTOR_FEATURE)].map(([, sign, name, attribute]) => (attribute ? `[${attribute}` : sign + unescapeCss(name)).toLowerCase());
-  return named.length > 0 && !named.some((feature) => features.has(feature));
+  if (UA_EQUIVALENT.has(sel.toLowerCase().replace(/\s+/g, " ").replace(/["']/g, ""))) return true;
+  const subject = selectorSubject(sel);
+  if (subject === null) return false;
+  if (subject.isBox) return true;
+  return features !== null && subject.features.length > 0 && !subject.features.some((feature) => features.has(feature));
 }
 
 /**
@@ -434,9 +478,14 @@ function splitSelectors(prelude) {
   const out = [];
   let depth = 0;
   let start = 0;
+  let quote = "";
   for (let k = 0; k < prelude.length; k++) {
     const c = prelude[k];
-    if (c === "(" || c === "[") depth++;
+    if (c === "\\") k++;
+    else if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "(" || c === "[") depth++;
     else if ((c === ")" || c === "]") && depth > 0) depth--;
     else if (c === "," && depth === 0) {
       out.push(prelude.slice(start, k));
@@ -470,7 +519,8 @@ function scanHidingRules(css, features = new Set()) {
     const label = unparsedLabel(text);
     if (label && !unparsed.includes(label) && unparsed.length < MAX_UNPARSED_HIDING) unparsed.push(label);
   };
-  const src = String(css).replace(/\/\*[\s\S]*?\*\//g, " ");
+  // Braces and semicolons in strings and URLs end nothing.
+  const src = String(css).replace(CSS_TOKEN, (part) => (part.startsWith("/*") ? " " : part.replace(/[{};]/g, "_")));
   let i = 0;
   while (i < src.length) {
     const brace = src.indexOf("{", i);

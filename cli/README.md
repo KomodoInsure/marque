@@ -637,7 +637,10 @@ general CSS warning when a more specific one covers it. Every finding and its co
   styles are removed. Rules that can't hide any of the page's text are not
   reported: those for print, for a pseudo-element such as `::before` or a
   scrollbar, and those for an element whose classes, ids and attributes appear
-  nowhere on the page.
+  nowhere on the page. Simple rules (`.x`, `#x`, `p.x`, `p#x`) are evaluated:
+  `!important`, then specificity, then order decide which one applies, so a tab
+  hidden by `.pane` counts as shown if a later `.active` sets `display: block`.
+  A rule that sets `display` to `var()` or an unknown value never shows anything.
 - `blocked` with assertion reason `tool_form_inert_action`: a form whose
   action is `javascript:` (or `data:`, `mailto:` or an invalid URL) cannot
   submit without scripts, so it never counts as a usable form or declarative
@@ -654,6 +657,12 @@ HTML: a form with that method and action, an anchor with that href, a canonical
 link. They do **not** submit the form, follow the link or call the API. They do
 not prove the server returns a correct live result. `--verified-equivalent`
 records your own manual check and is never inferred.
+
+Targets you pass resolve against the page's own URL. Links, the canonical and
+form actions on the page resolve against its first `<base href>`, as in a
+browser: on a page with `<base href="/en/">`, `<a href="terms">` passes
+`--expect-link /en/terms`. If the base has a character reference Marque does not
+know, only absolute URLs on the page can match.
 
 ## Preview safety
 

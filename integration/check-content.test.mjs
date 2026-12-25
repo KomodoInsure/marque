@@ -256,7 +256,7 @@ describe(ZERO, () => {
 // ---------------------------------------------------------------------------
 
 describe(UNPARSED, () => {
-  const BODY = '<div class="card"><p class="note">Oslo is open.</p></div><details><summary>More</summary><p>Text</p></details>';
+  const BODY = '<div class="card"><p class="note" wire:loading>Oslo is open.</p><p class="status:after">Bergen is closed.</p></div><details><summary>More</summary><p>Text</p></details>';
   const labels = (css, body = BODY) => all(analyze(page({ css, body })), UNPARSED).map((f) => f.message);
 
   for (const [name, css] of Object.entries({
@@ -268,6 +268,8 @@ describe(UNPARSED, () => {
     "an escaped class the page does not have": ".modal .md\\:flex { display: none }",
     "absent elements in an at-rule": "@media (max-width: 9px) { .drawer { display: none } @supports (gap: 1px) { #menu a.drawer { display: none } } }",
     "a nested rule for an absent element": ".drawer { color: red; @media (min-width: 9px) { display: none } }",
+    "an escaped attribute the page does not have": ".card [wire\\:offline] { display: none }",
+    "braces in a string": '@media (gap) { .drawer::before { content: "}{"; display: none } .drawer { display: none } }',
     "print rules in a layer": "@layer base { @media print { .card { display: none } } }",
   })) test(`silent: ${name}`, () => assert.deepEqual(labels(css), []));
 
@@ -284,17 +286,49 @@ describe(UNPARSED, () => {
     "the class in other letters": "div .NOTE { display: none }",
     "an escaped class": "div .\\6e ote { display: none }",
     "an attribute of the page": "div [class~='note'] { display: none }",
+    "an escaped attribute": "[wire\\:loading] { display: none }",
+    "an attribute in a namespace": "[*|note] { display: none }",
+    "an escaped colon": ".card .status\\:after { display: none }",
+    "a parenthesis in a string": '[data-x="("], .card .note { display: none }',
+    "a parenthesis in a string after one": '[data-x=")"], .card .note { display: none }',
+    "an unclosed parenthesis": ".absent:is(.x, .card .note { display: none }",
+    "a brace in a string": '@media (gap) { .absent::before { content: "}" } .note { display: none } }',
+    "a quote in a comment": "/* don't */ .card .note { display: none } /* can't */",
     "the content of <details>": "details::details-content { display: none }",
     "nesting too deep to read": `${"@layer a {".repeat(12)} .absent { display: none } ${"}".repeat(12)}`,
   })) test(`reported: ${name}`, () => assert.equal(labels(css).length, 1));
 
+  test("a class or id with an unknown character reference may be any", () => {
+    for (const attr of ["class", "id"]) {
+      const body = `<div class="card"><p ${attr}="a&UnderBar;b">Oslo is open.</p></div>`;
+      assert.equal(labels(".card .a_b { display: none }", body).length, 1, attr);
+      assert.equal(labels("@media (gap) { .drawer { display: none } }", body).length, 1, attr);
+      assert.equal(labels(".drawer::before { display: none }", body).length, 0, attr);
+    }
+  });
+
   test("hostile selectors are read in linear time", () => {
-    const started = performance.now();
+    const cost = (css) => {
+      let least = Infinity;
+      for (let run = 0; run < 3; run++) {
+        const before = process.cpuUsage();
+        labels(css);
+        const { user, system } = process.cpuUsage(before);
+        least = Math.min(least, user + system);
+      }
+      return least;
+    };
     for (const css of [
-      `a${":before".repeat(50_000)}! { display: none }`, `${".a ".repeat(100_000)} { display: none }`, `a${"[b ".repeat(100_000)} { display: none }`,
-      `${"@layer a {".repeat(20_000)} .b { display: none }`, `@media (gap) { ${".a .b { display: none } ".repeat(20_000)} }`,
-    ]) labels(css);
-    assert.ok(performance.now() - started < 10_000);
+      (n) => `a${":before".repeat(n)}! { display: none }`, (n) => `${".a ".repeat(n)} { display: none }`, (n) => `a${"[b ".repeat(n)} { display: none }`,
+      (n) => `${"@layer a {".repeat(n)} .b { display: none }`, (n) => `@media (gap) { ${".a .b { display: none } ".repeat(n)} }`,
+      (n) => `@media (gap) { ${`.a [${"\\aaaaaaaa".repeat(90)}! { display: none } `.repeat(n / 100)} }`,
+      (n) => `${'"\\"'.repeat(n)} .a { display: none }`, (n) => `${"/*".repeat(n)} .a { display: none }`, (n) => `${"url(".repeat(n)} .a { display: none }`,
+    ]) {
+      cost(css(2_000)); // warm up
+      // Eight times the input: some 8 times the work, or 64 times when it is quadratic. Small times are noise.
+      const [small, large] = [cost(css(5_000)), cost(css(40_000))];
+      assert.ok(large < 30 * Math.max(small, 2_000), `${css(2).slice(0, 40)}: ${small} and ${large} \u00b5s`);
+    }
   });
 });
 
@@ -312,6 +346,13 @@ describe("css_hidden_content_revealed", () => {
     assert.equal(revealed(".pane { display: none !important } #x { display: block }", 'id="x" class="pane"'), true, "!important wins");
     assert.equal(revealed(".pane { visibility: hidden } .active { display: block }", 'class="pane active"'), true, "display does not undo visibility");
     assert.equal(revealed(".pane { display: none !important; display: block }", 'class="pane"'), true);
+    for (const display of ["var(--d, none)", "var(--d)", "bogus", "block bogus", "revert-layer", "-ms-flexbox"]) {
+      assert.equal(revealed(`.pane { display: none } .active { display: ${display} }`, 'class="pane active"'), true, display);
+      assert.equal(revealed(`.pane { display: none; display: ${display} }`, 'class="pane"'), true, display);
+    }
+    for (const display of ["flex", "INLINE-GRID", "inline  flow-root", "block list-item", "contents", "-webkit-box", "unset"]) {
+      assert.equal(revealed(`.pane { display: none } .active { display: ${display} }`, 'class="pane active"'), false, display);
+    }
     assert.equal(revealed("@media (min-width: 9px) { .active { display: block } } .pane { display: none }", 'class="pane active"'), true, "conditional rules show nothing");
   });
 
