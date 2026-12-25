@@ -29,7 +29,7 @@ import {
   assertMiddlewarePath, assertPlainDirectory, checkPaths,
   POSTHOG_FLAGS, POSTHOG_USAGE, createFunctionBundle, createInternal404Route, createMiddlewareRoutesForPaths, describeAnalytics,
   describeArgumentError, describeExtras, describePages, hasActiveMetrics, hasExactNames, listPublicFiles, lstatOrNull,
-  optimizeEnrolledHtml, postHogOptionsFromFlags, readActionsFile, realTarget, resolveActions, resolveObservation, resolvePostHog, summarizeActions,
+  optimizeEnrolledHtml, postHogOptionsFromFlags, readActionIds, readActionsFile, realTarget, resolveActionIds, resolveActions, resolveObservation, resolvePostHog, summarizeActions,
   summarizeObservation, within,
 } from "./prebuilt-bundle.mjs";
 import { DEFAULT_MIDDLEWARE_PATH, MIDDLEWARE_NEXT_HEADER, checkResponseHeaders } from "./prebuilt-runtime.mjs";
@@ -354,6 +354,10 @@ function swapIntoPlace(vercelDir, stage) {
  *   takes or returns them. A reader gets each as a form in the page's compact HTML and in its Markdown. Nobody else
  *   does. They need `siteOrigin`, https: or on a loopback host. Undefined or [] changes nothing, and anything
  *   invalid is refused, also when `enabled` is false. See PREBUILT-ACTIONS.md
+ * @param {Record<string, string> | Map<string, string>} [options.actionIds] an alias for an action by its endpoint path, such
+ *   as `{ "/api/availability": "check_stock" }`. Each page served with that action then adds one marque.action.v1
+ *   `exposure` event with the alias, never the endpoint. With every kind of analytics off, or for an endpoint that no
+ *   page was given, it does nothing, and the output is as it is without it. An invalid entry is refused
  * @param {string} [options.middlewarePath]
  * @param {boolean} [options.trailingSlash]
  * @param {boolean} [options.cleanUrls]
@@ -364,7 +368,7 @@ export async function buildStaticOutput({
   staticDir, outDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
   profile = false, markdown = false, metrics = false, siteOrigin = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH,
   trailingSlash = false, cleanUrls = false, headerRules = [], observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
-  agentIpRanges = null, actions, quiet = false,
+  agentIpRanges = null, actions, actionIds, quiet = false,
 } = {}) {
   for (const [name, value] of Object.entries({ markdown, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
@@ -382,6 +386,7 @@ export async function buildStaticOutput({
   const config = createConfig({
     paths, enabled, middlewarePath, trailingSlash, cleanUrls, headerRules, isAllMarkdown: false, signalOptions: observation.signals,
   });
+  const ids = resolveActionIds(actionIds);
   const prepared = resolveActions(actions, { enabled, paths, siteOrigin: origin, middlewarePath });
   const rules = config.routes.filter((route) => route.headers && route.continue);
   assertActionEndpoints(prepared, { paths, siteOrigin: origin, routes: config.routes, compileRoute: compileSrc });
@@ -407,11 +412,13 @@ export async function buildStaticOutput({
     const pages = {};
     const responseHeaders = {};
     const markdownHeaders = {};
+    const deliveredActions = {};
     for (const enrolledPath of paths) {
-      const { page, summary, markdownMetadata } = await readEnrolledPage(source, files, enrolledPath, {
+      const { page, summary, markdownMetadata, deliveredActions: delivered = [] } = await readEnrolledPage(source, files, enrolledPath, {
         cleanUrls, markdown, metrics: isMeasured, siteOrigin: origin, actions: prepared,
       });
       pages[enrolledPath] = page;
+      deliveredActions[enrolledPath] = delivered;
       responseHeaders[enrolledPath] = headersForPath(rules, enrolledPath);
       if (page.markdown !== undefined) { // a page without one is only ever HTML, whatever the reader prefers
         assertMarkdownNosniff(rules, enrolledPath);
@@ -423,7 +430,8 @@ export async function buildStaticOutput({
     }
     bundle = createFunctionBundle({
       pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsPostHog: posthog,
-      analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, markdown, metrics: isMeasured, ...observation.options, middlewarePath,
+      analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, markdown, metrics: isMeasured, ...observation.options, deliveredActions, actionIds: ids,
+      middlewarePath,
     });
   }
 
@@ -455,13 +463,14 @@ export async function buildStaticOutput({
     siteOrigin: origin,
     ...summarizeObservation(observation, bundle !== null),
     ...summarizeActions(prepared),
+    ...(bundle?.actionIds && { actionIds: bundle.actionIds }),
     staticFilesCount: files.length,
     funcBytes: bundle?.bytes ?? 0,
     funcGzipBytes: bundle?.gzipBytes ?? 0,
     edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
     enrolledSummary,
   };
-  if (!quiet) console.log(describeBuild(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges }));
+  if (!quiet) console.log(describeBuild(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
   return summary;
 }
 
@@ -640,6 +649,7 @@ const FLAGS = {
   "static-dir": { type: "string" }, "out-dir": { type: "string" }, paths: { type: "string" }, off: { type: "boolean" },
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
   profile: { type: "boolean" }, markdown: { type: "boolean" }, metrics: { type: "boolean" }, "site-origin": { type: "string" }, actions: { type: "string" },
+  "action-ids": { type: "string" },
   "observe-agents": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
   "trailing-slash": { type: "boolean" },
   "clean-urls": { type: "boolean" }, "headers-json": { type: "string" }, "middleware-path": { type: "string" },
@@ -656,6 +666,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       for (const name of ["static-dir", "out-dir"]) if (!flags[name]) throw new Error(`--${name} is required`);
       if (!flags.off && !flags.paths) throw new Error("--paths is required unless --off is given");
       if (flags.actions === "") throw new Error("--actions needs a file");
+      if (flags["action-ids"]?.trim() === "") throw new Error("--action-ids needs a file or a JSON object");
       analyticsPostHog = postHogOptionsFromFlags(flags);
     }
   } catch (error) {
@@ -676,6 +687,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       }
     }
     const actions = flags.actions === undefined ? undefined : readActionsFile(flags.actions);
+    const actionIds = flags["action-ids"] === undefined ? undefined : readActionIds(flags["action-ids"]);
     await buildStaticOutput({
       staticDir: flags["static-dir"],
       outDir: flags["out-dir"],
@@ -690,6 +702,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       metrics: flags.metrics,
       siteOrigin: flags["site-origin"],
       actions,
+      actionIds,
       observeAgents: flags["observe-agents"],
       markdownByAccept: flags["markdown-by-accept"],
       trustVercelVerifiedBot: flags["trust-vercel-verified-bot"],

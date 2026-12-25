@@ -8,13 +8,13 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { parseEventLine } from "../../analytics/index.mjs";
+import { createActionExposureRecorder, createAnalyticsCollector, parseEventLine, validateAnalyticsEvent } from "../../analytics/index.mjs";
 import { compareActionContracts, extractActions, parseMarkdownActions, toDeclaredActionContracts } from "../../core/actions.mjs";
 import { optimize, prepareActions } from "../../core/index.mjs";
 import { htmlToMarkdown } from "../../core/markdown.mjs";
 import { USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { assertPortableBundle, estimateCompressedBytes, optimizeEnrolledHtml } from "./prebuilt-bundle.mjs";
-import { DEFAULT_MIDDLEWARE_PATH, compilePage } from "./prebuilt-runtime.mjs";
+import { DEFAULT_MIDDLEWARE_PATH, compilePage, createPrebuiltMiddleware } from "./prebuilt-runtime.mjs";
 import { buildStaticOutput, createOutputRouter, main } from "./prebuilt.mjs";
 
 const READER_UA = USER_AGENTS.readers["Claude-User"];
@@ -579,5 +579,233 @@ describe("vercel prebuilt actions: command line", () => {
     assert.equal(code, 1);
     assert.match(stderr, /--site-origin/);
     assert.match((await runMain("--help")).stdout, /^ {2}--actions <file> /m);
+  });
+});
+
+describe("vercel prebuilt actions: exposures", () => {
+  const IDS = Object.freeze({ [ENDPOINT]: "check_stock" });
+  const COUNTED = Object.freeze({ actions: ACTIONS, actionIds: IDS, analytics: true, markdown: true, markdownByAccept: true });
+  const CURL = { ua: "curl/8", accept: "text/markdown" };
+  const parse = ({ lines }) => lines.map((line) => JSON.parse(line));
+  const isAction = (event) => event.schema === "marque.action.v1";
+  const exposuresOf = (answer) => parse(answer).filter(isAction).map(({ ts, ...event }) => event);
+  const exposure = (overrides = {}) => ({
+    schema: "marque.action.v1", environment: "production", adapter: "vercel", page: PAGE, action: "check_stock",
+    stage: "exposure", reader: "Claude-User", format: "html", outcome: null, ...overrides,
+  });
+  const withoutDir = ({ outputDir, ...summary }) => summary;
+
+  test("one exposure follows the response event, in the format served, and the page is the same bytes", async () => {
+    for (const options of [{}, { observeAgents: true }, { metrics: true }, { profile: true }]) {
+      const [counted, plain] = await Promise.all([build({ ...COUNTED, ...options }), build({ ...COUNTED, ...options, actionIds: undefined })]);
+      assert.deepEqual(counted.summary.actionIds, IDS);
+      const [router, baseline] = [await createOutputRouter(counted.dir), await createOutputRouter(plain.dir)];
+      for (const [about, format, reader] of [[{}, "html", "Claude-User"], [{ accept: ACCEPT.markdown }, "markdown", "Claude-User"], [CURL, "markdown", null]]) {
+        const [answer, expected] = [await ask(router, PAGE, about), await ask(baseline, PAGE, about)];
+        assert.equal(answer.text, expected.text);
+        assert.deepEqual(exposuresOf(answer), [exposure({ format, reader })]);
+        const events = parse(answer);
+        for (const event of events) assert.deepEqual(validateAnalyticsEvent(event), { ok: true });
+        // A client that only its Accept names has no other event until agents are observed.
+        assert.deepEqual(events.map(isAction), reader === null && !options.observeAgents ? [true] : [false, true]);
+        if (events.length === 2) assert.equal(events[0].ts, events[1].ts);
+        assert.equal(expected.lines.length, events.length - 1);
+        assert.ok(!answer.lines.join("").includes(ENDPOINT));
+      }
+      for (const [pathname, about] of [[OTHER, {}], [PAGE, { ua: BROWSER_UA }], [`${PAGE}?a=1`, {}], [PAGE, { cookie: "a=b" }], [PAGE, { "if-none-match": '"x"' }], [PAGE, { "x-marque-bypass": "1" }]]) {
+        assert.deepEqual(exposuresOf(await ask(router, pathname, about)), [], `${pathname} ${JSON.stringify(about)}`);
+      }
+    }
+  });
+
+  test("without anything to count, the output and the summary are those of no option at all", async () => {
+    const other = { "/api/other": "other" };
+    for (const [options, idsList] of [
+      [{ actions: ACTIONS, markdown: true, analytics: true, metrics: true }, [undefined, null, {}, new Map(), other]],
+      [{ actions: ACTIONS, markdown: true }, [IDS]], // analytics is off
+      [{ analytics: true }, [IDS]], // no actions
+      [{ actions: ACTIONS, analytics: true, enabled: false }, [IDS]],
+    ]) {
+      const baseline = await build(options);
+      assert.equal("actionIds" in baseline.summary, false);
+      for (const actionIds of idsList) {
+        const { dir, summary } = await build({ ...options, actionIds });
+        assert.deepEqual(digest(dir), digest(baseline.dir));
+        assert.deepEqual(withoutDir(summary), withoutDir(baseline.summary));
+      }
+      for (const [name, text] of baseline.summary.enabled ? bundleOf(baseline.dir) : []) {
+        if (["index.js", "pages.js"].includes(name)) assert.doesNotMatch(text, /ACTION_IDS|DELIVERED_ACTIONS|ExposureRecorder/);
+      }
+    }
+  });
+
+  test("only index.js and pages.js differ, and an endpoint or alias that counts nothing is not written", async () => {
+    const [counted, plain] = await Promise.all([build({ ...COUNTED, actionIds: new Map([...Object.entries(IDS), ["/api/unused", "unused_alias"]]) }), build({ ...COUNTED, actionIds: undefined })]);
+    const [bundle, baseline] = [bundleOf(counted.dir), bundleOf(plain.dir)];
+    assert.deepEqual([...bundle.keys()], [...baseline.keys()]);
+    assert.deepEqual([...bundle].filter(([name, text]) => baseline.get(name) !== text).map(([name]) => name), ["index.js", "pages.js"]);
+    assert.ok(![...bundle.values()].join("").includes("unused_alias"));
+    assert.ok(bundle.get("pages.js").startsWith(baseline.get("pages.js")));
+    assertPortableBundle(bundle, { analytics: true, markdown: true, markdownByAccept: true });
+    assert.deepEqual(counted.summary.actionIds, IDS);
+    const { ACTION_IDS, DELIVERED_ACTIONS } = await import(pathToFileURL(path.join(functionDir(counted.dir), "pages.js")).href);
+    assert.deepEqual([ACTION_IDS, DELIVERED_ACTIONS], [IDS, { [PAGE]: [ENDPOINT] }]);
+  });
+
+  test("an action that the page's own form already is counts nothing, and one beside it does", async () => {
+    const shipping = { ...ACTION, title: "Check shipping", endpoint: "/api/shipping" };
+    const dir = writeSite({ "products/index.html": framerPage("Products", PROSE + NATIVE_FORM) });
+    const actionIds = { ...IDS, "/api/shipping": "check-shipping" };
+    const alone = await build({ ...COUNTED, staticDir: dir, actionIds });
+    assert.equal("actionIds" in alone.summary, false);
+    const { dir: out, summary } = await build({ ...COUNTED, staticDir: dir, actions: [ACTION, shipping], actionIds });
+    assert.deepEqual(summary.actionIds, { "/api/shipping": "check-shipping" });
+    const router = await createOutputRouter(out);
+    for (const accept of Object.values(ACCEPT)) {
+      assert.deepEqual(exposuresOf(await ask(router, PAGE, { accept })).map((event) => event.action), ["check-shipping"]);
+    }
+  });
+
+  test("the HTTP sink gets the event too, on waitUntil, and a failing one changes nothing", async () => {
+    const { dir } = await build({ ...COUNTED, analytics: false, analyticsHttp: true, analyticsEnv: "test" });
+    const { default: middleware } = await import(pathToFileURL(path.join(functionDir(dir), "index.js")).href);
+    const { fetch } = globalThis;
+    const { MARQUE_ANALYTICS_URL: url, MARQUE_ANALYTICS_TOKEN: token } = process.env;
+    const { error } = console;
+    Object.assign(process.env, { MARQUE_ANALYTICS_URL: "https://collector.example/events", MARQUE_ANALYTICS_TOKEN: "t0ken" });
+    console.error = () => {};
+    try {
+      const bodies = [];
+      const texts = [];
+      for (const answer of [async () => new Response(null, { status: 204 }), async () => { throw new Error("down"); }]) {
+        bodies.length = 0;
+        globalThis.fetch = async (target, init) => { bodies.push(JSON.parse(await new Response(init.body).text())); return answer(); };
+        const waited = [];
+        const response = await middleware(new Request(PAGE_URL, { headers: { "user-agent": READER_UA, accept: ACCEPT.html } }), { waitUntil: (promise) => { waited.push(promise); } });
+        texts.push(await response.text());
+        assert.equal(waited.length, 2);
+        await Promise.all(waited);
+        const events = bodies.flat(); // a failed delivery is tried again
+        assert.deepEqual(new Set(events.map((event) => event.schema)), new Set(["marque.response.v1", "marque.action.v1"]));
+        assert.deepEqual(new Set(events.filter(isAction).map(({ action, environment }) => `${action} ${environment}`)), new Set(["check_stock test"]));
+      }
+      assert.equal(texts[0], texts[1]);
+    } finally {
+      globalThis.fetch = fetch;
+      console.error = error;
+      for (const [name, value] of Object.entries({ MARQUE_ANALYTICS_URL: url, MARQUE_ANALYTICS_TOKEN: token })) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  test("invalid aliases are refused before anything is written, without repeating them", async () => {
+    const CANARY = "s3cret";
+    const invalid = {
+      "a string": JSON.stringify(IDS), "an array": [IDS], "a number": 1, "a full URL": { [`https://${CANARY}.example/api`]: "a" }, "a query": { [`/api/x?${CANARY}`]: "a" },
+      "a relative path": { [CANARY]: "a" }, "upper case": { [ENDPOINT]: `S${CANARY}` }, "an empty alias": { [ENDPOINT]: "" }, "a long alias": { [ENDPOINT]: "a".repeat(65) },
+      "a URL as alias": { [ENDPOINT]: `https://${CANARY}.example` }, "null as alias": { [ENDPOINT]: null }, "one bad entry": { ...IDS, "/api/x": "Not Safe" },
+    };
+    for (const [label, actionIds] of Object.entries(invalid)) {
+      for (const options of [{}, { enabled: false }, { analytics: false }, { actions: undefined }]) {
+        await refuses({ ...COUNTED, ...options, actionIds }, (error) => error instanceof TypeError && /actionIds/.test(error.message) && !error.message.includes(CANARY), label);
+      }
+    }
+  });
+
+  describe("command line", () => {
+    const file = writeFile("lookups.json", JSON.stringify(ACTIONS));
+    const args = (...more) => ["--static-dir", staticDir, "--paths", `${PAGE},${OTHER}`, "--trailing-slash", "--site-origin", ORIGIN, "--actions", file, ...more];
+    /** main(), with what the build itself prints. */
+    async function run(...more) {
+      const printed = [];
+      const { log } = console;
+      console.log = (line) => printed.push(line);
+      try {
+        return { ...await runMain(...args(...more)), printed: printed.join("\n") };
+      } finally {
+        console.log = log;
+      }
+    }
+
+    test("--action-ids takes a JSON object or a file, does what the option does, and the report says so", async () => {
+      const expected = digest((await build({ actions: ACTIONS, analytics: true, actionIds: IDS })).dir);
+      for (const value of [JSON.stringify(IDS), ` ${JSON.stringify(IDS)}\n`, writeFile("ids.json", JSON.stringify(IDS))]) {
+        const dir = freshDir("cli");
+        const { code, stderr, printed } = await run("--out-dir", dir, "--analytics-json", "--action-ids", value);
+        assert.deepEqual([code, stderr], [0, ""]);
+        assert.match(printed, /^ {2}counted {7}\/api\/availability as check_stock, once for each page served with it, in analytics events only$/m);
+        assert.doesNotMatch(printed, /not counted/);
+        assert.deepEqual(digest(dir), expected);
+      }
+    });
+
+    test("the report says when an alias counts nothing, and why", async () => {
+      const off = await run("--out-dir", freshDir("cli"), "--action-ids", JSON.stringify(IDS));
+      assert.match(off.printed, /^ {2}not counted {3}\/api\/availability: analytics is off/m);
+      const unused = await run("--out-dir", freshDir("cli"), "--analytics-json", "--action-ids", JSON.stringify({ ...IDS, "/api/typo": "typo" }));
+      assert.equal(unused.code, 0);
+      assert.match(unused.printed, /^ {2}not counted {3}\/api\/typo: no enrolled page was given an action with this endpoint$/m);
+      assert.doesNotMatch((await run("--out-dir", freshDir("cli"), "--analytics-json")).printed, /counted/);
+    });
+
+    test("an empty value is a bad argument, and one that cannot be used is refused, with --off too", async () => {
+      const unreadable = /^marque: --action-ids is neither a JSON object nor a readable JSON file$/;
+      for (const extra of [[], ["--off"]]) {
+        const dir = freshDir("cli-refused");
+        for (const value of ["", "  "]) {
+          const { code, stderr } = await run("--out-dir", dir, "--action-ids", value, ...extra);
+          assert.equal(code, 2);
+          assert.match(stderr, /^marque: --action-ids needs a file or a JSON object\nusage: /);
+        }
+        for (const [value, pattern] of [
+          ["{", unreadable], [path.join(work, "missing.json"), unreadable], [writeFile("bad.json", "{"), unreadable], [writeFile("list.json", "[]"), /actionIds must be an object/],
+          ['{"/api/x":"Not Safe"}', /actionIds alias/], ['{"https://x.example/":"a"}', /actionIds key/],
+        ]) {
+          const { code, stderr } = await run("--out-dir", dir, "--action-ids", value, ...extra);
+          assert.equal(code, 1, value);
+          assert.match(stderr, pattern);
+        }
+        assert.throws(() => readdirSync(dir), { code: "ENOENT" });
+      }
+      assert.match((await runMain("--help")).stdout, /^ {2}--action-ids <file\|json> /m);
+    });
+  });
+});
+
+describe("createPrebuiltMiddleware: exposures", () => {
+  const pages = { [PAGE]: { html: "<p>€</p>", bytesBefore: 100, bytesAfter: 10 } };
+  const OPTIONS = { paths: [PAGE], pages, createCollector: createAnalyticsCollector, createExposureRecorder: createActionExposureRecorder, deliveredActions: { [PAGE]: [ENDPOINT] } };
+  const request = (headers = {}) => new Request(PAGE_URL, { headers: { "user-agent": READER_UA, ...headers } });
+  const actionsIn = (events) => events.flatMap((event) => (event.schema === "marque.action.v1" ? [event.action] : []));
+
+  test("analytics for one request gets that request's exposures", async () => {
+    const seen = [];
+    const middleware = createPrebuiltMiddleware({
+      ...OPTIONS, actionIds: { [ENDPOINT]: "check_stock" },
+      analyticsForRequest: ({ headers }) => ({ sink: (event) => { seen.push([headers.get("x-request"), event.schema]); } }),
+    });
+    await Promise.all(["a", "b"].map((id) => middleware(request({ "x-request": id }))));
+    assert.deepEqual(seen.sort(), ["a", "b"].flatMap((id) => [[id, "marque.action.v1"], [id, "marque.response.v1"]]));
+  });
+
+  test("its own aliases replace those of analytics, custom internal requests do not count, and bad options cost only the events", async () => {
+    const run = async (options, headers) => {
+      const events = [];
+      const { analytics, ...rest } = options;
+      const response = await createPrebuiltMiddleware({ ...OPTIONS, ...rest, analytics: { onEvent: (event) => { events.push(event); }, ...analytics } })(request(headers));
+      assert.equal(await response.text(), "<p>€</p>");
+      return actionsIn(events);
+    };
+    const nested = { actionIds: { [ENDPOINT]: "nested" } };
+    assert.deepEqual(await run({ analytics: nested }), ["nested"]);
+    assert.deepEqual(await run({ analytics: nested, actionIds: { [ENDPOINT]: "own" } }), ["own"]);
+    assert.deepEqual(await run({ analytics: nested, actionIds: {} }), []);
+    assert.deepEqual(await run({ analytics: { ...nested, internalHeaders: ["x-own"] } }, { "x-own": "1" }), []);
+    for (const broken of [
+      { deliveredActions: undefined }, { deliveredActions: null }, { deliveredActions: { [PAGE]: "x" } }, { deliveredActions: { [PAGE]: [null, 1] } },
+      { createExposureRecorder: undefined }, { createExposureRecorder: () => { throw new Error("x"); } }, { createExposureRecorder: () => ({}) }, { actionIds: "x" },
+    ]) assert.deepEqual(await run({ analytics: nested, ...broken }), []);
   });
 });

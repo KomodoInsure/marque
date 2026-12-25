@@ -40,8 +40,19 @@ stay empty. [How to read them](#reading-the-metrics-panels) is below.
 | Requested vs actual format | Whether an agent asked for Markdown, what it got, and why |
 | Agent visits by page | The same per page |
 
+**So are four panels about [actions](../../analytics/POSTHOG.md#marque_action)**, with
+[`--include-actions`](#actions---include-actions):
+
+| Panel | Shows |
+|---|---|
+| Actions shown | `exposure` events by alias and format |
+| Action calls | `invocation` events by alias |
+| Action results | `outcome` events by alias and result |
+| Action conversions | `conversion` events by alias |
+
 - `provision-dashboard.mjs`: the command
-- `dashboard-template.json`, `queries.sql`: its output for the example site `site.example`
+- `dashboard-template.json`, `queries.sql`: its output for the example site `site.example` with `--include-actions`:
+  the twelve default panels, then those four
 
 ## Before you start
 
@@ -72,7 +83,8 @@ node examples/analytics-posthog/provision-dashboard.mjs --site site.example --pl
 ```
 
 **2. Dry run.** Checks the project, all twelve queries and every API input with `hog`, and
-changes nothing. With `--no-worker-health` there are eleven queries, and `--include-agent-observations` adds four.
+changes nothing. With `--no-worker-health` there are eleven queries. `--include-agent-observations` and
+`--include-actions` add four each.
 
 ```sh
 node examples/analytics-posthog/provision-dashboard.mjs --site site.example --dry-run --project-id <PROJECT_ID>
@@ -165,6 +177,25 @@ In these panels:
   `(passthrough/unknown)` when no format was reported, as on errors and some originals. Look at `reason` for why
   an agent that asked for Markdown did not get it.
 
+### Actions: `--include-actions`
+
+A site can count its [configured actions](../../README.md#optional-configured-actions) as
+[`marque_action`](../../analytics/POSTHOG.md#marque_action) events. Marque's adapters send the `exposure` ones when you
+give them `actionIds`. Your own endpoint sends the rest. Add this flag to get four insights about them, after all others:
+
+```sh
+node examples/analytics-posthog/provision-dashboard.mjs --site site.example --include-actions --apply --project-id <PROJECT_ID>
+```
+
+It works with the other two flags. All three together make 19 insights.
+
+- **Four totals, not a funnel.** Each panel counts the events of one stage. Nothing links an exposure to a call, or a
+  call to a conversion, and calls come from any client. Do not divide one panel by another, or build a PostHog funnel or
+  unique user count from these events: all events of a stage share one `distinct_id`.
+- **An empty panel is not a zero.** It also means that nobody sends that stage. Marque itself only sends exposures.
+- **The other panels do not change.** None of them reads `marque_action`.
+- **A later run without the flag** neither updates nor removes the four. To be rid of them, delete them in PostHog.
+
 ### Upgrade an earlier dashboard
 
 The same `--apply` upgrades a dashboard with seven insights (`0.1`) or twelve (`0.2.0`) in place. Do the dry run
@@ -207,6 +238,7 @@ after that: it reads both kinds of event.
 | `--hog-bin <path>` | `hog` |
 | `--no-worker-health` | off. Leaves out `Queue health`, for [direct delivery](#direct-delivery---no-worker-health) |
 | `--include-agent-observations` | off. Adds [four insights about every detected agent](#every-detected-agent---include-agent-observations) |
+| `--include-actions` | off. Adds [four insights about actions](#actions---include-actions) |
 | `--emit-template <path>`, `--emit-sql <path>` | write the JSON or SQL offline, then exit |
 
 Results are JSON on stdout, problems are one line on stderr. Exit codes: `0` ok, `4` error or
@@ -305,7 +337,7 @@ GROUP BY result, actual_format, reason ORDER BY visits DESC, result ASC, actual_
 ```
 
 To see all other agents alone, use `event = 'marque_agent_observation'`. The panels' own queries come from
-`--include-agent-observations --emit-sql <path>`. `queries.sql` holds only the default twelve.
+`--include-agent-observations --emit-sql <path>`. `queries.sql` does not have them.
 
 ## Keep it apart from product metrics
 

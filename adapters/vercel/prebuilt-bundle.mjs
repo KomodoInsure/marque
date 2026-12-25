@@ -10,7 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
-import { EVENT_ENVIRONMENTS } from "../../analytics/schema.mjs";
+import { EVENT_ENVIRONMENTS, isSafeActionAlias, isSafeRoutePath } from "../../analytics/schema.mjs";
 import {
   admitDeclaredActions, compareActionContracts, parseMarkdownActions, selectDeclaredActions, toDeclaredActionContracts,
 } from "../../core/actions.mjs";
@@ -448,9 +448,57 @@ export function readActionsFile(file) {
   }
 }
 
+/**
+ * The `actionIds` option of a build: the alias that analytics counts an action by, for its endpoint path. A build can
+ * refuse what a running function can only ignore, so every entry must be usable, also with Marque or analytics off. An
+ * endpoint that no action has is no error: describeExtras() says so. No message repeats a value.
+ * @param {unknown} actionIds undefined, null or {} for none
+ * @returns {Map<string, string>}
+ * @throws {TypeError}
+ */
+export function resolveActionIds(actionIds) {
+  if (actionIds === undefined || actionIds === null) return new Map();
+  if (typeof actionIds !== "object" || Array.isArray(actionIds)) {
+    throw new TypeError('marque: actionIds must be an object from endpoint paths to aliases, such as { "/api/availability": "check_stock" }');
+  }
+  const ids = new Map(actionIds instanceof Map ? actionIds : Object.entries(actionIds));
+  for (const [endpoint, alias] of ids) {
+    if (!isSafeRoutePath(endpoint)) throw new TypeError("marque: an actionIds key must be an action's endpoint as an exact path, such as /api/availability");
+    if (!isSafeActionAlias(alias)) throw new TypeError("marque: an actionIds alias must be up to 64 lowercase letters, digits, _ and -, starting with a letter");
+  }
+  return ids;
+}
+
+/** Read the value of --action-ids: a JSON object, or the file that holds one. What it says is checked by the build. */
+export function readActionIds(value) {
+  try {
+    return JSON.parse(value.trimStart().startsWith("{") ? value : new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(value)));
+  } catch {
+    throw new Error("marque: --action-ids is neither a JSON object nor a readable JSON file");
+  }
+}
+
+/**
+ * The aliases of the actions that a build's pages carry, and those actions by page, or null when there is nothing to
+ * count: such a build is written exactly as if the option did not exist.
+ */
+function selectExposures({ actionIds, deliveredActions, isCounted }) {
+  if (!isCounted) return null;
+  const byPage = Object.entries(deliveredActions)
+    .map(([enrolledPath, endpoints]) => [enrolledPath, endpoints.filter((endpoint) => actionIds.has(endpoint))])
+    .filter(([, endpoints]) => endpoints.length > 0);
+  if (byPage.length === 0) return null;
+  const used = new Set(byPage.flatMap(([, endpoints]) => endpoints));
+  return { actionIds: Object.fromEntries([...actionIds].filter(([endpoint]) => used.has(endpoint))), deliveredActions: Object.fromEntries(byPage) };
+}
+
 export const ACTIONS_USAGE = `  --actions <file>         JSON array of read-only GET lookups to add to enrolled pages, as a form in the compact HTML
                            and in the Markdown (off by default). Needs --site-origin. See
-                           adapters/vercel/PREBUILT-ACTIONS.md`;
+                           adapters/vercel/PREBUILT-ACTIONS.md
+  --action-ids <file|json> JSON object from an action's endpoint path to an alias, such as
+                           '{"/api/availability":"check_stock"}', or a file that holds one (off by default). Each page
+                           served with that action then adds one marque.action.v1 exposure event with the alias.
+                           Without --actions or without analytics this has no effect`;
 
 // ---------------------------------------------------------------- pages
 
@@ -611,8 +659,9 @@ function declareActions(actions, enrolledPath, origin) {
  * @param {unknown} [options.actions] as resolveActions() takes or returns them. A page that has one is refused unless its
  *   compact HTML carries it and is still smaller than the original. Its Markdown is left out unless it carries it too,
  *   and then the summary's `markdownSkippedReason` says why
- * @returns {Promise<{ page: object, summary: object, markdownMetadata: object | null }>} the entry for
- *   pages.js, its line of the build summary, and with `markdown` what extractHtmlMarkdownMetadata() found
+ * @returns {Promise<{ page: object, summary: object, markdownMetadata: object | null, deliveredActions?: string[] }>} the entry for
+ *   pages.js, its line of the build summary, and with `markdown` what extractHtmlMarkdownMetadata() found. A page with
+ *   actions also has the endpoints of those that core added to it, and not of one that the page's own form already is
  */
 export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
   markdown = false, metrics = false, siteOrigin = null, htmlToMarkdown, actions,
@@ -627,10 +676,12 @@ export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
   }
   let decision;
   let delivery;
+  const deliveredActions = [];
   const page = staticPageResponse(html);
   const result = await optimize(new Request(PROBE.origin + enrolledPath, { headers: PROBE.headers }), page, [enrolledPath], {
     onDecision: (snapshot) => { decision = snapshot; },
-    ...(declared && { actions: declared.actions, url: declared.url, onActions: (snapshot) => { delivery = snapshot; } }),
+    ...(declared && { actions: declared.actions, url: declared.url, onActions: (snapshot) => { delivery = snapshot; },
+      onActionDelivery: ({ endpoint }) => { deliveredActions.push(endpoint); } }),
   });
   if (declared && (result === page || decision?.outcome !== "optimized" || !isDelivered(delivery))) {
     const reasons = [delivery?.reason, decision?.reason].filter((reason) => reason && reason !== "optimized");
@@ -680,6 +731,8 @@ export async function optimizeEnrolledHtml(bytes, enrolledPath, sourceLabel, {
       ...(metrics && { compressed: compiled.compressed }),
     },
     markdownMetadata: markdown ? extractHtmlMarkdownMetadata(html, { enrolledPath, siteOrigin: origin }) : null,
+    // Its Markdown has the same ones: it was made from the same original, and is left out unless it carries every action.
+    ...(declared && { deliveredActions }),
   };
 }
 
@@ -705,20 +758,26 @@ export function describePages(enrolledSummary) {
  * The lines about actions, Markdown, metrics and agents in a build's report.
  * @param {{ enabled: boolean, markdown: boolean, metrics: boolean, siteOrigin: string | null, observeAgents: boolean, markdownByAccept: boolean,
  *   trustVercelVerifiedBot: boolean, agentIpRanges: { expiresAt: string, familyCount: number, prefixCount: number } | false,
- *   actions?: { path: string, endpoint: string, endpointStatus?: string }[] }} summary `metrics` as hasActiveMetrics() gives it, the
- *   next four as summarizeObservation() does, and `actions` as summarizeActions() does
- * @param {{ metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, agentIpRanges?: unknown }} [requested]
+ *   actions?: { path: string, endpoint: string, endpointStatus?: string }[], actionIds?: Record<string, string> }} summary `metrics` as
+ *   hasActiveMetrics() gives it, the next four as summarizeObservation() does, `actions` as summarizeActions() does, and `actionIds`
+ *   as createFunctionBundle() does
+ * @param {{ metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, trustVercelVerifiedBot?: boolean, agentIpRanges?: unknown, actionIds?: Map<string, string> }} [requested]
  *   what was asked for, to say when that did nothing
  * @returns {string[]}
  */
 export function describeExtras(summary, requested = {}) {
-  const { enabled, markdown, metrics, siteOrigin, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actions = [] } = summary;
+  const { enabled, markdown, metrics, siteOrigin, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actions = [], actionIds = {} } = summary;
   const isIgnored = enabled && requested.metrics && !metrics;
   const hadNoEffect = (name) => enabled && Boolean(requested[name]) && !summary[name];
+  const isCounted = Boolean(summary.analytics || summary.analyticsHttp || summary.analyticsPostHog);
+  const uncounted = enabled ? [...(requested.actionIds?.keys() ?? [])].filter((endpoint) => !Object.hasOwn(actionIds, endpoint)) : [];
+  const whyNotCounted = !isCounted ? "analytics is off, and only its events count actions" : "no enrolled page was given an action with this endpoint";
   const whyNotObserved = requested.observeAgents ? "analytics is off" : "agents are not observed";
   return [
     ...actions.map(({ path: enrolledPath, endpoint, endpointStatus }) =>
       `  action        ${enrolledPath}  GET ${siteOrigin}${endpoint}${endpointStatus === "function" ? ", a function in this output" : ", not checked by this build"}`),
+    ...Object.entries(actionIds).map(([endpoint, alias]) => `  counted       ${endpoint} as ${alias}, once for each page served with it, in analytics events only`),
+    ...uncounted.map((endpoint) => `  not counted   ${endpoint}: ${whyNotCounted}`),
     ...(markdown ? [`  markdown      on, for readers whose Accept header prefers it. Site origin ${siteOrigin ?? "not given"}`] : []),
     ...(metrics ? ["  metrics       on, in analytics events only"] : []),
     ...(isIgnored ? ["  metrics       no effect: analytics is off, and only its events carry them"] : []),
@@ -1249,7 +1308,7 @@ function evidenceSource({ trustsVerifiedBots, hasIpRanges }) {
 }
 
 function indexSource({
-  analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, middlewarePath, generator,
+  analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, exposures, middlewarePath, generator,
 }) {
   const counted = analytics || analyticsHttp || posthog !== null;
   const { observeAgents, markdownByAccept, trustVercelVerifiedBot: trustsVerifiedBots } = observation.signals;
@@ -1259,11 +1318,11 @@ function indexSource({
   return `// Generated by ${generator}. Marque is free software: GNU AGPL, version 3 only.
 import { createPrebuiltMiddleware } from "./${jsName(RUNTIME_ENTRY)}";${markdown ? `
 import { prefersMarkdown } from "./${jsName(NEGOTIATION_ENTRY)}";` : ""}${counted ? `
-import { createAnalyticsCollector, isInternalSubrequest } from "./${jsName(ANALYTICS_ENTRY)}";` : ""}${analyticsHttp ? `
+import { ${exposures ? "createActionExposureRecorder, " : ""}createAnalyticsCollector, isInternalSubrequest } from "./${jsName(ANALYTICS_ENTRY)}";` : ""}${analyticsHttp ? `
 import { createHttpSink } from "./${jsName(HTTP_ANALYTICS_ENTRY)}";` : ""}${posthog ? `
 import { createPostHogSink } from "./${jsName(POSTHOG_ANALYTICS_ENTRY)}";` : ""}${hasEvidence ? `
 import { ${contracts.join(", ")} } from "./${jsName(CONTRACTS_ENTRY)}";` : ""}
-import { ${hasIpRanges ? "AGENT_IP_RANGES, AGENT_IP_RANGES_EXPIRES_AT, " : ""}${markdown ? "MARKDOWN_HEADERS, " : ""}PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
+import { ${exposures ? "ACTION_IDS, " : ""}${hasIpRanges ? "AGENT_IP_RANGES, AGENT_IP_RANGES_EXPIRES_AT, " : ""}${exposures ? "DELIVERED_ACTIONS, " : ""}${markdown ? "MARKDOWN_HEADERS, " : ""}PAGES, RESPONSE_HEADERS } from "./${PAGES_FILE}";
 
 ${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SINK_SOURCE}
 ` : ""}${posthog ? `${postHogSinkSource(posthog, analyticsEnv)}
@@ -1283,7 +1342,10 @@ ${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SIN
   readRegion: functionRegion,` : ""}${markdownByAccept ? `
   markdownByAccept: true,` : ""}${observeAgents ? `
   observeAgents: true,` : ""}${hasEvidence ? `
-  getAgentEvidence,` : ""}
+  getAgentEvidence,` : ""}${exposures ? `
+  createExposureRecorder: createActionExposureRecorder,
+  actionIds: ACTION_IDS,
+  deliveredActions: DELIVERED_ACTIONS,` : ""}
 });
 
 ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOURCE : HANDLER_SOURCE}`;
@@ -1314,14 +1376,18 @@ ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOUR
  * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, take Vercel's word for a verified bot
  * @param {object | null} [options.agentIpRanges] with `observeAgents`, the agents' published IP ranges, as
  *   normalizeAgentIpRanges() takes them. Always checked, and written to the bundle only when they are used
+ * @param {Record<string, string[]>} [options.deliveredActions] by enrolled path, as optimizeEnrolledHtml() returns them
+ * @param {unknown} [options.actionIds] as resolveActionIds() takes them. Without analytics, or for an endpoint that is
+ *   not in `deliveredActions`, they do nothing and are not written
  * @param {string} options.middlewarePath
  * @param {string} [options.generator] named in the generated files
- * @returns {{ files: Map<string, string>, bytes: number, gzipBytes: number }}
+ * @returns {{ files: Map<string, string>, bytes: number, gzipBytes: number, actionIds?: Record<string, string> }}
+ *   `actionIds` has the aliases that events will carry, if any
  */
 export function createFunctionBundle({
   pages, responseHeaders, markdownHeaders = responseHeaders, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv, profile = false,
   previewOidcSelfAccess = false, markdown = false, metrics = false, observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
-  agentIpRanges = null, middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
+  agentIpRanges = null, deliveredActions = {}, actionIds, middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
 }) {
   for (const [name, value] of Object.entries({ markdown, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
@@ -1335,6 +1401,9 @@ export function createFunctionBundle({
     markdown, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, analytics, analyticsHttp, analyticsPostHog: posthog,
   });
   const measured = hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog });
+  const exposures = selectExposures({
+    actionIds: resolveActionIds(actionIds), deliveredActions, isCounted: Boolean(analytics || analyticsHttp || posthog),
+  });
   const writtenPage = ({ compressed, ...page }) => (measured && compressed ? { ...page, compressed } : page);
   const entries = [
     RUNTIME_ENTRY,
@@ -1360,9 +1429,12 @@ export const AGENT_IP_RANGES = Object.freeze({
 ${Object.entries(observation.ipRanges.families).map(([family, ranges]) => `  ${JSON.stringify(family)}: Object.freeze(${JSON.stringify(ranges)}),`).join("\n")}
 });
 export const AGENT_IP_RANGES_EXPIRES_AT = ${observation.ipRanges.expiresAtMs};
+` : ""}${exposures ? `// The alias that analytics counts each action by, and the actions this build added to each page.
+export const ACTION_IDS = Object.freeze(${json(exposures.actionIds)});
+export const DELIVERED_ACTIONS = Object.freeze(${json(exposures.deliveredActions)});
 ` : ""}`],
     [INDEX_FILE, indexSource({
-      analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, middlewarePath, generator,
+      analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, exposures, middlewarePath, generator,
     })],
   ]);
   assertPortableBundle(files, {
@@ -1374,5 +1446,5 @@ export const AGENT_IP_RANGES_EXPIRES_AT = ${observation.ipRanges.expiresAtMs};
   if (gzipBytes > EDGE_BUNDLE_LIMIT_BYTES) {
     throw new Error(`marque: the middleware function is ${gzipBytes} bytes after gzip, over Vercel's ${EDGE_BUNDLE_LIMIT_BYTES}. Enroll fewer pages`);
   }
-  return { files, bytes: bytes.length, gzipBytes };
+  return { files, bytes: bytes.length, gzipBytes, ...(exposures && { actionIds: exposures.actionIds }) };
 }

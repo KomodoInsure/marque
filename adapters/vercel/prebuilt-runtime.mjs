@@ -270,13 +270,19 @@ function analyticsOptions(analytics, createCollector) {
  *   which is for events alone and never changes a response. A `verifySignature` in it runs at most once for each
  *   request. When the function throws or returns a promise, `markdownByAccept` is off for that request, and named
  *   readers are served as always
+ * @param {Function} [options.createExposureRecorder] createActionExposureRecorder, from the analytics module. With it
+ *   and `actionIds`, each page served with an action adds one marque.action.v1 `exposure` event for it
+ * @param {Record<string, string> | Map<string, string>} [options.actionIds] the action aliases by endpoint path. An
+ *   action without one is not counted. Replaces the `actionIds` of `analytics`
+ * @param {Record<string, string[]>} [options.deliveredActions] by path, the endpoints of the actions that the build
+ *   added to that page, in every version it has
  * @returns {(request: Request, context?: { waitUntil?: Function }) => Promise<Response>}
  * @throws {TypeError} on invalid options
  */
 export function createPrebuiltMiddleware({
   paths, pages, responseHeaders, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, analytics, analyticsForRequest, createCollector,
   isInternalSubrequest, waitUntil, markdown = false, prefersMarkdown, markdownHeaders, metrics = false, nowMs, readRegion,
-  observeAgents = false, markdownByAccept = false, getAgentEvidence = null,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence = null, createExposureRecorder, actionIds, deliveredActions,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createPrebuiltMiddleware needs a non-empty array of exact paths");
   for (const path of paths) assertExactPath(path);
@@ -304,8 +310,17 @@ export function createPrebuiltMiddleware({
     const options = analyticsOptions(value, createCollector);
     if (options === null) return null;
     const hasAnalyticsEvidence = observeAgents && typeof options.getAgentEvidence === "function";
+    let exposures; // made for the first page that has an action
     return {
       collector: createCollector({ ...options, paths: enrolled, adapter: "vercel", ...(observeAgents ? { observeAgents: true } : {}) }),
+      getExposures() {
+        if (exposures === undefined) {
+          exposures = typeof createExposureRecorder === "function"
+            ? createExposureRecorder({ ...options, actionIds: actionIds !== undefined ? actionIds : options.actionIds, paths: enrolled, adapter: "vercel" })
+            : null;
+        }
+        return exposures;
+      },
       hasAnalyticsEvidence,
       sharesEvidence: observeAgents && readEvidence !== null && !hasAnalyticsEvidence,
     };
@@ -372,7 +387,17 @@ export function createPrebuiltMiddleware({
     };
   }
 
-  function respond(request, pathname, tracker, startedMs, evidenceState) {
+  const deliveredOn = (path) => (isPlainObject(deliveredActions) && Object.hasOwn(deliveredActions, path) && Array.isArray(deliveredActions[path])
+    ? deliveredActions[path] : []);
+
+  /** One exposure event for each counted action in the page that was served. A failure costs only the events. */
+  function recordExposures({ counting, waitUntil: keepAlive }, request, path, format, event) {
+    const endpoints = deliveredOn(path);
+    if (!counting || endpoints.length === 0) return;
+    attempt(() => counting.getExposures()?.record(request, endpoints.map((endpoint) => ({ endpoint, format })), { path, event, waitUntil: keepAlive }));
+  }
+
+  function respond(request, pathname, tracker, startedMs, evidenceState, analyticsState) {
     if (request.method !== "GET") return nextResponse();
     // Whenever this continues, what answers is not seen here, so the event's format is null: unknown.
     const continueBecause = (reason) => {
@@ -398,13 +423,14 @@ export function createPrebuiltMiddleware({
     // Response copies the bytes, so no caller can change the prepared page.
     const serve = (format, bytes, bytesAfter, headers) => {
       const response = new Response(bytes, { status: 200, headers: new Headers(headers) });
-      tracker?.recordResponse(response, {
+      const event = tracker?.recordResponse(response, {
         rewritten: true,
         reason: "prebuilt",
         htmlBytesBefore: entry.bytesBefore,
         htmlBytesAfter: bytesAfter,
         ...extendedMeta(startedMs, format, compressionOf(request, entry, format)),
       });
+      recordExposures(analyticsState, request, pathname, format, event);
       return response;
     };
 
@@ -454,13 +480,14 @@ export function createPrebuiltMiddleware({
       if (isInternal(request)) return nextResponse();
       const evidenceState = readEvidence && request.method === "GET" ? readEvidence(request) : NO_EVIDENCE;
       const counting = isPerRequest ? collectorFor(analyticsForRequest(request)) : shared;
+      const keepAlive = waitUntil ?? (typeof context?.waitUntil === "function" ? (promise) => context.waitUntil(promise) : undefined);
       tracker = counting?.collector?.startRequest(counting.hasAnalyticsEvidence ? copyForTelemetry(request) : request, {
         path: pathname,
-        waitUntil: waitUntil ?? (typeof context?.waitUntil === "function" ? (promise) => context.waitUntil(promise) : undefined),
+        waitUntil: keepAlive,
         // Null for none: the answer is known, and the collector has nobody to ask.
         ...(counting.sharesEvidence ? { agentEvidence: evidenceState.analytics ?? null } : {}),
       });
-      return respond(request, pathname, tracker, startedMs, evidenceState);
+      return respond(request, pathname, tracker, startedMs, evidenceState, { counting, waitUntil: keepAlive });
     } catch (error) {
       // Marque failed, not the site: record it and let the static file answer.
       try {

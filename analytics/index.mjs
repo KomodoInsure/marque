@@ -620,3 +620,79 @@ export function createActionPublisher(options) {
     },
   };
 }
+
+/** Core declares no more actions than this for one page. */
+const MAX_ACTION_EXPOSURES_PER_REQUEST = 8;
+
+/**
+ * The exposures of an adapter's own configured actions: a publisher with the
+ * adapter's analytics options, and the checks that a request counts at all. Create
+ * it once per deployment, and call record() once per rewritten response.
+ *
+ * Null when there is nothing to record: no valid `actionIds`, no enrolled path or
+ * no sink that takes action events. An Analytics Engine dataset takes none, so a
+ * collector that writes only there has no recorder. Never throws.
+ * @param {object} [options] as for createAnalyticsCollector(), with
+ *   `actionIds`, the action aliases by root-relative endpoint path
+ */
+export function createActionExposureRecorder(options) {
+  const publisher = createActionPublisher({
+    ...Object.fromEntries(ACTION_PUBLISHER_FIELDS.map(key => [key, readQuietly(options, key)])),
+    // Missing allowlists allow everything, and an exposure must name a configured page and action.
+    paths: readQuietly(options, "paths") ?? [],
+    actionIds: readQuietly(options, "actionIds") ?? null,
+  });
+  if (!publisher.enabled) return null;
+  const internalHeaders = readQuietly(options, "internalHeaders");
+  const isCustomInternal = readQuietly(options, "isInternalSubrequest");
+  const isInternal = request =>
+    isInternalSubrequest(request, internalHeaders) ||
+    (typeof isCustomInternal === "function" && guarded(() => isCustomInternal(request)) === true);
+
+  return {
+    actionTable: publisher.actionTable,
+    pageTable: publisher.pageTable,
+    /**
+     * Record one exposure for each mapped action that the response served to
+     * `request` has, once per endpoint, and return the events. `deliveries` are
+     * what core gave `onActionDelivery`. Call it only after a rewritten response
+     * exists, so an action nobody received is never counted.
+     *
+     * `event` is what the request's tracker returned for that response, if any. It
+     * gives all of them one timestamp, and shows that the request is not an
+     * internal one. A client served by its Accept alone has no reader and may have
+     * no tracker either, and is counted here with a null reader.
+     * @param {Request} request
+     * @param {Iterable<{ endpoint: string, format: string }>} deliveries
+     * @param {{ path?: string, event?: { ts: string } | null, waitUntil?: (promise: Promise<unknown>) => void }} [context]
+     *   `path` is the public path, when request.url is not it
+     * @returns {object[]}
+     */
+    record(request, deliveries, context) {
+      const events = [];
+      guarded(() => {
+        const page = readQuietly(context, "path") ?? new URL(request.url).pathname;
+        // resolvePageId(), not the publisher's own lookup: that one also takes a page ID.
+        if (resolvePageId(request, publisher.pageTable, page) === null) return;
+        const served = readQuietly(context, "event") ?? null;
+        if (served === null && isInternal(request)) return;
+        const reader = readerFamily(request.headers?.get?.("user-agent"));
+        const waitUntil = readQuietly(context, "waitUntil");
+        const seen = new Set();
+        let ts = served?.ts;
+        for (const delivery of deliveries) {
+          const endpoint = readQuietly(delivery, "endpoint");
+          const format = readQuietly(delivery, "format");
+          if (typeof endpoint !== "string" || seen.has(endpoint)) continue;
+          if (seen.size >= MAX_ACTION_EXPOSURES_PER_REQUEST) break;
+          seen.add(endpoint);
+          const event = publisher.recordExposure({ ts, page, endpoint, reader, format }, { waitUntil }); // null when not mapped
+          if (event === null) continue;
+          ts ??= event.ts;
+          events.push(event);
+        }
+      });
+      return events;
+    },
+  };
+}

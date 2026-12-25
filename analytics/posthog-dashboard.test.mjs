@@ -11,14 +11,14 @@ import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import * as dashboard from "./posthog-dashboard.mjs";
 import { createWorkerHealthSnapshot, toPostHogEvent, toPostHogWorkerHealthEvent } from "./posthog.mjs";
-import { AGENT_KINDS, READER_FAMILIES } from "./schema.mjs";
+import { AGENT_KINDS, READER_FAMILIES, createActionEvent } from "./schema.mjs";
 import {
   PROVISION_EXIT_CODES, PROVISION_HELP, createHogRunner, parseProvisionArgs, provisionDashboard, runProvisioner, unwrapHogPayload,
 } from "../examples/analytics-posthog/provision-dashboard.mjs";
 
 const {
-  POSTHOG_AGENT_OBSERVATION_PANEL_KEYS, POSTHOG_DASHBOARD_PANEL_KEYS, POSTHOG_DASHBOARD_SCHEMA, buildPostHogDashboardBlueprint,
-  defaultDashboardTitle, renderStandaloneQueriesSql,
+  POSTHOG_ACTION_PANEL_KEYS, POSTHOG_AGENT_OBSERVATION_PANEL_KEYS, POSTHOG_DASHBOARD_PANEL_KEYS, POSTHOG_DASHBOARD_SCHEMA,
+  buildPostHogDashboardBlueprint, defaultDashboardTitle, renderStandaloneQueriesSql,
 } = dashboard;
 
 const EXAMPLE = fileURLToPath(new URL("../examples/analytics-posthog/", import.meta.url));
@@ -33,6 +33,8 @@ const build = (options = {}) => buildPostHogDashboardBlueprint({ siteId: SITE, .
 const buildDirect = (options = {}) => build({ includeWorkerHealth: false, ...options });
 /** With the panels about every detected agent. */
 const buildAgents = (options = {}) => build({ includeAgentObservations: true, ...options });
+/** With the panels about action events. */
+const buildActions = (options = {}) => build({ includeActions: true, ...options });
 const panelOf = (blueprint, key) => blueprint.panels.find(panel => panel.key === key);
 
 /** Each panel's label, and the titles earlier versions gave it, newest first. Written out, so that a lost one fails here. */
@@ -64,12 +66,13 @@ function withTempDir(run) {
 
 test("exports only the blueprint API", () => {
   assert.deepEqual(Object.keys(dashboard).sort(), [
-    "POSTHOG_AGENT_OBSERVATION_PANEL_KEYS", "POSTHOG_DASHBOARD_PANEL_KEYS", "POSTHOG_DASHBOARD_SCHEMA", "buildPostHogDashboardBlueprint",
-    "defaultDashboardTitle", "renderStandaloneQueriesSql",
+    "POSTHOG_ACTION_PANEL_KEYS", "POSTHOG_AGENT_OBSERVATION_PANEL_KEYS", "POSTHOG_DASHBOARD_PANEL_KEYS", "POSTHOG_DASHBOARD_SCHEMA",
+    "buildPostHogDashboardBlueprint", "defaultDashboardTitle", "renderStandaloneQueriesSql",
   ]);
   assert.equal(POSTHOG_DASHBOARD_SCHEMA, "marque.posthog_dashboard.v1");
   assert.ok(Object.isFrozen(POSTHOG_DASHBOARD_PANEL_KEYS));
   assert.ok(Object.isFrozen(POSTHOG_AGENT_OBSERVATION_PANEL_KEYS));
+  assert.ok(Object.isFrozen(POSTHOG_ACTION_PANEL_KEYS));
 });
 
 test("the blueprint is plain, deterministic data with exact names, tags and filters", () => {
@@ -124,6 +127,7 @@ test("invalid options throw a fixed message that never quotes them", () => {
     title: [null, "", " ", " canary", "canary ", "canary\n1", "canary\u0000", "canary\u007f", "canary\u200b", "canary\u2028x", "canary\u202e", "x".repeat(121), 7],
     includeWorkerHealth: [null, 0, 1, "", "true", "false", "canary", ["canary"], {}, NaN],
     includeAgentObservations: [null, 0, 1, "", "true", "false", "canary", ["canary"], {}, NaN],
+    includeActions: [null, 0, 1, "", "true", "false", "canary", ["canary"], {}, NaN],
   };
   for (const [option, values] of Object.entries(bad)) {
     const messages = new Set();
@@ -184,7 +188,7 @@ test("twelve panels, each pinned to one site and environment", () => {
 });
 
 test("each description is one short sentence, and none needs Postgres", () => {
-  for (const blueprint of [build(), buildDirect(), buildAgents(), buildAgents({ includeWorkerHealth: false })]) {
+  for (const blueprint of [build(), buildDirect(), buildAgents(), buildAgents({ includeWorkerHealth: false }), buildActions()]) {
     for (const { key, description } of blueprint.panels) {
       assert.match(description, /^[A-Z].*[^.!?]\.$/, key);
       assert.doesNotMatch(description, /[.!?]\s/, `${key} is one sentence`);
@@ -598,6 +602,97 @@ test("the SQL document holds the agent queries when asked", () => {
   for (const { key, name, standaloneSql } of blueprint.panels) assert.ok(text.includes(`-- ${key}\n-- ${name}\n${standaloneSql};\n`), key);
 });
 
+// Panels about action events
+
+const ACTION_TITLES = {
+  action_exposures_by_format: "Actions shown",
+  action_invocations: "Action calls",
+  action_outcomes_by_result: "Action results",
+  action_conversions: "Action conversions",
+};
+const ACTION_PANEL_KEYS = Object.keys(ACTION_TITLES);
+const ACTION_PANEL_COUNT = 4;
+const ACTION_STAGE_OF = {
+  action_exposures_by_format: "exposure", action_invocations: "invocation", action_outcomes_by_result: "outcome", action_conversions: "conversion",
+};
+const actionPanelName = (key, environment = "production") => `${ACTION_TITLES[key]} \u00b7 ${SITE} (${environment})`;
+
+test("includeActions adds four panels at the end and changes nothing else", () => {
+  assert.deepEqual(POSTHOG_ACTION_PANEL_KEYS, ACTION_PANEL_KEYS);
+  assert.equal(ACTION_PANEL_KEYS.length, ACTION_PANEL_COUNT);
+  const others = [...POSTHOG_DASHBOARD_PANEL_KEYS, ...POSTHOG_AGENT_OBSERVATION_PANEL_KEYS];
+  assert.ok(ACTION_PANEL_KEYS.every(key => !others.includes(key)));
+  for (const environment of ["production", "test"]) for (const includeWorkerHealth of [true, false]) for (const includeAgentObservations of [true, false]) {
+    const options = { environment, includeWorkerHealth, includeAgentObservations, days: 30 };
+    const [without, with_] = [build(options), buildActions(options)];
+    for (const off of [false, undefined]) assert.deepEqual(build({ ...options, includeActions: off }), without);
+    assert.deepEqual(JSON.parse(JSON.stringify(with_)), with_);
+    assert.equal(with_.panels.length, (includeWorkerHealth ? 16 : 15) + (includeAgentObservations ? 4 : 0));
+    assert.deepEqual({ ...with_, panels: with_.panels.slice(0, -ACTION_PANEL_COUNT) }, without);
+    assert.doesNotMatch(JSON.stringify(without), /marque_action/, "off, nothing reads an action event");
+
+    const added = with_.panels.slice(-ACTION_PANEL_COUNT);
+    assert.deepEqual(added.map(({ key }) => key), ACTION_PANEL_KEYS);
+    for (const { key, name, legacyNames, tags } of added) {
+      assert.equal(name, actionPanelName(key, environment));
+      assert.deepEqual(legacyNames, []);
+      assert.deepEqual(tags, [...without.dashboard.tags, `marque:panel:${key}`]);
+    }
+    assert.equal(new Set(with_.panels.flatMap(({ name, legacyNames }) => [name, ...legacyNames])).size, with_.panels.length + (includeWorkerHealth ? 13 : 12));
+  }
+});
+
+test("each action panel is the total of one stage: never joined, divided or counted per user", () => {
+  const action = "properties.marque_action AS action";
+  const lastSeen = "max(timestamp) AS last_seen";
+  const columns = {
+    action_exposures_by_format: [action, "properties.marque_format AS format", "count() AS exposures", "uniqExact(properties.marque_page) AS pages", lastSeen],
+    action_invocations: [action, "count() AS invocations", lastSeen],
+    action_outcomes_by_result: [action, "properties.marque_action_outcome AS outcome", "count() AS outcomes", lastSeen],
+    action_conversions: [action, "count() AS conversions", lastSeen],
+  };
+  const groups = { action_exposures_by_format: "action, format", action_outcomes_by_result: "action, outcome" };
+  for (const environment of ["production", "test"]) {
+    for (const { key, description, query, standaloneSql } of buildActions({ environment, days: 365 }).panels.slice(-ACTION_PANEL_COUNT)) {
+      const sql = query.source.query;
+      assert.equal(sql.slice(sql.indexOf("WHERE "), sql.indexOf("\nGROUP BY")), [
+        "WHERE event = 'marque_action'",
+        `properties.marque_site = '${SITE}'`,
+        `properties.marque_environment = '${environment}'`,
+        `properties.marque_action_stage = '${ACTION_STAGE_OF[key]}'`,
+        "{filters}",
+      ].join("\n  AND "), key);
+      assert.equal(standaloneSql, sql.replace("{filters}", "timestamp >= now() - INTERVAL 365 DAY"));
+      assert.deepEqual(columnsOf(sql), columns[key], key);
+      assert.ok(sql.includes(`\nGROUP BY ${groups[key] ?? "action"}\n`), key);
+      assert.ok(sql.endsWith("\nLIMIT 1000"), key);
+      assert.equal(sql.match(/marque_action_stage/g).length, 1, `${key} reads one stage`);
+      assert.equal(sql.match(/\bSELECT\b/g).length, 1);
+      assert.doesNotMatch(sql, /\bJOIN\b|\bUNION\b|\bOR\b|windowFunnel|funnel|sequence|countIf|\/|\brate\b|pct|percent|distinct_id|person/i, key);
+      assert.doesNotMatch(description, /funnel|rate\b|percent/i, key);
+      assert.deepEqual([query.kind, query.source.kind, query.display, query.chartSettings], ["DataVisualizationNode", "HogQLQuery", "ActionsTable", {}]);
+    }
+  }
+});
+
+test("action panels read only properties that the events of their stage have, and no other panel reads those events", async () => {
+  const idempotencyKey = "5b0c4c52-6a0e-4c0e-9c61-0d8f7f1f2a11";
+  for (const { key, standaloneSql } of buildActions().panels.slice(-ACTION_PANEL_COUNT)) {
+    const stage = ACTION_STAGE_OF[key];
+    // Without a reader: a panel must not need one.
+    const event = createActionEvent({
+      ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "custom", page: "/pricing", action: "check_stock", stage,
+      ...(stage === "exposure" ? { format: "markdown" } : {}), ...(stage === "outcome" ? { outcome: "success" } : {}),
+    });
+    const sent = await toPostHogEvent(event, { siteId: SITE, idempotencyKey });
+    assert.ok(standaloneSql.includes(`event = '${sent.event}'`), key);
+    assert.equal(sent.properties.marque_action_stage, stage);
+    const used = [...standaloneSql.matchAll(/properties\.([$\w]+)/g)].map(match => match[1]);
+    assert.deepEqual(used.filter(name => !Object.hasOwn(sent.properties, name)), [], key);
+  }
+  for (const { key, standaloneSql } of buildAgents().panels) assert.doesNotMatch(standaloneSql, /marque_action/, key);
+});
+
 test("the SQL document holds every standalone query", () => {
   const blueprint = build();
   const text = renderStandaloneQueriesSql(blueprint);
@@ -614,7 +709,8 @@ test("the SQL document holds every standalone query", () => {
 });
 
 test("the checked-in template and queries are what the generator writes", () => {
-  const blueprint = buildPostHogDashboardBlueprint({ siteId: "site.example", environment: "production", days: 14 });
+  // They show the action panels too, which a run without --include-actions leaves out.
+  const blueprint = buildPostHogDashboardBlueprint({ siteId: "site.example", environment: "production", days: 14, includeActions: true });
   assert.equal(readFileSync(path.join(EXAMPLE, "dashboard-template.json"), "utf8"), `${JSON.stringify(blueprint, null, 2)}\n`);
   assert.equal(readFileSync(path.join(EXAMPLE, "queries.sql"), "utf8"), renderStandaloneQueriesSql(blueprint));
 });
@@ -778,6 +874,7 @@ async function run(argv, fake) {
 const APPLY = ["--site", SITE, "--apply", "--project-id", PROJECT];
 const APPLY_DIRECT = [...APPLY, "--no-worker-health"];
 const APPLY_AGENTS = [...APPLY, "--include-agent-observations"];
+const APPLY_ACTIONS = [...APPLY, "--include-actions"];
 
 /** The run was refused with this code and changed nothing. */
 function assertRefused(result, fake, code) {
@@ -813,6 +910,14 @@ test("arguments: defaults, both spellings and overrides", () => {
   for (const flags of [["--include-agent-observations", "--no-worker-health"], ["--no-worker-health", "--include-agent-observations"]]) {
     assert.deepEqual(parseProvisionArgs(["--site", SITE, ...flags]).blueprint, buildAgents({ includeWorkerHealth: false }));
   }
+
+  const { blueprint: actions, ...actionsRest } = parseProvisionArgs(["--include-actions", "--site", SITE, "--include-actions"]);
+  assert.deepEqual(actions, buildActions());
+  assert.deepEqual(actionsRest, rest);
+  assert.deepEqual(
+    parseProvisionArgs(["--include-actions", "--site", SITE, "--no-worker-health", "--include-agent-observations"]).blueprint,
+    buildAgents({ includeWorkerHealth: false, includeActions: true }),
+  );
 });
 
 test("usage errors exit 5, run nothing and never repeat an argument", async () => {
@@ -826,6 +931,7 @@ test("usage errors exit 5, run nothing and never repeat an argument", async () =
     [...site, "--no-worker-health=canary"], [...site, "--no-worker-health", "canary"], [...site, "--no-worker-health-canary"], [...site, "--title", "--no-worker-health"],
     [...site, "--include-agent-observations=canary"], [...site, "--include-agent-observations", "canary"], [...site, "--include-agent-observations-canary"],
     [...site, "--days", "--include-agent-observations"],
+    [...site, "--include-actions=canary"], [...site, "--include-actions", "canary"], [...site, "--include-actions-canary"], [...site, "--days", "--include-actions"],
     [...site, "--apply"], [...site, "--apply", "--dry-run", "--project-id", "1"], [...site, "--dry-run", "--emit-sql", "canary"],
   ]) {
     const { exitCode, stdout, stderr } = await run(argv);
@@ -841,12 +947,13 @@ test("--help prints the usage and exits 0", async () => {
   for (const argv of [["--help"], ["-h"], ["--site", SITE, "--apply", "--help"]]) {
     assert.deepEqual(await run(argv), { exitCode: 0, stdout: PROVISION_HELP, stderr: "", json: null });
   }
-  for (const flag of ["--site", "--environment", "--title", "--days", "--project-id", "--host", "--hog-bin", "--plan", "--dry-run", "--apply", "--emit-template", "--emit-sql", "--no-worker-health", "--include-agent-observations"]) {
+  for (const flag of ["--site", "--environment", "--title", "--days", "--project-id", "--host", "--hog-bin", "--plan", "--dry-run", "--apply", "--emit-template", "--emit-sql", "--no-worker-health", "--include-agent-observations", "--include-actions"]) {
     assert.ok(PROVISION_HELP.includes(flag), flag);
   }
   assert.ok(PROVISION_HELP.includes(`with ${PANEL_COUNT} insights`));
   assert.ok(PROVISION_HELP.includes(`delivery_health panel (${DIRECT_PANEL_COUNT} insights)`));
   assert.match(PROVISION_HELP, /Add 4 insights about every detected agent \(16 insights, or 15 with\n +--no-worker-health\)/);
+  assert.match(PROVISION_HELP, /Add 4 insights with separate totals of action exposures, invocations,\n +outcomes and conversions/);
 });
 
 test("the plan is the default, offline and deterministic", async () => {
@@ -881,15 +988,26 @@ test("the plan is the default, offline and deterministic", async () => {
     assert.deepEqual(agents.json.panelKeys.slice(-AGENT_PANEL_COUNT), AGENT_PANEL_KEYS);
     assert.deepEqual(agents.json.operations, json.operations);
   }
+
+  const actions = await run(["--site", SITE, "--include-actions"]);
+  assert.equal(actions.exitCode, 0, actions.stderr);
+  assert.deepEqual(actions.json.blueprint, buildActions());
+  assert.deepEqual(actions.json.panelKeys, [...POSTHOG_DASHBOARD_PANEL_KEYS, ...ACTION_PANEL_KEYS]);
+  assert.deepEqual(actions.json.operations, json.operations);
 });
 
 test("--emit-template and --emit-sql write the generated files offline", () => withTempDir(async dir => {
   const [template, sql] = [path.join(dir, "template.json"), path.join(dir, "queries.sql")];
-  const { exitCode, json } = await run(["--site", SITE, "--emit-template", template, "--emit-sql", sql]);
+  const { exitCode, json } = await run(["--site", SITE, "--include-actions", "--emit-template", template, "--emit-sql", sql]);
   assert.equal(exitCode, 0);
   assert.deepEqual(json.written, [template, sql]);
   assert.equal(readFileSync(template, "utf8"), readFileSync(path.join(EXAMPLE, "dashboard-template.json"), "utf8"));
   assert.equal(readFileSync(sql, "utf8"), readFileSync(path.join(EXAMPLE, "queries.sql"), "utf8"));
+
+  const plain = await run(["--site", SITE, "--emit-template", template, "--emit-sql", sql]);
+  assert.equal(plain.exitCode, 0, plain.stderr);
+  assert.equal(readFileSync(template, "utf8"), `${JSON.stringify(build(), null, 2)}\n`);
+  assert.equal(readFileSync(sql, "utf8"), renderStandaloneQueriesSql(build()));
 
   const direct = await run(["--site", SITE, "--no-worker-health", "--emit-template", template, "--emit-sql", sql]);
   assert.equal(direct.exitCode, 0, direct.stderr);
@@ -1369,6 +1487,55 @@ for (const generation of Object.keys(SCHEMAS)) {
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// Panels about action events
+
+for (const generation of Object.keys(SCHEMAS)) {
+  test(`--include-actions adds four insights to an existing dashboard, and leaving it out keeps them (${generation} schemas)`, async () => {
+    const fake = createFakeHog({ generation });
+    const before = await run(APPLY, fake);
+    assert.equal(before.exitCode, 0, before.stderr);
+    const was = structuredClone(fake.state);
+
+    fake.log.checks.length = 0;
+    const upgraded = await run(APPLY_ACTIONS, fake);
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+    assert.deepEqual(fake.log.checks, buildActions().panels.map(({ standaloneSql }) => standaloneSql), "every query is checked first");
+    assert.deepEqual([upgraded.json.dashboard.id, upgraded.json.dashboard.action], [before.json.dashboard.id, "updated"]);
+    assert.deepEqual(upgraded.json.insights.slice(0, PANEL_COUNT), before.json.insights.map(insight => ({ ...insight, action: "updated", attached: "already" })));
+    assert.deepEqual(upgraded.json.insights.slice(PANEL_COUNT).map(({ key, action, attached }) => [key, action, attached]), ACTION_PANEL_KEYS.map(key => [key, "created", "added"]));
+    assert.deepEqual(fake.state.insights.slice(0, PANEL_COUNT), was.insights, "every ID, name, query and tag is as it was");
+    assert.deepEqual(fake.state.insights.slice(PANEL_COUNT).map(({ name }) => name), ACTION_PANEL_KEYS.map(key => actionPanelName(key)));
+
+    const snapshot = structuredClone(fake.state);
+    const second = await run(APPLY_ACTIONS, fake);
+    assert.equal(second.exitCode, 0, second.stderr);
+    assert.deepEqual(fake.state, snapshot, "a second run changes nothing");
+
+    // Without the flag they are neither updated nor removed, also when agent panels join.
+    fake.log.writes.length = 0;
+    assert.equal((await run(APPLY, fake)).exitCode, 0);
+    assert.deepEqual(fake.state, snapshot);
+    assert.deepEqual(fake.log.writes.map(({ tool }) => tool), ["dashboard-update", ...Array(PANEL_COUNT).fill("insight-update")]);
+    const all = await run([...APPLY_AGENTS, "--include-actions"], fake);
+    assert.equal(all.exitCode, 0, all.stderr);
+    assert.deepEqual(all.json.insights.slice(-ACTION_PANEL_COUNT), second.json.insights.slice(-ACTION_PANEL_COUNT));
+    assert.equal(fake.state.insights.length, PANEL_COUNT + AGENT_PANEL_COUNT + ACTION_PANEL_COUNT);
+    assertHandsOff(fake);
+  });
+}
+
+test("an insight of yours with the name of an action panel stops the run before any write, only with the flag", async () => {
+  for (const key of ACTION_PANEL_KEYS) {
+    const fake = createFakeHog();
+    fake.state.insights.push({ id: 1, name: actionPanelName(key), tags: ["mine"] });
+    const result = await run(APPLY_ACTIONS, fake);
+    assertRefused(result, fake, "unmanaged_insight_conflict");
+    assert.ok(result.stderr.includes(`the ${key} insight`));
+    assert.equal((await run(APPLY, fake)).exitCode, 0);
+  }
+});
 
 test("an insight of yours with the name of an agent panel stops the run before any write, only with the flag", async () => {
   for (const key of AGENT_PANEL_KEYS) {

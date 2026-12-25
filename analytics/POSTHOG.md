@@ -306,7 +306,7 @@ So:
    directly, or through Redis, Valkey or SQS.
 3. Only then turn on metrics, Markdown, `observeAgents` or action events where events are made. Markdown adds `metrics` too.
 4. Update the [dashboard](#build-the-dashboard) whenever you like. It shows events with and
-   without metrics, but has no panels for actions.
+   without metrics. It has panels for actions only with `--include-actions`.
 
 **To go back:**
 
@@ -405,7 +405,10 @@ never sent as `null`.
   totals or compact share. It can have a `marque_reader`, so **always filter on the event name**, not on that property alone.
 - **Keep private data out of what you choose.** The sink refuses an endpoint or URL as an alias, but it cannot tell
   that an alias, page alias or `idempotencyKey` is made from an order or a customer. Leave `idempotencyKey` out for a random one.
-- **No dashboard panels.** The [dashboard command](#build-the-dashboard) creates none for actions. Count them yourself:
+- **Dashboard panels are opt-in.** The [dashboard command](#build-the-dashboard) adds four with `--include-actions`:
+  exposures by alias and format, invocations, outcomes by result, and conversions. Each is the total of one stage.
+
+To count them yourself:
 
 ```sql
 -- Action events by stage
@@ -454,7 +457,8 @@ creates a dashboard for these events with the `hog` CLI, in a way you can repeat
 project. It updates a dashboard from an earlier version in place. For direct delivery, add
 `--no-worker-health` to leave out the one panel that needs heartbeats. With `observeAgents` on, add
 `--include-agent-observations` for four panels about every detected agent. A Vercel site that sends directly and
-observes agents uses both, and gets 15 insights:
+observes agents uses both, and gets 15 insights. If you send [action events](#marque_action), add `--include-actions`
+for four more:
 
 ```sh
 node examples/analytics-posthog/provision-dashboard.mjs --site site.example \

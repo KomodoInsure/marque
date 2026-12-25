@@ -12,7 +12,7 @@ import { inspectRequestDelivery, optimize, prepareActions, UNSAFE_REQUEST_HEADER
 import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
 import { CDN_CACHE_HEADERS, parseHtmlContentType } from "../../core/policy.mjs";
 import { READER_FAMILIES } from "../../core/reader.mjs";
-import { createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
+import { createActionExposureRecorder, createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
 import { createCompactHtmlCache, isCompactHtmlCache } from "../../cache/index.mjs";
 import {
   NO_EVIDENCE, VERCEL_BOT_HEADERS, assertObservationOptions, assertSiteOrigin, computeProcessingUs, createServingEvidenceReader,
@@ -216,6 +216,16 @@ function prepareSiteActions(actions, { paths, origin, reservedPath }) {
   }
   return prepared;
 }
+
+/**
+ * What records the exposures of a site's actions, or null when `analytics` is off, takes no such events, or no
+ * action has an alias. The adapter's own option replaces the one in `analytics`, also when it is empty.
+ * @param {object | null} collectorOptions the `analytics` option as collector options
+ * @param {object | Map<string, string> | undefined} actionIds
+ * @param {string[]} paths
+ */
+export const exposureRecorder = (collectorOptions, actionIds, paths) => collectorOptions &&
+  createActionExposureRecorder({ ...collectorOptions, actionIds: actionIds !== undefined ? actionIds : collectorOptions.actionIds, paths, adapter: "vercel" });
 
 /** With `markdown` on, every version of a page says that the reader and its Accept header chose it. */
 const varyOnAccept = (headers) => headers.set("vary", mergeVaryHeader(headers.get("vary"), ["User-Agent", "Accept"]));
@@ -475,14 +485,16 @@ export function createServingExtras({
      * @param {Response} page still readable when `served` is null
      * @param {string[]} paths
      * @param {object} stopwatch
-     * @param {{ path: string, evidence?: object, isReader: boolean, wantsMarkdown: boolean, finishHeaders: (headers: Headers) => void }} options
-     *   as for representMarkdownOnly(). A client that is not a reader never gets compact HTML
+     * @param {{ path: string, evidence?: object, isReader: boolean, wantsMarkdown: boolean, finishHeaders: (headers: Headers) => void, onActionDelivery?: (delivery: object) => void }} options
+     *   as for representMarkdownOnly(). A client that is not a reader never gets compact HTML. Core calls
+     *   `onActionDelivery` for each configured action it added to the version it returns
      * @returns {Promise<{ served: { response: Response, format: "html" | "markdown", facts: object } | null, decision: object | null }>}
      */
-    async representWithActions(request, page, paths, stopwatch, { isReader, wantsMarkdown, ...about }) {
+    async representWithActions(request, page, paths, stopwatch, { isReader, wantsMarkdown, onActionDelivery, ...about }) {
       const coreRequest = wantsMarkdown ? askingForMarkdown(request) : request;
       const version = await versionByCore(coreRequest, page, paths, stopwatch, about, {
         actions: preparedActions, ...(wantsMarkdown ? { markdown: true } : {}), ...(isReader ? {} : { markdownByAccept: true }),
+        ...(onActionDelivery ? { onActionDelivery } : {}),
       });
       if (markdown && version.served) varyOnAccept(version.served.response.headers);
       return version;
@@ -598,11 +610,16 @@ export function resolveTarget(requestUrl, prefix, paths) {
  *   show as a form, each for one enrolled path, as core's prepareActions() takes them. They are added to that page's
  *   compact HTML and Markdown when the result is still smaller than the original. Needs `siteOrigin`, also without
  *   `markdown`. Marque never calls an endpoint. A page with an action never uses the cache or `htmlToMarkdown`
+ * @param {Record<string, string> | Map<string, string>} [options.actionIds] none by default, and nothing without
+ *   `actions` and `analytics`: an alias for an action by its endpoint path, such as
+ *   `{ "/api/availability": "check_stock" }`. Each of these actions in a page that is served then adds one
+ *   marque.action.v1 `exposure` event with the alias, never the endpoint. Replaces `analytics.actionIds`, and
+ *   ignores invalid entries
  */
 export function createHandler({
   paths, prefix = "/api/marque", upstream, loadPage, decodedUpstream, analytics, waitUntil, cache,
   markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
-  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions,
+  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, actionIds,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p.startsWith("/"))) {
     throw new TypeError("marque: createHandler needs a non-empty array of exact paths");
@@ -621,6 +638,7 @@ export function createHandler({
   const stripDecodedEncoding = decodedUpstream ?? upstream === undefined;
   const collectorOptions = analyticsOptions(analytics);
   const collector = collectorOptions && createAnalyticsCollector({ ...collectorOptions, paths: enrolled, adapter: "vercel", observeAgents });
+  const exposures = exposureRecorder(collectorOptions, actionIds, enrolled);
   // Each event gets the evidence its request was judged by, unless the analytics has a source of its own.
   const hasAnalyticsEvidence = observeAgents && typeof collectorOptions?.getAgentEvidence === "function";
   const sharesEvidence = observeAgents && readEvidence !== null && !hasAnalyticsEvidence;
@@ -726,14 +744,18 @@ export function createHandler({
    * not a reader but asks for Markdown, and representWithActions() for every client of a page with an action.
    */
   async function serveVersion({ orig, target, evidence, tracker, stopwatch }, page, represent, client) {
-    const { served, decision } = await represent(orig, page, enrolled, stopwatch, { path: target, evidence, finishHeaders, ...client });
+    const delivered = [];
+    const { served, decision } = await represent(orig, page, enrolled, stopwatch, {
+      path: target, evidence, finishHeaders, ...client, ...(exposures ? { onActionDelivery: (delivery) => { delivered.push(delivery); } } : {}),
+    });
     if (decision) tracker?.observeDecision(decision);
     if (served === null) {
       const response = clean(page);
       tracker?.recordResponse(response, { rewritten: false, ...extras.eventFields(originalFormat(response), stopwatch) });
       return response;
     }
-    tracker?.recordResponse(served.response, { rewritten: true, ...served.facts, ...extras.eventFields(served.format, stopwatch) });
+    const event = tracker?.recordResponse(served.response, { rewritten: true, ...served.facts, ...extras.eventFields(served.format, stopwatch) });
+    if (delivered.length > 0) exposures.record(orig, delivered, { path: target, event, waitUntil });
     return served.response;
   }
 

@@ -10,7 +10,7 @@ import { CDN_CACHE_HEADERS, inspectRequestDelivery, inspectResponseEligibility }
 import {
   CACHE_STATUS_HEADERS, NO_EVIDENCE, assertExactPath, assertObservationOptions, copyForTelemetry, createServingEvidenceReader, hasConditionalHeader,
 } from "./contracts.mjs";
-import { bypassReason, createServingExtras, originalFormat } from "./handler.mjs";
+import { bypassReason, createServingExtras, exposureRecorder, originalFormat } from "./handler.mjs";
 import {
   DEFAULT_MIDDLEWARE_PATH, checkResponseHeaders, hasCfAccessHeader, isControlHeader, nextResponse, notFoundResponse,
 } from "./prebuilt-runtime.mjs";
@@ -87,12 +87,17 @@ function analyticsOptions(analytics) {
  *   show as a form, each for one enrolled path, as core's prepareActions() takes them. They are added to that page's
  *   compact HTML and Markdown when the result is still smaller than the original. Needs `siteOrigin`, also without
  *   `markdown`. Marque never calls an endpoint, and `htmlToMarkdown` is not used for a page with an action
+ * @param {Record<string, string> | Map<string, string>} [options.actionIds] none by default, and nothing without
+ *   `actions` and `analytics`: an alias for an action by its endpoint path, such as
+ *   `{ "/api/availability": "check_stock" }`. Each of these actions in a page that is served then adds one
+ *   marque.action.v1 `exposure` event with the alias, never the endpoint. Replaces `analytics.actionIds`, and
+ *   ignores invalid entries
  * @returns {(request: Request, context?: { waitUntil?: Function }) => Promise<Response>}
  */
 export function createMiddleware({
   paths, loadPage, analytics, waitUntil, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, responseHeaders,
   markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
-  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions,
+  getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, actionIds,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createMiddleware needs a non-empty array of exact paths");
   for (const path of paths) assertExactPath(path);
@@ -116,6 +121,7 @@ export function createMiddleware({
   const readEvidence = createServingEvidenceReader({ getAgentEvidence, trustVercelVerifiedBot: active.trustVercelVerifiedBot });
   const collectorOptions = analyticsOptions(analytics);
   const collector = collectorOptions && createAnalyticsCollector({ ...collectorOptions, paths: enrolled, adapter: "vercel", observeAgents });
+  const exposures = exposureRecorder(collectorOptions, actionIds, enrolled);
   // Each event gets the evidence its request was judged by, unless the analytics has a source of its own.
   const hasAnalyticsEvidence = observeAgents && typeof collectorOptions?.getAgentEvidence === "function";
   const sharesEvidence = observeAgents && readEvidence !== null && !hasAnalyticsEvidence;
@@ -169,12 +175,12 @@ export function createMiddleware({
     extras.representMarkdownOnly(request, withSiteHeaders(page, path), enrolled, stopwatch, { path, evidence, finishHeaders: stripHeaders });
 
   /** The same for any client of a page with an action: core makes the whole answer, compact HTML included. */
-  const actionVersion = (request, page, { path, evidence, isReader, wantsMarkdown, stopwatch }) =>
+  const actionVersion = (request, page, { path, evidence, isReader, wantsMarkdown, stopwatch, onActionDelivery }) =>
     extras.representWithActions(request, withSiteHeaders(page, path), enrolled, stopwatch, {
-      path, evidence, isReader, wantsMarkdown, finishHeaders: stripHeaders,
+      path, evidence, isReader, wantsMarkdown, finishHeaders: stripHeaders, onActionDelivery,
     });
 
-  async function respond(request, path, { serving: evidence, failed: evidenceFailed }, tracker, stopwatch) {
+  async function respond(request, path, { serving: evidence, failed: evidenceFailed }, tracker, stopwatch, keepAlive) {
     if (request.method !== "GET") return nextResponse();
     stopwatch.resume();
     // When the site's own function failed nobody knows who is asking, so only named readers are served.
@@ -208,13 +214,17 @@ export function createMiddleware({
     if (!isResponseLike(page)) throw new TypeError("marque: loadPage must return a string, Response, or null");
 
     const readVersion = extras.hasActions(path) ? actionVersion : isReader ? readerVersion : markdownVersion;
-    const { served, decision } = await readVersion(request, page, { path, evidence, isReader, wantsMarkdown, stopwatch });
+    const delivered = [];
+    const { served, decision } = await readVersion(request, page, {
+      path, evidence, isReader, wantsMarkdown, stopwatch, ...(exposures ? { onActionDelivery: (delivery) => { delivered.push(delivery); } } : {}),
+    });
     if (decision) tracker?.observeDecision(decision);
     if (served === null) {
       tracker?.recordResponse(page, { rewritten: false, ...extras.eventFields(originalFormat(page), stopwatch) });
       return nextResponse();
     }
-    tracker?.recordResponse(served.response, { rewritten: true, ...served.facts, ...extras.eventFields(served.format, stopwatch) });
+    const event = tracker?.recordResponse(served.response, { rewritten: true, ...served.facts, ...extras.eventFields(served.format, stopwatch) });
+    if (delivered.length > 0) exposures.record(request, delivered, { path, event, waitUntil: keepAlive });
     return served.response;
   }
 
@@ -229,16 +239,17 @@ export function createMiddleware({
     if (!enrolledSet.has(pathname) || isInternalSubrequest(request)) return nextResponse();
 
     const evidenceState = readEvidence && request.method === "GET" ? readEvidence(request) : NO_EVIDENCE;
+    const keepAlive = waitUntil ?? (typeof context?.waitUntil === "function" ? (promise) => context.waitUntil(promise) : undefined);
     // Null for anything not counted: analytics off, non-GET, and a client that is not a reader or, with
     // `observeAgents`, not a known agent and not asking for Markdown.
     const tracker = collector && collector.startRequest(hasAnalyticsEvidence ? copyForTelemetry(request) : request, {
       path: pathname,
-      waitUntil: waitUntil ?? (typeof context?.waitUntil === "function" ? (promise) => context.waitUntil(promise) : undefined),
+      waitUntil: keepAlive,
       ...(sharesEvidence ? { agentEvidence: evidenceState.analytics ?? null } : {}),
     });
     const stopwatch = extras.createStopwatch(tracker);
     try {
-      return await respond(request, pathname, evidenceState, tracker, stopwatch);
+      return await respond(request, pathname, evidenceState, tracker, stopwatch, keepAlive);
     } catch (error) {
       // Marque failed, not the site: record it and let the static file answer.
       tracker?.recordError(error, { reason: "adapter_error", ...extras.eventFields(null, stopwatch) });

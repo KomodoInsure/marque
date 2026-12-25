@@ -1,7 +1,7 @@
 // A PostHog dashboard for the events ./posthog.mjs sends, as plain data: one
 // dashboard and twelve SQL insights for one site and environment, or eleven
-// without the one for outbox workers, and four more about other agents if you
-// ask for them. Pure functions on standard Web APIs. Nothing here talks to PostHog;
+// without the one for outbox workers, and four more each about other agents and
+// about actions if you ask for them. Pure functions on standard Web APIs. Nothing here talks to PostHog;
 // examples/analytics-posthog/provision-dashboard.mjs does that.
 import { AGENT_KINDS, EVENT_ENVIRONMENTS, READER_FAMILIES } from "./schema.mjs";
 import { POSTHOG_EVENTS, isValidSiteId } from "./posthog.mjs";
@@ -31,6 +31,17 @@ export const POSTHOG_AGENT_OBSERVATION_PANEL_KEYS = Object.freeze([
   "agent_observations_by_page",
 ]);
 
+/**
+ * The panels that `includeActions` adds, after all others. One per stage, because
+ * nothing joins two stages: no panel compares, divides or connects them.
+ */
+export const POSTHOG_ACTION_PANEL_KEYS = Object.freeze([
+  "action_exposures_by_format",
+  "action_invocations",
+  "action_outcomes_by_result",
+  "action_conversions",
+]);
+
 /** The one panel that reads worker heartbeats, which direct delivery never sends. */
 const WORKER_PANEL_KEY = "delivery_health";
 
@@ -43,6 +54,8 @@ const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 // HogQL cuts a query without a LIMIT at 100 rows, which would drop the newest days of a long range.
 const MAX_DAY_ROWS = 1_000;
 const MAX_TABLE_ROWS = 50;
+// A site can show 64 actions, each with up to four outcomes. A row that is cut would be a total that nobody sees.
+const MAX_ACTION_ROWS = 1_000;
 
 /** The messages are fixed and never quote a value. */
 const fail = (name, rule) => {
@@ -133,6 +146,9 @@ const DETECTED_VISITS = Object.freeze({
 const PREFERS_MARKDOWN = "coalesce(toString(properties.marque_prefers_markdown), 'false') = 'true'";
 const IS_VERIFIED = "properties.marque_agent_verification = 'verified'";
 const FAMILY = `${orElse("marque_agent_family", "unidentified")} AS family`;
+/** Action events of one stage. A panel never holds two, so that nobody reads one as a share of the other. */
+const actionStage = stage => ({ event: POSTHOG_EVENTS.action, where: `properties.marque_action_stage = '${stage}'` });
+const ACTION = "properties.marque_action AS action";
 const daily = { groupBy: "day", orderBy: "day ASC", limit: MAX_DAY_ROWS };
 
 /**
@@ -460,6 +476,60 @@ const PANELS = Object.freeze({
     orderBy: "requests DESC, page ASC",
     limit: MAX_TABLE_ROWS,
   },
+  action_exposures_by_format: {
+    ...actionStage("exposure"),
+    label: "Actions shown",
+    legacyTitles: [],
+    description: "How often a compact page showed each configured action, by alias and format, which is a total of its own and does not say " +
+      "that anyone used the action.",
+    display: "ActionsTable",
+    columns: [
+      ACTION,
+      "properties.marque_format AS format",
+      "count() AS exposures",
+      "uniqExact(properties.marque_page) AS pages",
+      "max(timestamp) AS last_seen",
+    ],
+    groupBy: "action, format",
+    orderBy: "exposures DESC, action ASC, format ASC",
+    limit: MAX_ACTION_ROWS,
+  },
+  action_invocations: {
+    ...actionStage("invocation"),
+    label: "Action calls",
+    legacyTitles: [],
+    description: "How often your endpoint reported a call of each action, by alias, from any client and not only from readers that Marque " +
+      "showed it to.",
+    display: "ActionsTable",
+    columns: [ACTION, "count() AS invocations", "max(timestamp) AS last_seen"],
+    groupBy: "action",
+    orderBy: "invocations DESC, action ASC",
+    limit: MAX_ACTION_ROWS,
+  },
+  action_outcomes_by_result: {
+    ...actionStage("outcome"),
+    label: "Action results",
+    legacyTitles: [],
+    description: "The results that your site reported for each action, by alias and outcome, which is a total of its own and not a share of " +
+      "the calls.",
+    display: "ActionsTable",
+    columns: [ACTION, "properties.marque_action_outcome AS outcome", "count() AS outcomes", "max(timestamp) AS last_seen"],
+    groupBy: "action, outcome",
+    orderBy: "outcomes DESC, action ASC, outcome ASC",
+    limit: MAX_ACTION_ROWS,
+  },
+  action_conversions: {
+    ...actionStage("conversion"),
+    label: "Action conversions",
+    legacyTitles: [],
+    description: "The conversions that your site reported for each action, by alias, which is a total of its own and does not show that an " +
+      "assistant led to them.",
+    display: "ActionsTable",
+    columns: [ACTION, "count() AS conversions", "max(timestamp) AS last_seen"],
+    groupBy: "action",
+    orderBy: "conversions DESC, action ASC",
+    limit: MAX_ACTION_ROWS,
+  },
 });
 
 /** One panel's query, over its one `event` or any of its `events`. `timeFilter` is {filters}, which PostHog fills in, or a fixed interval. */
@@ -503,6 +573,8 @@ function renderSql({ event = POSTHOG_EVENTS.response, events, columns, where, gr
  *   without an outbox worker (default true)
  * @param {boolean} [options.includeAgentObservations] true adds the POSTHOG_AGENT_OBSERVATION_PANEL_KEYS panels at the
  *   end, for a collector with `observeAgents` (default false)
+ * @param {boolean} [options.includeActions] true adds the POSTHOG_ACTION_PANEL_KEYS panels after those, for a site that
+ *   sends marque.action.v1 events (default false)
  * @returns {{ schema: string, siteId: string, environment: string, days: number, projectId: string | null,
  *   dashboard: { name: string, description: string, tags: string[], filters: object },
  *   panels: { key: string, name: string, legacyNames: string[], description: string, tags: string[], query: object, standaloneSql: string }[] }}
@@ -511,17 +583,20 @@ export function buildPostHogDashboardBlueprint(options) {
   if (options === null || typeof options !== "object") throw new TypeError("marque: PostHog dashboard options must be an object");
   const {
     siteId, environment = "production", title, days = DEFAULT_DAYS, projectId, includeWorkerHealth = true, includeAgentObservations = false,
+    includeActions = false,
   } = options;
   checkScope(siteId, environment);
   if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) fail("days", `an integer from 1 to ${MAX_DAYS}`);
   const project = normalizeProjectId(projectId);
   if (typeof includeWorkerHealth !== "boolean") fail("includeWorkerHealth", "true or false");
   if (typeof includeAgentObservations !== "boolean") fail("includeAgentObservations", "true or false");
+  if (typeof includeActions !== "boolean") fail("includeActions", "true or false");
   const name = title === undefined ? defaultDashboardTitle(siteId, environment) : checkTitle(title);
   const tags = ["marque:managed", "marque:dashboard:reader-delivery:v1", `marque:site:${siteId}`, `marque:env:${environment}`];
   const panelKeys = [
     ...POSTHOG_DASHBOARD_PANEL_KEYS.filter(key => includeWorkerHealth || key !== WORKER_PANEL_KEY),
     ...(includeAgentObservations ? POSTHOG_AGENT_OBSERVATION_PANEL_KEYS : []),
+    ...(includeActions ? POSTHOG_ACTION_PANEL_KEYS : []),
   ];
   const pairWith = includeWorkerHealth
     ? "runtime error log alerts and, if you run a queue or outbox worker, an external monitor on it"

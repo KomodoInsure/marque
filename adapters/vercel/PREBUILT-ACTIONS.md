@@ -87,6 +87,35 @@ The report and the summary's `actions` list each lookup. The overlay adds `endpo
 
 **Previews name production.** Markdown and the report have the absolute endpoint on `siteOrigin`. A reader of a preview's Markdown therefore calls your production endpoint. Build the preview with its own origin to test the endpoint there. The form in the HTML has a root-relative address, so it stays on the preview.
 
+## Count the pages served with it
+
+Off by default. Give a lookup an alias, and turn on any kind of analytics:
+
+```sh
+node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output \
+  --paths /products --site-origin https://example.com --actions actions.json \
+  --analytics-json --action-ids '{"/api/availability":"check_stock"}'
+```
+
+`--action-ids` takes a JSON object from endpoint paths to aliases, or a file that holds one. `prebuilt.mjs` has the same flag. In code, `overlayBuildOutput()`, `buildNativeStaticOutput()` and `buildStaticOutput()` take the object as `actionIds`.
+
+Each time the function serves a page with that lookup, it adds one event after the usual one, to the same destination:
+
+```json
+{"schema":"marque.action.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"vercel","page":"/products","action":"check_stock","stage":"exposure","reader":"Claude-User","format":"html","outcome":null}
+```
+
+- **It counts pages, not calls.** `stage` is always `exposure`. Your site runs the endpoint, so it counts calls, results and conversions itself, for example with the [same schema](../../analytics/README.md#action-events). Nothing joins these counts to one another or to a person.
+- **Only lookups that the build added count.** A page that keeps its own form for the endpoint adds nothing. Neither does an original page or an error.
+- **Only the alias is sent,** never the endpoint, a URL, a parameter or a header. An alias is up to 64 lowercase letters, digits, `_` and `-`, starting with a letter.
+- **`reader` is `null`** for a client that got Markdown through `--markdown-by-accept`. It is counted even without `--observe-agents`.
+- **It never delays or changes a response.** The function hands a sink's pending work to `waitUntil`, as for the other events.
+- **The function holds the map.** Its private `pages.js` has the endpoints that count, their aliases, and which page has which. None of it is served.
+- **An invalid key or alias stops the build**, also with `--off` or without analytics.
+- **The report has a `counted` line** for each lookup with an alias that counts, and the summary has them as `actionIds`. A `not counted` line says why one does not: analytics is off, or no page was given that lookup. If none counts, the output is as it is without the flag.
+
+Before you turn it on, check that your destination [takes these events](../../analytics/README.md#where-action-events-go). An older collector refuses them.
+
 ## What stops a build
 
 A refused build writes nothing and leaves the previous output in place. These are checked before any page is built:
@@ -132,4 +161,4 @@ Actions are fixed when you build. Edit the file, rebuild and redeploy. To remove
 
 - Only the compact pages in the function change. `static/`, `config.json` and pages without an action are the same as without the option.
 - A request to the endpoint never runs Marque's function.
-- Analytics events have no new fields and never describe an action. The reported sizes include it.
+- Response and agent events have no new fields and never describe an action. The reported sizes include it. Only [`--action-ids`](#count-the-pages-served-with-it) adds events, of a kind of their own.

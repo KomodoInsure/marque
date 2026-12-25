@@ -4,6 +4,8 @@
 // file only wires them to a Worker.
 import { inspectRequestDelivery, optimize, prepareActions, shouldOptimize } from "../../core/index.mjs";
 import {
+  buildActionTable,
+  createActionExposureRecorder,
   createAgentObservationAnalyticsEngineSink,
   createAnalyticsCollector,
   createAnalyticsEngineSink,
@@ -18,7 +20,7 @@ import {
 export const DEFAULT_PATHS = Object.freeze(["/pricing", "/guides/migration"]);
 
 // Collectors kept per combination of Analytics Engine bindings, and for all env
-// objects without one. A deployment needs one; more only appear when its settings change.
+// objects without one, and as many action recorders. A deployment needs one; more only appear when its settings change.
 const MAX_COLLECTOR_CACHE = 16;
 
 // Framework navigation / RSC / server-action requests (RSC, Next-Router-*, Next-Action,
@@ -355,6 +357,22 @@ function getOrCreate(map, key, create) {
   return value;
 }
 
+/** What an event says about this `env`: its environment label, and the page aliases as they were set. */
+function envLabels(base, env) {
+  // The deployment's own label wins. Only an unset or empty one falls back: 0 and
+  // false are unrecognised, so "test".
+  const label = env?.MARQUE_ANALYTICS_ENV;
+  const hasEnvLabel = label !== undefined && label !== null && label !== "";
+  const aliases = env?.MARQUE_ANALYTICS_PAGE_ALIASES;
+  return {
+    environment: normalizeEnvironment(hasEnvLabel ? label : base?.environment),
+    aliasesJson: typeof aliases === "string" ? aliases : "",
+  };
+}
+
+/** Whether this `env` adds JSON lines to what the programmatic options write. */
+const hasEnvJsonLog = (base, env) => env?.MARQUE_ANALYTICS_ENABLED !== "false" && env?.MARQUE_ANALYTICS_JSON === "true" && base?.jsonLog !== true;
+
 /**
  * Per-Worker collector lookup: the programmatic options plus whatever this `env`
  * turns on. A collector is built on the first counted request for its settings
@@ -381,17 +399,10 @@ function createCollectorCache(base, getAgentEvidence) {
     // Agent observations have their own binding, which gets nothing else, so it is not even read without them.
     const agentBinding = disabled || !observeAgents ? null : datasetFrom(env?.MARQUE_AGENT_ANALYTICS);
     const agentDataset = agentBinding !== baseAgentDataset ? agentBinding : null;
-    const json = !disabled && env?.MARQUE_ANALYTICS_JSON === "true" && base?.jsonLog !== true;
+    const json = hasEnvJsonLog(base, env);
     if (base === null && dataset === null && agentDataset === null && !json) return null;
 
-    // The deployment's own label wins. Only an unset or empty one falls back: 0 and
-    // false are unrecognised, so "test".
-    const label = env?.MARQUE_ANALYTICS_ENV;
-    const hasEnvLabel = label !== undefined && label !== null && label !== "";
-    const environment = normalizeEnvironment(hasEnvLabel ? label : base?.environment);
-    const aliases = env?.MARQUE_ANALYTICS_PAGE_ALIASES;
-    const aliasesJson = typeof aliases === "string" ? aliases : "";
-
+    const { environment, aliasesJson } = envLabels(base, env);
     const buckets = dataset === null ? withoutDataset : getOrCreate(byDataset, dataset, createBuckets);
     const bucket = agentDataset === null ? buckets.withoutAgent : getOrCreate(buckets.byAgent, agentDataset, () => new Map());
     const key = `${override}\0${json ? 1 : 0}\0${observeAgents ? 1 : 0}\0${environment}\0${aliasesJson}`;
@@ -421,6 +432,85 @@ function createCollectorCache(base, getAgentEvidence) {
 }
 
 /**
+ * The action aliases for this `env`. MARQUE_ACTION_IDS, a JSON object like the
+ * option, replaces the one set in code, as MARQUE_ACTIONS does for the actions
+ * themselves: an invalid value or entry counts nothing, and never falls back to
+ * the option. Unset or empty keeps the option, and so does turning env analytics off.
+ * @param {Map<string, string>} codeIds from buildActionTable()
+ * @returns {{ ids: Map<string, string>, json: string | null }} `json` is null for the option
+ */
+function createActionIdsResolver(codeIds) {
+  const fromCode = { ids: codeIds, json: null };
+  let last = null;
+  return function actionIdsFor(env) {
+    const json = env?.MARQUE_ACTION_IDS;
+    if (json === undefined || json === "" || env.MARQUE_ANALYTICS_ENABLED === "false") return fromCode;
+    if (typeof json !== "string") return { ids: new Map(), json: "" };
+    if (last?.json !== json) {
+      let parsed = null; // which has no entries
+      try {
+        parsed = JSON.parse(json);
+      } catch {
+        // Not JSON, so nothing is counted.
+      }
+      last = { ids: buildActionTable(parsed), json };
+    }
+    return last;
+  };
+}
+
+/** The action aliases set in code: the option, also when it is empty, else those under `analytics`. */
+const codeActionIds = (actionIds, base) => buildActionTable(actionIds !== undefined ? actionIds : base?.actionIds);
+
+/**
+ * Per-Worker lookup of what records marque.action.v1 exposures, or null when this
+ * `env` counts none. Like the collectors, a recorder is built on its first use and
+ * reused while every setting is unchanged. It writes where the collector does,
+ * except to Analytics Engine: a dataset has fixed columns, which cannot hold these events.
+ * @param {object | null} base from analyticsOptions()
+ * @param {Map<string, string>} codeIds
+ * @returns {(route: { enrolled: string[] }, override: string, env: Record<string, unknown> | null | undefined) => object | null}
+ */
+function createExposureCache(base, codeIds) {
+  const actionIdsFor = createActionIdsResolver(codeIds);
+  const baseAliases = aliasEntries(base?.pageAliases);
+  const recorders = new Map();
+
+  return function exposuresFor(route, override, env) {
+    const { ids, json: idsJson } = actionIdsFor(env);
+    const json = hasEnvJsonLog(base, env);
+    if (ids.size === 0 || (base === null && !json)) return null;
+    const { environment, aliasesJson } = envLabels(base, env);
+    const key = JSON.stringify([override, json, environment, aliasesJson, idsJson]);
+    if (!recorders.has(key)) {
+      const recorder = createActionExposureRecorder({
+        ...base,
+        sinks: [...(Array.isArray(base?.sinks) ? base.sinks : []), ...(json ? [createJsonLineSink()] : [])],
+        environment,
+        pageAliases: new Map([...baseAliases, ...envAliasEntries(aliasesJson)]),
+        actionIds: ids,
+        paths: route.enrolled,
+        adapter: "cloudflare",
+      });
+      if (recorders.size >= MAX_COLLECTOR_CACHE) recorders.delete(recorders.keys().next().value); // oldest first
+      recorders.set(key, recorder);
+    }
+    return recorders.get(key);
+  };
+}
+
+/** This ctx's waitUntil as a function that never throws, or undefined without one. */
+const safeWaitUntil = (ctx) => (ctx && typeof ctx.waitUntil === "function"
+  ? (promise) => {
+    try {
+      return ctx.waitUntil(promise); // returned so that a rejection is contained too
+    } catch {
+      return undefined;
+    }
+  }
+  : undefined);
+
+/**
  * This request's analytics tracker, or null when analytics is off or the request
  * is not counted. Never throws. Cheapest checks first: with analytics off neither
  * the request nor any label is read, and with it on, browsers and crawlers are
@@ -434,15 +524,7 @@ function startTracker(request, route, override, base, collectorFor, env, ctx, ob
     if (!observeAgents && readerFamily(request.headers?.get?.("user-agent")) === null) return null;
     const collector = collectorFor(route, override, env, observeAgents);
     if (collector === null) return null;
-    const waitUntil = ctx && typeof ctx.waitUntil === "function"
-      ? (promise) => {
-        try {
-          return ctx.waitUntil(promise); // returned so that a rejection is contained too
-        } catch {
-          return undefined;
-        }
-      }
-      : undefined;
+    const waitUntil = safeWaitUntil(ctx);
     return collector.startRequest(request, observeAgents ? { waitUntil, agentEvidence: getAgentEvidence(request) ?? {} } : { waitUntil });
   } catch {
     return null;
@@ -508,6 +590,15 @@ function servingMeta({ markdown, metrics }, format = null, processingUs = null) 
   return { format, processingUs, region: null, compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
 }
 
+/** What records the exposures of a page that has an action, or null. Never throws. */
+function exposureRecordingFor(getRecordExposures, activeActions, pathname) {
+  try {
+    return activeActions?.actions.some(({ path }) => path === pathname) ? (getRecordExposures?.() ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Build the request handler for one enrolled path list. Everything in its second
  * argument is passed per request, so one handler serves requests with different
@@ -518,12 +609,13 @@ function servingMeta({ markdown, metrics }, format = null, processingUs = null) 
  * @param {(request: Request) => Promise<Response>} upstream
  * @param {((snapshot: unknown) => void) | undefined} safeOnDecision
  * @param {(request: Request) => object | null} servingEvidence
- * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, markdownByAccept?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, tracker?: object | null, actions?: object | null, fetchHtmlForActions?: boolean }) => Promise<Response>}
+ * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, markdownByAccept?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, tracker?: object | null, actions?: object | null, fetchHtmlForActions?: boolean, getRecordExposures?: () => ((deliveries: object[], event: object | null) => unknown) | null }) => Promise<Response>}
  */
 function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
   return async function handleRequest(request, {
     readerNoTransform = false, markdown: isMarkdownOn = false, markdownByAccept = false, siteOrigin = null, metrics = false,
     observeAgents = false, tracker = null, actions = null, fetchHtmlForActions = false,
+    getRecordExposures = undefined,
   } = {}) {
     const markdown = isMarkdownOn && siteOrigin !== null;
     // Actions change what a rewritten page says, never who gets one, so they stay out of `policy`.
@@ -582,6 +674,9 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
     const isTimed = metrics && tracker !== null;
     let startedAt = NaN;
     const processingTime = () => (Number.isFinite(startedAt) ? elapsedMicroseconds(startedAt) : null);
+    // Only collected here, and recorded once there is a response to serve.
+    const delivered = [];
+    const recordExposures = activeActions === null ? null : exposureRecordingFor(getRecordExposures, activeActions, pathnameOf(request));
     let result;
     try {
       // Markdown names the page and resolves its links with `url`, and core adds no action
@@ -593,6 +688,7 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
         ...policy,
         ...(markdown || activeActions !== null ? { url: siteOrigin + pathnameOf(request) } : {}),
         ...(activeActions !== null ? { actions: activeActions } : {}),
+        ...(recordExposures !== null ? { onActionDelivery: (delivery) => { delivered.push(delivery); } } : {}),
         ...(isTimed ? { onProcessingStart: () => { startedAt = monotonicNow(); } } : {}),
       };
       result = await (observer || markdown || hasPolicyOptions || activeActions !== null
@@ -617,11 +713,13 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
         // Keep the valid reader response with its default private, no-store.
       }
     }
+    const rewritten = result !== originResponse;
+    let event = null;
     if (tracker) {
-      const rewritten = result !== originResponse;
       const format = rewritten && (markdown || metrics) ? formatOf(result, decidedFormat) : null;
-      tracker.recordResponse(result, { rewritten, ...servingMeta({ markdown, metrics }, format, processingUs) });
+      event = tracker.recordResponse(result, { rewritten, ...servingMeta({ markdown, metrics }, format, processingUs) });
     }
+    if (rewritten && delivered.length > 0) recordExposures(delivered, event);
     return result;
   };
 }
@@ -634,12 +732,13 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
  * `observeAgents`, `markdownByAccept`, `getAgentEvidence` and `fetchHtmlForActions`
  * are the same too. So is `actions`, except that the list is checked in full here: an
  * entry that does not fit `paths`, or a list without a usable `siteOrigin`, throws.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean }} options
+ * `actionIds` is the same as well: without `actions` and `analytics` it does nothing.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean, actionIds?: Record<string, string> | Map<string, string> }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createHandleRequest({
   paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
-  observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false, actionIds,
 } = {}) {
   const publicOrigin = assertSiteOrigin(siteOrigin);
   if (markdown === true && publicOrigin === null) throw new TypeError("siteOrigin is required when markdown is true");
@@ -654,13 +753,14 @@ export function createHandleRequest({
   const handler = makeHandler(enrolled, upstream, wrapOnDecision(onDecision), servingEvidence);
   const isObserving = observeAgents === true || options?.observeAgents === true;
   const collector = options && createCollector({ ...options, observeAgents: isObserving }, enrolled, analyticsEvidence);
+  const exposures = options && createExposureCache(options, codeActionIds(actionIds, options))({ enrolled }, "", undefined);
   const track = (request) =>
     (isObserving ? collector.startRequest(request, { agentEvidence: analyticsEvidence(request) ?? {} }) : collector.startRequest(request));
   return function handleRequest(request) {
     return handler(request, {
       markdown: markdown === true, markdownByAccept: markdownByAccept === true, siteOrigin: publicOrigin, metrics: metrics === true,
       observeAgents: isObserving, tracker: collector ? track(request) : null,
-      actions: prepared, fetchHtmlForActions: fetchHtmlForActions === true,
+      actions: prepared, fetchHtmlForActions: fetchHtmlForActions === true, getRecordExposures: () => exposures && ((delivered, event) => exposures.record(request, delivered, { event })),
     });
   };
 }
@@ -713,11 +813,20 @@ export function createHandleRequest({
  * An eligible request for a page with an action that names Markdown in Accept is then
  * sent to the origin with `Accept: text/html`, unless it is conditional or signed. Off
  * by default, and `MARQUE_FETCH_HTML_FOR_ACTIONS` overrides it like `MARQUE_MARKDOWN`.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean }} options
+ *
+ * `actionIds` counts the pages served with those actions: it maps an endpoint path to
+ * an alias, such as `{ "/api/availability": "check_stock" }`, and each configured action
+ * in a rewritten page then adds one marque.action.v1 `exposure` event with that alias,
+ * never the endpoint. It does nothing without `actions` and analytics, and nothing in
+ * Analytics Engine, whose fixed columns cannot hold these events. It replaces
+ * `analytics.actionIds`. `MARQUE_ACTION_IDS`, the same map as JSON, replaces both per
+ * env, and "{}" turns it off. Invalid entries are ignored, and an invalid variable
+ * counts nothing. `MARQUE_ANALYTICS_ENABLED` "false" ignores the variable.
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean, actionIds?: Record<string, string> | Map<string, string> }} options
  */
 export function createWorker({
   paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
-  observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false,
+  observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false, actionIds,
 } = {}) {
   const codeSiteOrigin = assertSiteOrigin(siteOrigin);
   // The shape only. Whether the entries fit the enrolled paths depends on env too.
@@ -727,6 +836,7 @@ export function createWorker({
   const { servingEvidence, analyticsEvidence } = evidenceSources(getAgentEvidence, baseAnalytics?.getAgentEvidence);
   const codeObserveAgents = observeAgents === true || baseAnalytics?.observeAgents === true;
   const collectorFor = createCollectorCache(baseAnalytics, analyticsEvidence);
+  const exposuresFor = createExposureCache(baseAnalytics, codeActionIds(actionIds, baseAnalytics));
   const enroll = (list) => {
     const enrolled = normalizePaths(list);
     return {
@@ -770,6 +880,12 @@ export function createWorker({
         tracker: startTracker(request, route, override, baseAnalytics, collectorFor, env, ctx, isObserving, analyticsEvidence),
         actions: route.actionsFor(env?.MARQUE_ACTIONS),
         fetchHtmlForActions: envFlag(env?.MARQUE_FETCH_HTML_FOR_ACTIONS, fetchHtmlForActions === true),
+        getRecordExposures: () => {
+          const exposures = exposuresFor(route, override, env);
+          if (exposures === null) return null;
+          const waitUntil = safeWaitUntil(ctx);
+          return (delivered, event) => exposures.record(request, delivered, { event, waitUntil });
+        },
       });
     },
   };
