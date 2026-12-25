@@ -1295,3 +1295,101 @@ test("hostile inline styles are classified in linear time", () => {
   assert.equal(strip(many), many);
   assert.ok(performance.now() - started < 5000);
 });
+
+test("removing a node never turns the text around it into markup", () => {
+  for (const body of [
+    "<<!---->img src=x onerror=alert(1)>", "<<script></script>script>alert(1)</script>", "<<style></style>img src=x>", "<<link rel=stylesheet href=x>img src=x>",
+    "<<!----><!---->img src=x>", "<<!---->/p>", "<<!---->!doctype x>", "<<!---->?x>",
+    "&<!---->lt;b", "&<!---->#60;b", "&#6<!---->0;b", "&l<!----><!---->t;b",
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(body), body);
+  // Where nothing can join, the node still goes.
+  for (const [body, expected] of [
+    ["1 < <!---->2", "1 < 2"], ["1 <<!----> 2", "1 < 2"], ["a & <!---->b", "a & b"], ["&<!----> b", "& b"], ["&lt;<!---->b", "&lt;b"], ["a<!---->b", "ab"], ["<<!----><b>x</b>", "<<b>x</b>"],
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(expected), body);
+});
+
+test("raw text in and around <svg> and <math> ends where a browser ends it", () => {
+  for (const [body, expected = body] of [
+    // In doubt: the page stays as it is.
+    ['<svg><style><a title="</style><img src=x onerror=alert(1)>"></a></style></svg>'],
+    ['<svg><p><title><!--</title><img title="--></title><img src=x onerror=alert(1)>">'],
+    ["<svg><foreignObject><div></svg></div></foreignObject><style><!--</style><img src=x onerror=alert(1)>--></style></svg>"],
+    ["<select><svg><style><!--</style></svg></select><img src=x>--></style>"],
+    // HTML inside <foreignObject> and <mtext>: the first </style> ends it, comment or not.
+    ['<svg><foreignObject><style><!--</style><img title="--></style><img src=x>"></foreignObject></svg>', '<svg><foreignObject><img title="--></style><img src=x>"></foreignObject></svg>'],
+    ['<math><mtext><table><mglyph><style><!--</style><img title="--></style><img src=x>">', '<math><mtext><table><mglyph><img title="--></style><img src=x>">'],
+    // In an HTML element, <![CDATA[ is a bogus comment, and ends at the first ">".
+    ["<svg><foreignObject><p><![CDATA[><!-- x --></p></foreignObject></svg>", "<svg><foreignObject><p><![CDATA[></p></foreignObject></svg>"],
+    ["<svg><![CDATA[><!-- x -->]]></svg>"],
+    // Ordinary foreign content.
+    ["<svg><style>a>b{}</style><title>x</title><path/></svg>", "<svg><title>x</title><path/></svg>"],
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(expected), body);
+  const nested = n => wrap(`<svg>${"<g>".repeat(n)}${"</g>".repeat(n)}</svg><!-- x -->`);
+  assert.notEqual(optimizeHtml(nested(255)), nested(255));
+  assert.equal(optimizeHtml(nested(256)), nested(256));
+});
+
+test("nothing in <noscript> may reach past the end tag that a scripting browser sees", () => {
+  for (const body of [
+    '<noscript><!--</noscript><img title="--></noscript><img src=x onerror=alert(1)>">', '<noscript><a title="</noscript><!-- x -->"></a></noscript>',
+    "<noscript><style></noscript><!-- x --></style></noscript>",
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(body), body);
+  assert.equal(optimizeHtml(wrap("<noscript><style>a{}</style><p>x</p></noscript><!-- x -->")), wrap("<noscript><p>x</p></noscript>"));
+});
+
+test("an SVG or MathML end tag that closes nothing changes nothing", () => {
+  const stray = '<svg><path d="M0"/></path></svg>';
+  assert.equal(optimizeHtml(wrap(`${stray}<script>for(var i=0;i<n;i++){a()}</script>`)), wrap(stray));
+  for (const rest of ['<script type="application/ld+json">{"text":"<p>Yes</p>"}</script>', "<x-a><template shadowrootmode=open><b>x</b></template></x-a>"]) {
+    assert.equal(optimizeHtml(wrap(`${stray}${rest}<!-- x -->`)), wrap(stray + rest), rest);
+  }
+  assert.equal(optimizeHtml(wrap("<math></mrow><mi>x</mi></math><style>a>b{}</style>")), wrap("<math></mrow><mi>x</mi></math>"));
+  // An HTML element may have that name too, and HTML end tags reach further.
+  for (const body of ["<path><svg></path><style><!--</style><img src=x>--></style></svg>", "<div><svg></div><style><!--</style><img src=x>--></style></svg>", "<table><tr><td><svg></tr><style><!--</style><img src=x>--></style></svg></table>"]) {
+    assert.equal(optimizeHtml(wrap(body)), wrap(body), body);
+  }
+});
+
+test("only its own end tag closes a <select>", () => {
+  const rest = "<style><!--</style></select><img src=x onerror=alert(1)>--></style>";
+  for (const body of [
+    `<select><template></select></template>${rest}`, `<select><template><template></select></template></select></template>${rest}`, `<select><template shadowrootmode=open></select></template>${rest}`,
+    `<select><svg><select></select></svg>${rest}`, `<select><svg><foreignObject><select></select></foreignObject></svg>${rest}`,
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(body), body);
+  for (const [body, expected] of [
+    ["<select></select><style>a{}/*<b>*/</style>", "<select></select>"], ["<template><select></select></template><style>a{}/*<b>*/</style>", "<template><select></select></template>"],
+    ["<template><select></template><style>a{}/*<b>*/</style>", "<template><select></template>"],
+    ["<svg><foreignObject><select></select></foreignObject></svg><style>a{}/*<b>*/</style>", "<svg><foreignObject><select></select></foreignObject></svg>"],
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(expected), body);
+});
+
+test("a <frameset> page stays as it is", () => {
+  for (const before of ["", "<svg><foreignObject>"]) {
+    const page = `${before}<frameset>${BODY}<style><!--</style><frame onload=alert(1)>--></style></frameset>`;
+    assert.equal(optimizeHtml(page), page);
+  }
+  assert.equal(optimizeHtml(wrap("<template><frameset></template><!-- x -->")), wrap("<template><frameset></template>"));
+});
+
+test("an HTML <template> inside <svg> or <math> is inert too", () => {
+  const inside = "<template><script>1</script><!-- x --><style>a{}</style><p style=color:red>x<li>y</template>";
+  for (const [open, close] of [["<svg><foreignObject>", "</foreignObject></svg>"], ["<math><mtext>", "</mtext></math>"], ["<svg><foreignObject><div>", "</div></foreignObject></svg>"]]) {
+    assert.equal(optimizeHtml(wrap(`${open}${inside}${close}<!-- x -->`)), wrap(open + inside + close), open);
+  }
+  // An SVG element of that name is not.
+  assert.equal(optimizeHtml(wrap("<svg><template><!-- x --></template></svg>")), wrap("<svg><template></template></svg>"));
+  assert.equal(optimizeHtml(wrap("<template><svg><template></template></svg><!-- x --></template><!-- y -->")), wrap("<template><svg><template></template></svg><!-- x --></template>"));
+  for (const body of ["<svg><foreignObject><template></foreignObject></svg><!-- x --></template>", "<svg><foreignObject><template><svg></template></foreignObject></svg><!-- x -->"]) {
+    assert.equal(optimizeHtml(wrap(body)), wrap(body), body);
+  }
+});
+
+test("unclosed and repeated tags near the size cap take linear time", () => {
+  const started = process.cpuUsage();
+  for (const unit of ["<main>", "<p hidden>", "<nav>", "<p hidden></b><i hidden>", "<noscript>", "<noscript></noscript>", "&a<!---->", "<svg>"]) {
+    optimizeHtml(`${BODY}${unit.repeat(1_000_000 / unit.length)}`);
+  }
+  optimizeHtml(`${BODY}<svg>${"<g>".repeat(250)}${"</x>".repeat(250_000)}`);
+  optimizeHtml(`${BODY}<svg><foreignObject><template>${"<g>".repeat(250)}${"<b></b>".repeat(140_000)}`);
+  assert.ok(process.cpuUsage(started).user < 8_000_000);
+});

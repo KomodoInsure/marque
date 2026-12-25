@@ -513,7 +513,8 @@ export function assertSiteOrigin(value) {
 const LINK_PART_RE = /<[^>]*>|"(?:[^"\\]|\\.)*"|[^<",;]+|[<",;]/gs;
 
 /**
- * Whether a Link header already names a canonical URL. As in RFC 8288, only the first `rel` of an entry counts.
+ * Whether a Link header already names a canonical URL. As in RFC 8288, only the first `rel` of an entry counts. Also true for a
+ * header with a "<" or quote that is never closed: nothing can be read, or safely added, after that.
  * @param {unknown} linkValue
  * @returns {boolean}
  */
@@ -523,6 +524,7 @@ export function hasCanonicalLinkHeader(linkValue) {
   let hasTarget = false;
   let rel = null; // the current entry's first rel
   for (const [part] of `${linkValue},`.matchAll(LINK_PART_RE)) {
+    if (part === "<" || part === '"') return true; // unclosed
     if (part !== "," && part !== ";") {
       text += part;
       continue;

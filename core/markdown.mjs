@@ -2,7 +2,10 @@ import {
   admitDeclaredActions, declaredStatus, extractActionsFromTokens, extractActionsWithTimer, hidesElement, renderActions, selectDeclaredActions,
   withoutProjectedActions,
 } from "./actions.mjs";
-import { BLOCK, DEFAULT_MIN_TEXT_LENGTH, FOREIGN_HTML, HEADINGS, NO_METADATA, OpenElements, SCOPE, SKIPPED, VOID_ELEMENTS as VOID, cleanText, decodeAttribute, decodeEntities, inspectHtml } from "./html.mjs";
+import {
+  BLOCK, DEFAULT_MIN_TEXT_LENGTH, FOREIGN_HTML, HEADINGS, NO_METADATA, OpenElements, SCOPE, SKIPPED, VOID_ELEMENTS as VOID, cleanText,
+  countVisible as countLetters, decodeAttribute, decodeEntities, inspectHtml,
+} from "./html.mjs";
 import { DEFAULT_MAX_BYTES } from "./policy.mjs";
 
 // Deterministic HTML to Markdown (CommonMark plus GFM tables, strikethrough
@@ -19,6 +22,7 @@ const MAX_DEPTH = 128;
 const MAX_COLSPAN = 32;
 const MAX_PADDED_COLUMNS = 64; // wider tables are not padded, and ignore rowspan
 const MAX_EMPHASIS_ROUNDS = 8;
+const MAX_INLINE_WORK = 4_000_000; // segments moved and nodes visited for inline content, nested elements included
 
 const words = list => new Set(list.split(" "));
 
@@ -61,16 +65,14 @@ class Bail extends Error {
 const SPACES = /[\t\n\f\r \u00a0\u2028\u2029]+/g;
 const isSpace = c => c !== "" && "\t\n\f\r \u00a0\u2028\u2029".includes(c);
 const collapse = s => s.replace(SPACES, " ");
-const isBlank = s => collapse(s).trim() === "";
+const isBlank = s => !/\S/.test(s);
 
 const isPunct = c => /[\p{P}\p{S}]/u.test(c);
 const isSurrogate = c => c >= "\ud800" && c <= "\udfff";
 const isWordChar = c => /[\p{L}\p{N}]/u.test(c);
 
 /** Letters, digits and currency signs, as html.mjs counts them. */
-function countVisible(s) {
-  return s.match(/[\p{L}\p{N}\p{Sc}]/gu)?.length ?? 0;
-}
+const countVisible = s => countLetters(s, false);
 
 function utf8Exceeds(s, limit) {
   if (s.length > limit) return true;
@@ -364,16 +366,20 @@ function buildTree(tokens, stats) {
 const isText = child => typeof child === "string";
 const contentOf = node => node.children.filter(child => !(isText(child) ? isBlank(child) : child.drop));
 
-/** All text below a node, without dropped subtrees and those `except` matches. */
-function textOf(node, except = () => false) {
+/** All text below a node, without dropped subtrees. */
+function textOf(node) {
   let out = "";
   for (const child of node.children) {
     if (isText(child)) out += child;
     else if (child.name === "br") out += "\n";
-    else if (!child.drop && !except(child)) out += BLOCK.has(child.name) ? `\n${textOf(child, except)}\n` : textOf(child, except);
+    else if (!child.drop) out += BLOCK.has(child.name) ? `\n${textOf(child)}\n` : textOf(child);
   }
   return out;
 }
+
+/** Whether there is text other than whitespace below a node, without dropped subtrees and those `except` matches. */
+const hasText = (node, except = () => false) =>
+  node.children.some(child => (isText(child) ? !isBlank(child) : !child.drop && !except(child) && hasText(child, except)));
 
 /**
  * Give elements that show only a picture their explicit accessible name as text:
@@ -382,7 +388,7 @@ function textOf(node, except = () => false) {
  * Returns whether the node has any content.
  */
 function nameLabelled(node, base, stats) {
-  if (CODE.has(node.name) || PREFORMATTED.has(node.name)) return !isBlank(textOf(node)); // a label is not code
+  if (CODE.has(node.name) || PREFORMATTED.has(node.name)) return hasText(node); // a label is not code
   let visible = node.ref !== null || (node.name === "img" && !isBlank(cleanText(node.attrs.alt ?? "")));
   for (const child of node.children) {
     if (isText(child)) visible ||= !isBlank(child);
@@ -467,7 +473,7 @@ function linkFootnotes(root) {
     if (definition === undefined) continue;
     if (!notes.has(definition)) {
       dropBacklinks(definition);
-      if (isBlank(textOf(definition))) {
+      if (!hasText(definition)) {
         notes.set(definition, null);
         continue;
       }
@@ -486,7 +492,7 @@ function linkFootnotes(root) {
     ref.ref = notes.get(definition);
   }
   // A notes section left with only its heading has nothing more to say.
-  for (const box of boxes) if (notes.size > 0 && isBlank(textOf(box, child => HEADINGS.has(child.name)))) box.drop = true;
+  for (const box of boxes) if (notes.size > 0 && !hasText(box, child => HEADINGS.has(child.name))) box.drop = true;
   return [...notes.values()].filter(note => note !== null);
 }
 
@@ -574,6 +580,11 @@ function mayNeedGap(left, right) {
   return (left === "span" && right === "span") || (CODE.has(left) && CODE.has(right));
 }
 
+/** Count work that nesting multiplies, up to a limit. */
+function spend(ctx, amount) {
+  if ((ctx.env.work += amount) > MAX_INLINE_WORK) throw new Bail("too_deep");
+}
+
 function inlineAll(children, ctx) {
   const out = [];
   let previous = null; // the element directly before, with no text between
@@ -586,6 +597,7 @@ function inlineAll(children, ctx) {
     if (child === GAP) out.push({ k: "gap" });
     if (child.drop) continue;
     const segs = inlineNode(child, ctx);
+    spend(ctx, segs.length);
     if (segs.length === 0) continue;
     if (child.labelled || (previous !== null && mayNeedGap(previous, child.name))) out.push({ k: "gap" });
     append(out, segs);
@@ -600,8 +612,10 @@ const rendersLink = (node, ctx) =>
   node.name === "a" && (node.ref !== null || (!ctx.link && resolveUrl(node.attrs.href, ctx.env.base, false) !== null));
 
 /** Whether a node renders as nothing but text. */
-const isTextOnly = (node, ctx) =>
-  node.children.every(child => isText(child) || child.drop || (child.name !== "img" && !rendersLink(child, ctx) && isTextOnly(child, ctx)));
+const isTextOnly = (node, ctx) => {
+  spend(ctx, node.children.length);
+  return node.children.every(child => isText(child) || child.drop || (child.name !== "img" && !rendersLink(child, ctx) && isTextOnly(child, ctx)));
+};
 
 function inlineNode(node, ctx) {
   const { name } = node;
@@ -692,15 +706,26 @@ function codeSegments(node, ctx) {
   return segs;
 }
 
-/** First visible character at or after `from`: "x" for finished Markdown, "" at a line break or the end. */
-function nextVisible(segs, from) {
-  for (let i = from; i < segs.length; i++) {
-    const { k, v } = segs[i];
-    if (k === "br") return "";
-    if (k === "x") return "x";
-    if ((k === "t" || k === "sup") && v !== "") return v[0];
-  }
-  return "";
+/**
+ * A function that returns the first visible character at or after a position: "x"
+ * for finished Markdown, "" at a line break or the end. The positions must not
+ * decrease, so that a long run of gaps is read only once.
+ */
+function lookAhead(segs) {
+  let at = -1;
+  let found = "";
+  return from => {
+    if (from <= at) return found;
+    found = "";
+    for (at = from; at < segs.length; at++) {
+      const { k, v } = segs[at];
+      if (k === "br") break;
+      if (k === "x") found = "x";
+      else if ((k === "t" || k === "sup") && v !== "") found = v[0];
+      if (found !== "") break;
+    }
+    return found;
+  };
 }
 
 // The end of a price: "$23", "$1,200.", "\u20ac19", "$3m", "$4.5 billion", "$10-20", "USD 100", "100 USD", "19\u20ac",
@@ -715,6 +740,8 @@ const PRICE_END = new RegExp(
     "\\+?(?: ?/ ?(?!(?:[mck]?m|ft|in|yd|mi)$)[a-zA-Z]+)*\\+? ?$",
   "u",
 );
+
+const MAY_BE_PRICE = /\p{Sc}|[A-Z]{3}/u; // much cheaper than PRICE_END, which needs one of these
 
 /** Whether the superscript that starts at `from` begins with a digit outside any link. */
 function startsWithDigit(segs, from) {
@@ -746,6 +773,7 @@ function serialize(segs, block) {
   let last = "";
   let recent = ""; // the end of the text on this line
   let opened = false; // directly after the "[" of a link
+  const nextVisible = lookAhead(segs);
   const pushText = (v, b) => {
     pieces.push({ k: "t", v, b });
     last = v[v.length - 1];
@@ -766,15 +794,15 @@ function serialize(segs, block) {
         break;
       }
       case "gap":
-        if (!space && needsGap(last, nextVisible(segs, i + 1))) pushText(" ", false);
+        if (!space && needsGap(last, nextVisible(i + 1))) pushText(" ", false);
         break;
       case "raised":
-        if (PRICE_END.test(recent) && startsWithDigit(segs, i + 1)) throw new Bail("ambiguous_price_superscript");
+        if (MAY_BE_PRICE.test(recent) && PRICE_END.test(recent) && startsWithDigit(segs, i + 1)) throw new Bail("ambiguous_price_superscript");
         break;
       case "sup": {
         const starts = space || opened;
         pushText(starts ? seg.v : `^${seg.v}`, seg.b);
-        if (starts && isWordChar(nextVisible(segs, i + 1))) pushText(" ", seg.b);
+        if (starts && isWordChar(nextVisible(i + 1))) pushText(" ", seg.b);
         break;
       }
       case "br":
@@ -1419,13 +1447,14 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     ambiguousCanonical = canonicals.length > 1;
     stats.hasCanonical = canonical !== null;
 
-    const env = { base, stats, maxBytes, hasH1: false, destinationChars: 0 };
+    const env = { base, stats, maxBytes, hasH1: false, destinationChars: 0, work: 0 };
     const ctx = { env, link: false, flat: false, cell: false, strong: false, em: false, del: false };
     const notes = linkFootnotes(doc.root);
     nameLabelled(doc.root, base, stats);
     for (const { definition } of notes) nameLabelled(definition, base, stats);
-    const blocks = renderBlocks(doc.root.children, ctx);
-    while (blocks[0]?.type === "hr") blocks.shift(); // a leading "---" would open front matter
+    const rendered = renderBlocks(doc.root.children, ctx);
+    const first = rendered.findIndex(block => block.type !== "hr"); // a leading "---" would open front matter
+    const blocks = first === -1 ? [] : rendered.slice(first);
     for (const { label, definition } of notes) {
       const body = joinBlocks(renderBlocks(definition.children, ctx));
       blocks.push({ type: "note", text: prefixLines(body, `[^${label}]: `, "    ", "", ctx) });
