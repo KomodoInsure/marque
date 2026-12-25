@@ -457,13 +457,14 @@ creates a dashboard for these events with the `hog` CLI, in a way you can repeat
 project. It updates a dashboard from an earlier version in place. For direct delivery, add
 `--no-worker-health` to leave out the one panel that needs heartbeats. With `observeAgents` on, add
 `--include-agent-observations` for four panels about every detected agent. A Vercel site that sends directly and
-observes agents uses both, and gets 15 insights. If you send [action events](#marque_action), add `--include-actions`
-for four more:
+observes agents uses both, and gets 15 insights:
 
 ```sh
 node examples/analytics-posthog/provision-dashboard.mjs --site site.example \
   --no-worker-health --include-agent-observations --apply --project-id <PROJECT_ID>
 ```
+
+If you send [action events](#marque_action), also add `--include-actions` for four more.
 
 ## Privacy and your product metrics
 

@@ -953,10 +953,10 @@ function elapsedUs(startedNs) {
 }
 
 /**
- * Build and record the response for a variant that was found. `delivered` has the endpoints of the actions Marque
- * added to it, which `exposures` counts.
+ * Build and record the response for a variant that was found. The returned `event` is what was recorded, if anything.
+ * It is measured here, so whatever counting its actions takes is never part of `processingUs`.
  */
-function serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs, exposures = null, delivered = [] }) {
+function serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs }) {
   const response = variantResponse(body, request.method, { markdown, format, headers });
   const event = tracker?.recordResponse(response, {
     rewritten: true,
@@ -964,10 +964,12 @@ function serveVariant(tracker, request, body, { format, headers, markdown, metri
     ...(metrics === true ? { ...UNMEASURED, processingUs: elapsedUs(startedNs) } : {}),
     ...(markdown === true || metrics === true ? { format } : {}),
   });
-  if (exposures && delivered.length > 0 && request.method === "GET") {
-    exposures.record(request, delivered.map(endpoint => ({ endpoint, format })), { event });
-  }
-  return response;
+  return { response, event };
+}
+
+/** Count the actions in a variant that was served. `delivered` has the endpoints of those that Marque added to it. */
+function recordExposures(exposures, request, delivered, { format, event }) {
+  if (delivered.length > 0) exposures.record(request, delivered.map(endpoint => ({ endpoint, format })), { event });
 }
 
 function buildRequest(origin, p) {
@@ -1036,8 +1038,11 @@ export async function createHandleRequest({
       const body = (format === "markdown" ? markdownVariants : variants).get(selected.pathname);
       if (typeof body !== "string") continue;
       const headers = markdownHeaders.get(selected.pathname);
-      const delivered = deliveredActions.get(selected.pathname);
-      return serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs, exposures, delivered });
+      const { response, event } = serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
+      if (exposures && request.method === "GET") {
+        recordExposures(exposures, request, deliveredActions.get(selected.pathname) ?? [], { format, event });
+      }
+      return response;
     }
     let response;
     try {
@@ -1079,7 +1084,8 @@ function readAddedActions(html, originalHtml) {
 
 /**
  * Looks up readAddedActions() for a variant that is about to be served. The files are read once for each version of
- * a variant. Any failure means that nothing is counted, and never reaches serving.
+ * a variant. A failure, such as a file that a deploy is just replacing, counts nothing and never reaches serving. It
+ * is not remembered, so the next request tries again.
  */
 function createAddedActionsReader(dist, outDir) {
   const known = new Map();
@@ -1097,7 +1103,7 @@ function createAddedActionsReader(dist, outDir) {
         }
       }
     } catch {
-      endpoints = [];
+      return [];
     }
     known.set(key, { body, endpoints });
     return endpoints;
@@ -1154,8 +1160,11 @@ export function createDirHandler({
         // of those still carry the page's own robots rules, so they are never dropped.
         continue;
       }
-      const delivered = addedActionsFor ? await addedActionsFor(pathname, format, body) : [];
-      return serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs, exposures, delivered });
+      const { response, event } = serveVariant(tracker, request, body, { format, headers, markdown, metrics, startedNs });
+      if (addedActionsFor && request.method === "GET") {
+        recordExposures(exposures, request, await addedActionsFor(pathname, format, body), { format, event });
+      }
+      return response;
     }
     const source = isEnrollablePath(pathname) ? await findSource(dist, pathname) : null;
     if (!source || inside(outRoot, source)) {

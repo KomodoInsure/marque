@@ -5,7 +5,8 @@
 // pruning, and serving both formats. Filesystem tests work in os.tmpdir().
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -898,6 +899,65 @@ describe("static actions: exposures", () => {
       events.length = 0;
       assert.equal(await (await fresh(request(PAGE))).text(), before);
       assert.deepEqual(events.map((event) => event.schema), ["marque.response.v1"]);
+    });
+  });
+
+  test("createDirHandler: a file that cannot be read costs only that request, not every later one", async () => {
+    await withDist(PAGES, async ({ dist, write }) => {
+      const expected = { ...IDS, "/api/shipping": "check-shipping" };
+      await generateStaticDir({ distDir: dist, ...options({ markdown: true, actions: [ACTION, SHIPPING] }) });
+      const events = [];
+      const handle = createDirHandler({ distDir: dist, paths: PATHS, ...NEGOTIATED, actionIds: expected, analytics: (event) => { events.push(event); } });
+      const visit = async (headers) => {
+        events.length = 0;
+        const text = await (await handle(request(PAGE, READER, headers))).text();
+        return { text, schemas: events.map((event) => event.schema), actions: events.filter(isAction).map((event) => event.action).sort() };
+      };
+      const formats = [{}, MARKDOWN];
+      await rm(path.join(dist, PAGE.slice(1), "index.html"));
+      const missing = [];
+      for (const headers of formats) missing.push(await visit(headers));
+      for (const { schemas } of missing) assert.deepEqual(schemas, ["marque.response.v1"], "served, and not counted");
+
+      await write(PAGE, PAGES[PAGE]);
+      for (const [i, headers] of formats.entries()) {
+        const { text, actions } = await visit(headers);
+        assert.equal(text, missing[i].text);
+        assert.deepEqual(actions, Object.values(expected).sort(), "the same handler counts again");
+      }
+    });
+  });
+
+  test("createDirHandler: processingUs has no part of the work that finds which actions to count", async (t) => {
+    await withDist(PAGES, async ({ dist }) => {
+      await generateStaticDir({ distDir: dist, ...options() });
+      const original = path.join(dist, PAGE.slice(1), "index.html");
+      const events = [];
+      const handle = createDirHandler({ distDir: dist, paths: PATHS, metrics: true, actionIds: IDS, analytics: (event) => { events.push(event); } });
+      // A clock that moves 1 ms each time it is read, and 1 s when the original page is.
+      let now = 10n ** 9n;
+      let lookups = 0;
+      const real = fsPromises.readFile;
+      const clock = t.mock.method(process.hrtime, "bigint", () => (now += 1_000_000n));
+      const reads = t.mock.method(fsPromises, "readFile", (file, ...rest) => {
+        if (file === original) {
+          lookups++;
+          now += 10n ** 9n;
+        }
+        return real(file, ...rest);
+      });
+      syncBuiltinESMExports();
+      try {
+        await handle(request(PAGE));
+        await handle(request(PAGE));
+      } finally {
+        reads.mock.restore();
+        clock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(lookups, 1, "the original is read for the first visit only");
+      assert.deepEqual(events.filter((event) => !isAction(event)).map((event) => event.metrics.processingUs), [1000, 1000]);
+      assert.equal(events.filter(isAction).length, 2);
     });
   });
 

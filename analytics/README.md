@@ -477,7 +477,8 @@ endpoint, and leaves the endpoint out of the event.
 | [AWS](../adapters/aws/README.md#count-the-actions-that-readers-see) | `ActionIds` (`MARQUE_ACTION_IDS`), or `actionIds` |
 | [Static, Node](../adapters/static/README.md#count-the-actions-that-readers-see) | `actionIds` on the handler. nginx and Caddy cannot count actions |
 
-An adapter of your own can use what they do, `createActionExposureRecorder(options)`. It takes a collector's options
+An adapter of your own can use `createActionExposureRecorder(options)`, as the Cloudflare, Vercel and static ones do
+(AWS uses `createActionPublisher` directly). It takes a collector's options
 with `paths` and `actionIds`, and is `null` when there is nothing to record. After you have the final rewritten
 response, call `record(request, deliveries, { path, event, waitUntil })` once. `deliveries` are the
 `{ endpoint, format }` objects that core gave `onActionDelivery`, and `event` is what the tracker's

@@ -448,6 +448,8 @@ export function readActionsFile(file) {
   }
 }
 
+const ACTION_IDS_SHAPE = 'marque: actionIds must be an object from endpoint paths to aliases, such as { "/api/availability": "check_stock" }';
+
 /**
  * The `actionIds` option of a build: the alias that analytics counts an action by, for its endpoint path. A build can
  * refuse what a running function can only ignore, so every entry must be usable, also with Marque or analytics off. An
@@ -459,7 +461,7 @@ export function readActionsFile(file) {
 export function resolveActionIds(actionIds) {
   if (actionIds === undefined || actionIds === null) return new Map();
   if (typeof actionIds !== "object" || Array.isArray(actionIds)) {
-    throw new TypeError('marque: actionIds must be an object from endpoint paths to aliases, such as { "/api/availability": "check_stock" }');
+    throw new TypeError(ACTION_IDS_SHAPE);
   }
   const ids = new Map(actionIds instanceof Map ? actionIds : Object.entries(actionIds));
   for (const [endpoint, alias] of ids) {
@@ -471,11 +473,15 @@ export function resolveActionIds(actionIds) {
 
 /** Read the value of --action-ids: a JSON object, or the file that holds one. What it says is checked by the build. */
 export function readActionIds(value) {
+  let actionIds;
   try {
-    return JSON.parse(value.trimStart().startsWith("{") ? value : new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(value)));
+    actionIds = JSON.parse(value.trimStart().startsWith("{") ? value : new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(value)));
   } catch {
     throw new Error("marque: --action-ids is neither a JSON object nor a readable JSON file");
   }
+  // In code null means none. In a file it is a mistake, like any other value that is not an object.
+  if (actionIds === null) throw new TypeError(ACTION_IDS_SHAPE);
+  return actionIds;
 }
 
 /**

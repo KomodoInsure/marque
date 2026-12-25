@@ -111,7 +111,7 @@ Each time the function serves a page with that lookup, it adds one event after t
 - **`reader` is `null`** for a client that got Markdown through `--markdown-by-accept`. It is counted even without `--observe-agents`.
 - **It never delays or changes a response.** The function hands a sink's pending work to `waitUntil`, as for the other events.
 - **The function holds the map.** Its private `pages.js` has the endpoints that count, their aliases, and which page has which. None of it is served.
-- **An invalid key or alias stops the build**, also with `--off` or without analytics.
+- **An invalid key or alias stops the build**, and so does a file that holds `null` or a list, also with `--off` or without analytics.
 - **The report has a `counted` line** for each lookup with an alias that counts, and the summary has them as `actionIds`. A `not counted` line says why one does not: analytics is off, or no page was given that lookup. If none counts, the output is as it is without the flag.
 
 Before you turn it on, check that your destination [takes these events](../../analytics/README.md#where-action-events-go). An older collector refuses them.

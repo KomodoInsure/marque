@@ -1,6 +1,6 @@
 # Marque static adapter
 
-Use this adapter for prebuilt static pages served by nginx, Caddy, or a Node server you control. A build step writes a compact copy of each enrolled page to `dist/_marque/`, and the server sends that copy to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) while sending the original file to everyone else. There is no runtime HTML parsing, no DNS or host move, no WAF, and no new service.
+Use this adapter for prebuilt static pages served by nginx, Caddy, or a Node server you control. A build step writes a compact copy of each enrolled page to `dist/_marque/`, and the server sends that copy to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) while sending the original file to everyone else. There is no runtime HTML parsing (except in a Node handler that [counts actions](#count-the-actions-that-readers-see)), no DNS or host move, no WAF, and no new service.
 
 ## Setup
 
@@ -247,7 +247,7 @@ const handle = createDirHandler({
 - **Only the Node handlers count actions.** nginx and Caddy serve the same pages with their actions, but a log line does not say which actions a page had. `access-log.mjs` makes `marque.response.v1` events only. It emits no action event, and drops a log line that is one.
 - **It counts pages served, not calls.** `stage` is always `exposure` here. Your site runs the endpoint, so it counts calls, results, and conversions itself, for example with the [same schema](../../analytics/README.md#action-events). Nothing joins these counts to one another or to a person.
 - **Only what was served counts.** A page whose own form already uses the endpoint, an original page, `HEAD` and an error add nothing.
-- **`createDirHandler` reads the actions from the built files,** in the section Marque adds them in. If your original page already has a `data-marque-actions` attribute anywhere, Marque cannot tell the two apart and counts nothing for that page. The original file must be in `dist` too.
+- **`createDirHandler` reads the actions from the built files,** in the section Marque adds them in. If your original page already has a `data-marque-actions` attribute anywhere, Marque cannot tell the two apart and counts nothing for that page. The original file must be in `dist` too. It reads the original, and parses that one section, once for each version of a page it serves, after it has measured `processingUs`. If a file cannot be read, that request counts nothing and the next one tries again.
 - **Only aliases leave the server.** An event never holds an endpoint, URL, parameter, header, or personal data. An action without an alias is not counted, and its endpoint is never used instead.
 - **An alias** is up to 64 lowercase letters, digits, `_`, and `-`, starting with a letter. Invalid entries are ignored one by one, and never affect a page.
 - **`reader` is `null`** for a client that got Markdown through `markdownByAccept`. It is counted even without `observeAgents`.

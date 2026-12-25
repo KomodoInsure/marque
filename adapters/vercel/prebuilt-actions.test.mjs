@@ -761,6 +761,7 @@ describe("vercel prebuilt actions: exposures", () => {
         }
         for (const [value, pattern] of [
           ["{", unreadable], [path.join(work, "missing.json"), unreadable], [writeFile("bad.json", "{"), unreadable], [writeFile("list.json", "[]"), /actionIds must be an object/],
+          [writeFile("null.json", "null"), /^marque: actionIds must be an object/],
           ['{"/api/x":"Not Safe"}', /actionIds alias/], ['{"https://x.example/":"a"}', /actionIds key/],
         ]) {
           const { code, stderr } = await run("--out-dir", dir, "--action-ids", value, ...extra);

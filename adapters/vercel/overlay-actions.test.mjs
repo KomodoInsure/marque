@@ -608,7 +608,7 @@ describe("vercel overlay actions: exposures", () => {
     const site = writeOutput();
     assert.match((await run(site, "--action-ids", JSON.stringify(IDS))).stdout, /^ {2}not counted {3}\/api\/availability: analytics is off/m);
     const built = capture(site.dir, { stats: true });
-    for (const [value, code, pattern] of [["", 2, /^marque: --action-ids needs a file or a JSON object\nusage: /], ["{", 1, /^marque: --action-ids is neither a JSON object nor a readable JSON file$/], ["{\"/a\":\"B\"}", 1, /actionIds alias/]]) {
+    for (const [value, code, pattern] of [["", 2, /^marque: --action-ids needs a file or a JSON object\nusage: /], ["{", 1, /^marque: --action-ids is neither a JSON object nor a readable JSON file$/], [writeFile("null.json", "null"), 1, /^marque: actionIds must be an object/], ["{\"/a\":\"B\"}", 1, /actionIds alias/]]) {
       for (const extra of [[], ["--off"]]) {
         const result = await run(site, "--action-ids", value, ...extra);
         assert.equal(result.code, code);
