@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up Marque: the config for your host</title>
+<meta name="description" content="Choose a host, a format, configured actions and analytics, and get the files, commands and limits for exactly that setup.">
+<link rel="canonical" href="{{canonical}}">
+<link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
+{{styles}}
+<script type="module" src="/js/setup.mjs"></script>
+</head>
+<body class="setup">
+<header>{{nav}}</header>
+<main id="main" class="wrap">
+<div class="top"><h1>Set up Marque</h1>
+<p>Host, format, actions and analytics are separate choices. Change one, and the files below change with it.</p></div>
+<div class="bench">
+<div class="side" id="controls"></div>
+<section class="plan" aria-labelledby="plan-title">
+<div class="plan-head"><h2 id="plan-title">Cloudflare Workers, compact HTML</h2><div id="plan-actions"></div></div>
+<div class="plan" id="plan">
+{{plan}}
+</div>
+</section>
+</div>
+<section class="switches"><div class="scroll" tabindex="0" role="region" aria-label="Switches by host">{{switches}}</div></section>
+</main>
+{{footer}}
+</body>
+</html>

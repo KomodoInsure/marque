@@ -8,12 +8,14 @@
 // ANSI CSI / OSC / single-character escapes, then any remaining C0, DEL, C1.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+// Invisible marks that reorder the text around them, so that page text could make a line read differently.
+const BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const MAX_STRING = 600;
 
-/** Strip ANSI escapes and control characters; collapse newlines/tabs; cap length. */
+/** Strip ANSI escapes, control characters and bidi controls; collapse newlines/tabs; cap length. */
 export function sanitize(value, max = MAX_STRING) {
   if (value === null || value === undefined) return value;
-  let s = String(value).replace(ANSI, "").replace(CONTROL, "").replace(/[\t\n]+/g, " ");
+  let s = String(value).replace(ANSI, "").replace(CONTROL, "").replace(BIDI, "").replace(/[\t\n\u2028\u2029]+/g, " ");
   if (s.length > max) s = `${s.slice(0, max - 1)}…`;
   return s;
 }

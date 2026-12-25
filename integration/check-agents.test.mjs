@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { inspectHtml } from "../core/html.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
 import { EXIT_CODES, HELP, check, runCheck } from "../cli/check.mjs";
-import { formatHuman } from "../cli/format.mjs";
+import { formatHuman, sanitize } from "../cli/format.mjs";
 import { fetchTarget } from "../cli/transport.mjs";
 
 const TARGET = "https://kestrel.example/pricing";
@@ -607,5 +607,10 @@ describe("privacy and formatting", () => {
     const hostile = "\u001b[31mx\u0007<b>https://evil.example/a";
     const out = formatHuman({ ...report, agent: { ...report.agent, family: hostile, kind: hostile, verification: hostile, deliveryReason: hostile } });
     assert.doesNotMatch(out, /[\u001b\u0000-\u0008\u000b-\u001f\u007f-\u009f]|https?:|<b>/);
+  });
+
+  test("page text in a report cannot reorder or split its line", () => {
+    assert.equal(sanitize("a\u202eb\u2066c\u200fd\u061ce\u2028f\u2029\n\tg"), "abcde f g");
+    assert.equal(sanitize("\u05e9\u05dc\u05d5\u05dd caf\u00e9 \u{1f600}"), "\u05e9\u05dc\u05d5\u05dd caf\u00e9 \u{1f600}");
   });
 });

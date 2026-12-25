@@ -91,6 +91,7 @@ export function submitProblem(controls) {
 // element its last part could match. External stylesheets are not read.
 
 const MAX_CSS_RULES = 20_000;
+const MAX_CSS_SELECTORS = 50_000; // of those rules together
 const MAX_CSS_STEPS = 500_000; // condition checks for a whole page
 const MAX_SELECTOR_DEPTH = 16;
 
@@ -135,11 +136,16 @@ function normalizeCss(css) {
   let out = "";
   let from = 0;
   let i = 0;
+  const special = /["'\\]|\/\*|url\(/ig;
   const cut = (text, next) => {
     out += css.slice(from, i) + text;
     from = i = Math.min(next, css.length);
   };
   while (i < css.length) {
+    special.lastIndex = i;
+    const match = special.exec(css);
+    if (!match) break;
+    i = match.index;
     const c = css[i];
     if (c === "/" && css[i + 1] === "*") {
       const close = css.indexOf("*/", i + 2);
@@ -270,7 +276,7 @@ function readSelector(selector, parents, depth) {
       } else {
         if (!seenIds.has(name)) {
           seenIds.add(name);
-          out.ids.push(name);
+          out.ids.push([name, name.toLowerCase()]);
         }
         out.specificity += 1e6;
       }
@@ -285,7 +291,8 @@ function readSelector(selector, parents, depth) {
       const [rawVal, flag] = eq === -1 ? [""] : inner.slice(eq + 1).trim().split(/\s+/);
       const unquoted = rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2 ? rawVal.slice(1, -1) : rawVal;
       if (name.includes("|")) out.simple = false;
-      out.attrs.push({ name: name.slice(name.lastIndexOf("|") + 1), operator, value: decodeCss(unquoted), ignoreCase: flag !== undefined });
+      const value = decodeCss(unquoted);
+      out.attrs.push({ name: name.slice(name.lastIndexOf("|") + 1), operator, value, lowerValue: value.toLowerCase(), ignoreCase: flag !== undefined });
       out.specificity += 1e3;
     } else if (c === "&") {
       i++;
@@ -325,43 +332,86 @@ function readSelector(selector, parents, depth) {
   return out;
 }
 
-/** Read one normalized stylesheet into `rules`, those that hide or show elements. */
-function readStylesheet(css, conditional, rules) {
-  const blocks = [{ selectors: null, conditional, ignored: false, effects: new Map(), depth: 0 }];
+/**
+ * Read one normalized stylesheet into `rules`, those that hide or show elements.
+ * Most rules do neither, so a rule's selectors are read only once they matter:
+ * `pending` is their text until then. `owner` is the style rule a block's
+ * declarations belong to: itself, the rule around an at-rule, or null outside
+ * style rules. `parentRule` is the rule its "&" stands for, if it has to be read.
+ * `count.selectors` is how many selectors `rules` has, over all stylesheets.
+ */
+function readStylesheet(css, conditional, rules, count) {
+  // Every block has this shape, and gets a map of effects only when it has any.
+  const newBlock = (owner, conditional, ignored, depth) =>
+    ({ owner, conditional, ignored, effects: null, depth, parentRule: null, pending: undefined, selectors: null });
+  const blocks = [newBlock(null, conditional, false, 0)];
   const closers = [];
   let start = 0;
   let broken = false; // stray syntax before a rule makes browsers drop it
   const declare = end => {
-    const { selectors, ignored, effects } = blocks[blocks.length - 1];
-    if (selectors === null || ignored) return;
-    const declaration = readDeclaration(css.slice(start, end));
-    if (declaration && (declaration.important || !effects.get(declaration.property)?.important)) effects.set(declaration.property, declaration);
+    const block = blocks[blocks.length - 1];
+    if (block.owner === null || block.ignored) return;
+    const raw = css.slice(start, end);
+    if (!/display|visibility/i.test(raw)) return; // escapes and comments are resolved already
+    const declaration = readDeclaration(raw);
+    if (!declaration) return;
+    const effects = (block.effects ??= new Map());
+    if (declaration.important || !effects.get(declaration.property)?.important) effects.set(declaration.property, declaration);
+  };
+  // Reads a rule's selectors, after those of the rules around it that they refer to.
+  const prepare = rule => {
+    const chain = []; // shorter than MAX_SELECTOR_DEPTH, as deeper rules have no parentRule
+    for (let r = rule; r !== null && r.pending !== undefined; r = r.parentRule) chain.push(r);
+    while (chain.length > 0) {
+      const r = chain.pop();
+      const parents = r.parentRule === null ? null : r.parentRule.selectors;
+      const parts = splitCss(r.pending, ",");
+      if (parts.length > MAX_CSS_SELECTORS) throw new Limit("too_many_css_rules");
+      const list = parts.map(part => readSelector(part.trim(), parents, r.depth));
+      r.conditional ||= list.some(selector => !selector?.simple);
+      r.selectors = list.filter(Boolean);
+      r.parentRule = null;
+      r.pending = undefined;
+    }
   };
   const open = prelude => {
     const parent = blocks[blocks.length - 1];
-    const block = { ...parent, effects: new Map() };
+    const block = newBlock(parent.owner, parent.conditional, parent.ignored, parent.depth);
     blocks.push(block);
     if (parent.ignored || prelude.startsWith("--")) block.ignored = true;
     else if (prelude[0] === "@") {
       const media = /^@media(?![\w-])/i.test(prelude) ? prelude.slice(6) : null;
       block.ignored = NO_STYLE_RULES.test(prelude) || (media !== null && isPrintOnly(media));
-      block.conditional ||= media === null || !isScreen(media) || parent.selectors !== null;
+      block.conditional ||= media === null || !isScreen(media) || parent.owner !== null;
     } else {
+      block.owner = block;
       block.depth++;
-      const list = splitCss(prelude, ",").map(part => readSelector(part.trim(), parent.selectors, block.depth));
-      block.conditional ||= parent.selectors !== null || broken || list.some(selector => !selector?.simple);
-      block.selectors = list.filter(Boolean);
+      block.conditional ||= parent.owner !== null || broken;
+      // readSelector() looks at the parents for "&" only, and not at this depth or deeper.
+      // An escaped or quoted "&" is encoded, so every "&" that counts is in the text.
+      if (block.depth < MAX_SELECTOR_DEPTH && prelude.includes("&")) block.parentRule = parent.owner;
+      block.pending = prelude;
       broken = false;
     }
   };
   const close = () => {
-    const { selectors, conditional: maybe, effects } = blocks.pop();
-    if (selectors === null || effects.size === 0) return;
-    if (maybe && [...effects.values()].every(effect => effect.state === "show")) return; // it can only reveal
-    rules.push({ selectors, certain: !maybe, effects: [...effects.values()] });
-    if (rules.length > MAX_CSS_RULES) throw new Limit("too_many_css_rules");
+    const block = blocks.pop();
+    const { owner } = block;
+    if (owner === null || block.effects === null) return;
+    const effects = [...block.effects.values()];
+    const onlyShows = effects.every(effect => effect.state === "show");
+    if (block.conditional && onlyShows) return; // it can only reveal
+    prepare(owner);
+    const maybe = block.conditional || owner.conditional;
+    if (maybe && onlyShows) return; // its selectors made it conditional
+    rules.push({ selectors: owner.selectors, certain: !maybe, effects });
+    count.selectors += owner.selectors.length;
+    if (rules.length > MAX_CSS_RULES || count.selectors > MAX_CSS_SELECTORS) throw new Limit("too_many_css_rules");
   };
-  for (let i = 0; i < css.length; i++) {
+  const delimiter = /[()\[\]{};]/g;
+  let found;
+  while ((found = delimiter.exec(css)) !== null) {
+    const i = found.index;
     const c = css[i];
     if (c === "(") closers.push(")");
     else if (c === "[") closers.push("]");
@@ -369,7 +419,7 @@ function readStylesheet(css, conditional, rules) {
       if (c === closers[closers.length - 1]) closers.pop();
       else if (c === "{") closers.push("}");
     } else if (c === ";") {
-      if (blocks[blocks.length - 1].selectors === null && css.slice(start, i).trim()[0] !== "@") broken = true;
+      if (blocks[blocks.length - 1].owner === null && css.slice(start, i).trim()[0] !== "@") broken = true;
       declare(i);
       start = i + 1;
     } else if (c === "{") {
@@ -389,28 +439,33 @@ function readStylesheet(css, conditional, rules) {
 const isScreen = media => /^(?:all|screen)?$/i.test(media.trim());
 const isPrintOnly = media => media.split(",").every(query => /^\s*(?:only\s+)?(?:print|speech)(?![\w-])/i.test(query));
 
-/** How a condition's text compares: 2 equal, 1 equal but for case (as in quirks mode), 0 different. */
-const sameText = (a, b) => (a === b ? 2 : a.toLowerCase() === b.toLowerCase() ? 1 : 0);
-
-function matchAttribute({ name, operator, value, ignoreCase }, element) {
+function matchAttribute({ name, operator, value, lowerValue, ignoreCase }, element) {
   if (name === "style") return 1; // optimizeHtml() may have dropped it
-  if (Object.hasOwn(element.rawAttrs, name) && hasUnknownReference(element.rawAttrs[name])) return 1;
-  const actual = element.get(name);
+  // Decoded at most once per element, however many rules ask for it.
+  let attribute = element.attributes.get(name);
+  if (attribute === undefined) {
+    const isUnknown = Object.hasOwn(element.rawAttrs, name) && hasUnknownReference(element.rawAttrs[name]);
+    const actual = isUnknown ? undefined : element.get(name);
+    attribute = { isUnknown, actual, lower: actual?.toLowerCase() };
+    element.attributes.set(name, attribute);
+  }
+  const { isUnknown, actual, lower } = attribute;
+  if (isUnknown) return 1;
   if (actual === undefined) return 0;
   if (operator === "") return 2;
-  element.budget.steps += actual.length >> 6;
+  element.budget.steps += actual.length >> (operator === "~" ? 3 : 6); // "~" splits the value
   const test = (a, b) => {
     switch (operator) {
       case "=": return a === b;
       case "~": return b !== "" && a.split(/[\t\n\f\r ]+/).includes(b);
-      case "|": return a === b || a.startsWith(`${b}-`);
+      case "|": return a === b || (a[b.length] === "-" && a.startsWith(b));
       case "^": return b !== "" && a.startsWith(b);
       case "$": return b !== "" && a.endsWith(b);
       default: return b !== "" && a.includes(b);
     }
   };
   if (!ignoreCase && test(actual, value)) return 2;
-  return test(actual.toLowerCase(), value.toLowerCase()) ? (ignoreCase ? 2 : 1) : 0;
+  return test(lower, lowerValue) ? (ignoreCase ? 2 : 1) : 0;
 }
 
 /** Whether a selector matches an element: 0 no, 1 maybe, 2 yes. */
@@ -419,7 +474,8 @@ function matchSelector(selector, element) {
   if ((element.budget.steps += work) > MAX_CSS_STEPS) throw new Limit("too_many_css_rules");
   if ((selector.type !== null && selector.type !== element.name) || (selector.custom && !element.name.includes("-"))) return 0;
   let result = selector.simple ? 2 : 1;
-  for (const id of selector.ids) result = Math.min(result, sameText(element.id, id));
+  // 2 equal, 1 equal but for case (as in quirks mode), 0 different.
+  for (const [id, lower] of selector.ids) result = Math.min(result, element.id === id ? 2 : element.lowerId === lower ? 1 : 0);
   for (const [name, lower] of selector.classes) result = Math.min(result, element.classes.has(name) ? 2 : element.lowerClasses.has(lower) ? 1 : 0);
   if (result === 0) return 0;
   for (const attribute of selector.attrs) if ((result = Math.min(result, matchAttribute(attribute, element))) === 0) return 0;
@@ -433,6 +489,7 @@ function matchSelector(selector, element) {
  */
 export function cssHiding(tokens) {
   const rules = [];
+  const count = { selectors: 0 };
   let shadow = 0;
   for (const t of tokens) {
     if (t.inert) continue;
@@ -441,7 +498,7 @@ export function cssHiding(tokens) {
     const attribute = name => asciiLower(decodeAttribute(t.attrs[name] ?? "")).trim();
     const type = attribute("type");
     if ((type !== "" && type !== "text/css") || (attribute("media") !== "" && isPrintOnly(attribute("media")))) continue;
-    readStylesheet(normalizeCss(t.content), shadow > 0 || !isScreen(attribute("media")), rules);
+    readStylesheet(normalizeCss(t.content), shadow > 0 || !isScreen(attribute("media")), rules, count);
   }
   if (!rules.some(rule => rule.effects.some(effect => effect.state !== "show"))) return () => false;
 
@@ -451,7 +508,7 @@ export function cssHiding(tokens) {
     for (const selector of rule.selectors) {
       const [id] = selector.ids;
       const [firstClass] = selector.classes;
-      const key = id !== undefined ? `#${id.toLowerCase()}` : firstClass !== undefined ? `.${firstClass[1]}` : (selector.type ?? "*");
+      const key = id !== undefined ? `#${id[1]}` : firstClass !== undefined ? `.${firstClass[1]}` : (selector.type ?? "*");
       const entry = { rule, selector, order };
       if (index.has(key)) index.get(key).push(entry);
       else index.set(key, [entry]);
@@ -462,14 +519,15 @@ export function cssHiding(tokens) {
   return (name, attrs) => {
     const get = key => (Object.hasOwn(attrs, key) ? decodeAttribute(attrs[key]) : undefined);
     const id = get("id") ?? "";
+    const lowerId = id.toLowerCase();
     const classes = new Set((get("class") ?? "").split(/[\t\n\f\r ]+/).filter(Boolean));
     const lowerClasses = new Set([...classes].map(c => c.toLowerCase()));
-    const element = { name, id, classes, lowerClasses, get, rawAttrs: attrs, budget };
+    const element = { name, id, lowerId, classes, lowerClasses, get, rawAttrs: attrs, attributes: new Map(), budget };
     const winners = new Map(); // property -> the rule that decides it, among those that surely match
     let unclear =
       (Object.hasOwn(attrs, "id") && hasUnknownReference(attrs.id)) ||
       (Object.hasOwn(attrs, "class") && hasUnknownReference(attrs.class));
-    for (const key of [`#${id.toLowerCase()}`, ...[...lowerClasses].map(c => `.${c}`), name, "*"]) {
+    for (const key of [`#${lowerId}`, ...[...lowerClasses].map(c => `.${c}`), name, "*"]) {
       for (const { rule, selector, order } of index.get(key) ?? []) {
         const match = matchSelector(selector, element);
         if (match === 0) continue;
@@ -1190,16 +1248,17 @@ function refusalOf(form, method, address) {
 
 /**
  * extractActions() for a page that is already tokenized. `tokens` are
- * inspectHtml()'s, of which comments may be left out.
+ * inspectHtml()'s, of which comments may be left out. `timer` is optimize()'s
+ * alone, and measures how long the page's <style> elements take to read.
  */
-export function extractActionsFromTokens(tokens, options) {
+export function extractActionsFromTokens(tokens, options, timer = null) {
   const actions = [];
   const rejected = [];
   const result = reason => ({ actions, rejected, reason });
   try {
     if (!tokens.some(t => t.kind === "tag" && t.name === "form" && !t.inert)) return result("ok");
     if (tokens.length > MAX_TOKENS && tokens.filter(t => t.kind !== "comment").length > MAX_TOKENS) return result("too_many_tokens");
-    const byStyles = cssHiding(tokens);
+    const byStyles = timer === null ? cssHiding(tokens) : timer.run("css", () => cssHiding(tokens));
     const byCaller = typeof options?.isHidden === "function" ? options.isHidden : () => false;
     const isHidden = (name, attrs) => {
       const states = [byStyles(name, attrs), byCaller(name, attrs)];
@@ -1285,11 +1344,16 @@ function readTokens(html, maxBytes) {
  * @param {{ url?: string | URL | null, allowedOrigins?: string[], maxBytes?: number, isHidden?: (name: string, attrs: Record<string, string>) => boolean | "unclear" }} [options]
  */
 export function extractActions(html, options) {
+  return extractActionsWithTimer(html, options, null);
+}
+
+/** extractActions() for optimize() alone, with its stage timer or null, see extractActionsFromTokens(). */
+export function extractActionsWithTimer(html, options, timer) {
   const fail = reason => ({ actions: [], rejected: [], reason });
   try {
     const { tokens, reason, overflow } = readTokens(html, options?.maxBytes);
     if (UNREADABLE.has(reason)) return fail(reason);
-    return overflow ? fail("too_many_tokens") : extractActionsFromTokens(tokens, options);
+    return overflow ? fail("too_many_tokens") : extractActionsFromTokens(tokens, options, timer);
   } catch {
     return fail("extraction_error");
   }

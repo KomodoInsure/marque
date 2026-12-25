@@ -467,6 +467,23 @@ Core calls it once for each action that it added to the page it returns. A form 
 the page, a duplicate or a skipped action never counts. The callback looks up the alias for the
 endpoint, and leaves the endpoint out of the event.
 
+**Marque's adapters do this for you.** Give them `actionIds` next to `actions` and analytics:
+
+| Adapter | Setting |
+|---|---|
+| [Cloudflare](../adapters/cloudflare/README.md#count-the-actions-that-readers-see) | `MARQUE_ACTION_IDS`, or `actionIds` |
+| [Vercel, per request](../adapters/vercel/README.md#count-the-actions-that-readers-see) | `actionIds` on the handler or middleware |
+| [Vercel, static builds](../adapters/vercel/PREBUILT-ACTIONS.md#count-the-pages-served-with-it) | `--action-ids`, or `actionIds` |
+| [AWS](../adapters/aws/README.md#count-the-actions-that-readers-see) | `ActionIds` (`MARQUE_ACTION_IDS`), or `actionIds` |
+| [Static, Node](../adapters/static/README.md#count-the-actions-that-readers-see) | `actionIds` on the handler. nginx and Caddy cannot count actions |
+
+An adapter of your own can use `createActionExposureRecorder(options)`, as the Cloudflare, Vercel and static ones do
+(AWS uses `createActionPublisher` directly). It takes a collector's options
+with `paths` and `actionIds`, and is `null` when there is nothing to record. After you have the final rewritten
+response, call `record(request, deliveries, { path, event, waitUntil })` once. `deliveries` are the
+`{ endpoint, format }` objects that core gave `onActionDelivery`, and `event` is what the tracker's
+`recordResponse()` returned, so that all events of one request have the same time.
+
 #### Record the other stages
 
 Your site runs the endpoint, so record these from its handler or your backend:

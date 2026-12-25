@@ -253,3 +253,70 @@ WHERE event = 'marque_reader_response'
 GROUP BY page, encoding, format
 ORDER BY est_compressed_bytes_saved DESC, page ASC, encoding ASC, format ASC
 LIMIT 50;
+
+-- action_exposures_by_format
+-- Actions shown · site.example (production)
+SELECT
+  properties.marque_action AS action,
+  properties.marque_format AS format,
+  count() AS exposures,
+  uniqExact(properties.marque_page) AS pages,
+  max(timestamp) AS last_seen
+FROM events
+WHERE event = 'marque_action'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND properties.marque_action_stage = 'exposure'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY action, format
+ORDER BY exposures DESC, action ASC, format ASC
+LIMIT 1000;
+
+-- action_invocations
+-- Action calls · site.example (production)
+SELECT
+  properties.marque_action AS action,
+  count() AS invocations,
+  max(timestamp) AS last_seen
+FROM events
+WHERE event = 'marque_action'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND properties.marque_action_stage = 'invocation'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY action
+ORDER BY invocations DESC, action ASC
+LIMIT 1000;
+
+-- action_outcomes_by_result
+-- Action results · site.example (production)
+SELECT
+  properties.marque_action AS action,
+  properties.marque_action_outcome AS outcome,
+  count() AS outcomes,
+  max(timestamp) AS last_seen
+FROM events
+WHERE event = 'marque_action'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND properties.marque_action_stage = 'outcome'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY action, outcome
+ORDER BY outcomes DESC, action ASC, outcome ASC
+LIMIT 1000;
+
+-- action_conversions
+-- Action conversions · site.example (production)
+SELECT
+  properties.marque_action AS action,
+  count() AS conversions,
+  max(timestamp) AS last_seen
+FROM events
+WHERE event = 'marque_action'
+  AND properties.marque_site = 'site.example'
+  AND properties.marque_environment = 'production'
+  AND properties.marque_action_stage = 'conversion'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY action
+ORDER BY conversions DESC, action ASC
+LIMIT 1000;

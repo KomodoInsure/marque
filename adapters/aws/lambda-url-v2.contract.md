@@ -6,6 +6,8 @@
 | [consumer.mjs](consumer.mjs) | Optional second Lambda for [durable analytics](#durable-analytics), exporting `handler` and `createConsumerHandler(deps)` |
 | [lambda-url-v2.fixtures.mjs](lambda-url-v2.fixtures.mjs) | Event, origin, and fetch fixtures plus response validators (no handler or core stand-ins) |
 | [lambda-url-v2.contract.test.mjs](lambda-url-v2.contract.test.mjs) | Contract suite running `handler.mjs` against real `core/` |
+| [scripts/preload.mjs](scripts/preload.mjs) | Offline generator of [preload](#preload) artifacts, exporting `generateAwsPreload(options)` |
+| [cache-preload-timing.test.mjs](cache-preload-timing.test.mjs) | Suite for the [page cache](#page-cache), its preload and generator, and [stage timing](#stage-timing) |
 | [package.json](package.json) | Zero dependencies, `#marque/core` subpath imports, and build/test scripts |
 
 ```sh
@@ -19,8 +21,9 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 ## Runtime and packaging
 
 - `export async function handler(event, context)` is an async ESM entrypoint with no callback and no npm or native dependencies. `context` is optional and is read only by [durable analytics](#durable-analytics), for `getRemainingTimeInMillis()`. It runs on `nodejs22.x` and `nodejs24.x`. Configuration loads lazily from `process.env` on the first call and reloads only when those environment variables change, so importing the module never throws.
-- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, siteOrigin?, markdown?, markdownByAccept?, actions?, fetchHtmlForActions?, metrics?, region?, observeAgents?, getAgentEvidence?, core?, fetch?, analytics?, actionIds?, writeLine?, durableAnalytics? }`, defaulting `actions` to none and `fetchHtmlForActions` to `false` (see [Site actions](#site-actions)), `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), `actionIds` to none (see [Action exposures](#action-exposures)), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
-- Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, `analytics/*.mjs`, and `marque.actions.json` if built with `--actions`, at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown. `#marque/analytics/queue` and `#marque/analytics/aws` resolve the same way, but load only when durable analytics has its first event.
+- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, siteOrigin?, markdown?, markdownByAccept?, actions?, fetchHtmlForActions?, metrics?, region?, observeAgents?, getAgentEvidence?, core?, fetch?, analytics?, actionIds?, writeLine?, durableAnalytics?, cache?, timingSampleRate?, onTiming?, timingJsonLog? }`, defaulting `actions` to none and `fetchHtmlForActions` to `false` (see [Site actions](#site-actions)), `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), `actionIds` to none (see [Action exposures](#action-exposures)), and `analytics`, `durableAnalytics`, `cache`, and timing to off (see [Response analytics](#response-analytics), [Durable analytics](#durable-analytics), [Page cache](#page-cache), and [Stage timing](#stage-timing)).
+- Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, `analytics/*.mjs`, `cache/index.mjs`, `cache/policy.mjs`, `cache/memory.mjs`, `cache/front.mjs`, `marque.actions.json` if built with `--actions`, and `marque.preload.json` if built with `--preload`, at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown. `#marque/analytics/queue` and `#marque/analytics/aws` resolve the same way, but load only when durable analytics has its first event.
+- `#marque/cache` (`./cache/index.mjs`) loads only when a handler with a cache is created, from the copy that core came from. With the cache off, no file of `cache/` is loaded and a package may lack them. `createHandler()` loads it with `require()`, so that a bad cache option throws at once. Where `require()` of ES modules is not available (Node before 22.12, or `--no-experimental-require-module`), it is imported instead, and the first requests that may use the cache wait for it. `handler` always waits for it before it creates a handler. Other callers can `await loadCacheModule()` first. Without that, a bad option is found too late to throw: pages are then served without a cache, and one `console.error` line says why.
 - Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, `UNSAFE_REQUEST_HEADERS`, and `prepareActions` (needed only for [actions](#site-actions)) from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, `inspectResponseEligibility`, and `responseEligibility` (the fallback when a core has no `inspectResponseEligibility`) from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
 
 ### Environment variables
@@ -41,6 +44,11 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_SITE_ORIGIN` | The site's public origin, such as `https://www.example.com`, for the source line and links in Markdown, and for the endpoints of [actions](#site-actions). Unset or empty means none. Any other invalid value is a configuration error, even with Markdown off |
 | `MARQUE_METRICS` | Exactly `true` adds [serving metrics](#serving-metrics) to analytics events (default off) |
 | `AWS_REGION` | Set by the Lambda runtime. The `region` in those metrics, or `null` when it is not a valid region code (`analytics/schema.mjs` `isValidRegion`: 2 to 32 lowercase letters, digits, or single inner hyphens, letter first) |
+| `MARQUE_CACHE` | `true` or `memory` turns on the [page cache](#page-cache). Unset, empty, `false`, or `off` is off (default), and the next three variables are then not even checked. Any other value is a configuration error |
+| `MARQUE_CACHE_PRELOAD` | Unset, empty, or `true` uses the bundled [`marque.preload.json`](#preload), if it exists. `false` or `off` does not open it. Any other value is a configuration error |
+| `MARQUE_CACHE_MAX_TTL_MS` | Integer from 0 to 86400000, `cache.maxTtlMs` (default 300000). Anything else that is not empty is a configuration error |
+| `MARQUE_CACHE_MAX_STALE_REVALIDATE_MS` | Integer from 0 to 2592000000, `cache.maxStaleRevalidateMs` (default 3600000, or 604800000 once a [preload](#preload) has given the instance a page). Anything else that is not empty is a configuration error |
+| `MARQUE_TIMING_SAMPLE_RATE` | Decimal from 0 to 1, such as `0.05`, the share of requests that write a [timing](#stage-timing) line. Default 0, also for an invalid value |
 | `MARQUE_ANALYTICS_JSON` | Exactly `true` writes one JSON line per analytics event to stdout (default off) |
 | `MARQUE_ANALYTICS_ENABLED` | Exactly `false` turns those lines and durable analytics off again |
 | `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Any other value is recorded as `test` |
@@ -54,7 +62,7 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_ANALYTICS_AWS_ENDPOINT` | Optional `https://` endpoint for SQS or SNS, without credentials, query, or fragment |
 | `MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP` | Exactly `true` also allows `http://` to loopback in the queue URL and endpoint. For local tests only |
 
-Missing or invalid configuration returns `500 config-invalid`, logs one `console.error` message line, and performs zero fetches. Analytics variables never cause that error.
+Missing or invalid configuration returns `500 config-invalid`, logs one `console.error` message line, and performs zero fetches. Analytics and timing variables never cause that error.
 
 ## Event mapping (payload format 2.0 input)
 
@@ -151,8 +159,8 @@ A request is optimized only when every condition below holds, otherwise the orig
 - **Byte cap and clone safety.** `optimizeMaxBytes = min(core.DEFAULT_MAX_BYTES, maxResponseBytes)`. The handler retains a clone of the original response while invoking `core.optimize(coreRequest, response, paths, { maxBytes: optimizeMaxBytes })`, returning the original clone on decline, exception, or timeout.
 - **Markdown.** With `markdown: true`, that options object also gets `markdown: true`. Core alone reads `Accept` and picks `text/markdown; charset=utf-8` or compact HTML. Markdown is returned as UTF-8 text, never base64, under the same rules as any other rewrite. The options are unchanged while it is off.
 - **Actions.** With `actions`, that options object also gets `actions` and `url`, see [Site actions](#site-actions). Without any, neither key is present.
-- **Timing.** With `metrics: true` and a counted request, the options also get `onProcessingStart`, see [Serving metrics](#serving-metrics).
-- **Rewrite detection.** `isRewrittenResponse(result)` requires status `200`, `cache-control` containing `private` and `no-store` without `public`, and `vary` containing `User-Agent` or `*`. On a rewrite, the handler keeps core's `cache-control` and `vary` and deletes `CDN_CACHE_HEADERS`, `expires`, `age`, `pragma`, and `set-cookie` as defense in depth. Outside the private partition, unrewritten responses keep their original `cache-control`.
+- **Timing.** With `metrics: true` and a counted request, the options also get `onProcessingStart`, see [Serving metrics](#serving-metrics). A request in the [timing](#stage-timing) sample gets that and `onTimings`.
+- **Rewrite detection.** `isRewrittenResponse(result)` requires status `200`, `cache-control` containing `private` and `no-store` without `public`, and `vary` containing `User-Agent` or `*`. On a rewrite, the handler keeps core's `cache-control` and `vary` and deletes `CDN_CACHE_HEADERS`, `expires`, `age`, `pragma`, and `set-cookie` as defense in depth. It also deletes the origin's own headers under the reserved names `x-marque`, `x-marque-*`, `x-lab`, and `x-lab-*`, so that a page looks the same whether it was just made or comes from the [page cache](#page-cache). Unrewritten responses keep them. Outside the private partition, unrewritten responses keep their original `cache-control`.
 
 ### Site actions
 
@@ -205,6 +213,50 @@ Nothing in the default stack verifies who the viewer is. There is no WAF or bot 
 - If it throws or returns a promise, that request is served as if `markdownByAccept` were off, and analytics gets no evidence. The response never fails because of it.
 - Never derive a family from a request header, unless your own edge code overwrites that header on every request.
 
+### Page cache
+
+`cache` is off by default: `undefined`, `null`, `false`, and `{ enabled: false }` load, read, and hash nothing. `true`, or a plain object of options, gives the handler up to three caches from [`createCompactHtmlCache()`](../../cache/README.md).
+
+| Cache | Namespace | Used for |
+| --- | --- | --- |
+| HTML | `<namespace>:html` | Named readers that do not prefer Markdown |
+| Markdown | `<namespace>:markdown` | Named readers that prefer it, with `markdown` |
+| Markdown by Accept | `<namespace>:markdown-by-accept` | Other clients that core allows Markdown only, with an effective `markdownByAccept` |
+
+- **Every request rule comes first.** A cache is asked only for a request that is eligible under all the rules above. Every other request goes to the origin and is `bypass`. So does a signed request for a page where `fetchHtmlForActions` applies, because the origin is then asked for something else than for an unsigned one.
+- **The key is what the origin is sent.** `Accept` and `Accept-Language` are taken from the outbound request, and `Cache-Control` and `Pragma` from the viewer's. With `fetchHtmlForActions`, every unsigned request that names `text/markdown` for a page with an action is sent `Accept: text/html`, so all of them share one copy in their cache, whatever else their `Accept` says. No other viewer header can change or select a page.
+- **What a page was made with is part of its version:** SHA-256 over the runtime files of `core/`, `cache/index.mjs`, `cache/policy.mjs`, and `handler.mjs`, the origins and path prefix, `markdown`, `markdownByAccept`, `fetchHtmlForActions`, the byte cap, the actions, and `cache.version`. Change `cache.version` yourself when a shared `store` outlives a change to a custom `core`.
+- **Options.** `namespace` is 1 to 44 and `version` 1 to 64 letters, digits, `.`, `_`, `:`, or `-`. `maxTtlMs` is at most 86400000 and `maxStaleRevalidateMs` at most 2592000000. `preload` and `onPreloadStatus` are described [below](#preload). `representation`, `markdown`, `allowedOrigins`, and `requestIdentityEncoding` are set by the handler and refused. All others, such as `maxEntries`, `maxBytes`, `store`, and `frontCache`, go to the cache as they are, and it checks them itself. The size limits apply to each of the three caches.
+- **Revalidation.** The conditional request has `If-None-Match` and `Cache-Control: max-age=0`. A `304` that the cache cannot use is followed by one full fetch in the same request. An origin error is answered as one: an old page never hides it.
+- **A `304` that nobody asked for** is `502 upstream-error`, with the usual headers of an [error](#error-responses), and analytics counts `error/upstream_error`. Without a cache, or for a request that bypasses it, the origin's `304` is passed on as before.
+- **One timeout.** `timeoutMs` covers the store, waiting for another request's fetch, and the preload, as well as the fetch and core. When it runs out, the answer is `504 upstream-timeout`.
+- **Same response, same events.** A cached page has the headers of a rewrite, always with `private, no-store`, and gives the same `marque.response.v1` and `marque.action.v1` events as when it was made. `processingUs` is `null` when core did not run for the request.
+
+### Preload
+
+`cache.preload` is a parsed `marque.aws.preload.v1` artifact. `handler` reads it from `marque.preload.json` next to `handler.mjs`, at most 4 MiB and never more than one byte past that, and only with the cache on.
+
+- **Only for the handler's own memory.** `preload` together with any `store` or with `frontCache` throws a `TypeError` before either is touched. A refused preload could otherwise not be taken back without removing pages that are not its own.
+- **All or nothing.** The digests, the settings, the paths, and the namespace and kind of every page are checked before the caches are opened. The settings must be the very same fields, also those that are `null`. If anything does not match, none of the pages is used. The same goes when the cache itself then refuses a page. After a refusal, or when every page is too old, the cache works exactly as without a preload, with its ordinary limits.
+- **Never an error.** A refusal does not fail a request and is never `config-invalid`. `onPreloadStatus(status)` gets `{ status: "loaded" | "expired", imported, skipped }` or `{ status: "rejected", reason }`, with a fixed code as the reason. One line on stderr repeats it, only with `timingJsonLog: true` and a sample rate above 0: `{"source":"marque-aws-reader","level":"warn","code":"preload_rejected","reason":"binding_mismatch"}`.
+- **Revalidation only.** A preloaded page is never fresh. Its first use needs a `304` with a matching `ETag`, and a `304` with another `Link` or `X-Robots-Tag` than a Markdown page was made with is not enough. It can be used until `maxStaleRevalidateMs` after `capturedAt`, 7 days by default, by the shorter of the generator's limit and the handler's.
+
+`generateAwsPreload(options)`, or `npm run preload`, makes the artifact from the origin's pages. It never uses the network by itself. The pages come from `snapshots`, or from an explicit `fetch` with `capturedAt`, and the only clock is `capturedAt`, so the same input gives the same bytes. A `marque.aws.preload-snapshots.v1` object is:
+
+| Field | Value |
+| --- | --- |
+| `schema` | `marque.aws.preload-snapshots.v1` |
+| `capturedAt` | UTC time, such as `2026-12-20T12:00:00Z`. A date that does not exist is refused |
+| `entries[].path` | A public path |
+| `entries[].accept`, `entries[].acceptLanguage` | The request headers it was captured with. `null` or `""` is none. Left out, the page is used for any value, which is an error if its `Vary` names the header |
+| `entries[].status` | `200`, also the default |
+| `entries[].headers` | The response headers, each a string or an array of strings. Headers about the transfer, such as `content-encoding`, are ignored |
+| `entries[].body` or `entries[].bodyBase64` | The uncompressed page, as text or as base64 |
+
+Each page then goes through the real handler twice, first as it is fetched and then from the finished artifact with a `304` that repeats no `Link`, `X-Robots-Tag`, or `Content-Type`. The generator throws if any requested page would not be served from it, for example without an `ETag`.
+
+`npm run build -- --preload <file>` checks the artifact before it touches the output directory, and refuses one with other code, actions, paths, or `--markdown-by-accept` than the build, or with a `cache.namespace` or `cache.version`, which the built Lambda does not have. The origins and the other settings are stack parameters, so only the Lambda can compare them.
+
 ### Private partition invariant
 
 When `requireServiceAuth` is `true` (every OAC deployment) or the request carries `x-marque-variant: reader` or `observe`, every response leaving the handler carries `cache-control: private, no-store` with all `CDN_CACHE_HEADERS`, `expires`, `age`, and `pragma` removed. That applies to rewrites, unoptimized fallbacks (core decline or error, ineligible origin responses, HTML over 1 MiB, malformed or `no-transform` request `Cache-Control`, non-reader user-agents, bypass headers, viewer credentials), unfollowed 3xx redirects (preserving `location`), and raw encoded pass-through bodies.
@@ -252,7 +304,7 @@ Every error returns `content-type: text/plain; charset=utf-8`, `cache-control: p
 | `method-not-allowed` | 405 |
 | `origin-misconfigured` | 500 |
 | `config-invalid` | 500 |
-| `upstream-error` (network failure or broken stream) | 502 |
+| `upstream-error` (network failure, broken stream, or with a [page cache](#page-cache) a `304` that was not asked for) | 502 |
 | `response-too-large` | 502 |
 | `upstream-timeout` | 504 |
 | `loop-detected` | 508 |
@@ -287,9 +339,31 @@ With `metrics: true`, every event gets a `metrics` object (`marque.metrics.v1`).
 | Field | Value |
 | --- | --- |
 | `format` | `html` or `markdown` for `compact`, otherwise `null`. `markdown: true` alone also adds it, for requests that core handled. With `observeAgents`, `format` is a field of the event itself, and `metrics` is there only with `metrics: true` |
-| `processingUs` | Elapsed time from core's `onProcessingStart` until `core.optimize()` settles, from `process.hrtime.bigint()`, in whole microseconds and at least 1. Core calls that hook after it has read the whole origin body, so this excludes the wait for the origin's response headers, the body download, the envelope, and the queue. `null` when the hook did not run (request or response not eligible, failed read, empty body, page over core's size limit, or a `core` without the hook) or core did not finish in time |
+| `processingUs` | Elapsed time from core's `onProcessingStart` until `core.optimize()` settles, from `process.hrtime.bigint()`, in whole microseconds and at least 1. Core calls that hook after it has read the whole origin body, so this excludes the wait for the origin's response headers, the body download, the envelope, and the queue. `null` when the hook did not run (request or response not eligible, failed read, empty body, page over core's size limit, or a `core` without the hook), core did not finish in time, the page came from the [page cache](#page-cache), or the clock failed |
 | `region` | `region` from `deps`, or `AWS_REGION`. Never a request header |
 | `compression`, `compressedBytesBefore`, `compressedBytesAfter` | Always `null` |
+
+### Stage timing
+
+With `timingSampleRate` above 0 (a number from 0 to 1, or a `TypeError`) and `onTiming`, `timingJsonLog: true`, or both, a random share of the requests that reach the origin step gives one frozen `marque.aws.timing.v1` summary each. `onTiming(summary)` receives it, and `timingJsonLog` writes it as one JSON line through `writeLine`. `MARQUE_TIMING_SAMPLE_RATE` sets the rate and the JSON lines. Otherwise no clock is read, no random number is drawn, and core gets no `onTimings`.
+
+| Field | Value |
+| --- | --- |
+| `schema`, `ts` | `marque.aws.timing.v1`, and the time in UTC to the second |
+| `page` | The page ID of the analytics events, or `null` for a path that is not a safe one |
+| `result`, `format` | `compact`, `original`, or `error`. `html` or `markdown` for `compact`, otherwise `null` |
+| `cache` | `off`, `bypass`, `miss`, `hit`, `revalidated`, or `coalesced` |
+| `preloaded` | `true` when a `304` confirmed a preloaded page for the first time |
+| `originStatus`, `originFetches` | The status of the last fetch, or `null` when it did not answer or there was none, and the number of fetches |
+| `totalUs` | The whole origin step: cache, fetches, core, and the envelope |
+| `originHeadersUs` | From each fetch to its response headers, added up. `null` unless that is known for every fetch |
+| `bodyReadUs` | From the headers to the end of the body. `null` without a body, on an error, and for a `core` without `onProcessingStart` |
+| `compactUs`, `cssUs`, `actionsUs`, `markdownUs` | The stages that core reports through [`onTimings`](../../core/README.md) |
+
+- **Durations** are positive whole numbers of microseconds, or `null` when a step did not happen or its time is not known. Never `0`.
+- **Core's four stages are exclusive.** No time is in two of them, so any one can be the longest, and each is at most `totalUs`, apart from rounding.
+- **A diagnostic never affects a page.** A clock that fails makes only the durations that needed it `null`, here and in `processingUs`. A hook or writer that throws or rejects is ignored, and nothing waits for either.
+- **No request data.** There is no URL, query, header, user agent, cookie, address, request ID, or error text in a summary. The other event schemas do not change.
 
 ### Action exposures
 
@@ -367,6 +441,8 @@ These constraints are enforced by [`template.yaml`](template.yaml) and [`scripts
 - Run arm64 Lambda on `nodejs22.x` or `nodejs24.x`, handler `handler.handler`, zero provisioned concurrency, and a Lambda timeout greater than `MARQUE_ORIGIN_TIMEOUT_MS`, plus the enqueue timeout and `minRemainingMs` with durable analytics (the template uses 15 s instead of 10 s).
 - Allow `SiteActions=true` only in a template built with `--actions`, and refuse it without `PublicSiteOrigin` (`Rules`). It sets `MARQUE_ACTIONS_ENABLED`, whose template default is `false`. `FetchHtmlForActions` sets `MARQUE_FETCH_HTML_FOR_ACTIONS`, also `false` by default, and every build allows it. Deploy the template and the Lambda from the same build.
 - `ActionIds` sets `MARQUE_ACTION_IDS`, and its default `{}` is off. The rule `ActionIdsNeedAnalytics` refuses any other non-empty value without `AnalyticsJson=true` or `AnalyticsDurable=true`. It does not ask for `SiteActions=true`, so `SiteActions=false` alone is still a complete rollback.
+- `ReaderCache`, `ReaderCachePreload`, `ReaderCacheMaxTtlMs`, `ReaderCacheMaxStaleRevalidateMs`, and `TimingSampleRate` set `MARQUE_CACHE`, `MARQUE_CACHE_PRELOAD`, `MARQUE_CACHE_MAX_TTL_MS`, `MARQUE_CACHE_MAX_STALE_REVALIDATE_MS`, and `MARQUE_TIMING_SAMPLE_RATE` on the reader function only. Their defaults are `false`, `true`, empty, empty, and `0`, their patterns allow only the ranges above, and none adds a resource. `ReaderCache=false` alone is a complete rollback.
+- Stage only `cache/index.mjs`, `policy.mjs`, `memory.mjs`, and `front.mjs` in the reader's zip, and nothing of `cache/` in the consumer's. `cacheRuntimeClosure()` refuses any other import, so a shared store's driver can never be bundled by accident.
 - Verify extracted zip bundles by running the contract suite with `MARQUE_LAMBDA_URL_V2_SUBJECT` set to the extracted `handler.mjs`.
 
 ## Operational notes

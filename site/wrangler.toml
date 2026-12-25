@@ -1,0 +1,21 @@
+# The Marque site as a Worker. Build first, then deploy from this folder:
+#
+#   node build.mjs --site-origin https://marque.example
+#   npx wrangler deploy
+#
+# This is the site's own Worker. To put Marque in front of a site you already have, use
+# adapters/cloudflare instead.
+name = "marque-site"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+
+# The site's own domain, the same as --site-origin. Its zone must be in your Cloudflare account.
+# Without this, the Worker answers only on its workers.dev address.
+# routes = [{ pattern = "marque.example", custom_domain = true }]
+
+[assets]
+directory = "./dist/public"
+binding = "ASSETS"
+run_worker_first = true     # an asset must never answer for a page before Marque sees the request
+html_handling = "none"      # the Worker picks the file, so paths need no rewriting
+not_found_handling = "none"

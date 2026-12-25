@@ -15,7 +15,7 @@ import { brotliCompressSync, constants as zlib, gzipSync } from "node:zlib";
 import { EVENT_EXTENDED_KEYS, EVENT_KEYS, EVENT_METRICS_KEYS, createAnalyticsCollector, validateEvent } from "../../analytics/index.mjs";
 import { createCompactHtmlCache, createMemoryCacheStore } from "../../cache/index.mjs";
 import { htmlToMarkdown, optimizeHtml, prefersMarkdown } from "../../core/index.mjs";
-import { mergeRobotsTag as coreMergeRobotsTag } from "../../core/optimize.mjs";
+import { hasCanonicalLinkHeader as coreHasCanonicalLinkHeader, mergeRobotsTag as coreMergeRobotsTag } from "../../core/optimize.mjs";
 import { USER_AGENTS } from "../../integration/fixtures/cases.mjs";
 import { computeProcessingUs, hasCanonicalLinkHeader, mergeRobotsTag, normalizeRegion, selectCompression } from "./contracts.mjs";
 import { MIDDLEWARE_NEXT_HEADER, createHandleRequest, createMiddleware } from "./index.mjs";
@@ -951,7 +951,12 @@ describe("vercel markdown and metrics: canonical, robots and nosniff headers", (
       ['<x>; rel="next", <y>; rel="CANONICAL"', true], ['<x>; title="a\\", b"; rel="canonical"', true],
       ["<https://a.example/;rel=canonical>; rel=preload", false], ["<https://a.example/,;rel=canonical>; rel=preload", false], ['<x>; title="; rel=canonical"', false],
       ['<x>; rel="next"; rel="canonical"', false], ["<x>; rel=canonical-ish", false], ["rel=canonical", false], ["", false], [null, false],
-    ]) assert.equal(hasCanonicalLinkHeader(value), expected, String(value));
+      // Unclosed: no entry can be read, or added, after it.
+      ["<x", true], ['<x>; rel="next', true], ['<x>; title="a\\"', true], ["<".repeat(65_536), true], [`"${'\\"'.repeat(32_768)}`, true],
+    ]) {
+      assert.equal(hasCanonicalLinkHeader(value), expected, String(value).slice(0, 80));
+      assert.equal(coreHasCanonicalLinkHeader(value), expected, `core: ${String(value).slice(0, 80)}`);
+    }
   });
 });
 

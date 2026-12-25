@@ -408,8 +408,9 @@ describe("vercel overlay actions: command line", () => {
     }
     assert.equal(existsSync(path.join(installed, "adapters/vercel/prebuilt.mjs")), false, "fixture sanity: only what is shipped");
     const expected = writeOutput();
-    await overlay(expected, { actions: ACTIONS, markdown: true });
-    const argv = ["node_modules/marque/adapters/vercel/overlay.mjs", "--output-dir", ".vercel/output", "--paths", `${PAGE},${OTHER}`, "--markdown", "--site-origin", ORIGIN, "--actions", good];
+    await overlay(expected, { actions: ACTIONS, markdown: true, analytics: true, actionIds: { [ENDPOINT]: "check_stock" } });
+    const argv = ["node_modules/marque/adapters/vercel/overlay.mjs", "--output-dir", ".vercel/output", "--paths", `${PAGE},${OTHER}`, "--markdown", "--site-origin", ORIGIN, "--actions", good,
+      "--analytics-json", "--action-ids", JSON.stringify({ [ENDPOINT]: "check_stock" })];
     const child = spawnSync(process.execPath, argv, { cwd: site.dir, encoding: "utf8" });
     assert.deepEqual([child.status, child.stderr], [0, ""]);
     assert.deepEqual(capture(path.join(site.dir, ".vercel")), capture(path.join(expected.dir, ".vercel")));
@@ -489,5 +490,150 @@ describe("vercel native static output: actions", () => {
     const summary = await buildNative(site, { enabled: false, paths: [], siteOrigin: null, actions: ACTIONS });
     assert.deepEqual([summary.cleaned, "actions" in summary], [true, false]);
     assert.deepEqual(capture(site.dir), original);
+  });
+});
+
+describe("vercel overlay actions: exposures", () => {
+  const IDS = Object.freeze({ [ENDPOINT]: "check_stock" });
+  const COUNTED = Object.freeze({ actions: ACTIONS, actionIds: IDS, analytics: true, markdown: true });
+  /** The answer to one request, and the events it logged. */
+  async function askCounted(router, pathname, about) {
+    const lines = [];
+    const { log } = console;
+    console.log = (line) => { lines.push(JSON.parse(line)); };
+    try {
+      const answer = await ask(router, pathname, about);
+      return { ...answer, lines, exposures: lines.filter((event) => event.schema === "marque.action.v1").map(({ ts, ...event }) => event) };
+    } finally {
+      console.log = log;
+    }
+  }
+  const exposure = (format) => ({
+    schema: "marque.action.v1", environment: "production", adapter: "vercel", page: PAGE, action: "check_stock",
+    stage: "exposure", reader: "Claude-User", format, outcome: null,
+  });
+  async function assertCounts(out) {
+    const router = await createOutputRouter(out);
+    for (const [format, accept] of Object.entries(ACCEPT)) {
+      const answer = await askCounted(router, PAGE, { accept });
+      assert.deepEqual(answer.lines.map((event) => event.schema), ["marque.response.v1", "marque.action.v1"]);
+      assert.deepEqual(answer.exposures, [exposure(format)]);
+    }
+    assert.deepEqual((await askCounted(router, OTHER)).lines.map((event) => event.schema), ["marque.response.v1"]);
+    assert.deepEqual((await askCounted(router, PAGE, { ua: BROWSER_UA })).lines, []);
+  }
+
+  test("each page served with the action adds one event, a repeated run is up to date, and removing the aliases leaves nothing", async () => {
+    const site = writeOutput();
+    const original = capture(site.dir);
+    await overlay(site, { ...COUNTED, actionIds: undefined });
+    const plain = capture(site.dir);
+    const summary = await overlay(site, COUNTED);
+    assert.deepEqual([summary.changed, summary.actionIds], [true, IDS]);
+    const changed = capture(site.dir).filter(([, text], i) => text !== plain[i][1]).map(([rel]) => path.basename(rel));
+    assert.deepEqual(changed, ["index.js", "pages.js"]);
+    assertPortableBundle(bundleOf(site.out), { analytics: true, markdown: true });
+    await assertCounts(site.out);
+    assert.equal((await overlay(site, { ...COUNTED, actionIds: new Map(Object.entries(IDS)) })).changed, false);
+    await overlay(site, { ...COUNTED, actionIds: undefined });
+    assert.deepEqual(capture(site.dir), plain);
+    await overlay(site, COUNTED);
+    await overlay(site, { enabled: false, paths: [], actionIds: IDS });
+    assert.deepEqual(capture(site.dir), original);
+  });
+
+  test("without anything to count, the output and the summary are those of no option at all", async () => {
+    for (const [options, idsList] of [
+      [{ actions: ACTIONS, analytics: true }, [undefined, null, {}, new Map(), { "/api/other": "other" }]],
+      [{ actions: ACTIONS }, [IDS]],
+      [{ analytics: true }, [IDS]],
+    ]) {
+      const site = writeOutput();
+      const summary = await overlay(site, options);
+      assert.equal("actionIds" in summary, false);
+      const built = capture(site.dir, { stats: true });
+      for (const actionIds of idsList) {
+        assert.deepEqual(await overlay(site, { ...options, actionIds }), { ...summary, changed: false, routesBefore: summary.routesAfter });
+        assert.deepEqual(capture(site.dir, { stats: true }), built);
+      }
+    }
+  });
+
+  test("a protected preview's own collector gets them, with that request's token", async () => {
+    const site = writeOutput();
+    await overlay(site, { ...COUNTED, analytics: false, analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true });
+    const index = readFileSync(path.join(functionDir(site.out), "index.js"), "utf8");
+    assert.match(index, /analyticsForRequest: \(request\)/);
+    const { default: middleware } = await import(`${pathToFileURL(path.join(functionDir(site.out), "index.js")).href}?${++counter}`);
+    const { fetch } = globalThis;
+    const names = { MARQUE_ANALYTICS_URL: "https://collector.example/events", MARQUE_ANALYTICS_TOKEN: "t0ken" };
+    const before = Object.fromEntries(Object.keys(names).map((name) => [name, process.env[name]]));
+    const sent = [];
+    globalThis.fetch = async (target, init) => { sent.push(JSON.parse(await new Response(init.body).text())); return new Response(null, { status: 204 }); };
+    Object.assign(process.env, names);
+    try {
+      const waited = [];
+      await middleware(new Request(ORIGIN + PAGE, { headers: { "user-agent": READER_UA } }), { waitUntil: (promise) => { waited.push(promise); } });
+      await Promise.all(waited);
+    } finally {
+      globalThis.fetch = fetch;
+      for (const [name, value] of Object.entries(before)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    assert.deepEqual(sent.flat().map(({ schema, environment }) => [schema, environment]), [["marque.response.v1", "test"], ["marque.action.v1", "test"]]);
+  });
+
+  test("invalid aliases are refused and change nothing, with Marque off too", async () => {
+    const site = writeOutput();
+    await overlay(site, { actions: ACTIONS });
+    for (const actionIds of [JSON.stringify(IDS), [IDS], { [ENDPOINT]: "Not Safe" }, { [ORIGIN + ENDPOINT]: "check_stock" }, { [`${ENDPOINT}?sku=desk`]: "check_stock" }]) {
+      for (const options of [{}, { enabled: false }]) await refuses(site, { ...COUNTED, ...options, actionIds }, TypeError, JSON.stringify(actionIds));
+    }
+  });
+
+  test("--action-ids takes a JSON object or a file, and the report says what is counted", async () => {
+    const actionsFile = writeFile("lookups.json", JSON.stringify(ACTIONS));
+    const expected = writeOutput();
+    await overlay(expected, { actions: ACTIONS, analytics: true, actionIds: IDS });
+    const run = (site, ...more) => runMain("--output-dir", site.out, "--paths", `${PAGE},${OTHER}`, "--site-origin", ORIGIN, "--actions", actionsFile, ...more);
+    for (const value of [JSON.stringify(IDS), writeFile("ids.json", JSON.stringify(IDS))]) {
+      const site = writeOutput();
+      const { code, stdout, stderr } = await run(site, "--analytics-json", "--action-ids", value);
+      assert.deepEqual([code, stderr], [0, ""]);
+      assert.match(stdout, /^ {2}counted {7}\/api\/availability as check_stock, /m);
+      assert.deepEqual(capture(site.dir), capture(expected.dir));
+    }
+    const site = writeOutput();
+    assert.match((await run(site, "--action-ids", JSON.stringify(IDS))).stdout, /^ {2}not counted {3}\/api\/availability: analytics is off/m);
+    const built = capture(site.dir, { stats: true });
+    for (const [value, code, pattern] of [["", 2, /^marque: --action-ids needs a file or a JSON object\nusage: /], ["{", 1, /^marque: --action-ids is neither a JSON object nor a readable JSON file$/], [writeFile("null.json", "null"), 1, /^marque: actionIds must be an object/], ["{\"/a\":\"B\"}", 1, /actionIds alias/]]) {
+      for (const extra of [[], ["--off"]]) {
+        const result = await run(site, "--action-ids", value, ...extra);
+        assert.equal(result.code, code);
+        assert.match(result.stderr, pattern);
+      }
+    }
+    assert.deepEqual(capture(site.dir, { stats: true }), built);
+    assert.match((await runMain("--help")).stdout, /^ {2}--action-ids <file\|json> /m);
+  });
+
+  test("buildNativeStaticOutput() counts them the same way", async () => {
+    const native = () => {
+      const dir = writeTree(freshDir("native"), { "dist/products.html": PRODUCTS, "dist/about.html": ABOUT });
+      return { dir, out: path.join(dir, ".vercel", "output") };
+    };
+    const buildNative = ({ dir }, options) => buildNativeStaticOutput({ siteDir: dir, staticDir: path.join(dir, "dist"), paths: [PAGE, OTHER], siteOrigin: ORIGIN, quiet: true, ...options });
+    const site = native();
+    const plain = await buildNative(site, { ...COUNTED, actionIds: undefined });
+    const baseline = capture(site.dir);
+    assert.deepEqual(await buildNative(site, { ...COUNTED, actionIds: {} }), plain);
+    assert.deepEqual(capture(site.dir), baseline);
+    assert.deepEqual((await buildNative(site, COUNTED)).actionIds, IDS);
+    await assertCounts(site.out);
+    const built = capture(site.dir);
+    for (const enabled of [true, false]) await assert.rejects(buildNative(site, { ...COUNTED, enabled, actionIds: { [ENDPOINT]: "Not Safe" } }), /actionIds alias/);
+    assert.deepEqual(capture(site.dir), built);
   });
 });

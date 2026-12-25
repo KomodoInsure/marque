@@ -47,6 +47,11 @@ routes = [
 # MARQUE_ANALYTICS_PAGE_ALIASES = '{"/pricing":"pricing","/guides/migration":"migration-guide"}'
 # ENV: "production" (default) or "test"; any other value counts as "test".
 # JSON: exactly "true" writes one JSON line per event to Workers Logs.
+# Optional, default off: count the pages served with an action from MARQUE_ACTIONS. An
+# alias for each endpoint path. Events carry the alias, never the endpoint. Needs
+# ANALYTICS_JSON above: Analytics Engine stores no action events. Invalid entries are
+# ignored without an error, and "{}" also turns off the map set in code.
+# MARQUE_ACTION_IDS = '{"/api/availability":"check_stock"}'
 
 # Kill switch, not part of opting in. Keep commented while collecting; set only to
 # pause env analytics (both bindings below and JSON) without removing a binding.

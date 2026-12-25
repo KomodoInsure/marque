@@ -166,6 +166,7 @@ export function createMemoryCacheStore(options = {}) {
   const config = normalizeOptions(options);
   const lru = new Set(); // slots of all scopes, least recently used first
   const scopes = new Map(); // scope key -> state, least recently used first
+  let hasForgottenScopes = false;
   let totalBytes = 0;
 
   // --- Scopes and tokens ---------------------------------------------------
@@ -182,7 +183,7 @@ export function createMemoryCacheStore(options = {}) {
     state = {
       seed: randomHex(8), // a scope that was forgotten and comes back accepts no write from before
       sequence: 0, // orders upstream fetches, so a slow old one never replaces a newer page
-      clearGen: 0,
+      clearGen: hasForgottenScopes ? 1 : 0, // this may be one of them, and nobody knows any more whether it was purged
       generation: 0, // grows with every purge of a URL or path
       urlFloors: createFloors(URL_EPOCH_BUCKETS),
       pathFloors: createFloors(PATH_EPOCH_BUCKETS),
@@ -196,18 +197,28 @@ export function createMemoryCacheStore(options = {}) {
       const [oldestKey, oldest] = scopes.entries().next().value;
       removeAll(oldest);
       scopes.delete(oldestKey);
+      hasForgottenScopes = true;
     }
     return state;
   }
 
-  const tokenOf = state => Object.freeze({
-    seed: state.seed, c: state.clearGen, p: state.generation, u: state.generation, order: state.sequence,
+  /**
+   * `c`, `p` and `u` tell what has been purged of this very page, for a cache that compares two fetches of it. `g`
+   * is about the whole scope: a floor that grows because another page now shares it does not make a later token old.
+   */
+  const tokenOf = (state, canonicalUrl, pathname = typeof canonicalUrl === "string" ? pathOf(canonicalUrl) : undefined) => Object.freeze({
+    seed: state.seed,
+    c: state.clearGen,
+    p: typeof pathname === "string" ? state.pathFloors.get(pathname) : state.generation,
+    u: typeof canonicalUrl === "string" ? state.urlFloors.get(canonicalUrl) : state.generation,
+    g: state.generation,
+    order: state.sequence,
   });
 
   /** True when nothing has purged this page since the token was given. Anything that is not a token of this scope is not current. */
   const isCurrent = (state, token, canonicalUrl, pathname) =>
     token !== null && typeof token === "object" && token.seed === state.seed && token.c === state.clearGen &&
-    token.p >= state.pathFloors.get(pathname) && token.u >= state.urlFloors.get(canonicalUrl);
+    token.g >= state.pathFloors.get(pathname) && token.g >= state.urlFloors.get(canonicalUrl);
 
   // --- Slots ---------------------------------------------------------------
 
@@ -260,7 +271,7 @@ export function createMemoryCacheStore(options = {}) {
     const variants = slotsOf(state, entry.canonicalUrl);
     while (variants.length >= maxVariantsPerUrl) evict(variants.shift());
     while (lru.size >= config.maxEntries || totalBytes + entry.sizeBytes > config.maxBytes) evict(lru.values().next().value);
-    const slot = { state, entry, token: tokenOf(state) };
+    const slot = { state, entry, token: tokenOf(state, entry.canonicalUrl, entry.pathname) };
     lru.add(slot);
     if (!state.byUrl.has(entry.canonicalUrl)) state.byUrl.set(entry.canonicalUrl, new Map());
     state.byUrl.get(entry.canonicalUrl).set(entry.variantKey, slot);
@@ -295,23 +306,26 @@ export function createMemoryCacheStore(options = {}) {
     return older.length;
   }
 
+  /** Drop the entries of a page that nobody can use any more, not even to revalidate them. Returns how many. */
+  function retireExpired(state, canonicalUrl, nowMs) {
+    const expired = slotsOf(state, canonicalUrl).filter(({ entry }) => nowMs > entry.staleUntilMs);
+    expired.forEach(retire);
+    return expired.length;
+  }
+
   // --- Methods -------------------------------------------------------------
 
   const sync = Object.freeze({
-    getUrlSync(canonicalUrl, { scope, nowMs = config.now() } = {}) {
+    getUrlSync(canonicalUrl, { scope, pathname, nowMs = config.now() } = {}) {
       const state = stateOf(scope);
-      let evicted = 0;
-      for (const slot of slotsOf(state, canonicalUrl)) {
-        // Nobody can use it any more, not even to revalidate it.
-        if (nowMs > slot.entry.staleUntilMs) { retire(slot); evicted++; }
-      }
-      return { entries: slotsOf(state, canonicalUrl).map(slot => slot.entry), token: tokenOf(state), evicted };
+      const evicted = retireExpired(state, canonicalUrl, nowMs);
+      return { entries: slotsOf(state, canonicalUrl).map(slot => slot.entry), token: tokenOf(state, canonicalUrl, pathname), evicted };
     },
 
-    beginFetchSync(canonicalUrl, { scope } = {}) {
+    beginFetchSync(canonicalUrl, { scope, pathname } = {}) {
       const state = stateOf(scope);
       state.sequence++;
-      return tokenOf(state);
+      return tokenOf(state, canonicalUrl, pathname);
     },
 
     /**
@@ -320,8 +334,8 @@ export function createMemoryCacheStore(options = {}) {
      */
     putSync(entry, { scope, token, maxVariantsPerUrl, maxEntryBytes, isCopy = false } = {}) {
       const state = stateOf(scope);
-      const refuse = reason => ({ stored: false, reason, evicted: 0, invalidated: 0, token: tokenOf(state) });
       const record = toEntryRecord(entry);
+      const refuse = reason => ({ stored: false, reason, evicted: 0, invalidated: 0, token: tokenOf(state, record?.canonicalUrl, record?.pathname) });
       if (!record) return refuse("invalid_entry");
       const { canonicalUrl, varySignature, variantKey, order } = record;
       if (token !== undefined && token !== null && !isCurrent(state, token, canonicalUrl, record.pathname)) return refuse("invalidated");
@@ -335,14 +349,46 @@ export function createMemoryCacheStore(options = {}) {
       const invalidated = conflicting.filter(({ entry: e }) => e.varySignature !== varySignature).length;
       if (!isCopy && invalidated > 0) state.superseded.raise(canonicalUrl, record); // a slow page under the old Vary stays out
       const evicted = insert(state, record, variantLimit(maxVariantsPerUrl), isCopy);
-      return { stored: true, evicted, invalidated, token: tokenOf(state) };
+      return { stored: true, evicted, invalidated, token: tokenOf(state, canonicalUrl, record.pathname) };
+    },
+
+    /**
+     * Add variants of one page that another instance has exported, all selected by the
+     * same `Vary`. They are older than anything fetched here, so they never replace an
+     * entry, and none comes in once an answer or a purge has said more about the page.
+     * A clear() was about every page, and has forgotten which, so nothing comes in after
+     * one. This is no fetch: it neither takes a place in the order nor outdates one.
+     *
+     * `storedEntries` are the records that are in the store afterwards, `skipped` counts
+     * the others and `reason` says why there is none at all.
+     */
+    preloadSync(entries, { scope, maxVariantsPerUrl, maxEntryBytes, nowMs = config.now() } = {}) {
+      const state = stateOf(scope);
+      const answer = (reason, storedEntries = [], evicted = 0) => ({
+        imported: storedEntries.length, skipped: entries.length - storedEntries.length, reason, storedEntries, evicted,
+      });
+      const valid = entries.map(toEntryRecord);
+      if (valid.length === 0 || valid.includes(null)) return answer("invalid_entry");
+      const [{ canonicalUrl, pathname, varySignature }] = valid;
+      if (valid.some(record => record.canonicalUrl !== canonicalUrl || record.varySignature !== varySignature)) return answer("invalid_entry");
+      if (state.clearGen > 0 || state.urlFloors.get(canonicalUrl) > 0 || state.pathFloors.get(pathname) > 0) return answer("invalidated");
+      let evicted = retireExpired(state, canonicalUrl, nowMs);
+      if (slotsOf(state, canonicalUrl).some(({ entry }) => entry.varySignature !== varySignature)) return answer("outdated", [], evicted);
+      for (const record of valid) {
+        const isRefused = slotOf(state, canonicalUrl, record.variantKey) !== undefined || state.superseded.refuses(record) ||
+          slotsOf(state, canonicalUrl).length >= variantLimit(maxVariantsPerUrl) || !fits(record, maxEntryBytes);
+        if (!isRefused) evicted += insert(state, record, variantLimit(maxVariantsPerUrl));
+      }
+      // Making room for a later one may have cost an earlier one its place.
+      const storedEntries = valid.filter(record => slotOf(state, canonicalUrl, record.variantKey)?.entry === record);
+      return answer(storedEntries.length > 0 ? null : "outdated", storedEntries, evicted);
     },
 
     renewSync(entry, { scope, token, expectedLineageId, expectedEtag, expectedVarySignature, baseOrder, maxVariantsPerUrl, maxEntryBytes } = {}) {
       const state = stateOf(scope);
-      const refuse = (reason, current) =>
-        ({ stored: false, reason, ...(current && { entry: current }), evicted: 0, token: tokenOf(state) });
       const record = toEntryRecord(entry);
+      const refuse = (reason, current) =>
+        ({ stored: false, reason, ...(current && { entry: current }), evicted: 0, token: tokenOf(state, record?.canonicalUrl, record?.pathname) });
       if (!record) return refuse("invalid_entry");
       const { canonicalUrl, variantKey, order } = record;
       if (token !== undefined && token !== null && !isCurrent(state, token, canonicalUrl, record.pathname)) return refuse("invalidated");
@@ -357,7 +403,7 @@ export function createMemoryCacheStore(options = {}) {
       if (!fits(record, maxEntryBytes)) return refuse("too_large");
       remove(slot);
       const evicted = insert(state, record, variantLimit(maxVariantsPerUrl));
-      return { stored: true, entry: record, evicted, token: tokenOf(state) };
+      return { stored: true, entry: record, evicted, token: tokenOf(state, canonicalUrl, record.pathname) };
     },
 
     supersedeSync(canonicalUrl, { scope, pathname, token, varySignature, variantKey, etag = null, order } = {}) {

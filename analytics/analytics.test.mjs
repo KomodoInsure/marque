@@ -10,7 +10,7 @@ import * as sinks from "./sinks.mjs";
 
 const {
   ACTION_EVENT_KEYS, ACTION_EVENT_OUTCOMES, ACTION_EVENT_STAGES, buildActionTable, canonicalizeActionEvent, createActionEvent, createActionEventSink,
-  createActionPublisher, emitActionEvent, isSafeActionAlias, parseActionEventLine, serializeActionEvent, validateActionEvent,
+  createActionExposureRecorder, createActionPublisher, emitActionEvent, isSafeActionAlias, parseActionEventLine, serializeActionEvent, validateActionEvent,
   AGENT_FAMILIES, AGENT_OBSERVATION_EXTENDED_KEYS, AGENT_OBSERVATION_EXTRA_REASONS, AGENT_OBSERVATION_KEYS,
   AGENT_OBSERVATION_REASONS, AGENT_OBSERVATION_REASONS_BY_RESULT, canonicalizeAgentObservationEvent, canonicalizeAnalyticsEvent,
   ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS, ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES, createAgentObservationAnalyticsEngineSink,
@@ -3319,6 +3319,95 @@ function recordedPages({ paths, pageAliases }, given, format) {
 
 const CHAINED = { paths: ["/pricing", "/plans"], pageAliases: { "/pricing": "/plans", "/plans": "plans-page" } };
 const CYCLIC = { paths: ["/a", "/b"], pageAliases: { "/a": "/b", "/b": "/a" } };
+
+// --- Exposure recorder, for adapters -------------------------------------------
+
+function recording(options = {}) {
+  const events = [];
+  const recorder = createActionExposureRecorder({
+    adapter: "cloudflare", environment: "production", now: () => TS, paths: PATHS, actionIds: ACTION_IDS, onEvent: e => { events.push(e); }, ...options,
+  });
+  return { events, recorder };
+}
+const STOCK = { endpoint: "/api/stock", format: "html" };
+const QUOTE = { endpoint: "/api/quote", format: "html" };
+
+test("the exposure recorder is null when nothing could be recorded, and never throws", () => {
+  for (const options of [
+    undefined, null, "x", {}, { paths: PATHS, actionIds: ACTION_IDS }, { paths: PATHS, onEvent() {} }, { actionIds: ACTION_IDS, onEvent() {} },
+  ]) assert.equal(createActionExposureRecorder(options), null);
+  for (const options of [
+    { onEvent: undefined }, { actionIds: undefined }, { actionIds: null }, { actionIds: {} }, { actionIds: { "/api/stock": "Not An Alias", "https://x.example/a": "a" } },
+    { paths: undefined }, { paths: [] }, { paths: ["pricing"] },
+    // A dataset with fixed columns takes no action events.
+    { onEvent: undefined, analyticsEngine: { writeDataPoint() {} } }, { onEvent: undefined, agentAnalyticsEngine: { writeDataPoint() {} } },
+  ]) assert.equal(recording(options).recorder, null, JSON.stringify(options));
+  for (const key of ["paths", "actionIds"]) {
+    assert.equal(createActionExposureRecorder(withThrowing({ paths: PATHS, actionIds: ACTION_IDS, onEvent() {} }, key)), null, key);
+  }
+  for (const options of [{ onEvent: undefined, jsonLog() {} }, { onEvent: undefined, sink() {} }, { onEvent: undefined, sinks: [() => {}] }, { actionIds: new Map(Object.entries(ACTION_IDS)) }]) {
+    assert.notEqual(recording(options).recorder, null);
+  }
+});
+
+test("record() emits one exposure per mapped endpoint, with the format served and the time of the response event", () => {
+  const { events, recorder } = recording();
+  const returned = recorder.record(request(), [STOCK, { ...STOCK }, { endpoint: "/api/unmapped", format: "html" }, QUOTE], { event: { ts: "2026-01-02T03:04:05Z" } });
+  assert.deepEqual(events, returned);
+  assert.deepEqual(events, ["check-stock", "get-quote"].map(action => actionEvent({ action, format: "html", ts: "2026-01-02T03:04:05Z" })));
+  for (const e of events) assert.deepEqual(validateActionEvent(e), { ok: true });
+
+  // Without a response event, all still share one time.
+  let calls = 0;
+  const ticking = recording({ now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, calls++)) });
+  ticking.recorder.record(request(), [STOCK, QUOTE]);
+  assert.deepEqual(ticking.events.map(e => e.ts), ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]);
+
+  // No page can have more than eight.
+  const many = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`/api/n${i}`, `n${i}`]));
+  assert.equal(recording({ actionIds: many }).recorder.record(request(), Object.keys(many).map(endpoint => ({ endpoint, format: "html" }))).length, 8);
+});
+
+test("record() goes by the enrolled page and its alias, and by the reader or none", () => {
+  const { events, recorder } = recording({ pageAliases: { "/pricing": "/plans" } });
+  recorder.record(request(), [STOCK]);
+  recorder.record(request({ path: "/api/marque/pricing" }), [STOCK], { path: "/pricing" });
+  recorder.record(request({ agent: "CustomAgent/1.0" }), [STOCK]);
+  recorder.record(request({ agent: null }), [STOCK]);
+  assert.deepEqual(events.map(e => [e.page, e.reader]), [["/plans", "Claude-User"], ["/plans", "Claude-User"], ["/plans", null], ["/plans", null]]);
+  for (const path of ["/plans", "/careers", "/pricing/"]) assert.deepEqual(recorder.record(request({ path }), [STOCK]), [], path);
+  assert.equal(events.length, 4);
+});
+
+test("record() leaves out an internal subrequest, unless its tracker already counted it", () => {
+  const internal = request({ headers: { "x-marque-bypass": "1" } });
+  const own = request({ headers: { "x-own": "1" } });
+  const { recorder } = recording({ isInternalSubrequest: r => r.headers.has("x-own") });
+  for (const r of [internal, own]) {
+    assert.deepEqual(recorder.record(r, [STOCK]), []);
+    assert.deepEqual(recorder.record(r, [STOCK], { event: null }), []);
+    assert.equal(recorder.record(r, [STOCK], { event: { ts: TS } }).length, 1);
+  }
+  assert.equal(recording({ isInternalSubrequest: boom }).recorder.record(request(), [STOCK]).length, 1, "a broken check says nothing");
+});
+
+test("record() contains every failure and hands pending work to waitUntil", () => withoutUnhandledRejections(async () => {
+  const { recorder, events } = recording();
+  for (const bad of [undefined, null, 7, {}, [null, undefined, "x", {}, throwing("endpoint")], [{ endpoint: "/api/stock", format: "pdf" }]]) {
+    assert.deepEqual(recorder.record(request(), bad), []);
+  }
+  for (const bad of [undefined, null, {}, { url: "not a url" }, throwing("url")]) assert.deepEqual(recorder.record(bad, [STOCK]), []);
+  assert.deepEqual(events, []);
+  for (const context of ["path", "event", "waitUntil"].map(key => withThrowing({ path: "/pricing" }, key))) {
+    assert.doesNotThrow(() => recorder.record(request(), [STOCK], context));
+  }
+  for (const sink of FAILURES) for (const waitUntil of WAITS) assert.equal(recording({ sink }).recorder.record(request(), [STOCK], { waitUntil }).length, 1);
+
+  const waited = [];
+  recording({ onEvent: async () => { await tick(); } }).recorder.record(request(), [STOCK, QUOTE], { waitUntil: p => { waited.push(p); } });
+  assert.equal(waited.length, 2);
+  assert.deepEqual(await Promise.all(waited), [undefined, undefined]);
+}));
 
 test("an alias that is itself an enrolled path is resolved once, by the collector and every publisher method alike", () => {
   for (const [config, given, want] of [

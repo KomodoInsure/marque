@@ -12,7 +12,8 @@ import { realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import {
-  POSTHOG_AGENT_OBSERVATION_PANEL_KEYS, POSTHOG_DASHBOARD_PANEL_KEYS, buildPostHogDashboardBlueprint, renderStandaloneQueriesSql,
+  POSTHOG_ACTION_PANEL_KEYS, POSTHOG_AGENT_OBSERVATION_PANEL_KEYS, POSTHOG_DASHBOARD_PANEL_KEYS, buildPostHogDashboardBlueprint,
+  renderStandaloneQueriesSql,
 } from "../../analytics/posthog-dashboard.mjs";
 import { isValidPostHogHost, isValidSiteId } from "../../analytics/posthog.mjs";
 
@@ -47,6 +48,9 @@ Options:
                          Add ${POSTHOG_AGENT_OBSERVATION_PANEL_KEYS.length} insights about every detected agent (${POSTHOG_DASHBOARD_PANEL_KEYS.length + POSTHOG_AGENT_OBSERVATION_PANEL_KEYS.length} insights, or ${POSTHOG_DASHBOARD_PANEL_KEYS.length + POSTHOG_AGENT_OBSERVATION_PANEL_KEYS.length - 1} with
                          --no-worker-health). For a site with observeAgents on. Without this flag
                          existing ones are kept, but not updated
+  --include-actions      Add ${POSTHOG_ACTION_PANEL_KEYS.length} insights with separate totals of action exposures, invocations,
+                         outcomes and conversions. For a site that sends marque.action.v1 events.
+                         Without this flag existing ones are kept, but not updated
   --emit-template <path> Write the dashboard as JSON and exit. Offline
   --emit-sql <path>      Write the standalone queries and exit. Offline
   -h, --help             Show this help
@@ -74,6 +78,7 @@ const MODE_FLAGS = Object.freeze({ "--plan": "plan", "--dry-run": "dry-run", "--
 const SWITCH_FLAGS = Object.freeze({
   "--no-worker-health": "noWorkerHealth",
   "--include-agent-observations": "includeAgentObservations",
+  "--include-actions": "includeActions",
 });
 const VALUE_FLAGS = Object.freeze({
   "--site": "site",
@@ -96,7 +101,7 @@ const VALUE_FLAGS = Object.freeze({
 export function parseProvisionArgs(argv) {
   const given = {};
   let mode = null;
-  const switches = { noWorkerHealth: false, includeAgentObservations: false };
+  const switches = { noWorkerHealth: false, includeAgentObservations: false, includeActions: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") return { help: true };
@@ -132,6 +137,7 @@ export function parseProvisionArgs(argv) {
     blueprint = buildPostHogDashboardBlueprint({
       siteId: site, environment, title, days: Number(days), projectId,
       includeWorkerHealth: !switches.noWorkerHealth, includeAgentObservations: switches.includeAgentObservations,
+      includeActions: switches.includeActions,
     });
   } catch (error) {
     throw error instanceof TypeError ? usageError(error.message.replace(/^marque: PostHog dashboard option /, "option ")) : error;

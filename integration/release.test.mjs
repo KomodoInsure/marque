@@ -138,6 +138,8 @@ const SHIPPED = [
   "analytics/posthog-dashboard.test.mjs",
   "adapters/aws/consumer.mjs",
   "adapters/aws/consumer.test.mjs",
+  "adapters/aws/cache-preload-timing.test.mjs",
+  "adapters/aws/scripts/preload.mjs",
   "integration/analytics-demo.mjs",
   "adapters/cloudflare/verify.mjs",
   "adapters/static/access-log.mjs",
@@ -1227,6 +1229,8 @@ test("source release fails closed on any missing shipped file and writes nothing
       "analytics/posthog.test.mjs",
       "analytics/posthog-dashboard.test.mjs",
       "adapters/aws/consumer.mjs",
+      "adapters/aws/cache-preload-timing.test.mjs",
+      "adapters/aws/scripts/preload.mjs",
       "adapters/cloudflare/verify.mjs",
       "adapters/vercel/CACHE.md",
       "adapters/static/actions.test.mjs",
@@ -1437,6 +1441,8 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       "adapters/aws/dist/junk.zip",
       "adapters/aws/dist/lambda/handler.mjs",
       "adapters/aws/samconfig.toml",
+      "adapters/aws/marque.preload.json",
+      "adapters/aws/scripts/snapshots.json",
       "release/dist/old.tar.gz",
       "release/notes.md",
       "examples/agent-discovery/results/2026-12-21/public.json",
@@ -1567,6 +1573,7 @@ test("curated manifest never leaks untracked junk, secrets, build output or pilo
       "adapters/aws/template.yaml",
       "adapters/aws/parameters.example.json",
       "adapters/aws/scripts/build.mjs",
+      "adapters/aws/scripts/preload.mjs",
       "adapters/cloudflare/verify.mjs",
       "adapters/cloudflare/wrangler.toml",
       "adapters/static/build.mjs",
@@ -2404,6 +2411,12 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   // The pilot rehearsal is its own step in the checkout, before the archive exists, and runs again in the extracted tree below.
   assert.match(code.slice(0, code.indexOf("tar -xzf")), /^\s*run: node adapters\/vercel\/verify-pilot\.mjs\s*$/m, "ci.yml runs verify-pilot.mjs in the checkout");
   assert.match(code.slice(0, code.indexOf("tar -xzf")), /^\s*run: node --test examples\/agent-observation\/observation\.test\.mjs\s*$/m, "ci.yml runs observation.test.mjs in the checkout");
+  // This example is not in the source archive, so its step must also pass without it.
+  assert.match(
+    code.slice(0, code.indexOf("tar -xzf")),
+    /^\s*if \[ -f (examples\/configured-actions-demo\/demo\.test\.mjs) \]; then\n\s*node --test \1\n\s*fi$/m,
+    "ci.yml runs the configured-actions demo's tests in the checkout, if it has them",
+  );
   // Inside the extracted source tree: offline install, then the full suite, demo, edge and pilot verification.
   const extracted = code.slice(code.indexOf("tar -xzf"));
   assert.ok(extracted.length > "tar -xzf".length, "ci.yml extracts the source archive");

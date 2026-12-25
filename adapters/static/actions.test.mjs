@@ -5,13 +5,14 @@
 // pruning, and serving both formats. Filesystem tests work in os.tmpdir().
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { validateEvent } from "../../analytics/index.mjs";
+import { INTERNAL_SUBREQUEST_HEADERS, validateAnalyticsEvent, validateEvent } from "../../analytics/index.mjs";
 import { compareActionContracts, parseMarkdownActions } from "../../core/actions.mjs";
 import { extractActions, htmlToMarkdown, optimizeHtml, prepareActions } from "../../core/index.mjs";
 import { main, parseArgs } from "./build.mjs";
@@ -731,4 +732,262 @@ test("README documents actions, and what nginx and Caddy do with them", async ()
 
   assert.deepEqual(example[0].fields, ACTION.fields.slice(0, 2), "the documented fields are the two selects tested here");
   for (const [, target] of section.matchAll(/\]\(([^)#]+)[^)]*\)/g)) assert.ok(existsSync(path.resolve(HERE, target)), `${target} exists`);
+});
+
+describe("static actions: exposures", () => {
+  const IDS = Object.freeze({ [ENDPOINT]: "check_stock" });
+  const TS = "2026-12-24T12:00:00Z";
+  const SHIPPING = { ...ACTION, title: "Check shipping", endpoint: "/api/shipping" };
+  const exposure = (more) => ({
+    schema: "marque.action.v1", ts: TS, environment: "production", adapter: "static", page: PAGE, action: "check_stock",
+    stage: "exposure", reader: "Claude-User", format: "html", outcome: null, ...more,
+  });
+  const isAction = (event) => event.schema === "marque.action.v1";
+  const NEGOTIATED = { markdown: true, markdownByAccept: true };
+
+  /** Both handlers over `pages`. `ask()` gives the answer and the events it caused. */
+  async function withCounted(pages, { analytics = {}, ...more }, fn) {
+    const events = [];
+    const collector = analytics && { now: () => TS, onEvent: (event) => { events.push(event); }, ...analytics };
+    await withHandlers(pages, options({ actionIds: IDS, ...more, analytics: collector }), async (name, handle) => {
+      const ask = async (r) => {
+        events.length = 0;
+        const res = await handle(r);
+        return { text: await res.text(), headers: Object.fromEntries(res.headers), all: [...events], exposures: events.filter(isAction) };
+      };
+      await fn(name, ask, handle);
+    });
+  }
+
+  test("both handlers count one exposure after the response event, in the format served", async () => {
+    for (const more of [{}, { observeAgents: true }, { metrics: true }]) {
+      await withCounted(PAGES, { ...NEGOTIATED, ...more }, async (name, ask) => {
+        for (const [r, format, reader] of [[request(PAGE), "html", "Claude-User"], [request(PAGE, READER, MARKDOWN), "markdown", "Claude-User"], [request(PAGE, UNNAMED, MARKDOWN), "markdown", null]]) {
+          for (const repeat of [r, r.clone()]) {
+            const { text, all, exposures } = await ask(repeat);
+            assert.ok(text.includes(ENDPOINT), name);
+            assert.deepEqual(exposures, [exposure({ format, reader })], name);
+            assert.deepEqual(validateAnalyticsEvent(exposures[0]), { ok: true });
+            // A client that only its Accept names has no other event until agents are observed.
+            assert.deepEqual(all.map(isAction), reader === null && !more.observeAgents ? [true] : [false, true], name);
+          }
+        }
+      });
+    }
+  });
+
+  test("without actionIds, analytics or actions everything is as it was", async () => {
+    const collect = async (more) => {
+      const found = {};
+      await withCounted(PAGES, { ...NEGOTIATED, ...more }, async (name, ask) => {
+        found[name] = [await ask(request(PAGE)), await ask(request(PAGE, READER, MARKDOWN))];
+      });
+      return found;
+    };
+    const plain = await collect({ actionIds: undefined });
+    for (const actionIds of [null, {}, new Map(), [], "check_stock", { [ENDPOINT]: "Check Stock" }, { [ORIGIN + ENDPOINT]: "check_stock" }, { "/api/other": "other" }]) {
+      assert.deepEqual(await collect({ actionIds }), plain, JSON.stringify(actionIds));
+    }
+    const pages = (found) => Object.values(found).flat().map(({ text, headers }) => [text, headers]);
+    const on = await collect({});
+    assert.deepEqual(pages(on), pages(plain));
+    for (const [i, { all, exposures }] of Object.values(on).flat().entries()) {
+      assert.equal(exposures.length, 1);
+      assert.deepEqual(all.filter((event) => !isAction(event)), Object.values(plain).flat()[i].all);
+    }
+    for (const analytics of [null, { onEvent: undefined }]) {
+      const off = await collect({ analytics });
+      assert.deepEqual(pages(off), pages(plain));
+      assert.ok(Object.values(off).flat().every(({ all }) => all.length === 0));
+    }
+    for (const actions of [undefined, []]) {
+      assert.ok(Object.values(await collect({ actions })).flat().every(({ exposures }) => exposures.length === 0));
+    }
+  });
+
+  test("the handler's own option replaces the one in analytics, also when it is empty", async () => {
+    for (const [actionIds, want] of [[undefined, ["nested"]], [IDS, ["check_stock"]], [new Map([[ENDPOINT, "from-map"]]), ["from-map"]], [{}, []], [null, []]]) {
+      await withCounted(PAGES, { actionIds, analytics: { actionIds: { [ENDPOINT]: "nested" } } }, async (name, ask) => {
+        assert.deepEqual((await ask(request(PAGE))).exposures.map((event) => event.action), want, name);
+      });
+    }
+  });
+
+  test("only the actions Marque added count, never a form of the page's own", async () => {
+    const actionIds = { ...IDS, "/api/shipping": "check-shipping", "/search": "search" };
+    const own = '<form action="/search" method="get" aria-label="Search"><label>Query <input name="q" required></label><button>Search</button></form>';
+    const relative = referenceForm().replace(`action="${ENDPOINT}"`, 'action="api/availability"');
+    const absolute = referenceForm().replace(`action="${ENDPOINT}"`, `action="${ORIGIN}${ENDPOINT}"`);
+    const cases = [
+      [PROSE + own, ACTIONS, ["check_stock"]],
+      [PROSE + own, [ACTION, SHIPPING], ["check-shipping", "check_stock"]],
+      ...[referenceForm(), relative, absolute].flatMap((form) => [[PROSE + form, ACTIONS, []], [PROSE + form, [ACTION, SHIPPING], ["check-shipping"]]]),
+    ];
+    for (const [body, actions, want] of cases) {
+      await withCounted({ ...PAGES, [PAGE]: framer({ body }) }, { ...NEGOTIATED, actions, actionIds }, async (name, ask) => {
+        for (const headers of [{}, MARKDOWN]) {
+          const { text, exposures } = await ask(request(PAGE, READER, headers));
+          assert.ok(text.includes("api/availability"));
+          assert.deepEqual(exposures.map((event) => event.action).sort(), want, `${name} ${body.slice(-400)}`);
+        }
+      });
+    }
+  });
+
+  test("a <base>, page aliases and the environment change nothing about what counts", async () => {
+    await withCounted({ ...PAGES, [PAGE]: framer({ head: `<base href="${ORIGIN}/">` }) }, { ...NEGOTIATED, analytics: { environment: "staging", pageAliases: { [PAGE]: "catalog" } } }, async (name, ask) => {
+      for (const [headers, format] of [[{}, "html"], [MARKDOWN, "markdown"]]) {
+        assert.deepEqual((await ask(request(PAGE, READER, headers))).exposures, [exposure({ page: "catalog", environment: "test", format })], name);
+      }
+    });
+  });
+
+  test("the original page never counts", async () => {
+    await withCounted(PAGES, NEGOTIATED, async (name, ask) => {
+      for (const r of [
+        request(PAGE, CHROME), request(PAGE, "Googlebot/2.1"), request(`${PAGE}?a=1`), request(PAGE, READER, { cookie: "a=b" }), request(PAGE, READER, { "if-none-match": "*" }),
+        request(PAGE, READER, { "cache-control": "no-cache" }), request(OTHER), new Request(ORIGIN + PAGE, { method: "HEAD", headers: { "user-agent": READER } }),
+      ]) assert.deepEqual((await ask(r)).exposures, [], name);
+    });
+    await withCounted({ ...PAGES, [PAGE]: SMALL }, NEGOTIATED, async (name, ask) => {
+      const { text, all } = await ask(request(PAGE));
+      assert.equal(text, SMALL, name);
+      assert.deepEqual(all.map(isAction), [false], name);
+    });
+  });
+
+  test("internal requests are not counted, whoever makes them", async () => {
+    const analytics = { internalHeaders: ["x-own"], isInternalSubrequest: (r) => r.headers.has("x-custom") };
+    await withCounted(PAGES, { ...NEGOTIATED, analytics }, async (name, ask) => {
+      for (const header of [...INTERNAL_SUBREQUEST_HEADERS, "x-own", "x-custom"]) {
+        for (const r of [request(PAGE, READER, { [header]: "1" }), request(PAGE, UNNAMED, { ...MARKDOWN, [header]: "1" })]) assert.deepEqual((await ask(r)).all, [], `${name} ${header}`);
+      }
+    });
+  });
+
+  test("createDirHandler: a rebuilt folder is read again, and one it cannot judge counts nothing", async () => {
+    await withDist(PAGES, async ({ dist, write }) => {
+      const events = [];
+      const build = (more) => generateStaticDir({ distDir: dist, ...options({ markdown: true, ...more }) });
+      const handle = createDirHandler({ distDir: dist, paths: PATHS, ...NEGOTIATED, actionIds: { ...IDS, "/api/shipping": "check-shipping" }, analytics: (event) => { events.push(event); } });
+      const counted = async (headers = {}) => {
+        events.length = 0;
+        const text = await (await handle(request(PAGE, READER, headers))).text();
+        return [text, events.filter(isAction).map((event) => event.action).sort()];
+      };
+      const both = async () => [(await counted())[1], (await counted(MARKDOWN))[1]];
+      await build();
+      assert.deepEqual(await both(), [["check_stock"], ["check_stock"]]);
+      await build({ actions: [ACTION, SHIPPING] });
+      assert.deepEqual(await both(), [["check-shipping", "check_stock"], ["check-shipping", "check_stock"]]);
+      await build({ actions: undefined });
+      assert.deepEqual(await both(), [[], []]);
+
+      // The page itself has such a section, so nothing tells whose the forms are.
+      await write(PAGE, framer({ body: `${PROSE}<section data-marque-actions><h2>Actions</h2>${referenceForm()}</section>` }));
+      await build({ actions: [ACTION, SHIPPING] });
+      const [text] = await counted();
+      assert.ok(text.includes("/api/shipping"));
+      assert.deepEqual(await both(), [[], []]);
+
+      // Without the original, the variant is served as before and not counted.
+      await write(PAGE, PAGES[PAGE]);
+      await build();
+      const [before] = await counted();
+      await rm(path.join(dist, PAGE.slice(1), "index.html"));
+      const fresh = createDirHandler({ distDir: dist, paths: PATHS, actionIds: IDS, analytics: (event) => { events.push(event); } });
+      events.length = 0;
+      assert.equal(await (await fresh(request(PAGE))).text(), before);
+      assert.deepEqual(events.map((event) => event.schema), ["marque.response.v1"]);
+    });
+  });
+
+  test("createDirHandler: a file that cannot be read costs only that request, not every later one", async () => {
+    await withDist(PAGES, async ({ dist, write }) => {
+      const expected = { ...IDS, "/api/shipping": "check-shipping" };
+      await generateStaticDir({ distDir: dist, ...options({ markdown: true, actions: [ACTION, SHIPPING] }) });
+      const events = [];
+      const handle = createDirHandler({ distDir: dist, paths: PATHS, ...NEGOTIATED, actionIds: expected, analytics: (event) => { events.push(event); } });
+      const visit = async (headers) => {
+        events.length = 0;
+        const text = await (await handle(request(PAGE, READER, headers))).text();
+        return { text, schemas: events.map((event) => event.schema), actions: events.filter(isAction).map((event) => event.action).sort() };
+      };
+      const formats = [{}, MARKDOWN];
+      await rm(path.join(dist, PAGE.slice(1), "index.html"));
+      const missing = [];
+      for (const headers of formats) missing.push(await visit(headers));
+      for (const { schemas } of missing) assert.deepEqual(schemas, ["marque.response.v1"], "served, and not counted");
+
+      await write(PAGE, PAGES[PAGE]);
+      for (const [i, headers] of formats.entries()) {
+        const { text, actions } = await visit(headers);
+        assert.equal(text, missing[i].text);
+        assert.deepEqual(actions, Object.values(expected).sort(), "the same handler counts again");
+      }
+    });
+  });
+
+  test("createDirHandler: processingUs has no part of the work that finds which actions to count", async (t) => {
+    await withDist(PAGES, async ({ dist }) => {
+      await generateStaticDir({ distDir: dist, ...options() });
+      const original = path.join(dist, PAGE.slice(1), "index.html");
+      const events = [];
+      const handle = createDirHandler({ distDir: dist, paths: PATHS, metrics: true, actionIds: IDS, analytics: (event) => { events.push(event); } });
+      // A clock that moves 1 ms each time it is read, and 1 s when the original page is.
+      let now = 10n ** 9n;
+      let lookups = 0;
+      const real = fsPromises.readFile;
+      const clock = t.mock.method(process.hrtime, "bigint", () => (now += 1_000_000n));
+      const reads = t.mock.method(fsPromises, "readFile", (file, ...rest) => {
+        if (file === original) {
+          lookups++;
+          now += 10n ** 9n;
+        }
+        return real(file, ...rest);
+      });
+      syncBuiltinESMExports();
+      try {
+        await handle(request(PAGE));
+        await handle(request(PAGE));
+      } finally {
+        reads.mock.restore();
+        clock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(lookups, 1, "the original is read for the first visit only");
+      assert.deepEqual(events.filter((event) => !isAction(event)).map((event) => event.metrics.processingUs), [1000, 1000]);
+      assert.equal(events.filter(isAction).length, 2);
+    });
+  });
+
+  test("no failure reaches the answer, and no endpoint, host or label reaches an event", async () => {
+    const answers = [];
+    await withCounted(PAGES, { ...NEGOTIATED, actionIds: undefined }, async (name, ask) => {
+      const { text, headers } = await ask(request(PAGE));
+      answers.push([text, headers]);
+    });
+    const throws = () => { throw new Error("sink"); };
+    for (const more of [
+      { analytics: { onEvent: throws } }, { analytics: { onEvent: async () => throws() } }, { analytics: { now: throws } },
+      { analytics: { isInternalSubrequest: throws } }, { actionIds: { get [ENDPOINT]() { return throws(); } } },
+    ]) {
+      let i = 0;
+      await withCounted(PAGES, { ...NEGOTIATED, ...more }, async (name, ask) => {
+        const { text, headers } = await ask(request(PAGE));
+        assert.deepEqual([text, headers], answers[i++], name);
+      });
+    }
+    await withCounted(PAGES, NEGOTIATED, async (name, ask) => {
+      const { all } = await ask(request(PAGE, READER, { ...MARKDOWN, "x-trace": "c4n4ry" }));
+      assert.equal(all.length, 2);
+      for (const secret of [ENDPOINT, ACTION.title, "shop.example", "c4n4ry", "Desk"]) assert.ok(!JSON.stringify(all).includes(secret), `${name} ${secret}`);
+    });
+  });
+
+  test("buildVariants names the actions it added, by page", async () => {
+    const read = async (p) => PAGES[p];
+    assert.deepEqual((await buildVariants(options({ read, actions: [ACTION, SHIPPING] }))).deliveredActions, new Map([[PAGE, [ENDPOINT, "/api/shipping"]]]));
+    assert.deepEqual((await buildVariants(options({ read, actions: undefined }))).deliveredActions, new Map());
+  });
 });

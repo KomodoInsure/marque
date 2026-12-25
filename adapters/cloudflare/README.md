@@ -130,6 +130,7 @@ Marque can tell readers about public GET endpoints on your site, such as a produ
 | `MARQUE_ACTIONS` | `actions: [...]` | The list. Unset or empty keeps the code's list. Any other value replaces it, and `"[]"` means none. |
 | `MARQUE_SITE_ORIGIN` | `siteOrigin` | Required for actions, **even with Markdown off**. Must be `https`, or `http` on `localhost`, `127.0.0.1`, or `[::1]` for local testing. Markdown names endpoints with it, never with the request's own host. In compact HTML the form's address stays root-relative. |
 | `MARQUE_FETCH_HTML_FOR_ACTIONS` | `fetchHtmlForActions: true` | Off by default. See [below](#origins-that-serve-their-own-markdown). |
+| `MARQUE_ACTION_IDS` | `actionIds: {...}` | Off by default. [Counts the pages served with each action](#count-the-actions-that-readers-see). |
 
 What happens when something is wrong:
 
@@ -360,6 +361,30 @@ With `MARQUE_OBSERVE_AGENTS = "true"`:
 
 The simplest way to see everything is `MARQUE_ANALYTICS_JSON = "true"`, one stream with both kinds of event. To store both in Analytics Engine, use [two bindings](#store-observed-agents-in-analytics-engine). With `MARQUE_ANALYTICS` as the only destination, `MARQUE_OBSERVE_AGENTS` records nothing new.
 
+#### Count the actions that readers see
+
+With [read-only actions](#read-only-actions) on, `MARQUE_ACTION_IDS` gives an action an alias for analytics, by its endpoint path:
+
+```toml
+# in the same [vars] block as MARQUE_ACTIONS
+MARQUE_ANALYTICS_JSON = "true"
+MARQUE_ACTION_IDS = '{"/api/availability":"check_stock"}'
+```
+
+In code: `createWorker({ actions, siteOrigin, analytics, actionIds: { "/api/availability": "check_stock" } })`. Each page served with that action then adds one `marque.action.v1` event, after the unchanged `marque.response.v1`:
+
+```json
+{"schema":"marque.action.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"cloudflare","page":"/products","action":"check_stock","stage":"exposure","reader":"Claude-User","format":"html","outcome":null}
+```
+
+- **Analytics Engine never stores `marque.action.v1`.** Its columns are fixed, so both bindings, and `analyticsEngine` and `agentAnalyticsEngine` in code, drop these events without an error. Use `MARQUE_ANALYTICS_JSON`, or a callback or sink in `analytics`, such as the [HTTP](../../analytics/README.md), [queue](../../analytics/QUEUE.md), or [PostHog](../../analytics/POSTHOG.md) one. You can keep the bindings for response events next to it.
+- **It counts pages served, not calls.** `stage` is always `exposure` here. Your site runs the endpoint, so it counts calls, results, and conversions itself, for example with the [same schema](../../analytics/README.md#action-events). Nothing joins these counts to one another or to a person.
+- **Only what was served counts.** A page without room for its action, a page whose own form already uses the endpoint, an original page, and an error add nothing.
+- **Only aliases leave the Worker.** An event never holds an endpoint, URL, parameter, header, or personal data. An action without an alias is not counted, and its endpoint is never used instead.
+- **An alias** is up to 64 lowercase letters, digits, `_`, and `-`, starting with a letter. Invalid entries are ignored one by one, and never affect a page.
+- **The variable replaces the code.** Unset or empty keeps `actionIds` from the code. Any other value replaces it, so `"{}"` and invalid JSON count nothing. `MARQUE_ANALYTICS_ENABLED = "false"` ignores the variable. In code, `actionIds` replaces `analytics.actionIds`.
+- **`reader` is `null`** for a client that got Markdown through `MARQUE_MARKDOWN_BY_ACCEPT`. It is counted even without `MARQUE_OBSERVE_AGENTS`.
+
 ### Turn it on with Workers Analytics Engine
 
 Uncomment the binding in `wrangler.toml` and deploy:
@@ -379,6 +404,7 @@ These `[vars]` adjust it. Each is read per request from that deployment's own `e
 | `MARQUE_ANALYTICS_ENABLED` | Exactly `"false"` turns off both bindings, `MARQUE_ANALYTICS` and `MARQUE_AGENT_ANALYTICS`, and the JSON lines without removing them. It does not turn off an `analytics` option set in code. |
 | `MARQUE_METRICS` | Exactly `"true"` adds [serving metrics](#what-an-event-contains) to each event. Off by default, and does nothing without analytics. In code: `metrics: true`. |
 | `MARQUE_OBSERVE_AGENTS` | Exactly `"true"` counts [agents beyond the named readers](#agents-beyond-the-named-readers). Off by default. The extra agents reach JSON lines, callbacks, and `MARQUE_AGENT_ANALYTICS`, never `MARQUE_ANALYTICS`. In code: `observeAgents: true`. |
+| `MARQUE_ACTION_IDS` | JSON object from an action's endpoint path to an alias. Adds [`marque.action.v1` events](#count-the-actions-that-readers-see) to JSON lines and callbacks, never to a binding. |
 | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID, such as `'{"/pricing":"pricing"}'`. Aliases use ASCII letters, digits, and `_ . / -`. Invalid JSON and invalid aliases are ignored. |
 
 Keep staging and `verify.mjs` traffic separate from production, because the verifier sends real reader requests. Set `MARQUE_ANALYTICS_ENV = "test"` on the staging deployment, use a separate dataset, or do both as in the commented `[env.staging]` example in `wrangler.toml`.

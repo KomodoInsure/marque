@@ -5,12 +5,14 @@
 //   npm run build -- --public-paths '["/pricing"]' [--out /some/dir]
 //   npm run build -- --markdown-by-accept --observe-agents   # opt-ins, both off by default
 //   npm run build -- --actions ./site-actions.json           # bundle the site's read-only GET actions
+//   npm run build -- --preload ./marque.preload.json         # bundle pages made by scripts/preload.mjs
 //
 // Writes (default adapters/aws/dist/):
 //   cloudfront-viewer-request.js   generated cloudfront-js-2.0 code (<= 10,240 bytes)
-//   lambda/                        handler.mjs, package.json, LICENSE, core/*.mjs, analytics/*.mjs
-//                                  (SAM CodeUri ./lambda)
-//                                  With --actions also marque.actions.json
+//   lambda/                        handler.mjs, package.json, LICENSE, core/*.mjs, analytics/*.mjs,
+//                                  cache/*.mjs (SAM CodeUri ./lambda)
+//                                  With --actions also marque.actions.json, and with --preload
+//                                  marque.preload.json
 //   marque-lambda.zip              the same files at the zip root (Handler: handler.handler)
 //   consumer/                      consumer.mjs, package.json, LICENSE, analytics/*.mjs and the
 //                                  core/*.mjs they import (SAM CodeUri ./consumer; deployed only
@@ -28,7 +30,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { realpathSync } from "node:fs";
 
 import {
@@ -39,11 +41,23 @@ import {
   generateCloudFrontViewerRequestCode,
 } from "../cloudfront-viewer-request.mjs";
 import * as core from "../../../core/index.mjs";
+import {
+  FileTooLargeError,
+  MAX_PRELOAD_FILE_BYTES,
+  PRELOAD_FILE_NAME,
+  cacheNamespacesOf,
+  computeRuntimeBuildFingerprint,
+  fingerprintRuntime,
+  hashActions,
+  readBoundedFileSync,
+  validatePreloadArtifact,
+} from "../handler.mjs";
 
 export const ADAPTER_DIR = fileURLToPath(new URL("..", import.meta.url));
 export const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 export const CORE_DIR = join(REPO_ROOT, "core");
 export const ANALYTICS_DIR = join(REPO_ROOT, "analytics");
+export const CACHE_DIR = join(REPO_ROOT, "cache");
 export const REPO_LICENSE = join(REPO_ROOT, "LICENSE");
 export const SOURCE_TEMPLATE = join(ADAPTER_DIR, "template.yaml");
 export const DEFAULT_OUT_DIR = join(ADAPTER_DIR, "dist");
@@ -59,6 +73,7 @@ export const ZIP_NAME = "marque-lambda.zip";
 export const CONSUMER_ZIP_NAME = "marque-analytics-consumer.zip";
 /** The site's actions inside the reader bundle. handler.mjs reads it from its own folder. */
 export const ACTIONS_FILE_NAME = "marque.actions.json";
+export { PRELOAD_FILE_NAME }; // likewise, for the pages of --preload
 export const ZIP_BIN = "/usr/bin/zip";
 /** Fixed mtime for staged files so the zip is byte-for-byte reproducible. */
 export const STAGED_MTIME = new Date("2026-01-01T00:00:00Z");
@@ -76,6 +91,7 @@ export const LAMBDA_PACKAGE_JSON = Object.freeze({
     "#marque/analytics": "./analytics/index.mjs",
     "#marque/analytics/queue": "./analytics/queue.mjs",
     "#marque/analytics/aws": "./analytics/aws.mjs",
+    "#marque/cache": "./cache/index.mjs",
   },
 });
 
@@ -95,13 +111,14 @@ export const CONSUMER_PACKAGE_JSON = Object.freeze({
 });
 
 /**
- * handler.mjs and consumer.mjs fall back to ../../core/ and ../../analytics/ only when a
+ * handler.mjs and consumer.mjs fall back to ../../core/, ../../analytics/ and ../../cache/ only when a
  * "#marque/*" import fails to resolve (repo checkout). In a bundle the imports map always
  * resolves, so these are unreachable there; the build proves the map targets exist and the e2e
  * test proves nothing outside the extracted directory is loaded.
  */
 export const HANDLER_CHECKOUT_FALLBACKS = Object.freeze([
-  "../../core/index.mjs", "../../core/policy.mjs", "../../analytics/index.mjs", "../../analytics/queue.mjs", "../../analytics/aws.mjs",
+  "../../core/index.mjs", "../../core/policy.mjs", "../../analytics/index.mjs", "../../cache/index.mjs",
+  "../../analytics/queue.mjs", "../../analytics/aws.mjs",
 ]);
 export const CONSUMER_CHECKOUT_FALLBACKS = Object.freeze([
   "../../analytics/http.mjs", "../../analytics/queue.mjs", "../../analytics/aws.mjs",
@@ -177,20 +194,40 @@ export function coreRuntimeClosure(coreDir = CORE_DIR, extraEntries = [], { entr
  * @returns {{ files: string[], coreFiles: string[] }} relative names in analytics/ and core/
  */
 export function analyticsRuntimeClosure(analyticsDir = ANALYTICS_DIR, { entries = ["index.mjs"], runtimePackages = [] } = {}) {
+  return siblingClosure("analytics", analyticsDir, entries, runtimePackages);
+}
+
+/** cache/ files that need a client of the site's own, or only serve tests. Never in a Lambda. */
+const CACHE_FILES_NOT_BUNDLED = Object.freeze(["redis.mjs", "redis-live.mjs", "conformance.mjs"]);
+
+/**
+ * Runtime cache files reachable from cache/index.mjs, plus the core files they import, under the same
+ * rules. Throws when one of them is a shared store's or a test's.
+ * @param {string} [cacheDir]
+ * @returns {{ files: string[], coreFiles: string[] }} relative names in cache/ and core/
+ */
+export function cacheRuntimeClosure(cacheDir = CACHE_DIR) {
+  const closure = siblingClosure("cache", cacheDir, ["index.mjs"], []);
+  const refused = closure.files.find((name) => CACHE_FILES_NOT_BUNDLED.includes(name));
+  if (refused) throw new Error(`cache closure reached a file that is not for a Lambda: ${refused}`);
+  return closure;
+}
+
+function siblingClosure(label, dir, entries, runtimePackages) {
   const seen = new Set();
   const coreFiles = new Set();
   const queue = [...entries];
   while (queue.length) {
     const name = queue.shift();
     if (seen.has(name)) continue;
-    const file = join(analyticsDir, name);
-    if (!existsSync(file)) throw new Error(`analytics file missing: ${file}`);
+    const file = join(dir, name);
+    if (!existsSync(file)) throw new Error(`${label} file missing: ${file}`);
     seen.add(name);
     const specs = importSpecifiers(readFileSync(file, "utf8"));
     const dynamic = specs.dynamic.filter((spec) => !runtimePackages.includes(spec));
     for (const spec of [...specs.static, ...dynamic]) {
       const m = /^(\.\/|\.\.\/core\/)([\w-]+\.mjs)$/.exec(spec); // one dot, so never *.test.mjs
-      if (!m) throw new Error(`analytics/${name} imports ${spec}: only ./ siblings and ../core/<file>.mjs runtime modules are allowed`);
+      if (!m) throw new Error(`${label}/${name} imports ${spec}: only ./ siblings and ../core/<file>.mjs runtime modules are allowed`);
       if (m[1] === "./") queue.push(m[2]);
       else coreFiles.add(m[2]);
     }
@@ -447,29 +484,69 @@ export function renderTemplate(sourceTemplate, { publicPaths, code, markdownByAc
   return text;
 }
 
-function parsePublicPaths(raw) {
+/** A list from the command line: a JSON array, or values separated by commas. Null for none. */
+export function parsePublicPaths(raw) {
   if (raw == null || raw === "") return null;
   const s = String(raw).trim();
   if (s.startsWith("[")) return JSON.parse(s);
   return s.split(",").map((p) => p.trim()).filter(Boolean);
 }
 
-/** The parsed --actions file. Its contents are never quoted in an error. */
-function readActionsFile(file) {
-  if (file === "") throw new Error("--actions needs a file");
+/**
+ * The parsed JSON file of an option such as --actions. Its contents are never quoted in an error. With
+ * `maxBytes`, a larger file is refused without being read.
+ */
+export function readJsonFile(option, file, maxBytes) {
+  if (file === "") throw new Error(`${option} needs a file`);
   let bytes;
-  try { bytes = readFileSync(file); } catch (error) { throw new Error(`cannot read the --actions file ${file} (${error?.code ?? "error"})`); }
+  try {
+    bytes = maxBytes === undefined ? readFileSync(file) : readBoundedFileSync(file, maxBytes);
+  } catch (error) {
+    if (error instanceof FileTooLargeError) throw new Error(`the ${option} file ${file} is ${error.message}`);
+    throw new Error(`cannot read the ${option} file ${file} (${error?.code ?? "error"})`);
+  }
   let json;
   // Fatal, or a damaged label would be published with replacement characters.
-  try { json = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new Error(`the --actions file ${file} is not valid UTF-8`); }
-  try { return JSON.parse(json); } catch { throw new Error(`the --actions file ${file} is not valid JSON`); }
+  try { json = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new Error(`the ${option} file ${file} is not valid UTF-8`); }
+  try { return JSON.parse(json); } catch { throw new Error(`the ${option} file ${file} is not valid JSON`); }
 }
 
-/** The bundled file's text for these actions, or null for none. Throws core's TypeError on invalid ones. */
-function renderActions(actions, paths) {
+/** These actions as core prepares them, or null for none. Throws core's TypeError on invalid ones. */
+function prepareBuildActions(actions, paths) {
   if (actions === undefined) return null;
   const prepared = core.prepareActions(actions, { paths });
-  return prepared.actions.length > 0 ? JSON.stringify(prepared.actions, null, 2) + "\n" : null;
+  return prepared.actions.length > 0 ? prepared : null;
+}
+
+const PRELOAD_REMEDIES = Object.freeze({
+  buildFingerprint: "it was made with other versions of core/, cache/ or handler.mjs",
+  actionsSha256: "it was made with other actions than this build's --actions",
+  markdownByAccept: "it was made with another --markdown-by-accept than this build's",
+  userVersion: "it was made with --cache-version, which the built Lambda does not have",
+  scope_mismatch: "it was made with --cache-namespace, which the built Lambda does not have",
+});
+
+/**
+ * The bundled file's text for a preload artifact, and what is in it, or null for none. Refuses one that
+ * the built Lambda would refuse, as far as a build can tell: the origins and the other settings are
+ * stack parameters, which only the Lambda can compare. Errors never quote the artifact.
+ */
+function renderPreload(preload, { paths, prepared, markdownByAccept }) {
+  if (preload === undefined || preload === null) return null;
+  const refuse = (why) => { throw new Error(`the preload cannot be bundled: ${why}. Make a new one with scripts/preload.mjs`); };
+  const verdict = validatePreloadArtifact(preload, {
+    buildFingerprint: computeRuntimeBuildFingerprint(), actionsSha256: hashActions(prepared), markdownByAccept,
+    userVersion: null, // like the namespace, an option of createHandler() that no stack parameter sets
+  }, { paths, namespaces: cacheNamespacesOf(), isPartial: true });
+  if (!verdict.ok) {
+    const cause = verdict.field ?? verdict.reason; // a field can have any name
+    refuse(Object.hasOwn(PRELOAD_REMEDIES, cause) ? `${PRELOAD_REMEDIES[cause]}, or was changed since (${verdict.reason})` : verdict.reason);
+  }
+  const json = JSON.stringify(preload, null, 2) + "\n";
+  const bytes = Buffer.byteLength(json);
+  if (bytes > MAX_PRELOAD_FILE_BYTES) refuse(`${bytes} bytes are more than ${MAX_PRELOAD_FILE_BYTES}`);
+  const { entries, routes, representations } = verdict;
+  return { json, summary: { entries, bytes, sha256: sha256(json), routes, representations } };
 }
 
 function sha256(buf) {
@@ -490,11 +567,14 @@ function setMtimes(dir) {
  * is reproducible). Every module is an unmodified copy of its source. `extraFiles` maps further
  * names at the root to their text.
  */
-function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, coreFiles, analyticsFiles, checkoutFallbacks, runtimePackages, extraFiles = {} }) {
-  for (const sub of ["core", "analytics"]) mkdirSync(join(dir, sub), { recursive: true });
+function buildBundle({
+  dir, zipPath, zipBin, licensePath, packageJson, entry, coreFiles, analyticsFiles, cacheFiles = [], checkoutFallbacks, runtimePackages, extraFiles = {},
+}) {
+  for (const sub of ["core", "analytics", ...(cacheFiles.length > 0 ? ["cache"] : [])]) mkdirSync(join(dir, sub), { recursive: true });
   writeFileSync(join(dir, entry), readFileSync(join(ADAPTER_DIR, entry)));
   for (const name of coreFiles) writeFileSync(join(dir, "core", name), readFileSync(join(CORE_DIR, name)));
   for (const name of analyticsFiles) writeFileSync(join(dir, "analytics", name), readFileSync(join(ANALYTICS_DIR, name)));
+  for (const name of cacheFiles) writeFileSync(join(dir, "cache", name), readFileSync(join(CACHE_DIR, name)));
   writeFileSync(join(dir, "package.json"), JSON.stringify(packageJson, null, 2) + "\n");
   writeFileSync(join(dir, "LICENSE"), readFileSync(licensePath));
   for (const [name, text] of Object.entries(extraFiles)) writeFileSync(join(dir, name), text);
@@ -517,6 +597,8 @@ function buildBundle({ dir, zipPath, zipBin, licensePath, packageJson, entry, co
  * @param {boolean} [options.observeAgents] default false. Needs a core that exports its agent regex
  * @param {object[]} [options.actions] the site's read-only GET actions, as core's prepareActions()
  *   takes them, bundled as marque.actions.json. Default none; [] is none too
+ * @param {object | null} [options.preload] a marque.aws.preload.v1 artifact from scripts/preload.mjs,
+ *   bundled as marque.preload.json. Default none
  * @param {string} [options.outDir] default adapters/aws/dist
  * @param {string} [options.zipBin] default /usr/bin/zip
  * @param {boolean} [options.quiet]
@@ -528,13 +610,17 @@ export async function buildAwsPackage({
   markdownByAccept = false,
   observeAgents = false,
   actions,
+  preload = null,
   outDir = DEFAULT_OUT_DIR,
   zipBin = ZIP_BIN,
   quiet = false,
   licensePath = REPO_LICENSE,
 } = {}) {
   const paths = validateBuildPublicPaths(publicPaths); // before anything touches outDir
-  const actionsJson = renderActions(actions, paths);
+  const prepared = prepareBuildActions(actions, paths);
+  const actionsJson = prepared === null ? null : JSON.stringify(prepared.actions, null, 2) + "\n";
+  assertBuildFlags({ markdownByAccept });
+  const preloaded = renderPreload(preload, { paths, prepared, markdownByAccept });
   outDir = resolve(outDir);
   if (outDir === resolve(ADAPTER_DIR) || outDir === resolve(REPO_ROOT) || !/dist|marque/i.test(outDir)) {
     throw new Error(`refusing to clean outDir ${outDir}: name it .../dist or include "marque"`);
@@ -559,7 +645,8 @@ export async function buildAwsPackage({
   compileCloudFrontViewerRequest(code); // syntax + cloudfront-js-2.0 subset check
   const rendered = renderTemplate(sourceTemplate, { publicPaths: paths, code, markdownByAccept, observeAgents, siteActions: actionsJson !== null });
   const readerAnalytics = analyticsRuntimeClosure(ANALYTICS_DIR, { entries: READER_ANALYTICS_ENTRIES, runtimePackages: READER_RUNTIME_PACKAGES });
-  const readerCore = coreRuntimeClosure(CORE_DIR, readerAnalytics.coreFiles);
+  const readerCache = cacheRuntimeClosure();
+  const readerCore = coreRuntimeClosure(CORE_DIR, [...readerAnalytics.coreFiles, ...readerCache.coreFiles]);
   // The consumer handles events only, never HTML: just the core files its analytics modules import.
   const consumerAnalytics = analyticsRuntimeClosure(ANALYTICS_DIR, { entries: CONSUMER_ANALYTICS_ENTRIES, runtimePackages: CONSUMER_RUNTIME_PACKAGES });
   const consumerCore = coreRuntimeClosure(CORE_DIR, consumerAnalytics.coreFiles, { entries: [] });
@@ -577,10 +664,20 @@ export async function buildAwsPackage({
   // 3. The reader Lambda.
   const reader = buildBundle({
     dir: lambdaDir, zipPath: join(outDir, ZIP_NAME), zipBin, licensePath,
-    packageJson: LAMBDA_PACKAGE_JSON, entry: "handler.mjs", coreFiles: readerCore, analyticsFiles: readerAnalytics.files,
+    packageJson: LAMBDA_PACKAGE_JSON, entry: "handler.mjs", coreFiles: readerCore, analyticsFiles: readerAnalytics.files, cacheFiles: readerCache.files,
     checkoutFallbacks: HANDLER_CHECKOUT_FALLBACKS, runtimePackages: READER_RUNTIME_PACKAGES,
-    extraFiles: actionsJson === null ? {} : { [ACTIONS_FILE_NAME]: actionsJson },
+    extraFiles: {
+      ...(actionsJson === null ? {} : { [ACTIONS_FILE_NAME]: actionsJson }),
+      ...(preloaded === null ? {} : { [PRELOAD_FILE_NAME]: preloaded.json }),
+    },
   });
+  // The Lambda compares the preload with its own files. A core file that nothing imports is not staged.
+  if (preloaded !== null) {
+    const staged = pathToFileURL(join(lambdaDir, sep));
+    if (fingerprintRuntime(new URL("handler.mjs", staged), staged) !== computeRuntimeBuildFingerprint()) {
+      throw new Error("the staged runtime files differ from the checkout's, so the Lambda would refuse the preload");
+    }
+  }
 
   // 4. The analytics consumer Lambda. Always built; the template deploys it only on request.
   const consumer = buildBundle({
@@ -599,7 +696,8 @@ export async function buildAwsPackage({
     lambdaOriginId,
     markdownByAccept,
     observeAgents,
-    actions: actionsJson === null ? null : { count: JSON.parse(actionsJson).length, bytes: Buffer.byteLength(actionsJson), sha256: sha256(actionsJson) },
+    actions: actionsJson === null ? null : { count: prepared.actions.length, bytes: Buffer.byteLength(actionsJson), sha256: sha256(actionsJson) },
+    preload: preloaded === null ? null : preloaded.summary,
     cloudFrontFunction: { path: cfPath, bytes: cfBytes, limit: MAX_CLOUDFRONT_FUNCTION_BYTES, sha256: sha256(code) },
     lambdaDir,
     stagedFiles: reader.files,
@@ -627,6 +725,7 @@ export async function buildAwsPackage({
       `  opt-ins                markdown by Accept ${markdownByAccept ? "on" : "off"}, observe agents ${observeAgents ? "on" : "off"}`,
       ...(observeAgents ? OBSERVE_AGENTS_NOTICE : []),
       ...(summary.actions ? [`  site actions           ${summary.actions.count} in ${ACTIONS_FILE_NAME}, off until you deploy with SiteActions=true and PublicSiteOrigin`] : []),
+      ...(summary.preload ? [`  preloaded pages        ${summary.preload.entries} in ${PRELOAD_FILE_NAME} (${summary.preload.bytes} bytes), off until you deploy with ReaderCache=true`] : []),
       `  CloudFront Function    ${rel(cfPath)}  ${cfBytes} / ${MAX_CLOUDFRONT_FUNCTION_BYTES} bytes (${(100 * cfBytes / MAX_CLOUDFRONT_FUNCTION_BYTES).toFixed(1)}%)`,
       `  Lambda zip             ${rel(reader.zip.path)}  ${reader.zip.bytes} bytes  sha256 ${reader.zip.sha256.slice(0, 16)}`,
       `  consumer zip           ${rel(consumer.zip.path)}  ${consumer.zip.bytes} bytes  sha256 ${consumer.zip.sha256.slice(0, 16)}`,
@@ -665,8 +764,10 @@ function parseArgs(argv) {
     if (flag) opts[FLAG_OPTIONS[flag[1]]] = flag[2] !== "false";
     else if (a === "--public-paths") opts.publicPaths = parsePublicPaths(next());
     else if (a.startsWith("--public-paths=")) opts.publicPaths = parsePublicPaths(a.slice(15));
-    else if (a === "--actions") opts.actions = readActionsFile(next());
-    else if (a.startsWith("--actions=")) opts.actions = readActionsFile(a.slice(10));
+    else if (a === "--actions") opts.actions = readJsonFile("--actions", next());
+    else if (a.startsWith("--actions=")) opts.actions = readJsonFile("--actions", a.slice(10));
+    else if (a === "--preload") opts.preload = readJsonFile("--preload", next(), MAX_PRELOAD_FILE_BYTES);
+    else if (a.startsWith("--preload=")) opts.preload = readJsonFile("--preload", a.slice(10), MAX_PRELOAD_FILE_BYTES);
     else if (a === "--out") opts.outDir = next();
     else if (a.startsWith("--out=")) opts.outDir = a.slice(6);
     else if (a === "--quiet") opts.quiet = true;

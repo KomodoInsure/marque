@@ -29,6 +29,7 @@ CloudFront binds origin request policies to the behavior (never per origin), and
 | [`template.yaml`](template.yaml) | SAM/CloudFormation source template with placeholders rendered by the build |
 | [`parameters.example.json`](parameters.example.json) | Sample parameters for a standalone test stack (no secrets or real hosts) |
 | [`scripts/build.mjs`](scripts/build.mjs) | Local build and packager using Node 22+ and `/usr/bin/zip` only |
+| [`scripts/preload.mjs`](scripts/preload.mjs) | Optional offline generator of [preloaded pages](#preload-pages) |
 | [`cloudfront-viewer-request.mjs`](cloudfront-viewer-request.mjs) | Generates viewer-request code with reader regex and unsafe headers read from core, plus the conditional request headers |
 | [`handler.mjs`](handler.mjs) | Lambda Function URL payload 2.0 handler (see [`lambda-url-v2.contract.md`](lambda-url-v2.contract.md)) |
 | [`consumer.mjs`](consumer.mjs) | Optional second Lambda that delivers queued analytics events from SQS to your collector |
@@ -44,6 +45,7 @@ npm run build                                                # writes dist/ (sam
 npm run build -- --public-paths '["/pricing","/docs/api"]'   # custom enrolled paths in one command
 npm run build -- --markdown-by-accept --observe-agents        # opt-in agent routing, both off by default
 npm run build -- --public-paths '["/products"]' --actions ./site-actions.json   # opt-in site actions
+npm run build -- --public-paths '["/products"]' --preload ./marque.preload.json # opt-in preloaded pages
 npm test                                                     # builds into a temp dir, needs no dist/
 npm run verify                                               # builds dist/, then runs tests
 ```
@@ -57,8 +59,8 @@ Keep `--stack-name` at 42 characters or fewer so `${AWS::StackName}-marque-viewe
 | Artifact in `dist/` | Description |
 | --- | --- |
 | `cloudfront-viewer-request.js` | Generated function code (fails the build above 10,240 bytes or outside `cloudfront-js-2.0`) |
-| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/*` imports map), and the runtime `core/*.mjs` and `analytics/*.mjs` modules. With [`--actions`](#opt-in-site-actions), also `marque.actions.json` |
-| `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of paths and agent routing options. Of the build options, only `--actions` changes it |
+| `lambda/` | SAM `CodeUri` containing `handler.mjs`, `LICENSE`, `package.json` (`AGPL-3.0-only`, `#marque/*` imports map), the runtime `core/*.mjs` and `analytics/*.mjs` modules, and `cache/index.mjs`, `policy.mjs`, `memory.mjs`, and `front.mjs`. With [`--actions`](#opt-in-site-actions), also `marque.actions.json`, and with [`--preload`](#preload-pages), `marque.preload.json` |
+| `marque-lambda.zip` | Same files at the zip root (`Handler: handler.handler`), byte-for-byte reproducible via fixed mtimes and `zip -X`, independent of paths and agent routing options. Of the build options, only `--actions` and `--preload` change it |
 | `consumer/` | SAM `CodeUri` of the optional analytics consumer: `consumer.mjs`, `LICENSE`, `package.json`, and only the `analytics/*.mjs` and `core/*.mjs` modules it uses. Always built, deployed only with `AnalyticsDurable=true` |
 | `marque-analytics-consumer.zip` | Same files at the zip root (`Handler: consumer.handler`), reproducible in the same way |
 | `template.yaml` | Self-contained, deployable SAM/CloudFormation template |
@@ -333,6 +335,149 @@ This is a limit of the design, not a setting. OAC replaces the viewer's `Authori
 ### Names are claims, not proof
 
 This stack does not verify bots. It has no WAF, and `requestContext.authorizer.iam` only proves that CloudFront made the call. A `User-Agent` or `Signature-Agent` can be sent by anyone, so events describe agents as claimed. If you have real evidence, a custom handler can pass it with [`getAgentEvidence`](lambda-url-v2.contract.md#agent-evidence). Never build it from a header that a viewer could have sent.
+
+## Opt-in page cache
+
+By default the Lambda fetches and optimizes a page again for every request. With `ReaderCache=true`, each running Lambda instance keeps the pages it has optimized in its own memory:
+
+```sh
+sam deploy ... --parameter-overrides 'SiteOriginDomain=origin.example.com' 'ReaderCache=true'
+```
+
+It needs no new build and adds no AWS resource. It helps when assistants come back to the same pages while an instance is warm. Instances share nothing, and a new one starts empty unless you [preload pages](#preload-pages).
+
+| Parameter | Lambda variable | Effect |
+| --- | --- | --- |
+| `ReaderCache` | `MARQUE_CACHE` | `true` turns the cache on. Default `false`. |
+| `ReaderCachePreload` | `MARQUE_CACHE_PRELOAD` | `true` (default) uses the pages bundled with `--preload`, if there are any. `false` ignores them. |
+| `ReaderCacheMaxTtlMs` | `MARQUE_CACHE_MAX_TTL_MS` | The longest a page is used without asking your origin, `0` to `86400000` (24 hours). Default 5 minutes. `0` asks every time. |
+| `ReaderCacheMaxStaleRevalidateMs` | `MARQUE_CACHE_MAX_STALE_REVALIDATE_MS` | How long an expired page is kept so that your origin can confirm it, `0` to `2592000000` (30 days). Default 1 hour, or 7 days once the instance has loaded at least one preloaded page. |
+
+What it does:
+
+- **Your origin decides how long.** A page is used without asking for as long as its own `Cache-Control` or CDN cache header allows a shared cache to, up to `ReaderCacheMaxTtlMs`. After that the Lambda sends the page's `ETag` in `If-None-Match` and uses the page again only if your origin answers `304`. These requests carry `Cache-Control: max-age=0`. If your origin is down, readers get the error, never an old page. A `304` that the Lambda did not ask for is an error too, `502 upstream-error`.
+- **Only pages that anyone may see are kept.** A page with `private`, `no-store`, or `Set-Cookie`, or one that names a header other than `Accept`, `Accept-Language`, or `Accept-Encoding` in `Vary`, such as `Cookie` or `User-Agent`, is optimized each time as before.
+- **Formats and clients never mix.** HTML for the named readers, Markdown for them, and Markdown for [other clients](#opt-in-agent-routing) are three separate caches. Browsers, crawlers, observed agents, and any request that Marque passes through never touch one.
+- **`Accept` counts as your origin sees it.** If your page varies on `Accept` or `Accept-Language`, each value gets its own copy, at most 4 per page. With `FetchHtmlForActions=true`, all readers that want Markdown of a page with an action share one, because your origin gets `Accept: text/html` for all of them.
+- **Nothing outside changes.** Every response is still `Cache-Control: private, no-store`, and [analytics](#opt-in-response-analytics) counts a cached page like any other. `processingUs` is `null` for it, because core did no work.
+
+**Memory.** Each of the up to three caches holds at most 64 pages and 4 MiB, and no page over 512 KiB. That fits the default `ReaderMemorySize` of 256 MB for ordinary pages. Check `Max Memory Used` in the `REPORT` log line after you turn it on.
+
+**There is no purge.** If you must withdraw a page at once, deploy with `ReaderCache=false`, or set `ReaderCacheMaxTtlMs=0` in advance for a site where a few minutes matter.
+
+### Preload pages
+
+A new instance starts with an empty cache, so its first reader waits for a whole page to be fetched and optimized. You can put optimized pages in the zip instead. **A preloaded page is never served unasked:** your origin has to confirm it with a `304` first. That saves the download and core's work, not the trip to your origin. If the page has changed, the reader gets the new one in the same request.
+
+Each page needs an `ETag`, and your origin must answer `If-None-Match` with `304`.
+
+1. Capture the pages exactly as the Lambda would fetch them: from the origin domain, with `Accept: text/html`, `Accept-Encoding: identity`, `User-Agent: Marque-Origin-Fetch/1`, and `x-marque-origin-fetch: 1`. Save them in `snapshots.json`, with the body uncompressed. This file works as it is:
+
+   ```json
+   {
+     "schema": "marque.aws.preload-snapshots.v1",
+     "capturedAt": "2026-12-20T12:00:00Z",
+     "entries": [
+       {
+         "path": "/pricing",
+         "accept": "text/html",
+         "headers": {
+           "content-type": "text/html; charset=utf-8",
+           "cache-control": "public, max-age=0, must-revalidate",
+           "etag": "\"v1\"",
+           "vary": "Accept-Encoding, Accept"
+         },
+         "body": "<!doctype html><html lang=\"en\"><head><title>Pricing</title><style>.plan{display:grid;gap:16px;padding:24px}</style></head><body><main><h1>Pricing</h1><p>The Team plan costs $20 per person each month.</p></main><script src=\"/app.js\"></script></body></html>"
+       }
+     ]
+   }
+   ```
+
+   `accept` and `acceptLanguage` say what the page was captured with, and `null` means without that header. Both are optional unless the page names the header in `Vary`. `status` can only be `200`. Use `bodyBase64` in place of `body` for a page that is not UTF-8.
+
+2. Make the preload. This runs offline and checks every page with the real handler, first as it is fetched and then as a new Lambda would confirm it:
+
+   ```sh
+   npm run preload -- --snapshots ./snapshots.json --out ./marque.preload.json \
+     --origin-base-url https://origin.example.com \
+     --public-paths '["/pricing"]' --routes '["/pricing"]' --representations html
+   ```
+
+3. Build with it, and deploy that build with `ReaderCache=true`:
+
+   ```sh
+   npm run build -- --public-paths '["/pricing"]' --preload ./marque.preload.json
+   ```
+
+Add these to step 2 when your stack uses them, and `--actions` and `--markdown-by-accept` to step 3 as well:
+
+| Generator option | When |
+| --- | --- |
+| `--site-origin https://www.example.com` | Your stack sets `PublicSiteOrigin`. Markdown and actions need it |
+| `--markdown` | `Markdown=true`. Add `markdown` to `--representations` to preload Markdown too. If your page has `Accept` in `Vary`, that needs a second snapshot, captured with `"accept": "text/markdown"` |
+| `--markdown-by-accept` | Your build has it. Needs `--markdown`. Its pages are `markdown-by-accept` in `--representations` |
+| `--actions ./site-actions.json` | `SiteActions=true`, with the same file as your build |
+| `--fetch-html-for-actions` | `FetchHtmlForActions=true`. On a page with an action, one snapshot with `"accept": "text/html"` is then enough for HTML and Markdown |
+| `--max-response-bytes` | `MaxResponseBytes` is below 1 MiB |
+
+`--origin-base-url` is `https://` and your `SiteOriginDomain`, followed by `OriginPathPrefix` if you set one.
+
+And these to choose what is in the file:
+
+| Generator option | Meaning |
+| --- | --- |
+| `--routes`, `--representations` | Only these paths and kinds. Default: every public path, and every kind that the settings allow |
+| `--accept-html`, `--accept-markdown`, `--accept-language` | The header values that your readers send, for pages that vary on them. Repeat an option for more than one. Default `text/html`, `text/markdown`, and none. A reader that sends another value gets the page as without a preload |
+| `--max-stale-revalidate-ms` | How long after `capturedAt` the pages can be used. Default 7 days. For longer, raise `ReaderCacheMaxStaleRevalidateMs` too |
+| `--captured-at` | Replaces `capturedAt` in the snapshots |
+| `--cache-namespace`, `--cache-version` | Only for a handler of your own that sets them. A built Lambda has neither, so the build refuses such a file |
+
+**Make a new preload whenever something behind it changes:** the pages, `core/`, `cache/`, or `handler.mjs`, the actions, the origins, or any of the settings above. The file records them all. The build refuses a file that does not match its code, paths, actions, or `--markdown-by-accept`, and leaves `dist/` as it was. The Lambda refuses one that does not match the stack's own settings, and then serves pages as without a preload, never an error. With `TimingSampleRate` above 0, it logs one line with `"code":"preload_rejected"` and the reason. The same input always gives the same file, which holds at most 4 MiB.
+
+Keep `snapshots.json` and `marque.preload.json` out of version control, because they hold whole pages. `.gitignore` here already names both.
+
+### Turn the cache off
+
+Deploy with `ReaderCache=false`. That is a complete rollback, whatever the other parameters say: the Lambda then neither loads the cache's code nor opens the preload, and holds no pages. `ReaderCachePreload=false` ignores only the preloaded pages. Neither needs a build or a cache invalidation.
+
+### In code
+
+A custom handler can pass `cache` to `createHandler()`: `true`, or an object with the options of [`createCompactHtmlCache()`](../../cache/README.md), such as `maxEntries`, a shared `store`, and `frontCache`. See the [contract](lambda-url-v2.contract.md#page-cache). A preload goes only into the handler's own memory, so `cache.preload` cannot be combined with `store` or `frontCache`.
+
+## Opt-in stage timing
+
+To see where the time of a request goes, let the Lambda time a share of them:
+
+```sh
+sam deploy ... --parameter-overrides 'SiteOriginDomain=origin.example.com' 'TimingSampleRate=0.05'
+```
+
+`TimingSampleRate` (`MARQUE_TIMING_SAMPLE_RATE`) is a share from `0`, the default and off, to `1`, every request. Each sampled request that gets as far as your origin or the cache writes one JSON line to the log group:
+
+```json
+{"schema":"marque.aws.timing.v1","ts":"2026-12-21T17:51:16Z","page":"/pricing","result":"compact","format":"html","cache":"miss","preloaded":false,"originStatus":200,"originFetches":1,"totalUs":48210,"originHeadersUs":31877,"bodyReadUs":9120,"compactUs":3954,"cssUs":1876,"actionsUs":642,"markdownUs":null}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `page` | The page ID, as in [analytics](#opt-in-response-analytics), or `null` for a path that is not a safe one |
+| `result`, `format` | `compact`, `original`, or `error`, and `html` or `markdown` for a compact page |
+| `cache` | `off`, `bypass` (a request that may not use the cache), `miss`, `hit`, `revalidated` (confirmed with a `304`), or `coalesced` (shared another request's fetch) |
+| `preloaded` | `true` when this was the first use of a preloaded page |
+| `originStatus`, `originFetches` | The last status from your origin, and how many requests it took. `2` means that a `304` could not be used |
+| `totalUs` | From the first step towards your origin to the finished response |
+| `originHeadersUs` | Waiting for your origin's response headers, over all fetches |
+| `bodyReadUs` | Downloading the page |
+| `compactUs`, `cssUs`, `actionsUs`, `markdownUs` | Core's own work: compact HTML, checking which content CSS hides, actions, and Markdown |
+
+Times are whole microseconds of elapsed time, and `null` when a step did not happen or its time is not known. **Core's four stages are separate and never overlap,** so any one of them can be the longest, and you can add them up. Their sum is less than `totalUs`, which also covers the fetch and steps that have no field.
+
+A line never holds a URL, query string, header, user agent, address, request ID, or error text. Timing is diagnostic only: it changes no page and no analytics event, and a clock, hook, or log that fails costs a measurement, never a response. In code, `createHandler()` takes `timingSampleRate`, `onTiming(summary)`, and `timingJsonLog`.
+
+```
+filter schema = "marque.aws.timing.v1"
+| stats count(*) as requests, pct(totalUs, 50) as p50, pct(totalUs, 95) as p95, avg(originHeadersUs) as origin by page, cache, format
+```
 
 ## Opt-in response analytics
 
@@ -618,7 +763,8 @@ Every step reverses cleanly with no cache invalidation because nothing Marque se
 - For a full rollback on option A, delete the Marque exact-path behaviors (reverting those paths to `DefaultCacheBehavior`), remove origin `marque-reader-lambda`, and run `sam delete --stack-name marque`.
 - For option B, run `sam delete --stack-name marque-test` or `aws cloudformation delete-stack --stack-name marque-test`.
 - To remove only the [site actions](#turn-them-off), deploy with `SiteActions=false`.
-- For a bad Lambda release, redeploy the previous zip or template because the functions hold no state.
+- To turn off only the [page cache](#turn-the-cache-off) and its preloaded pages, deploy with `ReaderCache=false`.
+- For a bad Lambda release, redeploy the previous zip or template. The functions hold no state besides the optional page cache, which is only in the memory of a running instance.
 
 ## Architecture and request rules
 
@@ -637,6 +783,8 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 - **Regional Lambda for body access.** CloudFront Functions and Lambda@Edge response triggers cannot read origin response bodies. A regional Lambda fetches the approved origin itself and scales to zero while idle.
 - **Reader memory and CPU.** The stack parameter `ReaderMemorySize` sets the reader Lambda's memory: 256 MB by default, or any whole number from 128 to 10240 that your account and region support. It changes neither the consumer Lambda nor any environment variable. Lambda allocates CPU in proportion to memory, so if your pages are large, try a few sizes and compare `processingUs` ([analytics](#opt-in-response-analytics) with `Metrics=true`) and `Duration` in Lambda's `REPORT` log line with the cost in GB-seconds, memory × billed duration. More memory can cut the time when processing dominates. When waiting for your origin dominates, it mostly raises the GB-seconds.
 - **No shared cache on enrolled paths.** `Managed-CachingDisabled` prevents browser and reader responses from mixing in either order. Every OAC Lambda response also returns `Cache-Control: private, no-store`, including unoptimized fallbacks, so even a custom cache policy partitioned by `x-marque-variant` keeps the `reader` and `observe` partitions empty.
+- **Optional page cache.** With [`ReaderCache=true`](#opt-in-page-cache), optimized pages stay in the memory of the Lambda instance that made them. The cache is asked only after every check below has let a request through, and CloudFront still stores nothing.
+- **Reserved headers.** A compact page never carries your origin's own response headers whose names start with `x-marque-` or `x-lab-`. A page that is passed on unchanged keeps them.
 - **Reader eligibility.** The viewer-request function routes to `reader` only when the request is a `GET` on an exact case-sensitive enrolled path, carries an empty query string (bare `?` counts as empty in both layers), matches `core.isReader`, has no cookies, no `Authorization` or `Proxy-Authorization`, none of `core.UNSAFE_REQUEST_HEADERS` (including preview, bypass, and the 7 Next.js/RSC headers read from core at build time), none of the conditional headers below, no `x-marque-origin-fetch` loop guard, and a well-formed `Cache-Control` without a `no-transform` directive. [Agent routing](#opt-in-agent-routing) replaces only the `core.isReader` condition. Any exception or malformed header falls back to `origin`.
 - **Conditional requests.** A request with `If-Match`, `If-None-Match`, `If-Modified-Since`, or `If-Unmodified-Since` is never optimized, because a compact copy has no `ETag` or `Last-Modified` of its own. The viewer-request function sends it straight to your site origin, which answers `304`, `412`, or the full page. If one reaches the Lambda anyway, the Lambda passes it through with those four headers and returns your origin's answer. It never sends them on a request it may optimize.
 - **Credential isolation.** Because OAC (`always`) replaces viewer `Authorization` with SigV4, the viewer-request function routes every credentialed request to your site origin before signing. For `AWS_IAM` Function URLs, Lambda validates SigV4, strips `Authorization`, and populates `requestContext.authorizer.iam`. `handler.mjs` accepts service auth only when `authorizer.iam` carries an identity and `Authorization` is absent (or `AWS4-HMAC-SHA256 ...` from a local proxy). Outbound origin fetches copy only `accept` and `accept-language` (plus the conditional headers on a pass-through), set `user-agent: Marque-Origin-Fetch/1`, `accept-encoding: identity`, and `x-marque-origin-fetch: 1`, and strip all cookies, credentials, and `x-amz-*` headers.
@@ -646,7 +794,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 
 ## Unverified live AWS checks
 
-Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, 8 to 12 only with `AnalyticsDurable=true`, 13 with [agent routing](#opt-in-agent-routing), and 14 with [site actions](#opt-in-site-actions).
+Everything above is verified offline against models built from AWS documentation and has not yet been tested on a live AWS account. Check these points on your first live deploy: the first seven for every stack, 8 to 12 only with `AnalyticsDurable=true`, 13 with [agent routing](#opt-in-agent-routing), 14 with [site actions](#opt-in-site-actions), and 15 and 16 with the [page cache](#opt-in-page-cache).
 
 1. Confirm the exact `requestContext.authorizer.iam` fields Lambda populates for OAC-signed calls (the handler requires any one non-empty field among `accountId`, `userArn`, `callerId`, `callerIdentity`, `userId`, or `accessKey`).
 2. Confirm whether Lambda strips `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` alongside `authorization` (the handler never relays them upstream either way).
@@ -662,3 +810,5 @@ Everything above is verified offline against models built from AWS documentation
 12. With SNS, confirm that a message in `AnalyticsQueue` is the bare `marque.queue.v1` body, and remove `AnalyticsQueuePolicy` on a test stack to confirm that `AnalyticsSubscriptionDeadLetterQueue` gets the same bare body.
 13. With `--observe-agents` or `--markdown-by-accept`, check the function's `ComputeUtilization` metric in CloudWatch, because it runs more code. Then confirm that a page load in Chrome, Safari, and Firefox does not add a Lambda invocation, and that `GPTBot/1.0` with `--observe-agents` does.
 14. With `--actions`, confirm that `sam deploy` uploads `marque.actions.json` with the function, that a reader's copy of the page has the form while a browser's does not, that the form's endpoint answers without invoking the Lambda, and that `SiteActions=false` removes the form.
+15. With `ReaderCache=true` and `TimingSampleRate=1`, request a page twice as a reader and confirm that the second line says `hit` or `revalidated`, that your origin answers the Lambda's `If-None-Match` with `304`, and that `Max Memory Used` stays well below `ReaderMemorySize`.
+16. With `--preload`, confirm that `sam deploy` uploads `marque.preload.json` with the function, that the first request after a cold start says `"preloaded":true`, and that no `preload_rejected` line appears. Compare `Init Duration` and the first `Duration` with those of a build without it.
