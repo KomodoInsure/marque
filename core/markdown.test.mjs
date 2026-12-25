@@ -1052,7 +1052,7 @@ test("hostile input near the size cap converts in linear time", () => {
 });
 
 test("gaps, rules, footnote boxes and nested inline elements take linear time, or stop at a limit", () => {
-  const started = performance.now();
+  const started = process.cpuUsage();
   const reason = body => inspectMarkdown(page(`<p>${FILLER}</p>${body}`), { url: URL_ }).reason;
   assert.equal(reason(`a${"<input>".repeat(140_000)}`), "ok");
   assert.equal(htmlToMarkdown(page(`${"<hr>".repeat(190_000)}<p>${FILLER}</p>`, "")), `${FILLER}\n`);
@@ -1061,7 +1061,7 @@ test("gaps, rules, footnote boxes and nested inline elements take linear time, o
   assert.equal(reason(`${"<span>".repeat(110)}${"<b>1</b>".repeat(60_000)}`), "too_deep");
   assert.equal(reason(`${"<sup>".repeat(110)}${"<b>1</b>".repeat(60_000)}<a href=/x>1</a>`), "too_deep");
   assert.equal(reason(`${"<span>".repeat(110)}${"<b>1</b>".repeat(1_000)}`), "ok");
-  assert.ok(performance.now() - started < 8_000);
+  assert.ok(process.cpuUsage(started).user < 8_000_000);
 });
 
 // ---------------------------------------------------------------------------

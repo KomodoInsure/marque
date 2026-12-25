@@ -964,7 +964,7 @@ test("long whitespace in an address and large style sheets take linear time", ()
 });
 
 test("many rules that read one long attribute take linear time", () => {
-  const started = performance.now();
+  const started = process.cpuUsage();
   const long = "Ab".repeat(250_000);
   const read = (css, attrs) => extract(`<style>${css}</style>${form("<input name=q>", `action="/go" ${attrs}`)}`).reason;
   read("[data-x]{display:none}".repeat(19_000), `data-x="${"&amp;".repeat(100_000)}&foo;"`);
@@ -972,7 +972,7 @@ test("many rules that read one long attribute take linear time", () => {
   // Reading the value costs steps, so that a limit stops it.
   assert.equal(read("[data-x*=zz]{display:none}".repeat(19_000), `data-x="${long}"`), "too_many_css_rules");
   assert.equal(read("[data-x~=zz]{display:none}".repeat(19_000), `data-x="${"b ".repeat(250_000)}"`), "too_many_css_rules");
-  assert.ok(performance.now() - started < 8_000);
+  assert.ok(process.cpuUsage(started).user < 8_000_000);
 });
 
 test("selectors are limited for the whole page", () => {

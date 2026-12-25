@@ -34,6 +34,16 @@ const NEGATED_JS = new RegExp(
 
 const SVG_HTML = new Set(["foreignobject", "desc", "title"]); // their content is HTML
 const MATH_TEXT = new Set(["mi", "mo", "mn", "ms", "mtext"]); // likewise
+// Names that mean something in <svg> or <math> only, and nothing at all in HTML.
+const FOREIGN_ONLY = new Set(
+  ("animate animatemotion animatetransform circle clippath defs desc ellipse filter foreignobject g line lineargradient marker mask metadata mpath path pattern " +
+    "polygon polyline radialgradient rect set stop switch symbol text textpath tspan use view " +
+    "feblend fecolormatrix fecomponenttransfer fecomposite feconvolvematrix fediffuselighting fedisplacementmap fedistantlight fedropshadow feflood " +
+    "fefunca fefuncb fefuncg fefuncr fegaussianblur feimage femerge femergenode femorphology feoffset fepointlight fespecularlighting fespotlight fetile " +
+    "feturbulence " +
+    "annotation annotation-xml maction menclose merror mfenced mfrac mi mmultiscripts mn mo mover mpadded mphantom mprescripts mroot mrow ms mspace msqrt " +
+    "mstyle msub msubsup msup mtable mtd mtext mtr munder munderover none semantics").split(" "),
+);
 const MAX_NESTED = 256; // open elements inside <svg>/<math>
 const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 const CHROME = new Set(["header", "nav", "footer"]);
@@ -602,12 +612,15 @@ function tokenize(s, minText, stats, emit, emitSpan) {
   // browser reads the content by the rules for HTML, as in <foreignObject>.
   const nested = [];
   const nestedNames = new Map(); // name -> how many of them are in it
+  const htmlNames = new Set(); // names in FOREIGN_ONLY that the page used for an HTML element
   let unsure = false; // broken nesting around <svg>/<math>: parsers may disagree from here on
-  let select = false; // in <select>, where parsers disagree on which tags count
+  // In <select>, where parsers disagree on which tags count: 1 + how much of `nested` is around it. Else 0.
+  let select = 0;
   let rawNoscriptEnd = -1; // where a browser that runs scripts ends the open <noscript>
   let hasNoscriptEnd = true; // false once none is left on the page
   let dangling = ""; // "<" or "&" when the last kept text could join what follows a removed node
-  // Open <template> elements, innermost last: true when inert. A plain
+  // Open <template> elements, innermost last: { inert, select, depth }, the last two
+  // being `select` and the length of `nested` where it starts. A plain
   // <template> is inert (never rendered without script), so its contents are
   // kept verbatim and never count as visible text. A Declarative Shadow DOM
   // <template shadowrootmode="open|closed"> renders without script and is handled normally.
@@ -825,6 +838,7 @@ function tokenize(s, minText, stats, emit, emitSpan) {
   const openNested = ({ name, attrs, selfClosing }) => {
     const parent = nested[nested.length - 1];
     const isRoot = name === "svg" || name === "math";
+    if ((!parent || parent.html) && FOREIGN_ONLY.has(name)) htmlNames.add(name);
     if (!parent && !isRoot) return;
     const byHtml = !parent || (parent.html && !(parent.ns === "math" && MATH_TEXT.has(parent.name) && (name === "mglyph" || name === "malignmark")));
     let ns = byHtml ? (isRoot ? name : "html") : parent.ns;
@@ -840,17 +854,32 @@ function tokenize(s, minText, stats, emit, emitSpan) {
   const closeNested = name => {
     if (nested.length === 0) return;
     if (!nestedNames.get(name)) {
+      if (FOREIGN_ONLY.has(name) && !htmlNames.has(name)) return; // closes nothing, as in "<path/></path>"
       unsure = true;
       if (name === "p" || name === "br") breakOut(); // as their start tags do
       return;
     }
-    // An end tag reaches no further than the elements of its own kind.
+    // An end tag does not reach out of a <template>.
+    const from = templates.length > 0 ? templates[templates.length - 1].depth : 0;
+    if (from > 0 && !nested.slice(from).some(element => element.name === name)) throw new Fallback();
+    // Nor further than the elements of its own kind.
     const isHtml = nested[nested.length - 1].ns === "html";
     for (let isFound = false; !isFound; popNested()) {
       const last = nested[nested.length - 1];
       if ((last.ns === "html") !== isHtml) unsure = true;
       isFound = last.name === name;
     }
+  };
+  /** Whether `</template>` ends the innermost <template> in HTML, and not one in <svg> or <math>. */
+  const endsTemplate = () => {
+    if (templates.length === 0) return false;
+    let isOther = unsure;
+    for (let k = nested.length - 1; k >= templates[templates.length - 1].depth; k--) {
+      if (nested[k].name === "template") return false;
+      if (nested[k].ns !== "html") isOther = true; // an unclosed <svg> or <math> in it
+    }
+    if (isOther) throw new Fallback();
+    return true;
   };
   // End of a <script> or <style>, by the rules for where it is. When that is in
   // doubt, both sets of rules must agree.
@@ -937,25 +966,32 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       if (name === "noscript" && noscript) noscript--;
       const wasInert = inert > 0;
       const wasHidden = hidden > 0;
-      if (name === "select") select = false;
-      if (name === "template" && templates.length > 0 && !nestedNames.get(name)) {
-        if (nested.length > 0 || unsure) throw new Fallback(); // an unclosed <svg> or <math> in it
-        if (templates.pop()) inert--;
+      if (name === "template" && endsTemplate()) {
+        const template = templates.pop();
+        if (template.inert) inert--;
+        select = template.select;
+        while (nested.length > template.depth) popNested();
+      } else {
+        if (!foreign && !wasInert && frames.length) closeElement(name);
+        closeNested(name);
+        // Neither the end of another <select> inside <svg> nor one in a <template> closes a <select> around that.
+        if (name === "select" && nested.length < select) select = templates.length > 0 ? templates[templates.length - 1].select : 0;
       }
-      else if (!foreign && !wasInert && frames.length) closeElement(name);
-      closeNested(name);
       if (tagToken) tagToken(tag, wasInert, wasHidden, i);
       i = tag.next;
       continue;
     }
 
-    if (name === "template" && !foreign) {
+    // Browsers skip <style> and the like in a <frameset>, and read their content as markup.
+    if (name === "frameset" && !inert) throw new Fallback();
+
+    if (name === "template" && !isForeign) {
       // Only shadowrootmode="open" or "closed" (ASCII case-insensitive, no
       // trimming) declares a shadow root; any other value is a plain template.
       const mode = String(tag.attrs.get("shadowrootmode") ?? "").toLowerCase();
       const isInert = inert > 0 || (mode !== "open" && mode !== "closed");
       if (!inert) addId(tag.attrs.get("id")); // React's <template id="B:0"> is itself inert
-      templates.push(isInert);
+      templates.push({ inert: isInert, select, depth: nested.length });
       if (isInert) inert++;
       if (tagToken) tagToken(tag, isInert, hidden > 0, i);
       i = tag.next;
@@ -1069,8 +1105,8 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       if (!VOID.has(name)) openElement(name, tag.attrs, selfHidden);
     }
     if (tagToken) tagToken(tag, inert > 0, hidden > 0 || selfHidden, i);
+    if (name === "select" && !isForeign) select ||= nested.length + 1;
     openNested(tag);
-    if (name === "select" && !isForeign) select = true;
     if (name === "noscript") {
       noscript++;
       if (rawNoscriptEnd === -1 && hasNoscriptEnd && (!isForeign || unsure || select)) {

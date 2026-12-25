@@ -15,10 +15,11 @@ const ELEMENTS = ["svg", "math", "foreignObject", "desc", "title", "mi", "mtext"
 const PIECES = ["<!--", "-->", "--!>", "<!-- c -->", "<!---->", "<![CDATA[", "]]>", "<", "&", "&lt", "lt;", "amp;", "img evil>", "<img evil>", '<img title="', '">',
   "<a title='", "'>", "<?x>", "<!x>", "</>", "</ x>", "<style>", "</style>", "<script>", "</script>", "<script/>", "<style/>", "<svg/>", "<link rel=stylesheet>",
   '<annotation-xml encoding="text/html">', "<br>", "</p>", "</br>", "<font color=x>", "<meta>", "x", " ", ">", '"', "=", "<input>", "<path/>", "<svg>", "</svg>",
-  "<math>", "</math>", "<foreignObject>", "</foreignObject>", "<!--<script>", '<b style="color:red">', "<b style=color:red"];
+  "<math>", "</math>", "<foreignObject>", "</foreignObject>", "<!--<script>", '<b style="color:red">', "<b style=color:red", "</path>", "</g>", "</select>", "</template>",
+  "<frameset>", "<frame evil>"];
 
 function randomPage({ below, pick }) {
-  let html = TEXT;
+  let html = below(8) === 0 ? "" : TEXT; // <frameset> counts only before any text
   const open = [];
   for (let n = 3 + below(12); n > 0; n--) {
     const kind = below(10);
@@ -28,7 +29,7 @@ function randomPage({ below, pick }) {
     } else if (kind < 6 && open.length > 0) html += `</${open.splice(open.length - 1 - below(Math.min(2, open.length)), 1)[0]}>`;
     else html += pick(PIECES);
   }
-  return html;
+  return html.startsWith(TEXT) ? html : html + TEXT;
 }
 
 /** Runs in the browser. Returns [index, new live elements, whether the documents differ] of each bad pair. */
@@ -43,7 +44,7 @@ function comparePairs(pairs) {
         if (e.localName === "template" && e.content) normalize(e.content, isScripted);
       }
     }
-    const comments = document.createNodeIterator(root, NodeFilter.SHOW_COMMENT);
+    const comments = document.createNodeIterator(root, NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_PROCESSING_INSTRUCTION); // "<?x>" is either
     const found = [];
     for (let c; (c = comments.nextNode()); ) found.push(c);
     for (const c of found) c.remove();
@@ -105,7 +106,7 @@ result.textContent = "@@" + JSON.stringify(bad) + "@@";
     const { stdout, error } = spawnSync(browser, args, { encoding: "utf8", maxBuffer: 2 ** 29, timeout: 300_000 });
     const match = /<pre>@@(.*)@@<\/pre>/s.exec(stdout ?? "");
     if (!match) throw new Error(`the browser gave no result${error ? `: ${error.message}` : ""}`);
-    const show = i => `${JSON.stringify(list[i][0].slice(TEXT.length))} became ${JSON.stringify(list[i][1].slice(TEXT.length))}`;
+    const show = i => list[i].map(html => JSON.stringify(html.replace(TEXT, "[text]"))).join(" became ");
     const bad = JSON.parse(match[1]);
     return {
       checked: list.length,

@@ -1,7 +1,7 @@
 // Pages where a browser and a tokenizer can disagree about what is markup.
 //
 // The danger is text that turns into markup once something next to it is removed. In each attack,
-// `evil` is an attribute of an element that a browser does not create from the original page.
+// `evil` is an attribute of an element that some browser does not create from the original page.
 import { extractActions, optimizeHtml } from "../../core/index.mjs";
 
 export const TEXT = "<p>Plenty of ordinary visible page text goes here for the shell check.</p>";
@@ -23,6 +23,9 @@ export const ATTACKS = {
   svgBreakoutTitle: ['<svg><p><title><!--</title><img title="--></title><img evil>">'],
   svgUnclosedInHtml: ["<svg><foreignObject><div></svg></div></foreignObject><style><!--</style><img evil>--></style></svg>"],
   mathTextGlyph: ['<math><mtext><table><mglyph><style><!--</style><img title="--></style><img evil>">', '<math><mtext><table><mglyph><img title="--></style><img evil>">'],
+  // Parsers disagree about <style> in <select>, and another `</select>` does not end it.
+  selectTemplate: ["<select><template></select></template><style><!--</style></select><img evil>--></style>"],
+  selectInSvg: ["<select><svg><select></select></svg><style><!--</style></select><img evil>--></style>"],
   // Raw text where scripts run, ordinary content where they do not.
   noscriptComment: ['<noscript><!--</noscript><img title="--></noscript><img evil>">'],
 };
@@ -36,6 +39,10 @@ export function runParser() {
     if (actual !== expected) failures.push(`${label}: ${JSON.stringify(actual)}, not ${JSON.stringify(expected)}`);
   };
   for (const [name, [body, expected = body]] of Object.entries(ATTACKS)) check(optimizeHtml(TEXT + body), TEXT + expected, name);
+
+  // Only without text before it does a browser accept <frameset>, and then it reads what is in <style> as markup.
+  const frames = `<frameset>${TEXT}<style><!--</style><frame evil>--></style></frameset>`;
+  check(optimizeHtml(frames), frames, "frameset");
 
   const form = '<form action="search"><input name="q"><button>Go</button></form>';
   const endpoints = html => extractActions(TEXT + html, { url: "https://site.example/dir/page" }).actions.map(action => action.endpoint).join();
