@@ -19,13 +19,10 @@ import { overlayBuildOutput } from "../adapters/vercel/overlay.mjs";
 import { SECURITY_HEADERS, pageFile } from "./app.mjs";
 import { listAssets, loadAsset, renderSite } from "./files.mjs";
 import { ENROLLED_PATHS } from "./lib/render.mjs";
+import { exactOrigin } from "./origin.mjs";
 
 const MARKER = ".marque-site.json"; // says that this script made the folder, so it may replace it
 const json = value => `${JSON.stringify(value, null, 2)}\n`;
-const exactOrigin = value => {
-  if (!URL.canParse(value) || !/^https?:$/.test(new URL(value).protocol) || new URL(value).origin !== value) throw new TypeError("site: --site-origin must be an exact origin, such as https://marque.example");
-  return value;
-};
 
 /**
  * @param {{ siteOrigin: string, outDir: string, vercel?: boolean }} options `outDir` must be
@@ -33,7 +30,7 @@ const exactOrigin = value => {
  * @returns {Promise<{ publicDir: string, files: string[], vercelDir: string | null, overlay: object | null }>}
  */
 export async function buildSite({ siteOrigin, outDir, vercel = false }) {
-  const origin = exactOrigin(siteOrigin);
+  const origin = exactOrigin(siteOrigin, "--site-origin");
   const { pages, actions } = await renderSite(origin);
   const files = new Map(Object.entries(pages).map(([path, html]) => [pageFile(path), html]));
   for (const path of await listAssets()) files.set(path, await loadAsset(path));

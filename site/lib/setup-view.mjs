@@ -9,6 +9,7 @@ const block = ({ title, note, code }) => `<section class="snippet"><div class="s
 export function renderPlan(plan) {
   return [
     ...plan.files.map(({ name, note, code }) => block({ title: name, note, code })),
+    `<p class="folder">${escapeHtml(plan.folder)}</p>`,
     ...plan.run.map(block),
     `<section class="limits-list"><h3>Limits of this setup</h3><ul>${plan.caveats.map(caveat => `<li>${escapeHtml(caveat)}</li>`).join("")}</ul></section>`,
     ...plan.verify.map(block),

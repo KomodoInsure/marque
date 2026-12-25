@@ -37,7 +37,7 @@ export function selectTab(list, chosen) {
   }
 }
 
-/** Page source with the removed parts struck out. Long pages are cut, and say so. */
+/** Page source with the removed parts struck out and an added one marked. Long pages are cut, and say so. */
 export function markedSource(segments, limit = 60_000) {
   const fragment = document.createDocumentFragment();
   let left = limit;
@@ -45,7 +45,7 @@ export function markedSource(segments, limit = 60_000) {
     if (left <= 0) break;
     const part = text.length > left ? text.slice(0, left) : text;
     left -= part.length;
-    fragment.append(kind === null ? part : el("del", { class: `k-${kind}` }, part));
+    fragment.append(kind === null ? part : kind === "added" ? el("ins", {}, part) : el("del", { class: `k-${kind}` }, part));
   }
   if (left <= 0) fragment.append(el("p", {}, "The rest is left out here to keep the page quick. The counts cover all of it."));
   return fragment;

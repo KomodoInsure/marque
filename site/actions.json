@@ -106,59 +106,5 @@
       }
     ],
     "submit": "Estimate"
-  },
-  {
-    "path": "/setup",
-    "title": "Estimate a Kestrel plan",
-    "description": "Prices a plan of Kestrel, the fictional product on this site's demo page. Read-only.",
-    "endpoint": "/api/plan-estimate",
-    "fields": [
-      {
-        "name": "plan",
-        "label": "Plan",
-        "type": "select",
-        "required": true,
-        "options": [
-          {
-            "value": "free",
-            "label": "Free"
-          },
-          {
-            "value": "starter",
-            "label": "Starter"
-          },
-          {
-            "value": "team",
-            "label": "Team"
-          }
-        ]
-      },
-      {
-        "name": "seats",
-        "label": "Seats",
-        "type": "number",
-        "required": true,
-        "min": 1,
-        "max": 500,
-        "step": 1
-      },
-      {
-        "name": "billing",
-        "label": "Billing",
-        "type": "select",
-        "options": [
-          {
-            "value": "monthly",
-            "label": "Monthly"
-          },
-          {
-            "value": "annual",
-            "label": "Annual, ten months for twelve"
-          }
-        ],
-        "default": "monthly"
-      }
-    ],
-    "submit": "Estimate"
   }
 ]

@@ -61,6 +61,18 @@ export function readActions(text, { path, url }) {
   }
 }
 
+/**
+ * What the actions box holds after an edit elsewhere on the page. `sample` is the list the page
+ * put there itself. While nobody has changed it, it leaves with the sample page's HTML and follows
+ * the address. A list someone wrote or changed is never touched.
+ * @param {{ text: string, sample: string | null, edited: "html" | "url", pathname?: string }} options
+ */
+export function actionsAfterEdit({ text, sample, edited, pathname }) {
+  if (sample === null || text !== sample) return text;
+  if (edited === "html") return "";
+  return JSON.stringify(JSON.parse(text).map(action => ({ ...action, path: pathname })), null, 2);
+}
+
 /** Everything the playground shows about one page. */
 export async function inspectPage({ html, url, markdown, markdownByAccept, client = "readerMarkdown", actions }) {
   const { pathname } = new URL(url);

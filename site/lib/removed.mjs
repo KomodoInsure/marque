@@ -16,7 +16,9 @@ export const KINDS = Object.freeze({
 const encoder = new TextEncoder();
 export const byteLength = text => encoder.encode(text).byteLength;
 
-const STYLE_ATTRIBUTE = /[\s/]+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+// The lookbehind lets a match start only where a run of spaces starts. Without it, a long
+// run that no style attribute follows is scanned again from each of its characters.
+const STYLE_ATTRIBUTE = /(?<![\s/])[\s/]+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
 
 /**
  * @param {string} html the original page
@@ -89,6 +91,40 @@ export function describeRemoval(html) {
   }
   if (!keep(html.length) || output !== compact.length) return { ...untouched, bytesAfter: byteLength(compact), exact: false };
   return { reason: result.reason, compact, exact: true, bytesBefore, bytesAfter: byteLength(compact), removed, segments };
+}
+
+/**
+ * The segments of describeRemoval() with what core added for a configured action, as a segment of
+ * kind "added". Core puts it in one place, so `served` must be the kept parts with one insertion.
+ * @param {{ kind: string | null, text: string }[]} segments
+ * @param {string} served the compact HTML with the action
+ * @returns {{ kind: string | null, text: string }[] | null} null when `served` is anything else
+ */
+export function markAddition(segments, served) {
+  const kept = segments.filter(({ kind }) => kind === null).map(({ text }) => text).join("");
+  const extra = served.length - kept.length;
+  if (extra < 0) return null;
+  if (extra === 0) return served === kept ? segments : null;
+  let at = 0;
+  while (at < kept.length && kept[at] === served[at]) at++;
+  if (served.slice(at + extra) !== kept.slice(at)) return null;
+  // The same bytes can be cut out one place earlier when the text around them repeats: start at a tag.
+  while (at > 0 && served[at] !== "<" && served[at - 1] === served[at + extra - 1]) at--;
+  const added = { kind: "added", text: served.slice(at, at + extra) };
+  const marked = [];
+  let left = at;
+  let isPlaced = false;
+  for (const segment of segments) {
+    if (isPlaced || segment.kind !== null || segment.text.length < left) {
+      marked.push(segment);
+      if (!isPlaced && segment.kind === null) left -= segment.text.length;
+      continue;
+    }
+    marked.push({ kind: null, text: segment.text.slice(0, left) }, added, { kind: null, text: segment.text.slice(left) });
+    isPlaced = true;
+  }
+  if (!isPlaced) return null;
+  return marked.filter(({ text }) => text !== "");
 }
 
 /** A rough size in tokens: four bytes each. Real tokenizers differ by model and by text. */

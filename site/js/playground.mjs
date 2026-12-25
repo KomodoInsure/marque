@@ -1,7 +1,7 @@
 import { parseMarkdownActions } from "../../core/actions.mjs";
 import { PRESETS, presetById } from "../lib/presets.mjs";
 import { KINDS, estimateTokens } from "../lib/removed.mjs";
-import { CLIENTS, inspectPage, readActions } from "../lib/simulate.mjs";
+import { CLIENTS, actionsAfterEdit, inspectPage, readActions } from "../lib/simulate.mjs";
 import { $, count, el, markedSource, selectTab, tabKeys } from "./dom.mjs";
 
 const REASONS = {
@@ -20,6 +20,7 @@ const REASONS = {
 
 let preset = PRESETS[0];
 let result = null;
+let sample = null; // the action list this page filled in, while the sample HTML it belongs to is there
 const views = { before: "removed", after: "served" };
 
 const json = value => JSON.stringify(value, null, 2);
@@ -154,7 +155,8 @@ function load(chosen) {
   preset = chosen;
   $("html").value = chosen.html;
   $("url").value = chosen.url;
-  $("actions").value = chosen.actions.length > 0 ? json(chosen.actions) : "";
+  sample = chosen.actions.length > 0 ? json(chosen.actions) : null;
+  $("actions").value = sample ?? "";
   $("preset-note").textContent = chosen.note;
   for (const input of document.querySelectorAll('[name="preset"]')) input.checked = input.value === chosen.id;
   run();
@@ -168,9 +170,19 @@ const later = () => { clearTimeout(timer); timer = setTimeout(run, 180); };
 $("html").addEventListener("input", () => {
   if (preset) for (const input of document.querySelectorAll('[name="preset"]')) input.checked = false;
   $("preset-note").textContent = "Your own HTML. It stays in this tab.";
+  $("actions").value = actionsAfterEdit({ text: $("actions").value, sample, edited: "html" });
+  sample = null; // one asked for after this belongs to the reader's own page
   later();
 });
-$("url").addEventListener("input", later);
+$("url").addEventListener("input", () => {
+  const url = readUrl();
+  if (url && sample !== null) {
+    const text = actionsAfterEdit({ text: $("actions").value, sample, edited: "url", pathname: url.pathname });
+    if ($("actions").value === sample) sample = text;
+    $("actions").value = text;
+  }
+  later();
+});
 $("actions").addEventListener("input", later);
 for (const id of ["markdown", "markdownByAccept", "client"]) $(id).addEventListener("change", run);
 $("actions-toggle").addEventListener("click", () => {

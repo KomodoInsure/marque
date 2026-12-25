@@ -10,7 +10,7 @@ const tabs = live.querySelector('[role="tablist"]');
 const numbers = Object.fromEntries(["original", "compact", "markdown"].map(key => [key, Number(live.dataset[key].replaceAll(",", ""))]));
 const NOTES = {
   browser: `This page as you got it. Marque never touches a page load in a browser.`,
-  reader: `This page as an assistant gets it. A browser gets ${count(numbers.original)} bytes.`,
+  reader: `This page as an assistant gets it, with one action added. A browser gets ${count(numbers.original)} bytes.`,
   readerMarkdown: `This page as Markdown. A browser gets ${count(numbers.original)} bytes of HTML.`,
 };
 const SIZE = { browser: numbers.original, reader: numbers.compact, readerMarkdown: numbers.markdown };
@@ -39,20 +39,21 @@ show("reader");
 
 async function readSelf() {
   const canonical = document.querySelector('link[rel="canonical"]').href;
-  const [{ describeRemoval }, { CLIENTS, serve }, html, actions] = await Promise.all([
+  const [{ describeRemoval, markAddition }, { CLIENTS, serve }, html, actions] = await Promise.all([
     import("../lib/removed.mjs"),
     import("../lib/simulate.mjs"),
     fetch("/", { headers: { accept: "text/html" } }).then(response => response.text()),
     fetch("/actions.json").then(response => response.json()),
   ]);
   const markdown = await serve({ html, url: canonical, client: CLIENTS.readerMarkdown, markdown: true, actions });
-  // Start at the body: the style block alone is longer than anyone wants to scroll past.
-  const { segments } = describeRemoval(html);
-  source = { html, markdown: markdown.body, segments: fold(segments) };
+  // The byte count includes the configured action, so the source shown must have it too.
+  const compact = await serve({ html, url: canonical, client: CLIENTS.reader, markdown: true, actions });
+  const segments = markAddition(describeRemoval(html).segments, compact.body);
+  source = { html, markdown: markdown.body, segments: segments ? fold(segments) : [{ kind: null, text: compact.body }] };
   show(tabs.querySelector('[aria-selected="true"]').dataset.client);
 }
 /** Long removed runs, cut to their first lines. */
-const fold = segments => segments.map(segment => (segment.kind && segment.text.length > 420 ? { ...segment, text: `${segment.text.slice(0, 380)}\n[${count(segment.text.length - 380)} more characters removed]` } : segment));
+const fold = segments => segments.map(segment => (segment.kind && segment.kind !== "added" && segment.text.length > 420 ? { ...segment, text: `${segment.text.slice(0, 380)}\n[${count(segment.text.length - 380)} more characters removed]` } : segment));
 readSelf().catch(() => {}); // the numbers and the first line are already on the page
 
 // Pointing at a host shows the file it needs, beside the list.

@@ -37,7 +37,11 @@ export const SINKS = Object.freeze([
 
 const LOG_ONLY = "nginx and Caddy write a log and send nothing. Read the log with marque report, or choose Node.js.";
 const NO_MARKDOWN = "nginx and Caddy serve compact HTML only. Choosing a format by Accept needs the Node.js handler.";
-const NO_SQS = "The guides cover SQS and SNS from AWS or from your own Node code. From an edge function, use an HTTP collector.";
+const NO_SQS = {
+  cloudflare: "The guides cover SQS and SNS from AWS or from your own Node code. From a Worker, use an HTTP collector.",
+  nextjs: "The Next.js guide covers HTTP collectors and PostHog, not SQS or SNS. The route runs on Node.js, so marque/analytics/aws can load there, but Marque has no tested setup for it.",
+  vercel: "The overlay adds an edge function, and it has flags for an HTTP collector and PostHog only.",
+};
 const AWS_QUEUE = "On AWS a Lambda can freeze once it answers, so the stack puts SQS in front of your collector instead. Choose AWS SQS or SNS.";
 
 /** Why a choice is not available on a host, or null. */
@@ -47,12 +51,16 @@ export function unavailable(host, kind, id) {
   if (kind !== "sink" || id === "off" || id === "jsonl") return null;
   if (isServerSnippet) return LOG_ONLY;
   if (host === "aws") return id === "aws" ? null : AWS_QUEUE;
-  return id === "aws" && ["cloudflare", "nextjs", "vercel"].includes(host) ? NO_SQS : null;
+  return id === "aws" ? NO_SQS[host] ?? null : null;
 }
 
 export const DEFAULTS = Object.freeze({ host: "cloudflare", format: "html", actions: false, sink: "off", path: "/pricing", origin: "https://example.com" });
 
-const PATH = /^\/(?:[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*)?$/;
+// nginx, Caddy and the Node.js handler: adapters/static builds their pages, and refuses a path that ends in a slash.
+const PREBUILT = new Set(["nginx", "caddy", "node"]);
+
+// One slash at the end is fine: many sites serve /pricing/ and redirect /pricing.
+const PATH = /^\/(?:[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*\/?)?$/;
 export const isPath = value => typeof value === "string" && value.length <= 120 && PATH.test(value) && !/\/\.\.?(?:\/|$)/.test(value) && !value.startsWith("/api/");
 export function isOrigin(value) {
   if (typeof value !== "string" || value.length > 120) return false;
@@ -64,23 +72,39 @@ export function isOrigin(value) {
   }
 }
 
-/** Known values only, with anything a host cannot do moved to what it can. */
+/**
+ * Known values only, with anything a host cannot do moved to what it can. `adjusted` says,
+ * in a sentence each, what was asked for and not used. It never repeats the input, which may
+ * come from a link someone else wrote.
+ */
 export function normalize(input = {}) {
-  const pick = (list, id, fallback) => (list.some(item => item.id === id) ? id : fallback);
-  const host = pick(HOSTS, input.host, DEFAULTS.host);
-  let format = pick(FORMATS, input.format, DEFAULTS.format);
-  let sink = pick(SINKS, input.sink, DEFAULTS.sink);
   const adjusted = [];
-  const formatProblem = unavailable(host, "format", format);
-  if (formatProblem) { adjusted.push(formatProblem); format = "html"; }
-  const sinkProblem = unavailable(host, "sink", sink);
-  if (sinkProblem) { adjusted.push(sinkProblem); sink = host === "aws" ? "aws" : "jsonl"; }
-  return {
-    host, format, sink, adjusted,
-    actions: input.actions === true,
-    path: isPath(input.path) ? input.path : DEFAULTS.path,
-    origin: isOrigin(input.origin) ? input.origin : DEFAULTS.origin,
+  const nameOf = (list, id) => list.find(item => item.id === id).name;
+  const pick = (list, key, what) => {
+    const fallback = DEFAULTS[key];
+    if (input[key] === undefined || list.some(item => item.id === input[key])) return input[key] ?? fallback;
+    adjusted.push(`That ${what} isn't on the list. This plan uses the default, ${nameOf(list, fallback)}.`);
+    return fallback;
   };
+  const check = (key, isValid, problem) => {
+    if (input[key] === undefined || isValid(input[key])) return input[key] ?? DEFAULTS[key];
+    adjusted.push(`${problem} This plan uses the sample, ${DEFAULTS[key]}.`);
+    return DEFAULTS[key];
+  };
+  const host = pick(HOSTS, "host", "host");
+  let format = pick(FORMATS, "format", "format");
+  let sink = pick(SINKS, "sink", "analytics choice");
+  let path = check("path", isPath, "That page isn't one exact path, such as /pricing.");
+  const origin = check("origin", isOrigin, "That site isn't an https origin without a path.");
+  const formatProblem = unavailable(host, "format", format);
+  if (formatProblem) { format = "html"; adjusted.push(`${formatProblem} This plan uses ${nameOf(FORMATS, format)}.`); }
+  const sinkProblem = unavailable(host, "sink", sink);
+  if (sinkProblem) { sink = host === "aws" ? "aws" : "jsonl"; adjusted.push(`${sinkProblem} This plan uses ${nameOf(SINKS, sink)}.`); }
+  if (PREBUILT.has(host) && path !== "/" && path.endsWith("/")) {
+    path = path.slice(0, -1);
+    adjusted.push(`The static build refuses a path that ends in a slash. This plan enrolls ${path}, so a request for ${path}/ never gets a compact copy.`);
+  }
+  return { host, format, sink, adjusted, actions: input.actions === true, path, origin };
 }
 
 const exampleAction = path => ({
@@ -113,12 +137,15 @@ function sinkModule(sink, { from, siteId, secret, exported = true }) {
   };
 }
 
+/** Where a file on `host` finds an analytics module: a checkout in ./marque, or the installed package. */
+const analyticsFrom = host => (host === "node" ? name => `./marque/analytics/${name}.mjs` : name => `marque/analytics/${name}`);
+
 /** A Node sink that writes to a queue itself, for hosts that can hold a connection open. */
-function queueModule(sink) {
+function queueModule(sink, from) {
   if (sink === "redis") {
     return lines(
       'import { createClient } from "redis"; // node-redis 5 or later, your own dependency',
-      'import { createQueueSink } from "marque/analytics/queue";', 'import { createRedisQueue } from "marque/analytics/redis";', "",
+      `import { createQueueSink } from ${quote(from("queue"))};`, `import { createRedisQueue } from ${quote(from("redis"))};`, "",
       "const client = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disableOfflineQueue: true });",
       'client.on("error", () => console.warn("marque queue: Redis connection failed")); // without this, Node exits', "await client.connect();", "",
       "export const sink = createQueueSink({", "  queue: createRedisQueue({ client }),", '  onError: ({ reason }) => console.warn("marque queue", reason),', "});",
@@ -127,7 +154,7 @@ function queueModule(sink) {
   if (sink === "postgres") {
     return lines(
       'import pg from "pg"; // your own dependency',
-      'import { createPostgresQueue } from "marque/analytics/postgres";', 'import { createQueueSink } from "marque/analytics/queue";', "",
+      `import { createPostgresQueue } from ${quote(from("postgres"))};`, `import { createQueueSink } from ${quote(from("queue"))};`, "",
       "const client = new pg.Pool({ connectionString: process.env.MARQUE_POSTGRES_INGRESS_URL });",
       'client.on("error", () => console.warn("marque queue: Postgres connection failed")); // without this, Node exits', "",
       "export const sink = createQueueSink({", '  queue: createPostgresQueue({ client, environment: "production" }),', '  onError: ({ reason }) => console.warn("marque queue", reason),', "});",
@@ -135,38 +162,103 @@ function queueModule(sink) {
   }
   return lines(
     '// Needs @aws-sdk/client-sqs, your own dependency.',
-    'import { createSqsQueue } from "marque/analytics/aws"; // or createSnsQueue({ topicArn })', 'import { createQueueSink } from "marque/analytics/queue";', "",
+    `import { createSqsQueue } from ${quote(from("aws"))}; // or createSnsQueue({ topicArn }), with @aws-sdk/client-sns`, `import { createQueueSink } from ${quote(from("queue"))};`, "",
     "export const sink = createQueueSink({", "  queue: createSqsQueue({ queueUrl: () => process.env.MARQUE_QUEUE_URL }),", '  onError: ({ reason }) => console.warn("marque queue", reason),', "});",
   );
 }
 
-const REDIS_INGRESS = lines(
-  "# On a server that can reach Redis, from a Marque checkout",
-  "export MARQUE_QUEUE_REDIS_URL=redis://127.0.0.1:6379",
-  "node examples/analytics-queue/ingress.mjs --token-file ingress.token",
-);
-const REDIS_WORKER = lines(
-  "# The worker delivers stored events to your collector",
-  "export MARQUE_QUEUE_REDIS_URL=redis://127.0.0.1:6379",
-  "node examples/analytics-queue/worker.mjs --token-file collector.token \\",
-  "  --collector-url https://collector.example.com/v1/events",
-);
-const POSTGRES_SCHEMA = lines(
-  "# Print the SQL, review it, then run it as the database owner",
-  "node --input-type=module -e 'import * as p from \"marque/analytics/postgres\"; console.log(p.createPostgresSchemaSql(), p.createPostgresGrantsSql())'",
-);
+const COLLECTOR_SINK = "url: () => process.env.MARQUE_COLLECTOR_URL, token: () => process.env.MARQUE_COLLECTOR_TOKEN";
 
-/** What the queues need beside the site, whichever host writes to them. */
-function queueSteps(sink, viaHttp) {
-  if (sink === "redis") return [...(viaHttp ? [{ title: "Run the ingress", code: REDIS_INGRESS }] : []), { title: "Run the worker", code: REDIS_WORKER }];
-  if (sink === "postgres") return [{ title: "Create the table", code: POSTGRES_SCHEMA }];
+/** sink.mjs on a host that runs Node itself. */
+function nodeSink(sink, { from, siteId }) {
+  if (["redis", "postgres", "aws"].includes(sink)) return queueModule(sink, from);
+  const { imports, body } = sinkModule(sink, { from, siteId, secret: name => `process.env.${name}` });
+  return lines(imports, "", body);
+}
+
+/** What takes events out of the queue that `queueModule` fills, as a file beside the site. Redis has its own worker. */
+function deliveryFile(sink, from) {
+  if (sink === "postgres") {
+    return file("forward.mjs", "js", lines(
+      "// One short run, for cron. Runs may overlap.",
+      'import pg from "pg"; // your own dependency',
+      `import { createHttpSink } from ${quote(from("http"))};`, `import { createPostgresForwarder, createPostgresQueue } from ${quote(from("postgres"))};`, "",
+      "const client = new pg.Pool({ connectionString: process.env.MARQUE_POSTGRES_WORKER_URL });",
+      'client.on("error", () => console.warn("marque forwarder: Postgres connection failed")); // without this, Node exits', "",
+      "const forwarder = createPostgresForwarder({",
+      '  queue: createPostgresQueue({ client, consumer: "cron", environment: "production" }),',
+      "  // One try per run: the table keeps the retry schedule.",
+      `  sink: createHttpSink({ ${COLLECTOR_SINK}, maxRetries: 0, maxTotalMs: 5_000 }),`,
+      '  environment: "production",', "});",
+      "const { ok } = await forwarder.runOnce();", "await client.end();", "if (!ok) process.exitCode = 1;",
+    ), "Takes stored events to your collector.");
+  }
+  if (sink === "aws") {
+    return file("consumer.mjs", "js", lines(
+      `import { createSqsBatchHandler } from ${quote(from("aws"))};`, `import { createHttpSink } from ${quote(from("http"))};`, "",
+      `const sink = createHttpSink({ ${COLLECTOR_SINK} });`, "", "export const handler = createSqsBatchHandler({ sink });",
+    ), "A Lambda function that takes events from the queue to your collector.");
+  }
+  return null;
+}
+
+// A step with at: "checkout" runs from the root of a Marque checkout, wherever the site is.
+const REDIS_INGRESS = {
+  title: "Run the ingress", at: "checkout",
+  note: "From the root of a Marque checkout, on a server that can reach Redis. It speaks plain HTTP on 127.0.0.1:8788, and the site only sends to https:, so put a TLS proxy in front of it. On the site, set MARQUE_ANALYTICS_URL to the proxy's address with /v1/events at the end, and MARQUE_ANALYTICS_TOKEN to the token made here.",
+  code: lines(
+    "(umask 077; openssl rand -hex 32 > ~/marque-ingress.token)",
+    "export MARQUE_NODE_REDIS_MODULE=/path/to/node_modules/redis   # node-redis 5 or later",
+    "export MARQUE_QUEUE_REDIS_URL=redis://127.0.0.1:6379",
+    "node examples/analytics-queue/ingress.mjs --token-file ~/marque-ingress.token",
+  ),
+};
+const redisWorker = viaHttp => ({
+  title: "Run the worker", at: "checkout",
+  note: `From the root of a Marque checkout. It delivers stored events to your collector, with the collector's own token.${viaHttp ? " Never use the ingress token for both, or anyone who has the site's token can write to the collector." : ""}`,
+  code: lines(
+    "export MARQUE_NODE_REDIS_MODULE=/path/to/node_modules/redis   # node-redis 5 or later",
+    "export MARQUE_QUEUE_REDIS_URL=redis://127.0.0.1:6379",
+    "node examples/analytics-queue/worker.mjs --token-file ~/marque-collector.token \\",
+    "  --collector-url https://collector.example.com/v1/events",
+  ),
+});
+const printSql = name => `node --input-type=module -e 'import { ${name} } from "marque/analytics/postgres"; console.log(${name}())'`;
+const PSQL = 'psql "$OWNER_DATABASE_URL" -v ON_ERROR_STOP=1';
+const POSTGRES_SETUP = [
+  { title: "Create the table", at: "checkout", note: "From the root of a Marque checkout. Review the SQL, then run it as the database owner.", code: lines(`${printSql("createPostgresSchemaSql")} > ~/marque-schema.sql`, `${PSQL} -f ~/marque-schema.sql`) },
+  { title: "Create the roles", at: "checkout", note: "From the root of a Marque checkout. The site gets a role that can only add events, and the forwarder one that can only deliver them. In the copy, replace each placeholder with its own openssl rand -hex 32, and delete the test part unless you made that schema. A placeholder left in stops the script. Never commit the copy, and delete it afterwards.", code: lines(
+    "(umask 077; cp examples/analytics-postgres/roles.sql ~/marque-roles.sql)", "# Edit ~/marque-roles.sql, then:", `${PSQL} -f ~/marque-roles.sql`) },
+  { title: "Grant each role its part", at: "checkout", note: "From the root of a Marque checkout, once both roles exist. roles.sql already ends with the same grants, so run it only if you made the roles another way. Running it twice does no harm.", code: `${printSql("createPostgresGrantsSql")} | ${PSQL}` },
+];
+
+/** What the queues need beside the site and the files deliveryFile() made. */
+function queueSteps(sink, { host, viaHttp }) {
+  if (sink === "redis") return [...(viaHttp ? [REDIS_INGRESS] : []), redisWorker(viaHttp)];
+  if (sink === "postgres") {
+    return [...POSTGRES_SETUP, ...(viaHttp ? [] : [{
+      title: "Run the forwarder from cron",
+      note: "A crontab line. The file holds MARQUE_POSTGRES_WORKER_URL, MARQUE_COLLECTOR_URL and MARQUE_COLLECTOR_TOKEN, and only cron's user should be able to read it. Give the worker's URL and the site's MARQUE_POSTGRES_INGRESS_URL their own role, and sslmode=verify-full.",
+      code: "*/5 * * * * cd /srv/site && node --env-file=.env.forwarder forward.mjs",
+    }])];
+  }
+  if (sink === "aws" && host !== "aws") {
+    return [
+      { title: "Deploy the consumer", note: "First give the queue a visibility timeout of 180 seconds and a redrive policy to a dead-letter queue, such as maxReceiveCount 5. The role needs AWSLambdaSQSQueueExecutionRole. Set MARQUE_COLLECTOR_URL and MARQUE_COLLECTOR_TOKEN on the function. Without ReportBatchItemFailures, SQS deletes the events that failed.", code: lines(
+        `zip -qr consumer.zip consumer.mjs ${host === "node" ? "marque/analytics marque/core" : "node_modules/marque"}`,
+        "aws lambda create-function --function-name marque-consumer --runtime nodejs22.x --timeout 30 \\", '  --handler consumer.handler --zip-file fileb://consumer.zip --role "$ROLE_ARN"',
+        'aws lambda create-event-source-mapping --function-name marque-consumer --event-source-arn "$QUEUE_ARN" \\', "  --batch-size 10 --function-response-types ReportBatchItemFailures",
+      ) },
+      { title: "Only for SNS: subscribe the queue to the topic", note: "The site then publishes to the topic, and the same consumer reads the queue. The queue's policy must let the topic send to it.", code: 'aws sns subscribe --topic-arn "$TOPIC_ARN" --protocol sqs --notification-endpoint "$QUEUE_ARN" \\\n  --attributes RawMessageDelivery=true' },
+    ];
+  }
   return [];
 }
 function sinkCaveats(sink, viaHttp) {
   const list = [];
   if (sink === "http") list.push("HTTP delivery is best effort. After a few tries the event is lost. Add a queue if events must survive an outage.");
   if (sink === "posthog") list.push("Direct delivery has no queue. If PostHog stays unreachable past the retries, within about 10 seconds by default, the event is lost.");
-  if (viaHttp && (sink === "redis" || sink === "postgres")) list.push(`Set MARQUE_ANALYTICS_URL to your ingress. ${sink === "redis" ? "examples/analytics-queue/ingress.mjs" : "Adapt examples/analytics-postgres/ingress-handler.mjs, and run its forwarder on a schedule. It"} stores the event before it answers.`);
+  if (viaHttp && sink === "postgres") list.push("The site can't write to Postgres itself. Adapt examples/analytics-postgres/ingress-handler.mjs and set MARQUE_ANALYTICS_URL to it, and run the forwarder.mjs beside it on a schedule. The ingress stores the event before it answers.");
   if (sink === "redis") list.push("Give the queue its own Redis with maxmemory-policy noeviction and appendonly yes. A cache may evict, and a queue must not.");
   if (sink === "postgres") list.push("The table stores reader visits only by default. It takes agent observations after a migration, and never configured action events.");
   if (["redis", "postgres", "aws"].includes(sink)) list.push("An event is durable once the queue confirms it, not before. Delivery is at least once.");
@@ -226,7 +318,7 @@ const BUILDERS = {
         )),
         file("next.config.mjs", "js", lines(
           'import { marqueRewrites } from "./lib/marque/adapters/vercel/rewrites.mjs";', 'import { MARQUE_PATHS } from "./lib/marque-config.mjs";', "",
-          "export default {", "  async rewrites() {", `    return { beforeFiles: marqueRewrites(MARQUE_PATHS${format === "accept" ? ", { markdownByAccept: true }" : ""}) };`, "  },", "};",
+          "export default {", path !== "/" && path.endsWith("/") ? "  trailingSlash: true," : [], "  async rewrites() {", `    return { beforeFiles: marqueRewrites(MARQUE_PATHS${format === "accept" ? ", { markdownByAccept: true }" : ""}) };`, "  },", "};",
         ), "Merge beforeFiles into any rewrites you already have."),
         file("app/api/marque/[...path]/route.js", "js", lines(
           usesSink ? 'import { after } from "next/server";' : [],
@@ -247,6 +339,7 @@ const BUILDERS = {
       caveats: [
         "A prerendered page.js sends s-maxage without public, so Marque passes it through. Give createHandler a loadPage for those pages.",
         "Dynamic pages send private and are never rewritten. Don't add a headers() rule that sets public to get around it.",
+        ...(path !== "/" && path.endsWith("/") ? [`Without trailingSlash: true, Next.js redirects ${path} before the rewrite, and Marque never sees it.`] : []),
         ...(actions ? ["A wrong actions list throws when the handler starts. There is no environment variable for it."] : []),
         ...(usesSink ? ['This sample labels every event "production". Give previews their own label and their own secrets.'] : []),
       ],
@@ -277,7 +370,6 @@ const BUILDERS = {
         "Marque isn't on the public npm registry. Install the tarball from a release, and see core/README.md for how to make one.",
         "Repeat all three commands on every deploy. A deploy that ends with vercel build goes out without Marque.",
         "Pages served by a function or a prerender, such as most Next.js routes, can't be added this way. Use a trailing slash in --paths if your site does.",
-        ...(actions ? ["The build fails if a page with an action can't carry it, so a mistake can't go out unseen."] : []),
         ...(["http", "redis", "postgres"].includes(sink) ? ["Set MARQUE_ANALYTICS_URL and MARQUE_ANALYTICS_TOKEN on the Vercel project. The build never reads them."] : []),
         ...(sink === "posthog" ? ["Set POSTHOG_PROJECT_TOKEN on the Vercel project. A production build sends only from Vercel's production environment."] : []),
       ],
@@ -317,10 +409,9 @@ const BUILDERS = {
   nginx: context => serverSnippet("nginx", context),
   caddy: context => serverSnippet("caddy", context),
 
-  node({ path, origin, format, actions, sink }) {
+  node({ path, origin, format, actions, sink, hostname }) {
     const usesSink = !["off", "jsonl"].includes(sink);
-    const isQueue = ["redis", "postgres", "aws"].includes(sink);
-    const sinkFile = usesSink && (isQueue ? queueModule(sink) : (({ imports, body }) => lines(imports, "", body))(sinkModule(sink, { from: name => `marque/analytics/${name}`, siteId: new URL(origin).hostname, secret: name => `process.env.${name}` })));
+    const sinkFile = usesSink && nodeSink(sink, { from: analyticsFrom("node"), siteId: hostname });
     return {
       files: [
         ...(actions ? [file("actions.json", "json", JSON.stringify([exampleAction(path)], null, 2))] : []),
@@ -331,23 +422,23 @@ const BUILDERS = {
           format !== "html" ? "  markdown: true," : [], format === "accept" ? "  markdownByAccept: true," : [],
           sink === "jsonl" ? "  analytics: { jsonLog: true }," : [], usesSink ? "  analytics: { onEvent: sink }," : [], "});",
         ), "Call it from your server. It takes a Web Request and returns a Web Response."),
+        deliveryFile(sink, analyticsFrom("node")),
       ],
       run: [{ title: "After every site build", code: staticBuild({ path, origin, format, actions }) }],
       caveats: [
         "Pages are read at build time, so headers and cookies can't be checked. Enroll static public pages only.",
         "The build fails on a page it can't make smaller.",
         ...(actions ? ["Route /api/availability to your own code before this handler. The handler only serves files."] : []),
-        ...(isQueue ? ["Install the marque package or copy analytics/ for sink.mjs. The database client is your own dependency."] : []),
+        ...(["redis", "postgres", "aws"].includes(sink) ? ["Marque brings no database client and no AWS SDK. Install the one that sink.mjs names."] : []),
       ],
       rollback: "Serve dist without the handler, and delete dist/_marque.",
       viaHttp: false,
     };
   },
 
-  custom({ path, origin, format, actions, sink }) {
+  custom({ path, origin, format, actions, sink, hostname }) {
     const usesSink = !["off", "jsonl"].includes(sink);
-    const isQueue = ["redis", "postgres", "aws"].includes(sink);
-    const sinkFile = usesSink && (isQueue ? queueModule(sink) : (({ imports, body }) => lines(imports, "", body))(sinkModule(sink, { from: name => `marque/analytics/${name}`, siteId: new URL(origin).hostname, secret: name => `process.env.${name}` })));
+    const sinkFile = usesSink && nodeSink(sink, { from: analyticsFrom("custom"), siteId: hostname });
     const counts = sink !== "off";
     return {
       files: [
@@ -369,6 +460,7 @@ const BUILDERS = {
           counts ? ["    } catch (error) {", "      tracker?.recordError(error);", "      throw error;", "    }"] : [],
           "  };", "}",
         )),
+        deliveryFile(sink, analyticsFrom("custom")),
       ],
       run: [],
       caveats: [
@@ -419,16 +511,47 @@ function serverSnippet(server, { path, origin, format, actions, sink }) {
   };
 }
 
+// Where a plan's commands run, and what marque's CLI is called there.
+const CHECKOUT = { folder: "Run the commands from the root of a Marque checkout.", cli: "node cli/check.mjs" };
+const PACKAGE = { folder: "Run the commands from your project's folder, with the marque package installed, unless a step says otherwise.", cli: "npx marque" };
+const BESIDE = { folder: "Run the commands from the folder that holds dist, with a Marque checkout in ./marque, unless a step says otherwise.", cli: "node marque/cli/check.mjs" };
+const PLACES = {
+  cloudflare: CHECKOUT, aws: CHECKOUT, vercel: PACKAGE, custom: PACKAGE, nginx: BESIDE, caddy: BESIDE, node: BESIDE,
+  nextjs: { folder: "Run the commands from your app's folder, with a Marque checkout beside it in ../marque, unless a step says otherwise.", cli: "node ../marque/cli/check.mjs" },
+};
+
 function verifyCommands({ host, path, origin, format, actions }) {
   const url = `${origin}${path}`;
+  const { cli } = PLACES[host];
   const flags = [];
   if (format !== "html") flags.push("--markdown");
   if (format === "accept") flags.push("--markdown-by-accept");
   if (actions) flags.push(`--actions ${host === "aws" ? "adapters/aws/site-actions.json" : "actions.json"}`, "--expect-action GET:/api/availability");
   return [
-    { title: "Before you deploy: is this page safe to enroll?", code: `node cli/check.mjs check ${url}${flags.length ? ` \\\n  ${flags.join(" ")}` : ""}` },
-    { title: "After you deploy: what does each client get?", code: `node cli/check.mjs measure ${url} --rounds 3` },
+    { title: "Before you deploy: is this page safe to enroll?", code: `${cli} check ${url}${flags.length ? ` \\\n  ${flags.join(" ")}` : ""}` },
+    { title: "After you deploy: what does each client get?", code: `${cli} measure ${url} --rounds 3` },
   ];
+}
+
+// These hosts make the assistant's copy during a build, which stops on a page that can't carry its action.
+const isBuiltAhead = host => host === "vercel" || PREBUILT.has(host);
+
+/** Limits that hold on every host, in the words that fit this one. */
+function sharedCaveats({ host, format, actions }) {
+  const list = [];
+  if (format !== "html") {
+    const exception = !actions ? "" : isBuiltAhead(host)
+      ? " If only the Markdown can't carry the action, the page gets no Markdown, and the build says why."
+      : " There is one exception: when compact HTML can't carry the action, a reader that prefers Markdown gets Markdown with it. That may be larger than the compact page, but never as large as the original.";
+    list.push(`Markdown is served only when the client prefers it and it is smaller than the compact page. Otherwise the reader gets compact HTML.${exception}`);
+  }
+  if (format === "accept") list.push("A client Marque has no name for gets Markdown or the original page, never compact HTML. That includes a crawler that isn't on Marque's list.");
+  if (actions) {
+    list.push(`The endpoint must be your own, public and read-only. Marque can't check any of that. ${isBuiltAhead(host)
+      ? "The build fails if a page's compact HTML can't carry its action, which can happen on a very small page."
+      : "A very small page may have no room for the action. Its compact HTML then goes out without it, and nothing reports that."}`);
+  }
+  return list;
 }
 
 /** Build the plan for one set of choices. */
@@ -436,10 +559,6 @@ export function buildPlan(input) {
   const choices = normalize(input);
   const host = HOSTS.find(item => item.id === choices.host);
   const built = BUILDERS[choices.host]({ ...choices, hostname: new URL(choices.origin).hostname });
-  const shared = [];
-  if (choices.format !== "html") shared.push("Markdown is served only when the client prefers it and it is smaller than the compact page. Otherwise the reader gets compact HTML.");
-  if (choices.format === "accept") shared.push("A client Marque has no name for gets Markdown or the original page, never compact HTML. That includes a crawler that isn't on Marque's list.");
-  if (choices.actions) shared.push("The endpoint must be your own, public and read-only. Marque can't check any of that. A very small page may have no room for the action in compact HTML.");
   // These hosts take the list in their own configuration, so the check needs a copy of it.
   const copy = choices.actions && ["cloudflare", "nextjs", "custom"].includes(choices.host)
     ? [file("actions.json", "json", JSON.stringify([exampleAction(choices.path)], null, 2), "The same list as a file, for marque check only.")]
@@ -447,9 +566,10 @@ export function buildPlan(input) {
   return {
     choices,
     host,
-    files: [...built.files, ...copy],
-    run: [...built.run, ...queueSteps(choices.sink, built.viaHttp)],
-    caveats: [...built.caveats, ...shared, ...sinkCaveats(choices.sink, built.viaHttp)],
+    folder: PLACES[choices.host].folder,
+    files: [...built.files.filter(Boolean), ...copy],
+    run: [...built.run, ...queueSteps(choices.sink, { host: choices.host, viaHttp: built.viaHttp })],
+    caveats: [...built.caveats, ...sharedCaveats(choices), ...sinkCaveats(choices.sink, built.viaHttp)],
     verify: verifyCommands(choices),
     rollback: built.rollback,
     guide: { path: host.guide, url: guideUrl(host.guide) },
@@ -464,7 +584,8 @@ export function planAsText(plan) {
     `Marque on ${host.name}`,
     `Page ${choices.path} on ${choices.origin}. ${name(FORMATS, choices.format)}. Configured actions ${choices.actions ? "on" : "off"}. Analytics: ${name(SINKS, choices.sink)}.`,
     ...plan.files.map(item => `## ${item.name}\n${item.note ? `${item.note}\n` : ""}\n\`\`\`${item.lang}\n${item.code}\`\`\``),
-    ...[...plan.run, ...plan.verify].map(step => `## ${step.title}\n\n\`\`\`sh\n${step.code}\n\`\`\``),
+    plan.folder,
+    ...[...plan.run, ...plan.verify].map(step => `## ${step.title}\n${step.note ? `\n${step.note}\n` : ""}\n\`\`\`sh\n${step.code}\n\`\`\``),
     `## Limits\n\n${plan.caveats.map(caveat => `- ${caveat}`).join("\n")}`,
     `## Roll back\n\n${plan.rollback}`,
     `Guide: ${plan.guide.url}`,

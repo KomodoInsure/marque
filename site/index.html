@@ -28,7 +28,7 @@
 <div class="sheet" id="sheet" role="tabpanel" aria-labelledby="tab-reader">
 <div class="scale">
 <div><p class="scale-figure"><span id="live-bytes">{{self.compact}}</span> bytes</p>
-<p id="live-note">This page as an assistant gets it. A browser gets {{self.original}} bytes.</p></div>
+<p id="live-note">This page as an assistant gets it, with one action added. A browser gets {{self.original}} bytes.</p></div>
 <div class="square" aria-hidden="true"><span id="live-square" style="--side:{{self.compactSide}}"></span></div>
 </div>
 <pre class="source" id="live-source" data-ui aria-label="The source of this page">&lt;h1&gt;Smaller pages for assistants&lt;/h1&gt;</pre>
@@ -86,7 +86,7 @@
 <section class="block wrap" id="hosts">
 <div class="intro">
 <h2 class="rise">Choose where it&nbsp;runs</h2>
-<p class="rise">Marque runs where your site already runs. There is no Marque account and no separate server. Every host uses the same optimizer.</p>
+<p class="rise">Marque runs where your site already runs. There is no Marque account. On some hosts it is one more piece in your own account, such as a Lambda function on AWS. Every host uses the same optimizer.</p>
 </div>
 <div class="hosts">
 <ul class="rise">
@@ -112,7 +112,7 @@
 <dl><div><dt>JSON lines</dt><dd>One line per visit in your host's log. <code>marque report</code> adds them up.</dd></div>
 <div><dt>A collector or PostHog</dt><dd>Best effort, with a few retries.</dd></div>
 <div><dt>A queue</dt><dd>Redis, Valkey, Postgres, SQS or SNS, for events that must survive an outage.</dd></div></dl>
-<pre data-ui>{"schema":"marque.response.v1","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":1716,"htmlBytesAfter":1181}</pre></div>
+<pre data-ui>{"schema":"marque.response.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":1716,"htmlBytesAfter":1181}</pre></div>
 </div>
 </section>
 
@@ -142,6 +142,7 @@ x-content-type-options: nosniff</pre></div>
 <p>With <code>observeAgents</code>, reporting also counts the crawlers and agents Marque knows by name. The page they get doesn't change.</p>
 <p>A name is only what the client claims. Marque calls an agent verified only on evidence from your platform or your own code.</p></div>
 <pre data-ui tabindex="0" aria-label="An agent observation event">{"schema":"marque.agent_observation.v1",
+ "ts":"2026-12-01T09:00:00Z",
  "environment":"production","adapter":"custom","page":"/pricing",
  "agent":{"schema":"marque.agent.v1","family":"GPTBot","kind":"training",
           "verification":"claimed","prefersMarkdown":false},

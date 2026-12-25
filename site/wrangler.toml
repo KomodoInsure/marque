@@ -9,6 +9,10 @@ name = "marque-site"
 main = "worker.mjs"
 compatibility_date = "2026-12-01"
 
+# The site's own domain, the same as --site-origin. Its zone must be in your Cloudflare account.
+# Without this, the Worker answers only on its workers.dev address.
+# routes = [{ pattern = "marque.example", custom_domain = true }]
+
 [assets]
 directory = "./dist/public"
 binding = "ASSETS"

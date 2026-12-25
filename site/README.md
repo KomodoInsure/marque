@@ -11,7 +11,7 @@ node site/server.mjs          # http://127.0.0.1:4173
 node --test site/site.test.mjs
 ```
 
-The server reads the pages once, so restart it after an edit. `HOST`, `PORT` and `SITE_ORIGIN` set where it listens and its public address, and `VERBOSE=1` logs the reason for every original it sends.
+The server reads the pages once, so restart it after an edit. `HOST`, `PORT` and `SITE_ORIGIN` set where it listens and its public address. `SITE_ORIGIN` is required unless `HOST` is a loopback address, and the server refuses to start with anything but an exact origin. `VERBOSE=1` logs the reason for every original it sends.
 
 | Path | What it is | Through Marque |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ curl http://127.0.0.1:4173/pricing-demo -H 'User-Agent: Claude-User/1.0' -H 'Acc
 curl 'http://127.0.0.1:4173/api/plan-estimate?plan=team&seats=10'
 ```
 
-`markdown`, `markdownByAccept` and the configured action are on. Analytics is off. The enrolled paths are in `lib/render.mjs`, and `app.mjs` passes them to `optimize()`.
+`markdown` and `markdownByAccept` are on. `/` and `/pricing-demo` also carry the configured action. `/setup` has none, because pricing Kestrel has nothing to do with it. Analytics is off. The enrolled paths are in `lib/render.mjs`, and `app.mjs` passes them to `optimize()`.
 
 ## Deploy it
 
@@ -45,12 +45,19 @@ node site/build.mjs --site-origin https://marque.example
 cd site && npx wrangler deploy
 ```
 
+That answers on the Worker's `workers.dev` address. For the site's own domain, first uncomment `routes` in [`wrangler.toml`](wrangler.toml) and put in the host from `--site-origin`. Its zone must be in the same Cloudflare account.
+
 **Vercel.** The build writes a finished Build Output API folder and adds Marque with [`adapters/vercel/overlay.mjs`](../adapters/vercel/overlay.mjs). The overlay refuses to write inside a Marque checkout, so name a folder outside this one.
 
 ```sh
 node site/build.mjs --site-origin https://marque.example --vercel --out-dir ../marque-site
-cd ../marque-site/vercel && vercel deploy --prebuilt
+cd ../marque-site/vercel
+vercel link
+vercel domains add marque.example marque-site
+vercel deploy --prebuilt --prod
 ```
+
+`vercel link` picks the project, here called `marque-site`, and `vercel domains add` gives it the host from `--site-origin`: the pages and the action name that host, whatever address they are served at. Without `--prod`, the deployment is a preview and the domain keeps its old deployment.
 
 **A plain file host.** `site/dist/public` works for browsers, with `/playground` mapped to `playground.html` and `.mjs` sent as JavaScript. Nobody gets a compact copy there, and there is no `/api/plan-estimate`, so the home page's claims about itself would be false. Use it for a preview only.
 
@@ -62,6 +69,7 @@ The tests run the Node.js server, the Worker over a stand-in for its asset bindi
 app.mjs          the site as one Web handler; calls core.optimize()
 server.mjs       Node.js server        worker.mjs, wrangler.toml   Cloudflare Worker
 build.mjs        static files and the Vercel output
+origin.mjs       checks the public origin, for the server and the build
 files.mjs        reads pages and assets from the checkout
 actions.json     the configured action
 *.html           page templates with {{slots}}, filled by lib/render.mjs
@@ -74,6 +82,6 @@ A page's modules import `../../core/index.mjs`. That is a path in the checkout, 
 
 The home page prints its own size. `lib/render.mjs` renders it until the numbers match the bytes, and a test compares them with what the server sends.
 
-`lib/setup-plan.mjs` repeats names from the adapter guides. When a guide changes, change it too. The tests check every combination's imports, JSON, flags and settings against the code, and run the custom, Node.js and Next.js files. They can't tell whether a caveat is still true.
+`lib/setup-plan.mjs` repeats names from the adapter guides. When a guide changes, change it too. The tests check every combination's imports, JSON, flags and settings against the code, run the custom, Node.js and Next.js files, and look up every command's path from the folder the plan names. They can't tell whether a caveat is still true.
 
-`site/` is not part of `npm test`, the release archive or the npm package.
+`site/` is not part of `npm test`, the release archive or the npm package. CI runs its tests in a step of their own.

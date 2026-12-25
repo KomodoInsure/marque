@@ -48,6 +48,10 @@ jobs:
       - name: Agent-observation example tests
         run: node --test examples/agent-observation/observation.test.mjs
 
+      # The source archive has this file but not site/.
+      - name: Site tests
+        run: if [ -f site/site.test.mjs ]; then node --test site/site.test.mjs; else echo "no site/ here"; fi
+
       - name: npm pack smoke test (core + cache + analytics + CLI + Vercel overlay tarball)
         shell: bash
         run: |

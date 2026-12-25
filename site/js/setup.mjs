@@ -9,7 +9,8 @@ const state = {
   actions: query.get("actions") === "on",
 };
 let plan = buildPlan(state);
-Object.assign(state, plan.choices);
+const { adjusted: fromLink, ...choices } = plan.choices;
+Object.assign(state, choices);
 
 const choice = (key, list) => list.map(({ id, name, how, icon }) => el("label", { class: `option${icon === undefined ? "" : " has-icon"}` },
   el("input", { type: "radio", name: key, value: id, onchange: () => { state[key] = id; update(); } }),
@@ -41,10 +42,17 @@ $("controls").append(
 );
 $("plan-actions").append(el("button", { type: "button", class: "button", onclick: event => copyText(event.currentTarget, planAsText(plan)) }, "Copy the whole plan"));
 
-function update() {
+const notice = el("p", { class: "notice", role: "status", hidden: true });
+$("plan").before(notice);
+
+/** @param {string[]} [adjusted] what the plan has instead of what was asked for */
+function update(adjusted) {
   plan = buildPlan(state);
   const { choices } = plan;
-  Object.assign(state, choices);
+  notice.textContent = (adjusted ?? choices.adjusted).join(" ");
+  notice.hidden = notice.textContent === "";
+  // The path stays as typed: the next host may take the slash this one refused.
+  for (const key of ["format", "sink"]) state[key] = choices[key];
   const notes = {};
   for (const [key, list] of [["format", FORMATS], ["sink", SINKS]]) {
     for (const { id } of list) {
@@ -68,8 +76,8 @@ function update() {
   }
 
   const next = new URLSearchParams();
-  for (const key of ["host", "format", "sink", "path", "origin"]) if (choices[key] !== DEFAULTS[key]) next.set(key, choices[key]);
+  for (const key of ["host", "format", "sink", "path", "origin"]) if (state[key] !== DEFAULTS[key]) next.set(key, state[key]);
   if (choices.actions) next.set("actions", "on");
   history.replaceState(null, "", next.size > 0 ? `?${next}` : location.pathname);
 }
-update();
+update(fromLink);
