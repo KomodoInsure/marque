@@ -634,7 +634,10 @@ general CSS warning when a more specific one covers it. Every finding and its co
 - `review` / `unparsed_inline_hiding_css`: an inline `<style>` hiding rule
   with a compound, conditional or at-rule selector could not be evaluated.
   The page is not passed silently because hidden text may become visible once
-  styles are removed.
+  styles are removed. Rules that can't hide any of the page's text are not
+  reported: those for print, for a pseudo-element such as `::before` or a
+  scrollbar, and those for an element whose classes, ids and attributes appear
+  nowhere on the page.
 - `blocked` with assertion reason `tool_form_inert_action`: a form whose
   action is `javascript:` (or `data:`, `mailto:` or an invalid URL) cannot
   submit without scripts, so it never counts as a usable form or declarative
