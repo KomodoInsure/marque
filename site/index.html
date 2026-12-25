@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marque: smaller pages for AI assistants, at the same URL</title>
+<meta name="description" content="Marque is a self-hosted tool that gives AI assistants a smaller HTML or Markdown version of your public pages. Browsers get the original at the same URL.">
+<link rel="canonical" href="{{canonical}}">
+<link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
+<link rel="preload" href="/assets/fonts/hanken-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+{{styles}}
+<script type="module" src="/js/home.mjs"></script>
+</head>
+<body>
+<header class="hero on-field">
+{{nav}}
+<div class="hero-text wrap">
+<h1>Smaller pages for assistants</h1>
+<p class="lead">Marque runs on your own host and gives AI assistants a smaller copy of your public pages. Browsers get the original, at the same URL.</p>
+<div class="hero-actions"><a class="button" href="/playground">Try it on your HTML</a><a href="/setup">Get the config for your host</a></div>
+</div>
+<div class="folder wrap" id="live" data-original="{{self.original}}" data-compact="{{self.compact}}" data-markdown="{{self.markdown}}">
+<div class="tabs" role="tablist" aria-label="Who asks for this page">
+<button class="tab" role="tab" type="button" id="tab-browser" aria-controls="sheet" aria-selected="false" data-client="browser">Browser</button>
+<button class="tab" role="tab" type="button" id="tab-reader" aria-controls="sheet" aria-selected="true" data-client="reader">Assistant</button>
+<button class="tab" role="tab" type="button" id="tab-readerMarkdown" aria-controls="sheet" aria-selected="false" data-client="readerMarkdown">Assistant asking for Markdown</button>
+</div>
+<div class="sheet" id="sheet" role="tabpanel" aria-labelledby="tab-reader">
+<div class="scale">
+<div><p class="scale-figure"><span id="live-bytes">{{self.compact}}</span> bytes</p>
+<p id="live-note">This page as an assistant gets it. A browser gets {{self.original}} bytes.</p></div>
+<div class="square" aria-hidden="true"><span id="live-square" style="--side:{{self.compactSide}}"></span></div>
+</div>
+<pre class="source" id="live-source" data-ui aria-label="The source of this page">&lt;h1&gt;Smaller pages for assistants&lt;/h1&gt;</pre>
+</div>
+</div>
+</header>
+
+<main id="main">
+<section class="block wrap" id="answers">
+<div class="intro">
+<h2 class="rise">One address, two&nbsp;readings</h2>
+<p class="rise">Someone asks an assistant what Team costs for ten people. The answer is on your pricing page, among scripts and styles that only a browser needs. Marque removes those and leaves the facts.</p>
+</div>
+<div class="answers">
+<figure class="seen rise"><figcaption>What a browser shows <span>{{demo.original}} bytes of HTML, before any other file</span></figcaption>
+<div class="viewport" data-ui><iframe src="/pricing-demo" title="The Kestrel demo pricing page, as a browser shows it" loading="lazy"></iframe></div></figure>
+<figure class="read rise"><figcaption>What an assistant can read <span>{{demo.markdown}} bytes of Markdown, or {{demo.compact}} of compact HTML</span></figcaption>
+<pre data-ui tabindex="0" aria-label="The demo page as Markdown">{{demo.text}}</pre></figure>
+</div>
+</section>
+
+<section class="block" id="how">
+<div class="intro wrap">
+<h2 class="rise">How a request&nbsp;goes</h2>
+<p class="rise">Four stops on your own host. A doubt at any of them, an error included, and the original page goes out.</p>
+</div>
+<div class="fields">
+<div class="field">
+<div class="ticket" data-ui><b>GET /pricing</b><dl><dt>From</dt><dd>Claude-User</dd><dt>Cookies</dt><dd>none</dd><dt>Query</dt><dd>none</dd></dl></div>
+<div><h3>First, an assistant asks for a page</h3><p>By default only three names count: ChatGPT-User, Claude-User and Perplexity-User.</p></div></div>
+<div class="field">
+<div class="ticket" data-ui><b>GET /pricing</b><dl><dt>Path on your list</dt><dd>yes</dd><dt>Signed in</dt><dd>no</dd><dt>Looks like a browser</dt><dd>no</dd></dl></div>
+<div><h3>Then Marque checks the request</h3><p>A cookie, a query, a preview header or anything unclear means the original page.</p></div></div>
+<div class="field">
+<div class="ticket" data-ui><b>200 text/html</b><dl><dt>Cache-Control</dt><dd>public</dd><dt>Set-Cookie</dt><dd>none</dd><dt>Text in the HTML</dt><dd>yes</dd></dl></div>
+<div><h3>Your site answers as it always does</h3><p>Marque reads that response. It must be public, and its facts must be in the HTML.</p></div></div>
+<div class="field">
+<div class="ticket" data-ui><b>200 text/html</b><dl><dt>Before</dt><dd>{{demo.original}} bytes</dd><dt>After</dt><dd><strong>{{demo.compact}} bytes</strong></dd><dt>Cache-Control</dt><dd>private, no-store</dd></dl></div>
+<div><h3>Last, the smaller copy goes out</h3><p>It is smaller, or the original is sent. No shared cache may keep it.</p></div></div>
+</div>
+</section>
+
+<section class="block wrap" id="removed">
+<div class="board">
+<div class="tile title rise"><h2>Five things come&nbsp;out</h2></div>
+<div class="tile dark rise"><span class="macro" data-ui aria-hidden="true"><b>$</b>&lt;!-- --&gt;<b>49</b>&lt;!-- --&gt;</span><h3>HTML comments</h3><p>React splits text with them. Without them, a price reads as $49 again.</p></div>
+<div class="tile rise"><span class="macro" data-ui aria-hidden="true">&lt;script src=&quot;main.js&quot;&gt;</span><h3>Scripts</h3><p>All of them, except JSON-LD structured data. Nothing that needs JavaScript will work in the copy.</p></div>
+<div class="tile slim rise"><span class="macro" data-ui aria-hidden="true">&lt;style&gt;<br>.p-4{pad</span><h3>Style blocks</h3><p>Including the utility rules a framework inlines.</p></div>
+<div class="tile slim rise"><span class="macro" data-ui aria-hidden="true">style=<br>&quot;opacit</span><h3>Inline styles</h3><p>Only those that affect looks. A style that hides text stays.</p></div>
+<div class="tile wide rise"><span class="macro" data-ui aria-hidden="true">&lt;link rel=&quot;preload&quot;&gt;</span><h3>Stylesheet and preload links</h3><p>Links to CSS, fonts and modules that an assistant won't load.</p></div>
+<div class="tile kept rise"><h3>Everything else stays</h3><p>Every heading, table, link, form and price, word for word and in the same order.</p></div>
+</div>
+</section>
+
+<section class="block wrap" id="hosts">
+<div class="intro">
+<h2 class="rise">Choose where it&nbsp;runs</h2>
+<p class="rise">Marque runs where your site already runs. There is no Marque account and no separate server. Every host uses the same optimizer.</p>
+</div>
+<div class="hosts">
+<ul class="rise">
+{{hosts}}
+</ul>
+<figure class="preview" data-ui aria-hidden="true"><figcaption id="preview-name"></figcaption><pre id="preview-code"></pre></figure>
+</div>
+</section>
+
+<section class="block wrap" id="choices">
+<div class="pair">
+<div class="panel rise"><h2>Then decide on a cache</h2>
+<p>Off by default. It holds compact HTML only, never Markdown.</p>
+<dl><div><dt>None</dt><dd>Marque works the page out again on each visit. Pages built ahead of time don't need a cache.</dd></div>
+<div><dt>Memory in each instance</dt><dd>For dynamic pages that assistants return to. On Vercel it is one option.</dd></div>
+<div><dt>Shared Redis or Valkey</dt><dd>One copy for every instance. If the store fails, Marque goes back to your origin.</dd></div></dl>
+<pre data-ui>createHandler({
+  paths: ["/pricing"],
+  cache: true,
+});</pre></div>
+<div class="panel rise"><h2>And decide on reporting</h2>
+<p>Off by default. An event says which page was read, by which assistant, and what was served. It never holds an address, a query or a header.</p>
+<dl><div><dt>JSON lines</dt><dd>One line per visit in your host's log. <code>marque report</code> adds them up.</dd></div>
+<div><dt>A collector or PostHog</dt><dd>Best effort, with a few retries.</dd></div>
+<div><dt>A queue</dt><dd>Redis, Valkey, Postgres, SQS or SNS, for events that must survive an outage.</dd></div></dl>
+<pre data-ui>{"schema":"marque.response.v1","environment":"production","adapter":"custom","page":"/pricing","reader":"Claude-User","result":"compact","reason":"optimized","htmlBytesBefore":1716,"htmlBytesAfter":1181}</pre></div>
+</div>
+</section>
+
+<section class="block wrap" id="extras">
+<div class="intro">
+<h2 class="rise">Three more, all&nbsp;off</h2>
+<p class="rise">Each is a separate switch, and changing one leaves the others alone. This site has the first two turned on, so you can ask it.</p>
+</div>
+<div class="extras">
+<div class="extra rise"><div><h3>Markdown, for clients that ask</h3>
+<p>An assistant whose <code>Accept</code> header prefers <code>text/markdown</code> gets Markdown, when the page converts cleanly and gets smaller. Otherwise it gets compact HTML.</p>
+<p>With <code>markdownByAccept</code>, a client Marque has no name for can get Markdown too. That includes a crawler that isn't on Marque's list. Page loads in a browser and the listed crawlers always get the original.</p></div>
+<pre data-ui tabindex="0" aria-label="A request for Markdown and the headers of its answer">curl {{canonical}} \
+  -H 'User-Agent: Claude-User/1.0' \
+  -H 'Accept: text/markdown'
+
+HTTP/1.1 200 OK
+content-type: text/markdown; charset=utf-8
+cache-control: private, no-store
+vary: Accept, User-Agent
+x-content-type-options: nosniff</pre></div>
+<div class="extra flip rise"><div><h3>Actions your site already has</h3>
+<p>If you have a public, read-only GET endpoint, such as a stock check, describe it once. Marque adds a plain form to the compact HTML, and this to the Markdown.</p>
+<p>Your site runs the endpoint. Marque never calls it, and browsers never see the form. <a href="/api/plan-estimate?plan=team&amp;seats=10">Ask this one for ten Team seats</a>.</p></div>
+<pre data-ui tabindex="0" aria-label="The configured action as Markdown">{{action.markdown}}</pre></div>
+<div class="extra rise"><div><h3>Counts for other agents</h3>
+<p>With <code>observeAgents</code>, reporting also counts the crawlers and agents Marque knows by name. The page they get doesn't change.</p>
+<p>A name is only what the client claims. Marque calls an agent verified only on evidence from your platform or your own code.</p></div>
+<pre data-ui tabindex="0" aria-label="An agent observation event">{"schema":"marque.agent_observation.v1",
+ "environment":"production","adapter":"custom","page":"/pricing",
+ "agent":{"schema":"marque.agent.v1","family":"GPTBot","kind":"training",
+          "verification":"claimed","prefersMarkdown":false},
+ "result":"original","reason":"not_optimized","format":null,
+ "htmlBytesBefore":null,"htmlBytesAfter":null}</pre></div>
+</div>
+</section>
+
+<section class="block wrap" id="limits">
+<div class="limits">
+<div><h2>What it won't&nbsp;do</h2>
+<p>Read these before you enroll a page. The <a href="https://github.com/KomodoInsure/marque/blob/main/core/README.md">core guide</a> has the full list of rules.</p></div>
+<div>
+<details class="q" name="limits" open><summary><h3>Run your JavaScript</h3></summary><p>Facts must be in the first HTML your server sends. A price that arrives by script is missing from the copy. An empty app shell is left alone, but a page with one missing figure is not something Marque can notice.</p></details>
+<details class="q" name="limits"><summary><h3>Know what your CSS hides</h3></summary><p>Styles come out, so text hidden by a style sheet shows up. A retired plan or the monthly half of a price toggle can then sit beside the current one. Marque never deletes page text to work around this. Check the page first, and fix it there.</p></details>
+<details class="q" name="limits"><summary><h3>Prove who is asking</h3></summary><p>Any client can send any User-Agent. Marque treats it as a hint about format, so enroll only pages that everyone may read.</p></details>
+<details class="q" name="limits"><summary><h3>Raise your ranking or your citations</h3></summary><p>We make no such claim. Marque makes the page smaller for clients that ask for it, and counts what it served. What an assistant does next is not something it can see.</p></details>
+<details class="q" name="limits"><summary><h3>Exclude every crawler</h3></summary><p>It excludes the crawlers on its list by name. With <code>markdownByAccept</code> on, a crawler that isn't on the list counts as an unknown client, and gets Markdown if it asks.</p></details>
+<details class="q" name="limits"><summary><h3>Help a page that is already lean</h3></summary><p>The copy must be smaller than the original. If there is nothing to remove, the original goes out, and a very small page may have no room for an action.</p></details>
+<details class="q" name="limits"><summary><h3>Change pages with sign-in or cookies</h3></summary><p>Requests with cookies, credentials or a query string get the original. So do responses that are private, set a cookie or aren't a 200.</p></details>
+</div>
+</div>
+</section>
+
+<section class="close" id="check" aria-labelledby="check-title">
+<div class="edge" aria-hidden="true"></div>
+<div class="main"><h2 id="check-title">Check one of your&nbsp;pages</h2>
+<p class="lead">With Node.js 22 and a checkout, one read-only request tells you what Marque would remove, what needs review, or why it would skip the page.</p>
+<pre data-ui><code>node cli/check.mjs check https://example.com/pricing</code></pre>
+<div class="row"><a class="button" href="/setup">Get the config for your host</a><a href="/playground">Or paste HTML in the playground</a></div></div>
+<div class="edge" aria-hidden="true"></div>
+</section>
+</main>
+{{footer}}
+</body>
+</html>

@@ -1,0 +1,117 @@
+/* Kestrel's own look, so that nobody takes the demo for Marque's page. */
+*,::before,::after{box-sizing:border-box}
+:root{--pine:#1f3d2f;--sage:#dfe9dd;--sand:#f3efe6;--text:#1c241f}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:#fff;color:var(--text);font:400 1.0625rem/1.5 Avenir,"Avenir Next","Segoe UI",system-ui,sans-serif}
+h1,h2,p,ul{margin:0;padding:0}
+ul{list-style:none}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.25rem 1.5rem;padding:1.25rem clamp(1.25rem,5vw,3.5rem)}
+header a{color:inherit}
+.name{font-weight:700;font-size:1.25rem}
+main{padding:clamp(1.5rem,4vw,3rem) clamp(1.25rem,5vw,3.5rem) 4rem}
+h1{font-size:clamp(2rem,5.4vw,3.75rem);line-height:1.02;letter-spacing:-.03em;font-weight:700;max-width:14em}
+.sub{margin-top:1rem;max-width:38em}
+.plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(13rem,1fr));gap:.75rem;margin-top:2.25rem}
+.plans section{padding:1.5rem;min-height:17rem;display:flex;flex-direction:column}
+.plans h2{font-size:1.25rem}
+.price{font-size:1.75rem;font-weight:700;letter-spacing:-.02em;margin:.35rem 0 1.5rem}
+.plans ul{margin-top:auto;display:grid;gap:.25rem}
+main>h2{margin-top:2.75rem;font-size:1.5rem}
+.notes{margin-top:.75rem;display:grid;gap:.35rem}
+.estimate{margin-top:.75rem;background:var(--sand);padding:1.5rem;display:flex;flex-wrap:wrap;gap:1rem 1.5rem;align-items:end}
+.estimate label{display:grid;gap:.3rem;font-weight:600}
+.estimate select,.estimate input{font:inherit;color:inherit;font-weight:400;min-height:2.9rem;padding:.4rem .7rem;border:1px solid #8b968e;background:#fff;border-radius:0;min-width:8rem}
+.estimate output{font-size:1.25rem;font-weight:700;flex:1 1 14rem}
+:focus-visible{outline:3px solid var(--pine);outline-offset:2px}
+/* The rules below stand in for the utility classes a framework would inline here. */
+.p-0{padding:0rem}
+.p-1{padding:0.25rem}
+.p-2{padding:0.5rem}
+.p-3{padding:0.75rem}
+.p-4{padding:1rem}
+.p-5{padding:1.25rem}
+.p-6{padding:1.5rem}
+.p-8{padding:2rem}
+.p-10{padding:2.5rem}
+.p-12{padding:3rem}
+.p-16{padding:4rem}
+.p-20{padding:5rem}
+.p-24{padding:6rem}
+.m-0{margin:0rem}
+.m-1{margin:0.25rem}
+.m-2{margin:0.5rem}
+.m-3{margin:0.75rem}
+.m-4{margin:1rem}
+.m-5{margin:1.25rem}
+.m-6{margin:1.5rem}
+.m-8{margin:2rem}
+.m-10{margin:2.5rem}
+.m-12{margin:3rem}
+.m-16{margin:4rem}
+.m-20{margin:5rem}
+.m-24{margin:6rem}
+.gap-0{gap:0rem}
+.gap-1{gap:0.25rem}
+.gap-2{gap:0.5rem}
+.gap-3{gap:0.75rem}
+.gap-4{gap:1rem}
+.gap-5{gap:1.25rem}
+.gap-6{gap:1.5rem}
+.gap-8{gap:2rem}
+.gap-10{gap:2.5rem}
+.gap-12{gap:3rem}
+.gap-16{gap:4rem}
+.gap-20{gap:5rem}
+.gap-24{gap:6rem}
+.mt-0{margin-top:0rem}
+.mt-1{margin-top:0.25rem}
+.mt-2{margin-top:0.5rem}
+.mt-3{margin-top:0.75rem}
+.mt-4{margin-top:1rem}
+.mt-5{margin-top:1.25rem}
+.mt-6{margin-top:1.5rem}
+.mt-8{margin-top:2rem}
+.mt-10{margin-top:2.5rem}
+.mt-12{margin-top:3rem}
+.mt-16{margin-top:4rem}
+.mt-20{margin-top:5rem}
+.mt-24{margin-top:6rem}
+.mb-0{margin-bottom:0rem}
+.mb-1{margin-bottom:0.25rem}
+.mb-2{margin-bottom:0.5rem}
+.mb-3{margin-bottom:0.75rem}
+.mb-4{margin-bottom:1rem}
+.mb-5{margin-bottom:1.25rem}
+.mb-6{margin-bottom:1.5rem}
+.mb-8{margin-bottom:2rem}
+.mb-10{margin-bottom:2.5rem}
+.mb-12{margin-bottom:3rem}
+.mb-16{margin-bottom:4rem}
+.mb-20{margin-bottom:5rem}
+.mb-24{margin-bottom:6rem}
+.px-0{padding-inline:0rem}
+.px-1{padding-inline:0.25rem}
+.px-2{padding-inline:0.5rem}
+.px-3{padding-inline:0.75rem}
+.px-4{padding-inline:1rem}
+.px-5{padding-inline:1.25rem}
+.px-6{padding-inline:1.5rem}
+.px-8{padding-inline:2rem}
+.px-10{padding-inline:2.5rem}
+.px-12{padding-inline:3rem}
+.px-16{padding-inline:4rem}
+.px-20{padding-inline:5rem}
+.px-24{padding-inline:6rem}
+.py-0{padding-block:0rem}
+.py-1{padding-block:0.25rem}
+.py-2{padding-block:0.5rem}
+.py-3{padding-block:0.75rem}
+.py-4{padding-block:1rem}
+.py-5{padding-block:1.25rem}
+.py-6{padding-block:1.5rem}
+.py-8{padding-block:2rem}
+.py-10{padding-block:2.5rem}
+.py-12{padding-block:3rem}
+.py-16{padding-block:4rem}
+.py-20{padding-block:5rem}
+.py-24{padding-block:6rem}
