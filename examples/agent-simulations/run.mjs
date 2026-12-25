@@ -14,7 +14,8 @@ import { parseArgs } from "node:util";
 import { citedPaths } from "./grade.mjs";
 import { plan, prompt } from "./protocol.mjs";
 import { startSite } from "./server.mjs";
-import { parseSession } from "./session.mjs";
+import { endpointReached, parseSession } from "./session.mjs";
+import { SITES } from "./sites/index.mjs";
 
 const TIMEOUT_MS = 15 * 60_000;
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
@@ -60,7 +61,7 @@ async function runTrial(trial, { out, claude }) {
     writeFileSync(join(out, "raw", `${trial.id}.jsonl`), stdout);
     const session = parseSession(stdout, { origin: site.origin, dir: dir.replace(/^\/private/, "") });
     const cited = citedPaths(session.answer?.replaceAll("{site}", site.origin), site.origin);
-    const record = { ...trial, started_at: startedAt, exit_code: code, ...session, cited, events: site.records.map(({ ts, ...event }) => event) };
+    const record = { ...trial, started_at: startedAt, exit_code: code, ...session, cited, endpoint_reached: endpointReached(stdout, SITES[trial.site].action.endpoint), events: site.records.map(({ ts, ...event }) => event) };
     if (!session.completed) record.error = stderr.slice(-300).replaceAll(homedir(), "~");
     writeFileSync(join(out, `${trial.id}.json`), `${JSON.stringify(record, null, 1)}\n`);
     return record;

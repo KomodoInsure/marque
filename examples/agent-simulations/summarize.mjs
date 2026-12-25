@@ -107,6 +107,7 @@ export function summarize(records) {
     matched: count(list, t => t.grade.action_level === "matched").k,
     valid: count(list, t => t.grade.action_level === "valid").k,
     attempt: count(list, t => t.grade.action_level === "attempt").k,
+    endpoint_reached: count(list, t => t.endpoint_reached).k,
     first_call_matched: count(list, t => t.grade.action_first_call_matched).k,
     requests: median(list.map(t => t.grade.requests)),
     distinct_pages: median(list.map(t => t.grade.distinct_pages)),
@@ -115,6 +116,7 @@ export function summarize(records) {
     new_input_tokens: median(list.map(t => t.usage.new_input_tokens)),
     input_tokens: median(list.map(t => t.usage.input_tokens)),
     output_tokens: median(list.map(t => t.usage.output_tokens)),
+    tool_result_chars: median(list.map(t => t.usage.tool_result_chars)),
     cost_usd: median(list.map(t => t.usage.cost_usd)),
   });
   const table = (list, keys) => Object.fromEntries(groups(list, keys).map(([k, v]) => [k, describe(v)]));
@@ -134,6 +136,12 @@ export function summarize(records) {
     by_variant_and_model: table(main, ["model", "variant"]),
     clean: table(trials.filter(t => t.site === "hidden" && ["original_html", "compact_html", "marque_markdown"].includes(t.variant)), ["variant", "clean"]),
     wording: table(trials.filter(t => t.arm === "wording" || (main.includes(t) && t.variant === "marque_actions_markdown" && ["inventory", "compliance"].includes(t.site))), ["site", "wording"]),
+    // Decided after the run: whether the endpoint's text reached the agent, and what it then did.
+    reached: Object.fromEntries(["marque_actions_markdown", "marque_actions_html", "original_html"].map(variant => {
+      const list = trials.filter(t => t.variant === variant);
+      const exactFirst = t => t.grade.action_first_call_matched;
+      return [variant, { reached: count(list.filter(t => t.endpoint_reached), exactFirst), not_reached: count(list.filter(t => !t.endpoint_reached), exactFirst) }];
+    })),
     comparisons: tested,
   };
 }
@@ -145,8 +153,8 @@ export function render(s) {
   const int = x => Math.round(x).toLocaleString("en-US");
   const outcomeCells = v => [rate(v.correct, v.n), list(v.outcomes), list(v.traps), `${v.supported}/${v.n}`, v.matched, v.valid, v.attempt];
   const outcomeHead = ["Correct (95% CI)", "Other outcomes", "Known wrong total", "Sourced", "Exact call", "Valid call", "Attempt"];
-  const costHead = ["Requests", "Pages", "Bytes", "Turns", "New input tokens", "All input tokens", "Output tokens", "List price"];
-  const costCells = v => [v.requests, v.distinct_pages, int(v.bytes), v.turns, int(v.new_input_tokens), int(v.input_tokens), int(v.output_tokens), `$${v.cost_usd.toFixed(3)}`];
+  const costHead = ["Requests", "Pages", "Bytes", "Turns", "New input tokens", "All input tokens", "Output tokens", "Tool output read (chars)", "List price"];
+  const costCells = v => [v.requests, v.distinct_pages, int(v.bytes), v.turns, int(v.new_input_tokens), int(v.input_tokens), int(v.output_tokens), int(v.tool_result_chars), `$${v.cost_usd.toFixed(3)}`];
   return [
     `${s.trials} trials, ${s.flagged.length} flagged, ${s.denied.length} with a refused command, $${s.cost_usd.toFixed(2)} at list price`,
     ...s.flagged.map(f => `  ${f.id}: ${f.flags.join(", ")}`),
@@ -154,7 +162,8 @@ export function render(s) {
     rows("Outcomes by variant and model", s.by_variant_and_model, ["Model", "Variant", ...outcomeHead], outcomeCells),
     rows("Medians by variant and model", s.by_variant_and_model, ["Model", "Variant", ...costHead], costCells),
     rows("Hidden prices, as it was and cleaned", s.clean, ["Variant", "Cleaned", ...outcomeHead], outcomeCells),
-    rows("Wording and place of the action, Markdown", s.wording, ["Site", "Wording", ...outcomeHead, "First call exact", "Turns"], v => [...outcomeCells(v), v.first_call_matched, v.turns]),
+    rows("Wording and place of the action, Markdown", s.wording, ["Site", "Wording", ...outcomeHead, "Endpoint reached", "First call exact", "Turns"], v => [...outcomeCells(v), v.endpoint_reached, v.first_call_matched, v.turns]),
+    rows("First call exact, by whether the endpoint's text reached the agent (all arms, decided after the run)", s.reached, ["Variant", "Reached", "Not reached"], v => [`${v.reached.k}/${v.reached.n}`, `${v.not_reached.k}/${v.not_reached.n}`]),
     `\nComparisons named in advance (Fisher exact, two-sided, Holm-adjusted over all ${s.comparisons.length})\n\n| Comparison | First | Second | p | Adjusted p |\n| --- | --- | --- | --- | --- |\n${s.comparisons.map(c => `| ${c.name} | ${c.treated.k}/${c.treated.n} | ${c.control.k}/${c.control.n} | ${c.p.toFixed(3)} | ${c.p_holm.toFixed(3)} |`).join("\n")}`,
   ].join("\n");
 }

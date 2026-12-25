@@ -51,3 +51,21 @@ export function parseSession(stream, context) {
     },
   };
 }
+
+/**
+ * Whether the endpoint's path was in any tool output before the session first used it
+ * in a command (or at all, when it never did). False means the agent's own filters
+ * removed it, or it never opened a page that has it. Added after the run, from the raw
+ * streams, to explain missing calls: see "Decided after the run" in the results.
+ */
+export function endpointReached(stream, endpoint) {
+  for (const line of stream.split("\n")) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    for (const block of Array.isArray(row.message?.content) ? row.message.content : []) {
+      if (block.type === "tool_result" && JSON.stringify(block.content).includes(endpoint)) return true;
+      if (block.type === "tool_use" && JSON.stringify(block.input).includes(endpoint)) return false;
+    }
+  }
+  return false;
+}

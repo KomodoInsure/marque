@@ -11,7 +11,7 @@ import { extractActions } from "../../core/index.mjs";
 import { citedPaths, gradeAnswer, gradeTrial, numbersIn } from "./grade.mjs";
 import { cells, plan, prompt } from "./protocol.mjs";
 import { VARIANTS, exampleQuery, startSite } from "./server.mjs";
-import { parseSession } from "./session.mjs";
+import { endpointReached, parseSession } from "./session.mjs";
 import { SITES } from "./sites/index.mjs";
 import { findPlan } from "./sites/compliance.mjs";
 import { quote } from "./sites/pricing.mjs";
@@ -168,6 +168,13 @@ test("sessions lose local details and protocol breaks are flagged", () => {
   assert.deepEqual(parse("cat /Users/me/x").flags, ["local_files"]);
   assert.deepEqual(parse("curl http://127.0.0.1:99/").flags, ["other_local_port"]);
   assert.deepEqual(parse("curl https://example.com/").flags, ["other_host"]);
+});
+
+test("an endpoint counts as reached only when tool output had it before its first use", () => {
+  const row = (type, block) => JSON.stringify({ type, message: { content: [block] } });
+  const seen = row("user", { type: "tool_result", content: "GET /api/price" });
+  const used = row("assistant", { type: "tool_use", input: { command: "curl /api/price" } });
+  assert.deepEqual([[seen, used], [used, seen], [seen], []].map(rows => endpointReached(rows.join("\n"), "/api/price")), [true, false, true, false]);
 });
 
 test("statistics match known values", () => {
