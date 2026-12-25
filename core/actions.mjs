@@ -1987,21 +1987,29 @@ function addressPart({ name, type, options, value, min, max }) {
  * model a summary of the page. It keeps an address but often drops the list of
  * values beside it, so a single example makes the model guess the other values.
  */
-function addressText(action, origin) {
+function addressText(action, origin, layout) {
   const required = action.fields.filter(field => field.required).map(addressPart).join("&");
   const optional = action.fields.filter(field => !field.required).map((field, i) => `[${required || i > 0 ? "&" : ""}${addressPart(field)}]`).join("");
+  const url = `${origin}${endpointPath(action)}?${required}${optional}`;
+  if (layout === "url") return optional ? `Optional parts in [ ]: ${url}` : url;
   const how = `one value for each field${optional ? " and optional parts in [ ]" : ""}`;
-  return `Full address, with ${how}: ${origin}${endpointPath(action)}?${required}${optional}`;
+  return `Full address, with ${how}: ${url}`;
 }
+
+// All layouts keep the complete form and the same prose contract. Give each
+// one its own marker so that stripping a URL from a full paragraph is a
+// mismatch, never mistaken for an intentional fallback.
+const LAYOUTS = ["action", "url", "path"];
 
 /** `origin` is needed only for an action as configured, whose endpoint is a path. */
-function instructionText(action, origin = new URL(action.endpoint).origin) {
-  return `${action.title} via GET ${endpointPath(action)} with ${action.fields.map(describeChoice).join(", ")}. ${addressText(action, origin)}`;
+function instructionText(action, layout, origin = new URL(action.endpoint).origin) {
+  const prose = `${action.title} via GET ${endpointPath(action)} with ${action.fields.map(describeChoice).join(", ")}.`;
+  return layout === "path" ? prose : `${prose} ${addressText(action, origin, layout)}`;
 }
 
-function renderInstruction(action, { asciiOnly, origin }) {
+function renderInstruction(action, { asciiOnly, origin }, layout) {
   // Some text extractors concatenate adjacent nodes, even across block tags.
-  return `\n<p data-marque-action>${escapeHtml(instructionText(action, origin), asciiOnly)}</p>\n`;
+  return `\n<p data-marque-${layout}>${escapeHtml(instructionText(action, layout, origin), asciiOnly)}</p>\n`;
 }
 
 /**
@@ -2011,25 +2019,29 @@ function renderInstruction(action, { asciiOnly, origin }) {
  */
 export function inconsistentInstructions(tokens, injected, forms) {
   if (!injected.length) return [];
-  const lines = new Set();
+  const lines = new Map();
   let inForm = false;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (t.kind !== "tag" || t.inert) continue;
     if (t.name === "form") inForm = !t.end;
-    if (inForm || t.name !== "p" || t.end || !Object.hasOwn(t.attrs, "data-marque-action")) continue;
+    if (inForm || t.name !== "p" || t.end) continue;
+    const markers = LAYOUTS.filter(layout => Object.hasOwn(t.attrs, `data-marque-${layout}`));
+    if (markers.length !== 1) continue;
     const text = tokens[i + 1], end = tokens[i + 2];
     if (text?.kind === "text" && text.nonChrome && end?.kind === "tag" && end.end && end.name === "p") {
-      lines.add(decodeText(text.text));
+      const [layout] = markers;
+      if (!lines.has(layout)) lines.set(layout, new Set());
+      lines.get(layout).add(decodeText(text.text));
     }
   }
   return injected.filter(expected => {
-    const line = instructionText(expected);
-    return !lines.has(line) || !forms.some(form => {
+    if (!LAYOUTS.some(layout => lines.get(layout)?.has(instructionText(expected, layout)))) return true;
+    return !forms.some(form => {
       if (form.endpoint !== expected.endpoint || compareActionContracts(expected, form) !== null) return false;
       // The general comparison ignores labels, numeric bounds and defaults.
       // The instruction promises all three.
-      try { return instructionText(form) === line; } catch { return false; }
+      try { return instructionText(form, "action") === instructionText(expected, "action"); } catch { return false; }
     });
   });
 }
@@ -2074,11 +2086,16 @@ export function htmlActionProblem({ html, originalHtml, expected, options, snaps
   return inconsistentInstructions(tokens, injected, found).length ? "instruction_mismatch" : null;
 }
 
-function renderParts(actions, { asciiOnly, origin }) {
-  return {
-    forms: SECTION_START + actions.map(action => renderForm(action, asciiOnly)).join("") + SECTION_END,
-    instructions: actions.map(action => renderInstruction(action, { asciiOnly, origin })).join(""),
-  };
+function renderParts(actions, { asciiOnly, origin, maxAddedBytes = Infinity }) {
+  const forms = SECTION_START + actions.map(action => renderForm(action, asciiOnly)).join("") + SECTION_END;
+  const formBytes = utf8Bytes(forms);
+  if (formBytes >= maxAddedBytes) return null;
+  for (const layout of LAYOUTS) {
+    const instructions = actions.map(action => renderInstruction(action, { asciiOnly, origin }, layout)).join("");
+    const bytesAdded = formBytes + utf8Bytes(instructions);
+    if (bytesAdded <= maxAddedBytes) return { forms, instructions, bytesAdded };
+  }
+  return null;
 }
 
 /**
@@ -2087,8 +2104,8 @@ function renderParts(actions, { asciiOnly, origin }) {
  */
 export function renderDeclaredActionsHtml(actions, options) {
   if (actions.length === 0) return "";
-  const { forms, instructions } = renderParts(actions, { asciiOnly: options?.asciiOnly === true, origin: options?.origin });
-  return forms + instructions;
+  const parts = renderParts(actions, { asciiOnly: options?.asciiOnly === true, origin: options?.origin, maxAddedBytes: options?.maxAddedBytes });
+  return parts ? parts.forms + parts.instructions : "";
 }
 
 /** A declared action exactly as extractActions() describes its form. */
@@ -2384,9 +2401,10 @@ export function projectHtmlActions(compactHtml, options, readNative) {
     if (page.places.length === 0) return unchanged("unsafe_document_structure");
 
     const asciiOnly = (charset ?? declaredMetaCharset(source)) === "us-ascii";
-    const parts = renderParts(declared, { asciiOnly, origin: selection.url.origin });
-    const bytesAdded = utf8Bytes(parts.forms) + utf8Bytes(parts.instructions);
-    if (utf8Bytes(compactHtml) + bytesAdded > maxBytes) return unchanged("over_budget");
+    const maxAddedBytes = Math.min(maxBytes, options.maxOutputBytes ?? maxBytes) - utf8Bytes(compactHtml);
+    const parts = renderParts(declared, { asciiOnly, origin: selection.url.origin, maxAddedBytes });
+    if (!parts) return unchanged("over_budget");
+    const { bytesAdded } = parts;
     const addAt = place => insertParts(compactHtml, place, page.lead, parts);
     const place = page.places.find(candidate => {
       const { tokens, reason: outcome, overflow } = readTokens(addAt(candidate), maxBytes);
@@ -2446,9 +2464,10 @@ export function projectedParts(html, { declared, url }, originalHtml, maxBytes) 
   if (url === null || typeof html !== "string" || !html.includes(SECTION_START)) return null;
   const original = typeof originalHtml === "string" ? (inspectHtml(originalHtml, { maxBytes, minTextLength: 1 }).html ?? originalHtml) : null;
   if (html === original || html === originalHtml) return null;
-  const renderings = [false, true].map(asciiOnly => declared.map(action => ({
-    form: renderForm(action, asciiOnly), instruction: renderInstruction(action, { asciiOnly, origin: url.origin }),
-  })));
+  const layouts = LAYOUTS.filter(layout => html.includes(`<p data-marque-${layout}>`));
+  const renderings = layouts.flatMap(layout => [false, true].map(asciiOnly => declared.map(action => ({
+    form: renderForm(action, asciiOnly), instruction: renderInstruction(action, { asciiOnly, origin: url.origin }, layout),
+  }))));
   for (const at of sectionPlaces(html)) {
     for (const rendering of renderings) {
       const section = readSection(html, at, rendering);

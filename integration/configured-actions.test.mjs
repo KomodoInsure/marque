@@ -301,6 +301,24 @@ for (const name of NAMES) {
     });
 
     // 4. Size gates
+    test("a small page retains its lookup when only the long explanation would overflow", async (t) => {
+      const full = previewActions(ACTIONS, PAGE, { url: PAGE_URL }).html;
+      const short = full.replace(/ Full address[^<]*/, "").replace("<p data-marque-action>", "<p data-marque-path>");
+      for (const [budget, hasUrl] of [[bytes(full), true], [bytes(short) + 1, false]]) {
+        const source = pageOf(`<!--${"x".repeat(budget - 7)}-->`);
+        const host = await openHost(t, name, configured({ site: siteWith(source), markdown: true }));
+        const html = await (await host.visit(read())).text();
+        assertHtmlActions(html, name);
+        assert.ok(bytes(html) < bytes(source));
+        assert.match(html, /via GET \/api\/availability with required sku \(Product\) = desk or chair, required store = north or south/);
+        assert.equal(html.includes(ORIGIN_URL + ENDPOINT + "?sku={desk|chair}&amp;store={north|south}"), hasUrl);
+        const md = await (await host.visit(readMarkdown())).text();
+        assertActions(parseMarkdownActions(md), name);
+        assert.doesNotMatch(md, /via GET/);
+        assert.equal(await (await host.visit(read({ ua: CHROME }))).text(), source);
+      }
+    });
+
     test("an action that does not fit leaves ordinary compact HTML", { skip: !RUNTIME.includes(name) && "the build fails instead" }, async (t) => {
       for (const [html, isCompacted] of [[SMALL_PAGE, true], [CLEAN_PAGE, false]]) {
         const options = { site: siteWith(html), siteOrigin: ORIGIN_URL };

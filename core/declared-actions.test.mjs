@@ -54,6 +54,7 @@ const ORIGINAL = page(MAIN, BLOAT);
 const project = (html, options = {}) => projectHtmlActions(html, { actions: [AVAILABILITY], url: URL_, ...options });
 const contracts = (actions, url = URL_) => toDeclaredActionContracts(prepareActions(actions), new URL(url).pathname, url);
 const SECTION = renderDeclaredActionsHtml(prepareActions([AVAILABILITY]).actions, { origin: ORIGIN });
+const pathOnly = html => html.replaceAll("<p data-marque-action>", "<p data-marque-path>").replace(/ Full address[^<]*/g, "");
 
 /** Forms right before `before` and one instruction, with nothing else changed. */
 function assertProjected(html, before, options) {
@@ -128,7 +129,10 @@ test("the instruction is inert text, keeps exact option codes, and has to fit al
   assert.match(lead, /optional packs = a number in steps of 2 from 3 \(default 3\)/);
   assert.match(lead, /wrap = yes when checked, omitted otherwise \(checked by default\)/);
   assert.equal(diagnostic.bytesAdded, bytes(html) - bytes(CLEAN));
-  assertRefused(CLEAN, "over_budget", { ...options, maxBytes: bytes(html) - 1 });
+  const shorter = project(CLEAN, { ...options, maxBytes: bytes(html) - 1 });
+  assert.match(shorter.html, /<p data-marque-url>.*Optional parts in \[ \]: https:.*\[&amp;wrap=yes\]/);
+  assert.doesNotMatch(shorter.html, /[^\u0000-\u007f]/);
+  assertRefused(CLEAN, "over_budget", { ...options, maxBytes: bytes(pathOnly(html)) - 1 });
   assert.equal(project(CLEAN, { ...options, maxBytes: bytes(html) }).html, html);
 });
 
@@ -1063,7 +1067,7 @@ test("optimizeHtml adds actions only while the page gets smaller", () => {
   assert.deepEqual(run(null), [null, "page_fallback", "skipped"]);
 
   const room = n => page(MAIN, `<!--${"x".repeat(n - 7)}-->`);
-  assert.deepEqual(run(room(bytes(SECTION))), [CLEAN, "over_budget", "skipped"], "the same size is not smaller");
+  assert.deepEqual(run(room(bytes(pathOnly(SECTION)))), [CLEAN, "over_budget", "skipped"], "the same size is not smaller");
   assert.deepEqual(run(room(bytes(SECTION) + 1))[1], "applied");
   assert.equal(optimizeHtml(ORIGINAL, { actions: [AVAILABILITY], url: URL_, onActions() { throw new Error("x"); } }), project(CLEAN).html);
 });
@@ -1096,6 +1100,57 @@ async function serve(html, { ua = READER, accept = "text/html", path = PATH, met
 }
 const facts = ({ report }) => [report.status, report.reason, report.format];
 const MD = { markdown: true, accept: "text/markdown" };
+
+test("a tight budget drops the explanation before the address, and the address before the action", async () => {
+  const whole = project(CLEAN).html;
+  const url = whole.replace("<p data-marque-action>", "<p data-marque-url>").replace(" Full address, with one value for each field: ", " ");
+  const path = pathOnly(whole);
+  assert.ok(bytes(whole) > bytes(url) && bytes(url) > bytes(path));
+  for (const [expected, smaller] of [[whole, url], [url, path], [path, CLEAN]]) {
+    const extra = bytes(expected) - bytes(CLEAN);
+    for (const room of [extra, extra + 1]) {
+      const originalHtml = page(MAIN, `<!--${"x".repeat(room - 7)}-->`);
+      const wanted = room === extra ? smaller : expected;
+      const options = { originalHtml, actions: [AVAILABILITY], url: URL_ };
+      const events = [];
+      const html = optimizeHtml(originalHtml, { ...options, onActionDelivery: delivery => events.push(delivery) });
+      const { text, report } = await serve(originalHtml);
+      assert.equal(html, wanted);
+      assert.equal(text, wanted);
+      assert.equal(report.bytesAdded, wanted === CLEAN ? null : bytes(wanted) - bytes(CLEAN));
+      assert.equal(report.applied, wanted === CLEAN ? 0 : 1);
+      assert.ok(bytes(text) < bytes(originalHtml));
+      assert.deepEqual(events, wanted === CLEAN ? [] : [{ endpoint: AVAILABILITY.endpoint, format: "html" }]);
+      if (wanted === CLEAN) continue;
+      const check = html => htmlActionProblem({ html, originalHtml, options, expected: contracts(options.actions), snapshot: report });
+      assert.equal(check(html), null);
+      assert.equal(check(html.replace("desk or chair", "desk or lamp")), "instruction_mismatch");
+      assert.equal(check(html.replace("<p data-marque-", "<p hidden data-marque-")), "instruction_mismatch");
+      if (wanted !== path) assert.equal(check(html.replace("https://site.example", "https://other.example")), "instruction_mismatch");
+      assert.equal(htmlToMarkdown(html, options), htmlToMarkdown(CLEAN, options));
+      assert.doesNotMatch(htmlToMarkdown(html, options), /via GET/);
+    }
+  }
+});
+
+test("all configured actions and author text survive the smaller layouts together", () => {
+  const actions = [AVAILABILITY, { ...LINDEN, path: PATH }];
+  const author = "<p data-marque-url>Returns are free.</p><p data-marque-path>Keep your receipt.</p>";
+  const original = page(MAIN.replace(PROSE, author + PROSE));
+  const options = { actions, url: URL_, originalHtml: original };
+  const full = project(original, options).html;
+  for (const maxBytes of [bytes(full) - 1, bytes(pathOnly(full))]) {
+    const { html, diagnostic } = project(original, { ...options, maxBytes });
+    assert.equal(diagnostic.applied, 2);
+    assert.ok(bytes(html) <= maxBytes);
+    assert.deepEqual(extractActions(html, { url: URL_ }).actions, contracts(actions).map(a => ({ ...a, description: null })));
+    assert.equal((html.match(/ via GET /g) ?? []).length, 2);
+    const md = htmlToMarkdown(html, options);
+    assert.match(md, /Returns are free\.[\s\S]*Keep your receipt\./);
+    assert.doesNotMatch(md, /via GET/);
+    assert.equal(parseMarkdownActions(md).length, 2);
+  }
+});
 const OTHER = { ...MD, markdownByAccept: true, ua: "CustomAgent/1.0" };
 
 test("optimize adds actions to compact HTML and to Markdown", async () => {
@@ -1206,7 +1261,7 @@ const fullMarkdown = (html, actions) => inspectMarkdown(compact(html), { url: UR
 test("Markdown with the actions wins over smaller compact HTML that cannot carry them", async () => {
   // A long list of options is much smaller as Markdown than as a form.
   const many = withField({ options: values(50).map(v => option(v)) });
-  const form = bytes(renderDeclaredActionsHtml(prepareActions(many).actions, { origin: ORIGIN }));
+  const form = bytes(pathOnly(renderDeclaredActionsHtml(prepareActions(many).actions, { origin: ORIGIN })));
   const tight = page(MAIN, `<!--${"x".repeat(form - 7)}-->`);
   const noPlace = body => page(`<body>${PROSE}${body}`, BLOAT);
   for (const [html, actions, reason] of [
@@ -1499,7 +1554,7 @@ test("onActionDelivery names only the format that was served", async () => {
 
   // Only Markdown has room, or a place, for the action.
   const options50 = withField({ options: values(50).map(v => option(v)) });
-  const form = bytes(renderDeclaredActionsHtml(prepareActions(options50).actions, { origin: ORIGIN }));
+  const form = bytes(pathOnly(renderDeclaredActionsHtml(prepareActions(options50).actions, { origin: ORIGIN })));
   for (const [html, actions, reason] of [
     [page(MAIN, `<!--${"x".repeat(form - 7)}-->`), options50, "over_budget"],
     [page(`<body>${PROSE}<details>`, BLOAT), [AVAILABILITY], "unsafe_document_structure"],

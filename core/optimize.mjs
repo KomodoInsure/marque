@@ -320,10 +320,14 @@ export function optimizeHtml(html, options) {
   let deliveredEndpoints = [];
   if (inspected.html === null) diagnostic = without(NOT_CONFIGURED, "page_fallback");
   else {
-    const projected = projectHtmlActions(result, { originalHtml: html, actions, url, path, maxBytes });
+    const originalBytes = inspected.changed ? utf8(html).byteLength : undefined;
+    const projected = projectHtmlActions(result, {
+      originalHtml: html, actions, url, path, maxBytes,
+      maxOutputBytes: inspected.changed ? originalBytes - 1 : undefined,
+    });
     diagnostic = projected.diagnostic;
     if (projected.changed && !inspected.changed) diagnostic = without(diagnostic, "no_change");
-    else if (projected.changed && utf8(projected.html).byteLength >= utf8(html).byteLength) diagnostic = without(diagnostic, "over_budget");
+    else if (projected.changed && utf8(projected.html).byteLength >= originalBytes) diagnostic = without(diagnostic, "over_budget");
     else {
       result = projected.html;
       deliveredEndpoints = projected.appliedEndpoints;
@@ -535,7 +539,7 @@ export async function optimize(request, response, paths, options = {}) {
         }
         if (selected !== null && compactBytes !== null) {
           const projected = projectHtmlActions(inspected.html, {
-            originalHtml: html, actions: selected.actions, url: selected.url, path, maxBytes, charset: charset ?? "utf-8",
+            originalHtml: html, actions: selected.actions, url: selected.url, path, maxBytes, maxOutputBytes: size - 1, charset: charset ?? "utf-8",
           }, readNative);
           const projectedBytes = projected.changed ? utf8(projected.html) : null;
           const isTooLarge = projectedBytes !== null && projectedBytes.byteLength >= size;

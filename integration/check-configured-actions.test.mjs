@@ -835,7 +835,10 @@ describe("--actions: whole checks", () => {
     const file = await actionsFile(actions);
     // Without a <meta charset>, only the header says that added text must be escaped.
     const body = "<main><h1>Regionen</h1><p>Wir zeigen Tische und Regale in jeder Region.</p></main>";
-    const budget = previewActions(actions, PATH, { url: TARGET }).htmlBytes + 1;
+    // The smallest layout still includes every field, value and label.
+    // Give it one byte of headroom in UTF-8, too little for the ASCII escapes.
+    const { html: full } = previewActions(actions, PATH, { url: TARGET });
+    const budget = Buffer.byteLength(full.replace("<p data-marque-action>", "<p data-marque-path>").replace(/ Full address[^<]*/, "")) + 1;
     const html = `<!doctype html><html lang="en"><head><title>Regionen</title><style>/*${"x".repeat(budget - 19)}*/</style></head><body>${body}</body></html>`;
     assert.equal(Buffer.byteLength(html) - Buffer.byteLength(compactOf(html)), budget);
     const headers = { "content-type": "text/html; charset=us-ascii", "cache-control": "public, max-age=300" };

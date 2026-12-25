@@ -363,9 +363,10 @@ falls back, that is the compact HTML. If a configured action is missing from it,
 check is `blocked` with `configured_action_not_delivered`. When the original page is
 kept, there is no preview.
 
-Some clients keep only prose. Marque also writes the GET path, field names,
-allowed values, defaults and full address in an ordinary paragraph outside each
-added form.
+Some clients keep only prose. Marque writes the GET path, field names,
+allowed values and defaults in an ordinary paragraph outside each added form.
+When space permits, the paragraph also includes an absolute address with the
+choices in the query. The page must stay smaller than the original.
 Review that paragraph in `--preview`. The byte counts below measure the form
 or Markdown entry before a client's own conversion.
 

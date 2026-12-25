@@ -1650,7 +1650,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     ({ problems: configuredProblems, added: addedInHtml } = checkConfigured(configuredActions, { readOriginal, readCompact, raw, coreAppliedHtml }));
     // A publisher's hand-written equivalent need not carry our instructions.
     // For a generated form the CLI knows whether core actually injected it.
-    if (coreAppliedHtml || transformedHtml.includes("<p data-marque-action")) {
+    if (coreAppliedHtml || transformedHtml.includes("<p data-marque-")) {
       for (const action of inconsistentInstructions(compact.tokens, addedInHtml, raw.compact.actions)) {
         configuredProblems[configuredActions.indexOf(action)] = "html_instruction_mismatch";
       }

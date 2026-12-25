@@ -356,7 +356,7 @@ Some readers fetch only the start of a page. Marque puts declared actions there 
 
 **Compact HTML** puts the form right after `<body>`, ahead of navigation. If the page omits `<body>`, the form can go before an opening block such as `<main>`, `<div>`, `<nav>` or `<h1>`. The retained `<head>` still comes first, so long JSON-LD can push the form beyond a reader's cutoff.
 
-Some clients extract prose and discard the form. Marque writes one sentence per added form outside the form itself. It gives the GET path, field names, choices, required fields, bounds and defaults, and ends with the [full address](#the-full-address). Marque looks for the first paragraph of the main text, preferring a `<main>` or `role="main"` region and then the block containing most of the prose. A navigation menu or aside can disappear during extraction.
+Some clients extract prose and discard the form. Marque writes a paragraph outside each added form. It gives the GET path, field names, choices, required fields, bounds and defaults, followed by the [full address](#the-full-address) when there is room. Marque looks for the first paragraph of the main text, preferring a `<main>` or `role="main"` region and then the block containing most of the prose. A navigation menu or aside can disappear during extraction.
 
 When placement at the start is unsafe, Marque tries the end of `<main>` or the page. Examples include an unclosed element in `<noscript>` or a late `<meta charset>` or `<meta http-equiv>`. If Marque can't place and verify both the form and its instructions it leaves out the addition.
 
@@ -370,7 +370,9 @@ When you convert compact HTML yourself, pass the same `actions` and `url`: `html
 
 #### The full address
 
-The sentence in compact HTML ends with an address that starts with the origin of `url` and shows what each field takes. Some clients give their model a summary of the page instead of the page. The summary keeps an address but often drops the list of values beside it, and a model that sees one example tends to guess the others.
+The address uses the publisher's origin from `url` and shows what each field takes. A client summarizing a page can keep the address and drop the list beside it. Including the choices in the address gives the model another way to find them.
+
+`previewActions` shows the longest version. For an actual page, Marque tries that version first. If the result would be too large, Marque shortens the explanation around the address, then falls back to the GET path and field instructions alone. Every version keeps all the controls, choices, bounds and defaults. If even the shortest version won't fit, `onActions` reports `over_budget`. Use `marque check --preview` to inspect what fits on your page.
 
 | In the address | Meaning |
 | --- | --- |

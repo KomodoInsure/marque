@@ -66,7 +66,7 @@ Some assistants discard forms before reading a page. Marque also puts the instru
 
 > Check availability via GET /api/availability with required sku (Product) = desk or chair, required store = north or south. Full address, with one value for each field: https://example.com/api/availability?sku={desk|chair}&store={north|south}
 
-The full address repeats every accepted value on purpose. Some assistants see only a summary of the page, which keeps addresses and often drops the list beside them.
+Some assistants see only a summary of the page. Repeating the choices in the address helps a summary keep them together. On a tight page Marque [shortens the instructions](core/README.md#the-full-address) while keeping the form, the path and all the choices.
 
 Save this as `actions.json`, or copy [`examples/configured-actions/actions.json`](examples/configured-actions/actions.json) from the source tree, and change it to match your endpoint:
 

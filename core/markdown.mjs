@@ -1761,7 +1761,11 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
       const limits = [maxBytes + 1];
       if (original !== null) limits.push(utf8Bytes(original));
       const pageBytes = utf8Bytes(page);
-      for (const asciiOnly of [false, true]) limits.push(pageBytes + utf8Bytes(renderDeclaredActionsHtml(declared, { asciiOnly, origin: selection.url.origin })));
+      const maxAddedBytes = Math.min(...limits) - pageBytes - 1;
+      for (const asciiOnly of [false, true]) {
+        const html = renderDeclaredActionsHtml(declared, { asciiOnly, origin: selection.url.origin, maxAddedBytes });
+        if (html) limits.push(pageBytes + utf8Bytes(html));
+      }
       return limits.some(limit => trailingBytes < limit && leadingBytes >= limit) ? trailing : leading;
     };
 
