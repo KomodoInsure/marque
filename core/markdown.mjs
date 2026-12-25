@@ -34,6 +34,8 @@ const PREFORMATTED = words("pre listing");
 const CODE = words("code kbd samp tt");
 
 const ROW_GROUPS = words("tbody tfoot thead");
+const STRUCK = words("del s strike");
+const PRICE_PARTS = words("span b strong"); // what usually holds the current price beside a struck one
 const CELLS = words("td th");
 const TABLE = words("table");
 
@@ -224,9 +226,9 @@ function distinctCanonicals(hrefs, base) {
 const selfHidden = node => hidesElement(node.name, name => (node.attrs[name] === undefined ? undefined : decodeAttribute(node.attrs[name])));
 
 /**
- * Whether a <button> is the title of a section it opens and closes, as in the usual
+ * Whether a <button> may be the title of a section it opens and closes, as in the usual
  * accordion markup: "<h3><button aria-expanded="false">Can I cancel?</button></h3>".
- * Any other button is a widget, and its text is no prose.
+ * Any other button is a widget, and its text is no prose. See also dropSectionWidgets().
  */
 const isSectionTitle = (name, attrs, parent) =>
   name === "button" &&
@@ -253,6 +255,7 @@ function makeNode(name, attrs, parent) {
     hasBlock: false, // an inline element that contains a block element
     drop: false, // rendered elsewhere (a footnote definition) or not at all (its backlinks)
     ref: null, // the footnote an <a> refers to
+    id: null, // its decoded id, once isPermalink() has asked for it
   };
 }
 
@@ -408,8 +411,21 @@ function isPermalink(node) {
   if (node.name !== "a" || node.ref !== null) return false;
   const target = fragmentOf(node);
   if (target === "" || !/^[#\u00b6\u00a7]?$/.test(textOf(node).replace(ZERO_WIDTH, "").trim()) || showsPicture(node)) return false;
-  for (let up = node.parent; up !== null; up = up.parent) if (attr(up, "id") === target) return true;
+  for (let up = node.parent; up !== null; up = up.parent) if ((up.id ??= attr(up, "id") ?? "") === target) return true;
   return false;
+}
+
+const hasLetters = node => node.children.some(child => (isText(child) ? /\p{L}/u.test(child) : !child.drop && hasLetters(child)));
+
+/** Leave out the buttons of a heading or <dt> that has words of its own: "<h3>Filters <button aria-expanded="false">Show</button></h3>". */
+function dropSectionWidgets(node, stats) {
+  const isButton = child => !isText(child) && child.name === "button";
+  if (!node.children.some(isButton) || !node.children.some(child => (isText(child) ? /\p{L}/u.test(child) : !isButton(child) && !child.drop && hasLetters(child)))) return;
+  node.children = node.children.map(child => {
+    if (!isButton(child)) return child;
+    stats.visibleCharsBefore -= countVisible(textOf(child));
+    return GAP;
+  });
 }
 
 /**
@@ -427,6 +443,7 @@ function nameLabelled(node, base, stats) {
     node.drop = true;
     return false;
   }
+  if (HEADINGS.has(node.name) || node.name === "dt") dropSectionWidgets(node, stats);
   let visible = node.ref !== null || (node.name === "img" && !isBlank(cleanText(node.attrs.alt ?? "")));
   for (const child of node.children) {
     if (isText(child)) visible ||= !isBlank(child.replace(ZERO_WIDTH, ""));
@@ -440,10 +457,13 @@ function nameLabelled(node, base, stats) {
   return false;
 }
 
+/** The accessible name of a node, or "" when it has none or announces changes. */
+const labelOf = node =>
+  node.live ? "" : collapse(cleanText(node.attrs["aria-label"] ?? "")).trim() || (node.title === null ? "" : collapse(textOf(node.title)).trim());
+
 /** Give a node its accessible name as its only content. Returns whether it has one that may be used. */
 function showLabel(node, stats) {
-  if (node.live) return false;
-  const label = collapse(cleanText(node.attrs["aria-label"] ?? "")).trim() || (node.title === null ? "" : collapse(textOf(node.title)).trim());
+  const label = labelOf(node);
   if (label === "") return false;
   node.children = [label];
   node.labelled = true;
@@ -451,17 +471,27 @@ function showLabel(node, stats) {
   return true;
 }
 
-/** Name every <svg> below a node that shows nothing else. Returns whether any has a name. */
-function showUnmarkedGraphics(node, stats) {
-  let shown = false;
-  for (const child of node.children) {
-    if (isText(child) || child.name === "table") continue;
-    if (child.name === "svg" && showLabel(child, stats)) {
-      child.drop = false;
-      shown = true;
-    } else if (!child.drop && showUnmarkedGraphics(child, stats)) shown = true;
+/**
+ * Name every <svg> below a table cell that shows nothing else. Not when the names
+ * differ: of a check and a cross, CSS probably shows one. Returns whether any has a name.
+ */
+function showUnmarkedGraphics(cell, stats) {
+  const named = [];
+  const collect = node => {
+    for (const child of node.children) {
+      if (isText(child) || child.name === "table") continue;
+      if (child.name === "svg") {
+        if (labelOf(child) !== "") named.push(child);
+      } else if (!child.drop) collect(child);
+    }
+  };
+  collect(cell);
+  if (named.length === 0 || new Set(named.map(labelOf)).size > 1) return false;
+  for (const node of named) {
+    showLabel(node, stats);
+    node.drop = false;
   }
-  return shown;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -562,7 +592,8 @@ function linkFootnotes(root) {
 //   { k: "o"|"c", v, pair }  an emphasis delimiter that opens or closes
 //   { k: "sup", v, b }  a numeric superscript
 //   { k: "raised" }     the start of any superscript, which must not run into a price
-//   { k: "gap" }        a space, if two words would otherwise be glued together
+//   { k: "gap", after } a space, if two words would otherwise be glued together. After struck text
+//                       (`after` is set) not before a superscript, and with "price" only before a currency sign
 //   { k: "br" }         a line break
 //
 // `ctx` carries `env` (base URL, stats, output limit) and what encloses the
@@ -632,21 +663,22 @@ function wrap(mark, segs) {
 }
 
 /**
- * Keep a struck figure apart from its neighbours: "<span>$19</span><s>$29</s>" is
- * not "$19$29". Next to a word or digit its delimiters would have no effect, and an
- * old price would read as a current one.
+ * Keep a struck price apart from its neighbours where its "~~" would have no effect,
+ * so that an old price never reads as a current one: delimiters between a word and
+ * the "$" of "$29" stay literal. Between digits and letters they work, and a change
+ * inside a number or word stays in one piece: "$1<del>5</del><ins>9</ins>,000".
  */
 function struck(node, segs) {
   const shown = textOf(node).trim();
-  if (!/\d/.test(shown) && !isPunct(firstOf(shown)) && !isPunct(lastChar(shown))) return segs;
-  return [{ k: "gap" }, ...segs, { k: "gap" }];
+  if (shown === "") return segs;
+  return [...(isPunct(shown[0]) ? [{ k: "gap" }] : []), ...segs, { k: "gap", after: isPunct(lastChar(shown)) ? "any" : "price" }];
 }
-const firstOf = s => s[0] ?? "";
 
 /** Elements that look separate on the page even with no whitespace between their tags. */
 function mayNeedGap(left, right) {
   if (left === "sup" || right === "sup" || left === "sub" || right === "sub") return false;
   if (left === "a" || right === "a" || left === "label" || right === "label") return true;
+  if ((STRUCK.has(left) && PRICE_PARTS.has(right)) || (PRICE_PARTS.has(left) && STRUCK.has(right))) return true;
   return (left === "span" && right === "span") || (CODE.has(left) && CODE.has(right));
 }
 
@@ -779,23 +811,28 @@ function codeSegments(node, ctx) {
 /**
  * A function that returns the first visible character at or after a position: "x"
  * for finished Markdown, "" at a line break or the end. The positions must not
- * decrease, so that a long run of gaps is read only once.
+ * decrease, so that a long run of gaps is read only once. Its `raised` tells
+ * whether that character is a raised number.
  */
 function lookAhead(segs) {
   let at = -1;
   let found = "";
-  return from => {
+  const next = from => {
     if (from <= at) return found;
     found = "";
+    next.raised = false;
     for (at = from; at < segs.length; at++) {
       const { k, v } = segs[at];
       if (k === "br") break;
+      next.raised = k === "sup";
       if (k === "x") found = "x";
       else if ((k === "t" || k === "sup") && v !== "") found = v[0];
       if (found !== "") break;
     }
     return found;
   };
+  next.raised = false;
+  return next;
 }
 
 // The end of a price: "$23", "$1,200.", "\u20ac19", "$3m", "$4.5 billion", "$10-20", "USD 100", "100 USD", "19\u20ac",
@@ -825,8 +862,9 @@ function startsWithDigit(segs, from) {
 
 /**
  * The notes a page writes out itself, such as "<p><sup>1</sup> Billed annually.</p>":
- * the digits of superscripts that start a line of text. Only an unbroken run from 1
- * counts, so a stray "2" proves nothing.
+ * the digits of superscripts that start a block or follow a <br>, before words. Only
+ * an unbroken run from 1 counts, so a stray "2" proves nothing. Text such as "/mo"
+ * belongs to a price.
  */
 function writtenNotes(root) {
   const found = new Set();
@@ -836,7 +874,7 @@ function writtenNotes(root) {
     for (const child of node.children) {
       if (isText(child)) {
         if (isBlank(child)) continue;
-        if (marker !== null && /\p{L}/u.test(child)) found.add(marker);
+        if (marker !== null && /\p{L}/u.test(child) && !/^\s*[/\u2044]/.test(child)) found.add(marker);
         lineStart = false;
         marker = null;
         continue;
@@ -848,10 +886,10 @@ function writtenNotes(root) {
         lineStart = false;
         continue;
       }
-      const breaks = child.name === "br" || BLOCK.has(child.name);
-      if (breaks) [lineStart, marker] = [true, null];
+      const isBlock = BLOCK.has(child.name);
+      if (isBlock || child.name === "br") [lineStart, marker] = [true, null];
       visit(child);
-      if (breaks) [lineStart, marker] = [true, null];
+      if (isBlock) [lineStart, marker] = [false, null]; // what follows a block does not start its own
     }
   };
   visit(root);
@@ -860,8 +898,41 @@ function writtenNotes(root) {
   return notes;
 }
 
-/** Whether the digit raised after this price could still be an exponent: "$10<sup>6</sup>" or "3m<sup>2</sup>". */
-const mayBePower = (price, digit) => digit !== "1" && (/(?:^|[^\d.,])10 ?$/.test(price) || /m ?$/i.test(price));
+// What a price can be for that has no square or cube, unlike "$12/meter\u00b2".
+const BILLED_PER = words(
+  "mo mos mth month months monthly yr yrs year years yearly annually annum wk week weeks weekly day days daily night hr hrs hour hours min minute " +
+    "user users seat seats member members agent agents editor editors person people pax guest guests student child adult employee employees contact contacts " +
+    "customer customers lead leads license licence team workspace org organization organisation company account site domain device project room vehicle " +
+    "call calls message messages email emails event events request requests token tokens transaction transactions order invoice ticket session kb mb gb tb " +
+    "item unit piece each ea",
+);
+
+/**
+ * Whether the digit raised after this price, which the page has a note for, could still
+ * be something else: a power ("$10<sup>6</sup>", "$12/meter<sup>2</sup>"), the tenth of
+ * a cent in a fuel price ("$3.45<sup>9</sup>"), or part of a longer number or fraction.
+ * `next` is the text that follows, see textAfter().
+ */
+function mayNotBeNote(price, digit, next) {
+  if (next === null || /^(?:[.,]?\d|\s*\u2044|\s*\/(?!\s*\p{L}))/u.test(next)) return true;
+  if (digit === "1") return false;
+  if (digit === "9" && /\d[.,]\d+ ?$/.test(price)) return true;
+  if (/(?:^|[^\d.,])10 ?$/.test(price)) return true;
+  const unit = /\/ ?([a-zA-Z]+)\+? ?$/.exec(price);
+  return unit === null ? /m ?$/i.test(price) : (digit === "2" || digit === "3") && !BILLED_PER.has(unit[1].toLowerCase());
+}
+
+/** The first characters after the superscript at `at`, or null when another one follows with no words between. */
+function textAfter(segs, at) {
+  let out = "";
+  for (let i = at + 1; i < segs.length && out.trim().length < 4; i++) {
+    const { k, v } = segs[i];
+    if (k === "br") break;
+    if (k === "raised" || k === "sup") return /[\p{L}\p{N}]/u.test(out) ? out : null;
+    if (k === "t" || k === "x") out = collapse(out + v.slice(0, 64));
+  }
+  return out;
+}
 
 const NO_GAP_AFTER = /[([{\u201c\u2018"'/\u2014\u2013\p{Sc}-]/u;
 const NO_GAP_BEFORE = /[.,;:!?)\]}\u201d\u2019"'/%\u2026\u00b0\u2122\u00ae]/;
@@ -906,11 +977,18 @@ function serialize(segs, block) {
         break;
       }
       case "gap":
-        if (!space && needsGap(last, nextVisible(i + 1))) pushText(" ", false);
+        if (space) break;
+        if (seg.after === undefined) {
+          if (needsGap(last, nextVisible(i + 1))) pushText(" ", false);
+        } else {
+          const next = nextVisible(i + 1);
+          if (nextVisible.raised || next === "" || (seg.after === "price" && !/\p{Sc}/u.test(next))) break;
+          if (!isSpace(next) && !NO_GAP_BEFORE.test(next)) pushText(" ", false);
+        }
         break;
       case "raised":
         if (MAY_BE_PRICE.test(recent) && PRICE_END.test(recent) && startsWithDigit(segs, i + 1)) {
-          noted = typeof seg.note === "string" && !mayBePower(recent, seg.note);
+          noted = seg.note !== null && seg.note !== undefined && !mayNotBeNote(recent, seg.note, textAfter(segs, i + 1));
           if (!noted) throw new Bail("ambiguous_price_superscript");
         }
         break;
@@ -1336,21 +1414,32 @@ function lonePre(node) {
   if (content.length !== 1 || isText(content[0])) return null;
   return PREFORMATTED.has(content[0].name) ? textOf(content[0]) : lonePre(content[0]);
 }
-const isGutter = code => /^\d+(?:\s+\d+)*$/.test(code) && code.split(/\s+/).every((n, i, all) => i === 0 || Number(n) === Number(all[i - 1]) + 1);
+const GUTTER_CLASS = /gutter|lineno|line-num|lntd/i;
+
+/** Whether a cell holds the numbers of the lines of `code`, one for each. */
+function isGutter(cell, numbers, code) {
+  if (!/^\d+(?:\s+\d+)+$/.test(numbers)) return false;
+  const all = numbers.split(/\s+/).map(Number);
+  if (all[0] !== 1 && !GUTTER_CLASS.test(cell.attrs.class ?? "")) return false;
+  const lines = code.replace(/\n$/, "").split("\n");
+  // Browsers ignore a line break right after <pre>, so that one may not be numbered.
+  return (all.length === lines.length || (lines[0] === "" && all.length === lines.length - 1)) && all.every((n, i) => n === all[0] + i);
+}
 
 /**
  * The cells to show when a table only sets code beside its line numbers, as Chroma,
- * Rouge and Pygments do, or null. In a table cell the code would be one line.
+ * Rouge and Pygments do, or null. In a table cell the code would be one line. The
+ * numbers are left out only right before code with as many lines: any others may be
+ * its output.
  */
 function listingCells(rows, stats) {
   if (rows.length !== 1 || rows[0].some(cell => cell.name === "th")) return null;
   const codes = rows[0].map(lonePre);
   if (codes.includes(null) || !codes.some(code => code.trim().includes("\n"))) return null;
-  const isNumbers = codes.map(code => isGutter(code.trim()));
-  if (isNumbers.every(Boolean)) return rows[0];
-  return rows[0].filter((_, i) => {
-    if (isNumbers[i]) stats.visibleCharsBefore -= countVisible(codes[i]);
-    return !isNumbers[i];
+  return rows[0].filter((cell, i) => {
+    if (i + 1 === codes.length || !isGutter(cell, codes[i].trim(), codes[i + 1])) return true;
+    stats.visibleCharsBefore -= countVisible(codes[i]);
+    return false;
   });
 }
 

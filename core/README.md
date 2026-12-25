@@ -255,8 +255,11 @@ Otherwise the reader gets the compact HTML, or the original response if there wa
 Some markup needs a decision:
 
 - A number raised right after a price, such as `$23<sup>99</sup>`, may be cents or a note, so the page is not converted. The exception is a single digit whose note the page writes out itself, in a line that starts with the same superscript: `$49<sup>1</sup>` becomes `$49[1]`. The notes must count up from 1.
-- Text in a `<button>` is left out, unless the button opens a section: it is directly in a heading or `<dt>` and has `aria-expanded` or `aria-controls`.
-- An `<svg>` is read only with `role="img"` and a name. Without the role, its `aria-label` or `<title>` is used only in a table cell that would otherwise be empty. Icons in lists and paragraphs need `role="img"`, or text beside them, to say "Not included".
+  The number also stays unconverted if it could be a power (`$12/meter<sup>2</sup>`), a fraction, part of a longer number, or the 9 of a fuel price (`$3.45<sup>9</sup>`).
+- Text in a `<button>` is left out, unless the button is the title of a section: it is directly in a heading or `<dt>` without other words, and has `aria-expanded` or `aria-controls`.
+- An `<svg>` is read only with `role="img"` and a name. Without the role, its `aria-label` or `<title>` is used only in a table cell that would otherwise be empty, and not when icons in the cell have different names. Icons in lists and paragraphs need `role="img"`, or text beside them, to say "Not included".
+- A heading's permalink is left out: a link to an element around it that shows only `#`, `¶`, `§` or nothing.
+- Line numbers are left out when a table's only row has them in the cell right before the code, one for each line. They must start at 1, or be in a cell with a class such as `gutter` or `linenos`. Other numbers beside code stay, as they may be its output.
 
 Markdown names the page's URL as its source and resolves relative links against it. That URL is `request.url` unless you pass `options.url`. If your adapter's request points at a private origin host, pass the public page URL, or `null` to leave out the `Source:` line and keep links root-relative (`/guides/migration`). An invalid `url` acts like `null` and never falls back to `request.url`.
 
