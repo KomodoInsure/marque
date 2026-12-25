@@ -63,6 +63,7 @@ const NPM_OFFLINE = ["--offline", "--ignore-scripts", "--no-audit", "--no-fund"]
 const EXTRACTED_RUN = process.env.MARQUE_RELEASE_EXTRACTED === "1";
 const EXECUTABLES = [
   "cli/check.mjs",
+  "cli/audit.mjs",
   "cli/report.mjs",
   "cli/measure.mjs",
   "adapters/cloudflare/verify.mjs",
@@ -101,7 +102,7 @@ const CONFIGURED_ACTIONS_EXAMPLE_FILES = ["examples/configured-actions/actions.j
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
 const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
-const CLI_FILES = ["cli/check.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md"];
+const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
@@ -166,6 +167,7 @@ const SHIPPED = [
   "adapters/vercel/verify-pilot.mjs",
   "adapters/vercel/verify-pilot.test.mjs",
   "integration/agent-observation.test.mjs",
+  "integration/audit.test.mjs",
   "integration/buyer-journey.test.mjs",
   "integration/check.test.mjs",
   "integration/check-agents.test.mjs",
@@ -969,6 +971,20 @@ async function checkInstalledPackage(t, consumer) {
     }
   });
 
+  await t.test("marque bin runs audit --dir", () => {
+    const installedAudit = path.join(installed, "cli", "audit.mjs");
+    assert.ok(readFileSync(installedAudit, "utf8").startsWith("#!/usr/bin/env node\n"), "installed cli/audit.mjs starts with a node shebang");
+    assert.notEqual(statSync(installedAudit).mode & 0o111, 0, "installed cli/audit.mjs is executable");
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const help = ok(run(bin, ["audit", "--help"], { cwd: consumer }), "marque audit --help");
+    assert.ok(help.stdout.includes("marque audit"), help.stdout);
+    const site = path.join(consumer, "audit-site");
+    mkdirSync(site);
+    writeFileSync(path.join(site, "pricing.html"), FIXTURE_HTML);
+    const paths = ok(run(bin, ["audit", "--dir", site, "--public", "--emit-paths"], { cwd: consumer }), "marque audit --dir");
+    assert.deepEqual(JSON.parse(paths.stdout), ["/pricing"]);
+  });
+
   await t.test("marque bin runs report --help", () => {
     const installedReport = path.join(installed, "cli", "report.mjs");
     assert.ok(readFileSync(installedReport, "utf8").startsWith("#!/usr/bin/env node\n"), "installed cli/report.mjs starts with a node shebang");
@@ -1190,6 +1206,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "core/agents.mjs",
       "core/agents.test.mjs",
       "cli/check.mjs",
+      "cli/audit.mjs",
       "cli/analyze.mjs",
       ...CACHE_FILES,
       ...CACHE_DEV_FILES,
@@ -1713,7 +1730,7 @@ test("release:package is byte-for-byte reproducible and holds exactly what npm p
     assert.deepEqual(files, packed);
 
     assert.ok(Object.isFrozen(PACKAGE_REQUIRED_FILES) && Object.isFrozen(PACKAGE_EXECUTABLE_FILES));
-    assert.deepEqual([...PACKAGE_EXECUTABLE_FILES].sort(), ["cli/check.mjs", "cli/measure.mjs", "cli/report.mjs"]);
+    assert.deepEqual([...PACKAGE_EXECUTABLE_FILES].sort(), ["cli/audit.mjs", "cli/check.mjs", "cli/measure.mjs", "cli/report.mjs"]);
     for (const f of ["LICENSE", "README.md", "CONTRIBUTING.md", "package.json", "core/README.md", ...CORE_FILES, ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
       assert.ok(PACKAGE_REQUIRED_FILES.includes(f), `PACKAGE_REQUIRED_FILES lists ${f}`);
     }
@@ -1786,7 +1803,7 @@ test("release:package fails closed on missing files, bad metadata, stray pattern
     const escape = (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
     for (const rel of PACKAGE_REQUIRED_FILES) {
-      withText(rel, null, () => refuses(new RegExp(`missing: ${escape(rel)}$`, "m"), `without ${rel}`, ["LICENSE", "package.json", "cli/report.mjs", "assets/hosts/aws.svg", "analytics/postgres.mjs", "analytics/POSTHOG.md", "adapters/vercel/overlay.mjs", "adapters/vercel/rewrites.mjs", "adapters/vercel/PREBUILT-ACTIONS.md"].includes(rel)));
+      withText(rel, null, () => refuses(new RegExp(`missing: ${escape(rel)}$`, "m"), `without ${rel}`, ["LICENSE", "package.json", "cli/audit.mjs", "cli/report.mjs", "assets/hosts/aws.svg", "analytics/postgres.mjs", "analytics/POSTHOG.md", "adapters/vercel/overlay.mjs", "adapters/vercel/rewrites.mjs", "adapters/vercel/PREBUILT-ACTIONS.md"].includes(rel)));
     }
     withText("package-lock.json", null, () => refuses(/missing: package-lock\.json$/m, "without package-lock.json"));
 
@@ -2366,6 +2383,8 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "test -x node_modules/.bin/marque",
     "marque --help",
     "marque measure --help",
+    "marque audit --help",
+    "marque audit --dir audit-site --public --emit-paths",
     "marque report --json",
     "npm run release:package",
     "npm run release:source",

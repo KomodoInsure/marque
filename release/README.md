@@ -7,7 +7,7 @@ registry. Operators get local artifacts and run them offline.
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
 | Curated source archive | `npm run release:source` | `release/dist/marque-source-0.4.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, host icons, CI |
-| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.4.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque report` or `marque/vercel/overlay` in its build script |
+| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.4.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque audit`, `npx marque report` or `marque/vercel/overlay` in its build script |
 | The same files, packed by npm | `npm pack` | `marque-0.4.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
 All are built from the working tree with no network access, no dependencies and no
@@ -23,7 +23,7 @@ npm run release:package           # release/dist/marque-0.4.0.tgz, fails closed 
 npm pack                          # optional: marque-0.4.0.tgz in the current directory, packed by npm
 ```
 
-Every curated file is required, including the whole CLI (`cli/check.mjs`,
+Every curated file is required, including the whole CLI (`cli/check.mjs`, `audit.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`, `README.md`,
 `MEASURE.md`),
 the Markdown converter (`core/markdown.mjs`), the form reader and configured actions (`core/actions.mjs`), the `Accept` negotiation module
@@ -64,7 +64,7 @@ the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and P
 `integration/measure.test.mjs`, `marque check --markdown`,
 `integration/check-markdown.test.mjs`, agent observation on every adapter,
 `integration/agent-observation.test.mjs`, the agent flags of `marque check`,
-`integration/check-agents.test.mjs`, `marque check --actions`,
+`integration/check-agents.test.mjs`, `marque audit`, `integration/audit.test.mjs`, `marque check --actions`,
 `integration/check-configured-actions.test.mjs`, configured actions on every adapter,
 `integration/configured-actions.test.mjs`, action events in `marque report`,
 `integration/report-actions.test.mjs`, and the import boundaries,
@@ -99,7 +99,7 @@ without writing anything. `--out <dir>` writes somewhere else, with these limits
 
 Both scripts write their own POSIX USTAR/PAX stream (sorted paths under
 `marque-source-<version>/` or `package/`, mtime `2026-01-01T00:00:00Z`, uid/gid 0, empty owner
-names, mode `0755` for `cli/check.mjs`, `cli/report.mjs`, `cli/measure.mjs`,
+names, mode `0755` for `cli/check.mjs`, `cli/audit.mjs`, `cli/report.mjs`, `cli/measure.mjs`,
 `adapters/cloudflare/verify.mjs`, `adapters/static/access-log.mjs`,
 `adapters/static/build.mjs`, `examples/analytics-collector/collector.mjs`,
 `examples/analytics-queue/ingress.mjs`, `examples/analytics-queue/worker.mjs`,
@@ -179,6 +179,7 @@ npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review
 # products.html: a saved HTML copy of your page. actions.json: copy the JSON example under
 # "Optional configured actions" in node_modules/marque/README.md (examples are not in the npm tarball).
 npx marque check --file products.html --public --url https://example.com/products --actions actions.json --expect-action GET:/api/availability --preview
+npx marque audit --dir dist --public --emit-paths # the paths in a static build that pass
 npx marque report events.jsonl               # summarize recorded events
 npx marque measure --help                    # options for measuring a live URL
 ```
@@ -194,7 +195,7 @@ The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICEN
 `adapters/vercel/contracts.mjs`) and their guide `adapters/vercel/PREBUILT-ACTIONS.md`, and the host icons and their credits, listed by exact name in
 `package.json` (`assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
 `cloudflare.svg`, `nextjs.svg`, `nginx.svg`, `nodejs.svg`, `vercel.svg`): no tests, store conformance or live-service harnesses, other adapter files, examples, integration suite or release
-tooling. The only `bin` is `marque`; `cli/measure.mjs` is packed as an executable but is not a second `bin`. `import "marque"` and `import "marque/core"` load the Web-API-only core
+tooling. The only `bin` is `marque`; `cli/audit.mjs`, `cli/report.mjs` and `cli/measure.mjs` are packed as executables but are not `bin` entries. `import "marque"` and `import "marque/core"` load the Web-API-only core
 and never import `cache/`, `analytics/` or `cli/`. `import "marque/cache"` loads the
 optional compact-page cache and never imports `cache/redis.mjs`, `analytics/` or `cli/`.
 `import "marque/cache/redis"` loads the Redis and Valkey store, which uses the client you pass in.

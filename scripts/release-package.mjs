@@ -80,6 +80,7 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "analytics/QUEUE.md",
   "analytics/POSTHOG.md",
   "cli/check.mjs",
+  "cli/audit.mjs",
   "cli/report.mjs",
   "cli/analyze.mjs",
   "cli/format.mjs",
@@ -93,7 +94,7 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
 ]);
 
 /** Files packed with mode 0755 and required to start with a node shebang. Other package.json bin targets join them at build time. */
-export const PACKAGE_EXECUTABLE_FILES = Object.freeze(new Set(["cli/check.mjs", "cli/report.mjs", "cli/measure.mjs"]));
+export const PACKAGE_EXECUTABLE_FILES = Object.freeze(new Set(["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/measure.mjs"]));
 
 /** npm packs these whatever "files" says. */
 const ALWAYS_PACKED = ["LICENSE", "README.md", "package.json"];
