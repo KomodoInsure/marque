@@ -918,3 +918,123 @@ describe("agent events", () => {
     assert.doesNotMatch(inspect([response, decisions], { depth: 9 }), /CANARY/);
   });
 });
+
+// --- Configured actions ----------------------------------------------------------
+
+/** One step of an action the site owner configured. */
+const action = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "aws", page: "/pricing",
+  action: "check_availability", stage: "invocation", reader: "Claude-User", format: null, outcome: null, ...overrides,
+});
+/** Every stage, with each format and outcome it can have. */
+const ACTION_STEPS = [
+  { stage: "exposure", format: "html" }, { stage: "exposure", format: "markdown" }, { stage: "invocation" },
+  ...["success", "unavailable", "invalid", "error"].map(outcome => ({ stage: "outcome", outcome })), { stage: "conversion" },
+];
+/** Each step once, every other one by nobody in particular. */
+const ACTION_EVENTS = ACTION_STEPS.map((step, i) => action({ ...step, reader: i % 2 === 0 ? "Perplexity-User" : null }));
+/** Every way an action event can be invalid. Neither "CANARY" nor an endpoint must ever come back. */
+const MALFORMED_ACTION_EVENTS = [
+  // An alias is never an endpoint, a URL or free text.
+  ...["/api/availability", "https://canary.example/", "canary text", "Check_availability", "1check", "", "a".repeat(65), null, 7]
+    .map(alias => action({ action: alias })),
+  ...["CANARY", "Exposure", "", null].map(stage => action({ stage })),
+  ...["invocation", "conversion"].map(stage => action({ stage, format: "html" })), action({ stage: "outcome", outcome: "success", format: "markdown" }),
+  action({ stage: "exposure" }), action({ stage: "exposure", format: "CANARY" }),
+  ...["invocation", "conversion"].map(stage => action({ stage, outcome: "success" })), action({ stage: "exposure", format: "html", outcome: "success" }),
+  action({ stage: "outcome" }), action({ stage: "outcome", outcome: "CANARY" }),
+  ...["CANARY", "GPTBot", "", undefined].map(reader => action({ reader })),
+  action({ CANARY: 1 }), action({ metrics: metrics() }), action({ agent: agent() }), action({ result: "compact", reason: "optimized" }),
+  action({ page: "/pricing?CANARY=1" }), action({ environment: "CANARY" }), action({ adapter: "CANARY" }), action({ ts: "CANARY" }),
+  // One schema's fields under another's name.
+  action({ schema: "marque.action.v2" }), action({ schema: "marque.response.v1" }), action({ schema: "marque.agent_observation.v1" }),
+  action({ schema: "marque.queue.v1" }), event({ schema: "marque.action.v1" }), observation({ schema: "marque.action.v1" }),
+  ...Object.keys(action()).map(key => Object.fromEntries(Object.entries(action()).filter(([name]) => name !== key))),
+];
+
+describe("action events", () => {
+  const EVENTS = [event(), readerEvent({ metrics: metrics() }), observation(), ...ACTION_EVENTS];
+
+  for (const { name, create, targetOption, target, fifo, method, params } of TRANSPORTS) {
+    for (const [kind, given] of [["standard", target], ["FIFO", fifo]]) {
+      test(`${name}, ${kind}: all three schemas are sent whole and once, and invalid actions never`, async () => {
+        const sent = [];
+        const send = async input => {
+          sent.push(input);
+          // The first attempt of each event is throttled.
+          if (sent.length % 2 === 1) throw Object.assign(new Error("CANARY"), { name: "ThrottlingException" });
+          return { MessageId: `stored-${sent.length}` };
+        };
+        const produce = createQueueSink({ queue: create({ [targetOption]: given, [method]: send }), maxRetries: 1, baseDelayMs: 0 });
+        for (const bad of MALFORMED_ACTION_EVENTS) {
+          const result = await produce(bad);
+          assert.deepEqual([result.ok, result.reason, result.attempts, result.retryable], [false, "invalid_event", 0, false], inspect(bad));
+          assert.doesNotMatch(inspect(result), /canary|availability/i);
+        }
+        assert.equal(sent.length, 0, "an invalid action is never sent");
+
+        for (const each of EVENTS) {
+          const { ok, attempts, idempotencyKey } = await produce(reversed(each));
+          assert.deepEqual([ok, attempts], [true, 2]);
+          const [first, second] = sent.splice(0);
+          const [, body] = Object.values(first);
+          assert.deepEqual(second, first, "the retry sends the same bytes");
+          assert.deepEqual(first, {
+            ...params(given, body), MessageAttributes: SCHEMA_ATTRIBUTE,
+            ...(kind === "FIFO" ? { MessageGroupId: "marque-analytics", MessageDeduplicationId: idempotencyKey } : {}),
+          });
+          const { schema, idempotencyKey: storedKey, event: stored } = JSON.parse(body);
+          assert.deepEqual([schema, storedKey, JSON.stringify(stored)], ["marque.queue.v1", idempotencyKey, JSON.stringify(each)]);
+        }
+      });
+    }
+  }
+
+  const envelopeOf = (id, given) => JSON.stringify({ ...JSON.parse(bodyOf(id)), event: given });
+
+  for (const isWrapped of [false, true]) {
+    test(`a batch${isWrapped ? " of SNS notifications" : ""} reports only what failed, and a redelivery repeats the event and its key`, async () => {
+      const ids = EVENTS.map((_, i) => `m${i}`);
+      const down = new Set(["m1", "m3", "m4", "m10"]);
+      const delivered = [];
+      const sink = async (given, { idempotencyKey }) => {
+        delivered.push([idempotencyKey, JSON.stringify(given)]);
+        return down.has(idempotencyKey.slice(keyOf("").length)) ? unavailable(null) : ack(idempotencyKey);
+      };
+      const handler = createSqsBatchHandler({
+        sink, concurrency: 1, unwrapSnsEnvelope: isWrapped, expectedTopicArn: isWrapped ? TOPIC_ARN : undefined,
+      });
+      const batch = (wanted, receives) => batchOf(...wanted.map(id => {
+        const body = envelopeOf(id, reversed(EVENTS[ids.indexOf(id)]));
+        return record(id, {
+          body: isWrapped ? JSON.stringify({ Type: "Notification", TopicArn: TOPIC_ARN, Message: body }) : body,
+          attributes: { ApproximateReceiveCount: String(receives) },
+        });
+      }));
+      const want = wanted => wanted.map(id => [keyOf(id), JSON.stringify(EVENTS[ids.indexOf(id)])]);
+
+      const failed = failedIds(await handler(batch(ids, 1)));
+      assert.deepEqual(failed, [...down]);
+      assert.deepEqual(delivered.splice(0), want(ids));
+      down.clear();
+      assert.deepEqual(failedIds(await handler(batch(failed, 2))), []);
+      assert.deepEqual(delivered, want(failed));
+    });
+  }
+
+  test("an invalid action event fails only its own record, without a request or a leak", async () => {
+    const { sink, calls } = scriptedSink();
+    const decisions = [];
+    const handler = createSqsBatchHandler({ sink, onDelivery: decision => decisions.push(decision) });
+    const response = await handler(batchOf(
+      record("good", { body: envelopeOf("good", action()) }),
+      ...MALFORMED_ACTION_EVENTS.map((given, i) => record(`bad-${i}`, { body: envelopeOf(`bad-${i}`, given) })),
+      record("response", { body: envelopeOf("response", event()) }),
+    ));
+    assert.deepEqual(failedIds(response), MALFORMED_ACTION_EVENTS.map((_, i) => `bad-${i}`));
+    assert.deepEqual(calls.map(call => call.event), [action(), event()]);
+    const refused = decisions.filter(d => !d.ok).map(({ action: decided, reason, poison }) => [decided, reason, poison]);
+    assert.deepEqual(refused, MALFORMED_ACTION_EVENTS.map(() => ["dead_letter", "invalid_event", true]));
+    assert.doesNotMatch(inspect([response, decisions], { depth: 9 }), /canary|availability/i);
+  });
+});

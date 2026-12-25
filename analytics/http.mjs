@@ -1,5 +1,6 @@
-// An opt-in event sink that POSTs each event, a marque.response.v1 or a
-// marque.agent_observation.v1, to a collector you run. Standard Web APIs only.
+// An opt-in event sink that POSTs each event, a marque.response.v1, a
+// marque.agent_observation.v1 or a marque.action.v1, to a collector you run.
+// Standard Web APIs only.
 // Best-effort delivery with bounded retries and no durable local queue: an event
 // is lost in a long outage or when waitUntil work ends early, and duplicated when
 // an ACK is lost.
@@ -223,6 +224,8 @@ function integerOption(options, name) {
 
 /**
  * A sink that POSTs each valid event, as unwrapped JSON, to an HTTPS collector.
+ * One sink takes marque.response.v1, marque.agent_observation.v1 and
+ * marque.action.v1 events alike. The collector tells them apart by `schema`.
  *
  * Unlike the other sink factories it throws on a bad configuration. The message
  * is fixed and never quotes the URL or the token. Pass `url` and `token` as

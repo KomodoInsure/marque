@@ -82,7 +82,7 @@ import {
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
 import * as repoCore from "../../core/index.mjs";
 import { extractActions, parseMarkdownActions } from "../../core/actions.mjs";
-import { parseEventLine } from "../../analytics/index.mjs";
+import { parseEventLine, validateAnalyticsEvent } from "../../analytics/index.mjs";
 
 const ADAPTER_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
@@ -675,6 +675,51 @@ describe("2c. builds with site actions", () => {
     assert.match(parameter("PublicSiteOrigin"), /Required when Markdown=true or SiteActions=true/);
   });
 
+  test("FetchHtmlForActions: off by default, allowed in every build, and only a variable of the reader", async () => {
+    const { plain, bundled } = await buildsWithActions();
+    for (const text of [templateText, textOf(plain), textOf(bundled)]) {
+      const declared = parameter("FetchHtmlForActions", text);
+      assert.equal(scalar(declared, "Type"), "String");
+      assert.equal(scalar(declared, "Default"), "'false'");
+      assert.deepEqual(listValues(declared, /^    AllowedValues:\s*$/), ["'false'", "'true'"]);
+      assert.match(declared, /Does nothing unless SiteActions=true\. Off by default\./);
+      for (const value of ["false", "true"]) assert.equal(parameterProblem(text, "FetchHtmlForActions", value), null);
+      assert.notEqual(parameterProblem(text, "FetchHtmlForActions", "TRUE"), null);
+      assert.match(resource("ReaderFunction", text), /^          MARQUE_ACTIONS_ENABLED: !Ref SiteActions\n          MARQUE_FETCH_HTML_FOR_ACTIONS: !Ref FetchHtmlForActions$/m);
+      // The declaration and the variable are its only uses: no rule, condition or other resource.
+      assert.equal(text.split("FetchHtmlForActions").length - 1, 2);
+      assert.equal(text.split("MARQUE_FETCH_HTML_FOR_ACTIONS").length - 1, 1);
+    }
+    assert.doesNotMatch(readFileSync(path.join(ADAPTER_DIR, "parameters.example.json"), "utf8"), /FetchHtmlForActions/);
+    // It is the reader's alone: neither the CloudFront Function nor the consumer knows about it.
+    for (const file of [bundled.cloudFrontFunction.path, ...EXPECTED_CONSUMER_BUNDLE.map((name) => path.join(consumerExtractDir, name))]) {
+      assert.doesNotMatch(readFileSync(file, "utf8"), /fetch_?html_?for_?actions/i, file);
+    }
+  });
+
+  test("ActionIds: off by default, only a variable of the reader, and refused without analytics", async () => {
+    const { bundled } = await buildsWithActions();
+    for (const text of [templateText, textOf(bundled)]) {
+      const declared = parameter("ActionIds", text);
+      assert.deepEqual([scalar(declared, "Type"), scalar(declared, "Default"), scalar(declared, "AllowedValues")], ["String", "'{}'", undefined]);
+      assert.match(declared, /\{"\/api\/availability":"check_stock"\}/);
+      assert.match(declared, /Needs AnalyticsJson=true or AnalyticsDurable=true/);
+      assert.match(resource("ReaderFunction", text), /^          MARQUE_ACTION_IDS: !Ref ActionIds$/m);
+      assert.equal(text.split("MARQUE_ACTION_IDS").length - 1, 1, "the reader only");
+      assert.equal(text.split("!Ref ActionIds").length - 1, 3, "the rule and the variable");
+      const rule = block(block(text, /^Rules:\s*$/), /^  ActionIdsNeedAnalytics:\s*$/);
+      assert.deepEqual(listValues(rule, /^    RuleCondition: !And$/), ["!Not [!Equals [!Ref ActionIds, '']]", "!Not [!Equals [!Ref ActionIds, '{}']]"]);
+      assert.deepEqual([...rule.matchAll(/^      - Assert: (.+)$/gm)].map((m) => m[1]), ["!Or [!Equals [!Ref AnalyticsJson, 'true'], !Equals [!Ref AnalyticsDurable, 'true']]"]);
+      assert.doesNotMatch(rule, /SiteActions/, "SiteActions=false alone is still a rollback");
+      // Every condition is used, and none is about actions.
+      const conditions = block(text, /^Conditions:\s*$/);
+      assert.doesNotMatch(conditions, /Action/);
+      for (const [, id] of conditions.matchAll(/^  (\w+):/gm)) assert.ok(text.split(id).length - 1 > 1, id);
+    }
+    assert.doesNotMatch(readFileSync(path.join(ADAPTER_DIR, "parameters.example.json"), "utf8"), /ActionIds/);
+    assert.doesNotMatch(readFileSync(bundled.cloudFrontFunction.path, "utf8"), /action_?ids/i);
+  });
+
   test("renderTemplate: siteActions is a boolean, and needs its placeholder", () => {
     const source = readFileSync(path.join(ADAPTER_DIR, "template.yaml"), "utf8");
     const code = extractFunctionCode(templateText);
@@ -906,6 +951,20 @@ describe("3. rendered template.yaml structure", () => {
     assert.doesNotMatch(stripComments(resource("Distribution")), /Aliases:|AcmCertificateArn|ViewerCertificate:/, "no custom domain needed");
   });
 
+  test("ReaderMemorySize: 256 MB by default, 128 to 10240, and only the reader's MemorySize", () => {
+    const declared = parameter("ReaderMemorySize");
+    assert.deepEqual(["Type", "Default", "MinValue", "MaxValue"].map((key) => scalar(declared, key)), ["Number", "256", "128", "10240"]);
+    for (const value of ["128", "256", "1024", "10240"]) assert.equal(parameterProblem(templateText, "ReaderMemorySize", value), null, value);
+    for (const value of ["127", "10241", "", "abc"]) assert.notEqual(parameterProblem(templateText, "ReaderMemorySize", value), null, JSON.stringify(value));
+
+    assert.match(resource("ReaderFunction"), /^      MemorySize: !Ref ReaderMemorySize$/m);
+    assert.equal(templateText.split("ReaderMemorySize").length - 1, 2, "its declaration and that one use: no variable, rule, condition or other resource");
+    assert.match(resource("AnalyticsConsumerFunction"), /^      MemorySize: 256$/m);
+    assert.doesNotMatch(readFileSync(path.join(ADAPTER_DIR, "parameters.example.json"), "utf8"), /ReaderMemorySize/);
+    const shipped = [p("cloudfront-viewer-request.js"), ...[extractDir, consumerExtractDir].flatMap((dir) => listFilesRecursive(dir).map((file) => path.join(dir, file)))];
+    for (const file of shipped) assert.doesNotMatch(readFileSync(file, "utf8"), /ReaderMemorySize/, file);
+  });
+
   test("Lambda: CodeUri ./lambda, handler.handler, nodejs22.x|nodejs24.x, arm64, AWS_IAM BUFFERED URL, env, MaxResponseBytes <= handler limit", () => {
     const fn = resource("ReaderFunction");
     assert.match(fn, /CodeUri: \.\/lambda$/m);
@@ -914,7 +973,7 @@ describe("3. rendered template.yaml structure", () => {
     assert.deepEqual(listValues(parameter("NodeRuntime"), /^\s*AllowedValues:\s*$/), ["nodejs22.x", "nodejs24.x"]);
     assert.equal(scalar(parameter("NodeRuntime"), "Default"), "nodejs22.x");
     assert.deepEqual(listValues(fn, /^\s*Architectures:\s*$/), ["arm64"]);
-    assert.match(fn, /MemorySize: 256\b/);
+    assert.match(fn, /^      MemorySize: !Ref ReaderMemorySize$/m);
     assert.match(fn, /^      Timeout: !If \[EnableDurableAnalytics, 15, 10\]$/m);
     assert.match(fn, /AuthType: AWS_IAM/);
     assert.match(fn, /InvokeMode: BUFFERED/);
@@ -1334,14 +1393,15 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
       }
     }`;
 
-  /** Run `body` in a fresh process and return `{ result, seen, files }`: what it returns, every `{ specifier, url }` it resolved, and the files loaded. */
-  function runExtracted(dir, body) {
+  /** Run `body` in a fresh process and return `{ result, seen, files }`: what it returns, every `{ specifier, url }` it resolved, and the files loaded. `hook` is one more register() module, for a stand-in SDK. */
+  function runExtracted(dir, body, { hook = "" } = {}) {
     const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
       import { register } from "node:module"; // the synchronous hooks API is missing from Node 22.0.0
       import { MessageChannel } from "node:worker_threads";
       const seen = [];
       const { port1, port2 } = new MessageChannel();
       register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(RESOLVE_LOG_HOOK)}`)}, { data: port2, transferList: [port2] });
+      ${hook && `register(${JSON.stringify(hook)}); // last, so it answers before the log sees the name`}
       const load = (file) => import(process.env.MARQUE_EXTRACTED_ROOT + file);
       const result = await (async () => { ${body} })();
       await new Promise((resolve) => {
@@ -1356,7 +1416,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     assert.ok(!run.stdout.includes(REPO_ROOT), "no reference back into the checkout");
     const out = JSON.parse(run.stdout);
     const root = pathToFileURL(dir + path.sep).href;
-    const files = new Set(out.seen.map((s) => s.url).filter((u) => !u.startsWith("node:")).map((u) => {
+    const files = new Set(out.seen.map((s) => s.url).filter((u) => !u.startsWith("node:") && u !== hook).map((u) => {
       assert.ok(u.startsWith(root), `resolved outside the extracted zip: ${u}`); // an @aws-sdk/* name, too
       return u.slice(root.length);
     }));
@@ -1408,6 +1468,81 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     for (const needed of ["consumer.mjs", "analytics/http.mjs", "analytics/queue.mjs", "analytics/aws.mjs"]) assert.ok(files.includes(needed), needed);
     const [file, exportName] = scalar(resource("AnalyticsConsumerFunction"), "Handler").split(".");
     assert.deepEqual([`${file}.mjs`, exportName], ["consumer.mjs", "handler"]);
+  });
+
+  test("action exposures, isolated end to end: extracted reader, its stdout and its queue, extracted consumer, collector", async () => {
+    const { bundled, extractDir: readerDir } = await buildsWithActions();
+    const consumerDir = extractZip(bundled.consumer.zip.path);
+    const QUEUE_URL = "https://sqs.us-east-1.amazonaws.com/123456789012/marque";
+    const SITE = "https://www.example.com";
+    const env = {
+      MARQUE_ORIGIN_BASE_URL: "https://origin.internal.example", MARQUE_PUBLIC_PATHS: JSON.stringify([ACTIONS_PAGE]), MARQUE_SITE_ORIGIN: SITE,
+      MARQUE_ACTIONS_ENABLED: "true", MARQUE_MARKDOWN: "true", MARQUE_FETCH_HTML_FOR_ACTIONS: "true", MARQUE_ANALYTICS_JSON: "true",
+      MARQUE_ANALYTICS_DURABLE_MODE: "sqs", MARQUE_ANALYTICS_SQS_QUEUE_URL: QUEUE_URL, MARQUE_ACTION_IDS: JSON.stringify({ [ACTION_ENDPOINT]: "check_stock" }),
+    };
+    const page = `<!doctype html><html lang="en"><head><title>Products</title><style>${".card{margin:0 auto;padding:24px}".repeat(80)}</style></head><body><main><h1>Products</h1>` +
+      `<p>We make office furniture and stock it in several stores.</p><ul class="product-list">${"<li class=\"product-list__item product-list__item--card\"><span>Standing desk</span></li>".repeat(6)}</ul></main><script src="/app.js"></script></body></html>`;
+    const requests = ["text/html", "text/markdown, text/html;q=0.9"].map((accept) => createOacSignedEvent({ rawPath: ACTIONS_PAGE, userAgent: READER_UA, headers: { accept } }));
+    const sdk = "export class SQSClient { async send({ input }) { globalThis.sent.push(input); return { MessageId: 'm-' + globalThis.sent.length }; } } export class SendMessageCommand { constructor(input) { this.input = input; } }";
+    // Lambda's own SDK.
+    const hook = `data:text/javascript,${encodeURIComponent(`export const resolve = async (specifier, context, next) => (specifier === "@aws-sdk/client-sqs"
+      ? { url: ${JSON.stringify(`data:text/javascript,${encodeURIComponent(sdk)}`)}, format: "module", shortCircuit: true } : next(specifier, context));`)}`;
+    const read = runExtracted(readerDir, `
+      Object.assign(process.env, ${JSON.stringify(env)});
+      globalThis.sent = [];
+      const asked = [];
+      globalThis.fetch = async (url, init) => {
+        asked.push(new Headers(init.headers).get("accept"));
+        const own = asked.at(-1).includes("text/markdown");
+        return new Response(own ? "# Products" : ${JSON.stringify(page)}, { headers: { "content-type": own ? "text/markdown" : "text/html; charset=utf-8", "cache-control": "public, max-age=60", vary: "Accept" } });
+      };
+      const { handler } = await load("handler.mjs");
+      const lines = [];
+      const write = process.stdout.write;
+      process.stdout.write = (chunk) => { lines.push(chunk); return true; };
+      const responses = [];
+      try { for (const event of ${JSON.stringify(requests)}) responses.push(await handler(event, { getRemainingTimeInMillis: () => 9000 })); } finally { process.stdout.write = write; }
+      return { asked, lines, responses, sent: globalThis.sent };`, { hook });
+    const { asked, lines, responses, sent } = read.result;
+    assert.deepEqual(read.files, [...READER_COLD_START, "analytics/aws.mjs", "analytics/queue.mjs"].sort(), "from the zip alone");
+    assert.deepEqual(asked, ["text/html", "text/html"]);
+    assert.deepEqual(responses.map(({ statusCode, headers }) => [statusCode, headers["content-type"]]), [[200, "text/html; charset=utf-8"], [200, "text/markdown; charset=utf-8"]]);
+    for (const { body } of responses) assert.ok(body.includes(ACTION_ENDPOINT));
+
+    const events = lines.map((line) => { assert.match(line, /^\{.*\}\n$/); return JSON.parse(line); });
+    assert.deepEqual(events.map(({ schema, format, metrics }) => [schema, format ?? metrics?.format]), [
+      ["marque.response.v1", "html"], ["marque.action.v1", "html"], ["marque.response.v1", "markdown"], ["marque.action.v1", "markdown"],
+    ]);
+    for (const event of events) assert.deepEqual(validateAnalyticsEvent(event), { ok: true });
+    for (const i of [1, 3]) {
+      const { ts, format } = events[i];
+      assert.deepEqual(events[i], { schema: "marque.action.v1", ts: events[i - 1].ts, environment: "production", adapter: "aws", page: ACTIONS_PAGE, action: "check_stock", stage: "exposure", reader: events[0].reader, format, outcome: null }, ts);
+    }
+    assert.ok(sent.every(({ QueueUrl }) => QueueUrl === QUEUE_URL));
+    assert.deepEqual(sent.map(({ MessageBody }) => JSON.parse(MessageBody).event), events);
+    assert.doesNotMatch(JSON.stringify([lines, sent.map(({ MessageBody }) => JSON.parse(MessageBody).event)]), /\/api\/|https?:|sku|store/);
+
+    const Records = sent.map(({ MessageBody }, i) => ({ messageId: `m-${i}`, receiptHandle: `r-${i}`, body: MessageBody, attributes: { ApproximateReceiveCount: "1" } }));
+    const delivered = runExtracted(consumerDir, `
+      const { createConsumerHandler } = await load("consumer.mjs");
+      const received = [];
+      const consume = createConsumerHandler({
+        collectorUrl: "https://collector.example/v1/events", token: "token",
+        fetch: async (url, { headers, body }) => {
+          const key = headers["Idempotency-Key"];
+          received.push({ url: String(url), key, event: JSON.parse(body) });
+          return new Response(null, { status: 201, headers: { "Idempotency-Key": key } });
+        },
+      });
+      return { response: await consume({ Records: ${JSON.stringify(Records)} }), received };`).result;
+    assert.deepEqual(delivered.response, { batchItemFailures: [] });
+    const byKey = new Map(delivered.received.map(({ key, event }) => [key, event]));
+    assert.equal(byKey.size, 4);
+    assert.ok(delivered.received.every(({ url }) => url === "https://collector.example/v1/events"));
+    for (const { MessageBody } of sent) {
+      const { idempotencyKey, event } = JSON.parse(MessageBody);
+      assert.deepEqual(byKey.get(idempotencyKey), event);
+    }
   });
 
   test("in this process too, the extracted handler uses the extracted core, not the repo core", async () => {
@@ -2012,24 +2147,29 @@ describe("5c. site actions from the extracted zip", () => {
   /**
    * Answer one reader request for each `accept` in a fresh process, from the handler in `dir` alone.
    * An entry can also be an object with `accept` and the `env` to set before that request.
+   * With `ownMarkdown`, the origin answers an Accept that names Markdown with that, and `asked` lists each Accept it got.
    */
-  function serveFrom(dir, env, accepts = ["text/html"]) {
+  function serveFrom(dir, env, accepts = ["text/html"], { ownMarkdown = null } = {}) {
     const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
       import { readFileSync } from "node:fs";
-      const { events, page } = JSON.parse(readFileSync(0, "utf8"));
+      const { events, page, ownMarkdown } = JSON.parse(readFileSync(0, "utf8"));
       const fetched = [];
+      const asked = [];
       const logs = [];
       console.error = (...a) => { logs.push(a.join(" ")); };
-      globalThis.fetch = async (url) => {
+      globalThis.fetch = async (url, init) => {
         fetched.push(String(url));
-        return new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+        const accept = new Headers(init.headers).get("accept");
+        asked.push(accept);
+        const isOwn = ownMarkdown !== null && /text\\/markdown/i.test(accept);
+        return new Response(isOwn ? ownMarkdown : page, { headers: { "content-type": isOwn ? "text/markdown; charset=utf-8" : "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
       };
       const { handler } = await import(${JSON.stringify(pathToFileURL(path.join(dir, "handler.mjs")).href)});
       const responses = [];
       for (const { event, env } of events) { Object.assign(process.env, env); responses.push(await handler(event)); }
-      process.stdout.write(JSON.stringify({ responses, fetched, logs }));`], {
+      process.stdout.write(JSON.stringify({ responses, fetched, logs, ...(ownMarkdown === null ? {} : { asked }) }));`], {
       cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, ...env },
-      input: JSON.stringify({ page: PAGE_HTML, events: accepts.map((entry) => {
+      input: JSON.stringify({ page: PAGE_HTML, ownMarkdown, events: accepts.map((entry) => {
         const { accept = "text/html", env = {} } = typeof entry === "string" ? { accept: entry } : entry;
         return { env, event: createOacSignedEvent({ rawPath: ACTIONS_PAGE, userAgent: READER_UA, headers: { accept } }) };
       }) }),
@@ -2101,6 +2241,37 @@ describe("5c. site actions from the extracted zip", () => {
     const { responses, logs } = serveFrom(dir, stackEnv(), ["false", "true", "false"].map((value) => ({ env: { MARQUE_ACTIONS_ENABLED: value } })));
     assert.deepEqual(responses.map((res) => extractActions(res.body, { url: PUBLIC + ACTIONS_PAGE }).actions.length), [0, 1, 0]);
     assert.deepEqual(logs, []);
+  });
+
+  test("FetchHtmlForActions: an origin with Markdown of its own is asked for HTML, and a warm function follows the variable", async () => {
+    const { plain, bundled, extractDir: dir } = await buildsWithActions();
+    const ownMarkdown = "# Products\n\nWe make office furniture.\n";
+    const accept = "text/markdown, text/html;q=0.9";
+    const values = ["false", "true", "false"];
+    const requests = values.map((value) => ({ accept, env: { MARQUE_FETCH_HTML_FOR_ACTIONS: value } }));
+    for (const markdown of ["false", "true"]) {
+      const { responses, fetched, asked, logs } = serveFrom(dir, stackEnv({ MARQUE_ACTIONS_ENABLED: "true", MARQUE_MARKDOWN: markdown }), requests, { ownMarkdown });
+      assert.deepEqual(asked, [accept, "text/html", accept]);
+      assert.deepEqual([fetched, logs], [values.map(() => BACKEND + ACTIONS_PAGE), []]);
+      const [before, on, after] = responses;
+      for (const res of responses) {
+        assertValidLambdaUrlV2Response(res);
+        assert.deepEqual([res.statusCode, res.headers["cache-control"]], [200, "private, no-store"]);
+      }
+      assert.deepEqual([before.body, before.headers["content-type"]], [ownMarkdown, "text/markdown; charset=utf-8"]);
+      assert.deepEqual(after, before);
+      assert.equal(on.headers["content-type"], `text/${markdown === "true" ? "markdown" : "html"}; charset=utf-8`);
+      assertSiteAction(markdown === "true" ? parseMarkdownActions(on.body) : extractActions(on.body, { url: PUBLIC + ACTIONS_PAGE }).actions, `Markdown=${markdown}`);
+      assert.doesNotMatch(JSON.stringify(responses), /origin\.internal|lambda-url/);
+    }
+    // SiteActions=false is still a complete rollback, also without a public origin, and so is a build without actions.
+    for (const [from, env] of [[dir, { MARQUE_SITE_ORIGIN: "" }], [extractDir, { MARQUE_ACTIONS_ENABLED: "true" }]]) {
+      const { responses: [res], asked, logs } = serveFrom(from, stackEnv({ MARQUE_FETCH_HTML_FOR_ACTIONS: "true", ...env }), [accept], { ownMarkdown });
+      assert.deepEqual([res.statusCode, res.body, asked, logs], [200, ownMarkdown, [accept], []]);
+    }
+    // The rest of the package does not depend on any of this.
+    assert.equal(bundled.cloudFrontFunction.sha256, plain.cloudFrontFunction.sha256);
+    assert.equal(bundled.consumer.zip.sha256, build.consumer.zip.sha256);
   });
 
   test("on, a configuration that cannot work is a generic 500, with one log line that quotes nothing", async () => {

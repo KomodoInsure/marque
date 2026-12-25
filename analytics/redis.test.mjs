@@ -1045,3 +1045,116 @@ scenario("agent events of both schemas survive receive, nack, claim, dead letter
   for (const fields of dead) assert.equal((await queue.enqueue({ body: dlqField(fields, "body") })).ok, true);
   check(await queue.receive({ waitTimeMs: 0 }), 2);
 });
+
+// --- Configured actions ----------------------------------------------------------
+
+/** One step of an action the site owner configured. */
+const action = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  action: "check_availability", stage: "invocation", reader: "Claude-User", format: null, outcome: null, ...overrides,
+});
+/** Every stage, with each format and outcome it can have. */
+const ACTION_STEPS = [
+  { stage: "exposure", format: "html" }, { stage: "exposure", format: "markdown" }, { stage: "invocation" },
+  ...["success", "unavailable", "invalid", "error"].map(outcome => ({ stage: "outcome", outcome })), { stage: "conversion" },
+];
+/** Each step once, every other one by nobody in particular. */
+const ACTION_EVENTS = ACTION_STEPS.map((step, i) => action({ ...step, reader: i % 2 === 0 ? "Perplexity-User" : null }));
+/** Every way an action event can be invalid. Neither "s3cr3t" nor an endpoint must ever come back. */
+const MALFORMED_ACTION_EVENTS = [
+  // An alias is never an endpoint, a URL or free text.
+  ...["/api/availability", "https://s3cr3t.example/", "s3cr3t text", "Check_availability", "1check", "", "a".repeat(65), null, 7]
+    .map(alias => action({ action: alias })),
+  ...["s3cr3t", "Exposure", "", null].map(stage => action({ stage })),
+  ...["invocation", "conversion"].map(stage => action({ stage, format: "html" })), action({ stage: "outcome", outcome: "success", format: "markdown" }),
+  action({ stage: "exposure" }), action({ stage: "exposure", format: "s3cr3t" }),
+  ...["invocation", "conversion"].map(stage => action({ stage, outcome: "success" })), action({ stage: "exposure", format: "html", outcome: "success" }),
+  action({ stage: "outcome" }), action({ stage: "outcome", outcome: "s3cr3t" }),
+  ...["s3cr3t", "GPTBot", "", undefined].map(reader => action({ reader })),
+  action({ s3cr3t: 1 }), action({ metrics: metrics() }), action({ agent: agent() }), action({ result: "compact", reason: "optimized" }),
+  action({ page: "/pricing?s3cr3t=1" }), action({ environment: "s3cr3t" }), action({ adapter: "s3cr3t" }), action({ ts: "s3cr3t" }),
+  // One schema's fields under another's name.
+  action({ schema: "marque.action.v2" }), action({ schema: "marque.response.v1" }), action({ schema: "marque.agent_observation.v1" }),
+  action({ schema: "marque.queue.v1" }), event({ schema: "marque.action.v1" }), observation({ schema: "marque.action.v1" }),
+  ...Object.keys(action()).map(key => Object.fromEntries(Object.entries(action()).filter(([name]) => name !== key))),
+];
+
+test("an invalid action event is refused before any Redis command", async () => {
+  const { queue, calls } = scripted([[1, "5-1"]]);
+  const produce = createQueueSink({ queue });
+  for (const bad of MALFORMED_ACTION_EVENTS) {
+    const result = await produce(bad);
+    assert.deepEqual([result.ok, result.reason, result.attempts, result.retryable], [false, "invalid_event", 0, false], inspect(bad));
+    assert.doesNotMatch(inspect(result), /s3cr3t|availability/);
+    // Also for a caller that hands the driver an envelope without its text.
+    const envelope = { schema: "marque.queue.v1", idempotencyKey: KEY, enqueuedAt: "2026-12-21T17:51:16Z", event: bad };
+    assert.deepEqual(await queue.enqueue({ envelope }), { ok: false, reason: "invalid_event", retryable: false });
+  }
+  assert.equal(calls.length, 0);
+
+  for (const each of ACTION_EVENTS) assert.equal((await produce(reversed(each))).ok, true);
+  assert.deepEqual(calls.map(args => JSON.stringify(JSON.parse(args.at(-1)).event)), ACTION_EVENTS.map(each => JSON.stringify(each)));
+  const envelope = { schema: "marque.queue.v1", idempotencyKey: KEY, enqueuedAt: "2026-12-21T17:51:16Z", event: action() };
+  await queue.enqueue({ envelope: reversed(envelope) });
+  assert.equal(calls.at(-1).at(-1), JSON.stringify(envelope));
+});
+
+scenario("worker and collector: all three schemas survive a crash, a retry, a dead letter and a replay", async ({ redis, stream, make, add }) => {
+  const events = [event(), readerEvent({ metrics: metrics() }), observation(), ...ACTION_EVENTS, action({ action: "stuck" })];
+  const produce = createQueueSink({ queue: make({ consumer: undefined }) });
+  const want = [];
+  for (const each of events) {
+    const { ok, idempotencyKey } = await produce(reversed(each));
+    assert.equal(ok, true);
+    want.push([idempotencyKey, JSON.stringify(each)]);
+  }
+  const malformed = JSON.stringify({
+    schema: "marque.queue.v1", idempotencyKey: KEY, enqueuedAt: "2026-12-21T17:51:16Z", event: action({ action: "/api/availability" }),
+  });
+  await add(make(), malformed);
+
+  // A worker that took everything and then died.
+  const abandoned = await make({ consumer: "w0" }).receive({ maxMessages: 50, waitTimeMs: 0 });
+  const readBody = body => { const { idempotencyKey, event: given } = JSON.parse(body); return [idempotencyKey, JSON.stringify(given)]; };
+  assert.deepEqual(bodies(abandoned.slice(0, -1)).map(readBody), want);
+  await redis.pass(LEASE + 5);
+
+  const requests = [];
+  let isDown = true;
+  let isStuck = true;
+  const sink = createHttpSink({
+    url: "https://collector.example/v1", token: "token-1", maxRetries: 0,
+    fetch: async (_, init) => {
+      const key = init.headers["Idempotency-Key"];
+      requests.push([key, init.body]);
+      const refuse = isDown || (isStuck && key === want.at(-1)[0]);
+      return new Response(null, { status: refuse ? 503 : 201, headers: { "Idempotency-Key": key } });
+    },
+  });
+  const queue = make();
+  const problems = [];
+  const worker = createQueueWorker({
+    queue, sink, now: redis.now, batchSize: 50, waitTimeMs: 0, claimIdleMs: LEASE, leaseMs: 60_000, defaultRetryDelayMs: LEASE,
+    maxRetryDelayMs: LEASE, maxDeliveries: 3, onError: problem => { problems.push(problem); },
+  });
+  const first = await worker.drainOnce();
+  assert.deepEqual([first.reclaimed, first.delivered, first.retried, first.deadLettered], [events.length + 1, 0, events.length, 1]);
+  isDown = false;
+  await redis.pass(LEASE + 5);
+  const second = await worker.drainOnce();
+  assert.deepEqual([second.reclaimed, second.delivered, second.retried, second.deadLettered], [events.length, events.length - 1, 0, 1]);
+  assert.deepEqual(requests, [...want, ...want], "the same body and key each time");
+  assert.doesNotMatch(inspect(problems, { depth: 9 }), /availability|stuck|User/);
+
+  const dead = (await redis.send(["XRANGE", `${stream}:dlq`, "-", "+"])).map(([, fields]) => fields);
+  assert.deepEqual(dead.map(fields => ["body", "reason", "poison", "exhausted", "truncated"].map(name => dlqField(fields, name))), [
+    [malformed, "invalid_event", "1", "0", "0"], [abandoned.at(-2).body, "server_error", "0", "1", "0"],
+  ]);
+
+  isStuck = false;
+  assert.equal((await queue.enqueue({ body: dlqField(dead[1], "body") })).ok, true);
+  assert.equal((await worker.drainOnce()).delivered, 1);
+  assert.deepEqual(requests.at(-1), want.at(-1), "a replay is the same event under the same key");
+  const { streamLength, pendingCount } = await queue.inspect();
+  assert.deepEqual([streamLength, pendingCount], [0, 0]);
+});

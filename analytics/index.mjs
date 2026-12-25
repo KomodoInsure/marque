@@ -2,23 +2,30 @@
 // marque.response.v1 event per user-initiated reader request to an enrolled
 // page and, with `observeAgents`, at most one marque.agent_observation.v1 event
 // per request from any other known agent, client that asks for Markdown or
-// client whose known agents contradict each other. Off unless a sink is
-// configured. Standard Web APIs only, and nothing
-// here throws into, delays or changes the response being served.
+// client whose known agents contradict each other. A separate, opt-in publisher
+// emits marque.action.v1 events for actions the site owner configured. Off
+// unless a sink is configured. Standard Web APIs only, and nothing here throws
+// into, delays or changes the response being served.
 import { inspectAgent, isValidAgentClassification } from "../core/agents.mjs";
 import { readerFamily } from "../core/reader.mjs";
 import { requestEligibility } from "../core/policy.mjs";
 import {
+  buildActionTable,
   buildPageTable,
+  createActionEvent,
   createAgentObservationEvent,
   createEvent,
   EVENT_METRICS_KEYS,
   INTERNAL_SUBREQUEST_HEADERS,
   isReasonForResult,
+  isSafeActionAlias,
+  isSafePageAlias,
+  isSafeRoutePath,
   normalizeAdapter,
   normalizeAgentObservationReason,
   normalizeEnvironment,
   normalizeReason,
+  READER_FAMILIES,
 } from "./schema.mjs";
 import {
   createAgentObservationAnalyticsEngineSink,
@@ -93,21 +100,25 @@ export function classifyErrorReason(error, fallbackReason = "upstream_error") {
   return normalizeReason(fallbackReason, "error");
 }
 
+/** The configured sinks that take events of every schema. */
+function generalSinks({ sink, sinks, onEvent, jsonLog }) {
+  // Caller functions go through createCallbackSink, so each gets its own copy.
+  const callbacks = [sink, ...(Array.isArray(sinks) ? sinks : []), onEvent];
+  return [
+    ...callbacks.map(createCallbackSink),
+    jsonLog === true ? createJsonLineSink() : typeof jsonLog === "function" ? createJsonLineSink(jsonLog) : null,
+  ];
+}
+
 /**
  * The sink for each schema, or null when nothing configured can hold its events.
  * An Analytics Engine dataset holds one schema only, so a request is not tracked
  * just for its event to be dropped.
  */
 function configuredSinks(config, observeAgents) {
-  const { sink, sinks, onEvent, jsonLog, analyticsEngine } = config;
-  // Caller functions go through createCallbackSink, so each gets its own copy.
-  const callbacks = [sink, ...(Array.isArray(sinks) ? sinks : []), onEvent];
-  const general = [
-    ...callbacks.map(createCallbackSink),
-    jsonLog === true ? createJsonLineSink() : typeof jsonLog === "function" ? createJsonLineSink(jsonLog) : null,
-  ];
+  const general = generalSinks(config);
   return {
-    readerSink: createCompositeSink([...general, createAnalyticsEngineSink(analyticsEngine)]),
+    readerSink: createCompositeSink([...general, createAnalyticsEngineSink(config.analyticsEngine)]),
     observationSink: observeAgents
       ? createCompositeSink([...general, createAgentObservationAnalyticsEngineSink(config.agentAnalyticsEngine)])
       : null,
@@ -436,6 +447,176 @@ export function createAnalyticsCollector(options) {
         const contradicts = reader !== null && agent.family !== null && agent.family !== reader;
         return createTracker(reader, contradicts ? unknownAgent(agent.prefersMarkdown) : agent, page, reqOptions?.waitUntil);
       });
+    },
+  };
+}
+
+/**
+ * Build one marque.action.v1 event and send it to a sink from this package or a
+ * plain function, which gets its own copy. `page` and `action` are checked for
+ * their shape only; createActionPublisher() also checks them against a
+ * configuration. Never throws.
+ * @param {(event: object) => unknown} sink
+ * @param {object} input as for createActionEvent()
+ * @param {{ waitUntil?: (promise: Promise<unknown>) => void }} [options]
+ * @returns {object | null} the event, or null when the sink or input is not usable
+ */
+export function emitActionEvent(sink, input, options) {
+  if (typeof sink !== "function") return null;
+  return guarded(() => {
+    const event = createActionEvent(input);
+    if (event === null) return null;
+    dispatchToSink(createCompositeSink([sink]), event, readQuietly(options, "waitUntil"));
+    return event;
+  });
+}
+
+const ACTION_PUBLISHER_FIELDS = [
+  "paths", "pageAliases", "actionIds", "adapter", "environment", "sink", "sinks", "onEvent", "jsonLog", "now",
+];
+
+/**
+ * Create a publisher of marque.action.v1 events once per deployment. It is
+ * separate from createAnalyticsCollector(), and neither changes the other.
+ *
+ * It is disabled, and emits nothing, unless at least one valid sink is
+ * configured. `paths` and `actionIds` are optional allowlists: once given, only
+ * their pages and actions are recorded, and one without a valid entry disables
+ * the publisher.
+ *
+ * Marque can only see an exposure. The site that runs the endpoint records
+ * invocations, outcomes and conversions itself. Never throws.
+ * @param {object} [options]
+ * @param {string[] | string} [options.paths] exact enrolled paths
+ * @param {Record<string, string> | Map<string, string>} [options.pageAliases]
+ *   only used with `paths`
+ * @param {Record<string, string> | Map<string, string>} [options.actionIds]
+ *   action aliases by root-relative endpoint path. Needed to pass `endpoint`
+ * @param {string} [options.adapter] one of EVENT_ADAPTERS
+ * @param {string} [options.environment] "production" (default) or "test"
+ * @param {(event: object) => unknown} [options.sink]
+ * @param {((event: object) => unknown)[]} [options.sinks]
+ * @param {(event: object) => unknown} [options.onEvent]
+ * @param {true | ((line: string) => unknown)} [options.jsonLog]
+ * @param {() => number | Date | string} [options.now] synchronous; any unusable
+ *   value, such as a promise, means the current time
+ */
+export function createActionPublisher(options) {
+  const source = options !== null && typeof options === "object" ? options : {};
+  // An unreadable field is null, not undefined, so an unreadable allowlist allows nothing.
+  const config = Object.fromEntries(ACTION_PUBLISHER_FIELDS.map(key => [key, guarded(() => source[key])]));
+  const { now } = config;
+  const adapter = normalizeAdapter(config.adapter);
+  const environment = normalizeEnvironment(config.environment);
+  const hasPaths = config.paths !== undefined;
+  const pageTable = (hasPaths && guarded(() => buildPageTable(config.paths, config.pageAliases))) || new Map();
+  const allowedPages = new Set(pageTable.values());
+  const hasActionIds = config.actionIds !== undefined;
+  const actionTable = buildActionTable(config.actionIds);
+  const allowedActions = new Set(actionTable.values());
+  const sink = createCompositeSink(guarded(() => generalSinks(config)));
+  const enabled = sink !== null && (!hasPaths || pageTable.size > 0) && (!hasActionIds || actionTable.size > 0);
+
+  const timestamp = () => (typeof now === "function" ? guarded(now) : undefined);
+
+  /** The page ID for an enrolled path or a page ID itself, or null. */
+  function resolveConfiguredPage(page) {
+    if (typeof page !== "string") return null;
+    if (!hasPaths) return isSafeRoutePath(page) || isSafePageAlias(page) ? page : null;
+    return pageTable.get(page) ?? (allowedPages.has(page) ? page : null);
+  }
+
+  const resolveActionId = endpoint => (typeof endpoint === "string" ? (actionTable.get(endpoint) ?? null) : null);
+
+  /** The alias for an action given by alias, endpoint or both, which must then agree, or null. */
+  function resolveAction(action, endpoint) {
+    if (endpoint !== undefined && endpoint !== null) {
+      const mapped = resolveActionId(endpoint);
+      return action === undefined || action === null || action === mapped ? mapped : null;
+    }
+    return isSafeActionAlias(action) && (!hasActionIds || allowedActions.has(action)) ? action : null;
+  }
+
+  /**
+   * `preResolvedPage` is a page ID from resolveConfiguredPage(), used as it is in
+   * place of `input.page`. An alias can be another enrolled path, so resolving a
+   * page ID again could name a different page.
+   */
+  function buildEvent(input, forcedStage, preResolvedPage) {
+    if (!enabled) return null;
+    return guarded(() => {
+      if (input === null || typeof input !== "object") return null;
+      const { ts, page, action, endpoint, stage, reader, format, outcome } = input;
+      if (forcedStage !== undefined && stage !== undefined && stage !== forcedStage) return null;
+      const resolvedPage = preResolvedPage !== undefined ? preResolvedPage : resolveConfiguredPage(page);
+      const resolvedAction = resolveAction(action, endpoint);
+      if (resolvedPage === null || resolvedAction === null) return null;
+      return createActionEvent({
+        ts: ts === undefined ? timestamp() : ts,
+        environment,
+        adapter,
+        page: resolvedPage,
+        action: resolvedAction,
+        stage: forcedStage ?? stage,
+        reader,
+        format,
+        outcome,
+      });
+    });
+  }
+
+  function emitWithStage(input, emitOptions, forcedStage, preResolvedPage) {
+    const event = buildEvent(input, forcedStage, preResolvedPage);
+    if (event !== null) dispatchToSink(sink, event, readQuietly(emitOptions, "waitUntil"));
+    return event;
+  }
+
+  // Closures, not methods, so each can be passed on by itself.
+  return {
+    enabled,
+    adapter,
+    environment,
+    pageTable,
+    actionTable,
+    /** The alias configured for an endpoint path, or null. */
+    resolveActionId,
+    /**
+     * The event for `{ ts?, page, action?, endpoint?, stage, reader?, format?, outcome? }`,
+     * or null when it is not valid or not configured. Emits nothing. `endpoint`
+     * only looks up the alias, and never becomes part of the event.
+     */
+    build: input => buildEvent(input),
+    /** build(), then send the event to the sinks. `emitOptions` may set `waitUntil`. */
+    emit: (input, emitOptions) => emitWithStage(input, emitOptions),
+    /** emit() for a page served with the action in it. Needs `format`. */
+    recordExposure: (input, emitOptions) => emitWithStage(input, emitOptions, "exposure"),
+    /** emit() for a call to the action's endpoint. */
+    recordInvocation: (input, emitOptions) => emitWithStage(input, emitOptions, "invocation"),
+    /** emit() for how a call ended. Needs `outcome`. */
+    recordOutcome: (input, emitOptions) => emitWithStage(input, emitOptions, "outcome"),
+    /** emit() for a conversion as the site defines it. */
+    recordConversion: (input, emitOptions) => emitWithStage(input, emitOptions, "conversion"),
+    /**
+     * An `onActionDelivery` callback for core's optimize() that records an
+     * exposure of each action delivered to this request, or undefined when there
+     * is nothing to record.
+     * @param {{ page: string, reader?: string | null, waitUntil?: (promise: Promise<unknown>) => void }} context
+     * @returns {((delivery: { endpoint: string, format: string }) => object | null) | undefined}
+     */
+    createDeliveryCallback(context) {
+      if (!enabled || actionTable.size === 0) return undefined;
+      return guarded(() => {
+        if (context === null || typeof context !== "object") return undefined;
+        const { page: givenPage, reader: givenReader, waitUntil } = context;
+        const page = resolveConfiguredPage(givenPage);
+        const reader = givenReader ?? null;
+        if (page === null || (reader !== null && !READER_FAMILIES.includes(reader))) return undefined;
+        return delivery => {
+          const endpoint = readQuietly(delivery, "endpoint");
+          const format = readQuietly(delivery, "format");
+          return emitWithStage({ endpoint, reader, format }, { waitUntil }, "exposure", page);
+        };
+      }) ?? undefined;
     },
   };
 }

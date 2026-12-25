@@ -1,6 +1,6 @@
-// An opt-in ingress that receives marque.response.v1 and
-// marque.agent_observation.v1 events over HTTP, as createHttpSink sends them, and
-// hands each one to a durable store you inject.
+// An opt-in ingress that receives marque.response.v1, marque.agent_observation.v1
+// and marque.action.v1 events over HTTP, as createHttpSink sends them, and hands
+// each one to a durable store you inject.
 // Standard Web APIs only. It mounts on any host that serves a Web Request, or on
 // Node's (req, res), and your own route decides its URL.
 //
@@ -484,12 +484,17 @@ function render({ status, outcome, error, reason, headers, body }) {
  *
  * commit() gets a valid key, the event from serializeAnalyticsEvent() and the validated
  * event, both in canonical key order and with `metrics` and `agent` if they were
- * sent, after every check has passed. The event is a marque.response.v1 or a
- * marque.agent_observation.v1, which has no `reader`. It resolves to "created" or "duplicate" only once the
- * event is durable: these become the ACK, after which the sender forgets the
- * event. "conflict" means the key already belongs to another event. Anything else
- * is a 503, so the sender retries with the same key. That includes a commit that
- * takes longer than `timeoutMs`, which may still succeed later.
+ * sent, after every check has passed. The event is a marque.response.v1, a
+ * marque.agent_observation.v1, which has no `reader`, or a marque.action.v1, which
+ * has no `result` or `reason` and whose `reader` can be null. Tell them apart by
+ * `schema`. It resolves to "created" or "duplicate" only once the event is durable:
+ * these become the ACK, after which the sender forgets the event. "conflict" means
+ * the key already belongs to another event. Anything else is a 503, so the sender
+ * retries with the same key. That includes a commit that takes longer than
+ * `timeoutMs`, which may still succeed later.
+ *
+ * A store that cannot keep a schema must fail, never drop or convert the event.
+ * createPostgresQueue() refuses marque.action.v1 as "unsupported_event".
  *
  * A failure can name a `reason`, a fixed lowercase code such as "db_timeout". It
  * is logged but never sent, so it must not be built from the event or an error.

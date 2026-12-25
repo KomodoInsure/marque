@@ -1753,3 +1753,170 @@ test("a worker delivers both schemas, keeps the key through retries, and dead-le
     keyOf(id), Array(times).fill(JSON.stringify(events[id])),
   ])));
 });
+
+// --- Configured actions ----------------------------------------------------------
+
+/** One step of an action the site owner configured. */
+const action = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  action: "check_availability", stage: "invocation", reader: "Claude-User", format: null, outcome: null, ...overrides,
+});
+/** Every stage, with each format and outcome it can have. */
+const ACTION_STEPS = [
+  { stage: "exposure", format: "html" }, { stage: "exposure", format: "markdown" }, { stage: "invocation" },
+  ...["success", "unavailable", "invalid", "error"].map(outcome => ({ stage: "outcome", outcome })), { stage: "conversion" },
+];
+/** Each step by a known reader, and by nobody in particular. */
+const ACTION_EVENTS = ACTION_STEPS.flatMap(step => ["ChatGPT-User", null].map(reader => action({ ...step, reader })));
+/** Every way an action event can be invalid. Neither "s3cr3t" nor an endpoint must ever come back. */
+const MALFORMED_ACTION_EVENTS = [
+  // An alias is never an endpoint, a URL or free text.
+  ...["/api/availability", "https://s3cr3t.example/", "s3cr3t text", "Check_availability", "1check", "", "a".repeat(65), null, 7]
+    .map(alias => action({ action: alias })),
+  ...["s3cr3t", "Exposure", "", null].map(stage => action({ stage })),
+  ...["invocation", "conversion"].map(stage => action({ stage, format: "html" })), action({ stage: "outcome", outcome: "success", format: "markdown" }),
+  action({ stage: "exposure" }), action({ stage: "exposure", format: "s3cr3t" }),
+  ...["invocation", "conversion"].map(stage => action({ stage, outcome: "success" })), action({ stage: "exposure", format: "html", outcome: "success" }),
+  action({ stage: "outcome" }), action({ stage: "outcome", outcome: "s3cr3t" }),
+  ...["s3cr3t", "GPTBot", "", undefined].map(reader => action({ reader })),
+  action({ s3cr3t: 1 }), action({ metrics: metrics() }), action({ agent: agent() }), action({ result: "compact", reason: "optimized" }),
+  action({ page: "/pricing?s3cr3t=1" }), action({ environment: "s3cr3t" }), action({ adapter: "s3cr3t" }), action({ ts: "s3cr3t" }),
+  // One schema's fields under another's name.
+  action({ schema: "marque.action.v2" }), action({ schema: "marque.response.v1" }), action({ schema: "marque.agent_observation.v1" }),
+  action({ schema: "marque.queue.v1" }), event({ schema: "marque.action.v1" }), observation({ schema: "marque.action.v1" }),
+  ...Object.keys(action()).map(key => Object.fromEntries(Object.entries(action()).filter(([name]) => name !== key))),
+];
+
+test("the same envelope schema wraps every stage of an action, in canonical order at every level", () => {
+  for (const each of ACTION_EVENTS) {
+    const canonical = envelope({ event: each });
+    const text = JSON.stringify(canonical);
+    const mine = reversed(each);
+    const made = createQueueEnvelope(mine, { idempotencyKey: KEY, enqueuedAt: canonical.enqueuedAt });
+    Object.assign(mine, { action: "s3cr3t", reader: "Claude-User" });
+    assert.equal(JSON.stringify(made), text, "a copy, not the producer's own object");
+    assert.equal(made.schema, "marque.queue.v1");
+    assert.deepEqual(validateQueueEnvelope(reversed(canonical)), { ok: true });
+    assert.equal(serializeQueueEnvelope(reversed(canonical)), text);
+    for (const input of [text, JSON.stringify(reversed(canonical)), reversed(canonical)]) {
+      const parsed = parseQueueEnvelope(input);
+      assert.deepEqual([parsed.ok, JSON.stringify(parsed.envelope)], [true, text]);
+      assert.notEqual(parsed.envelope.event, input.event);
+    }
+  }
+});
+
+test("the largest action event fits an envelope", () => {
+  const largest = action({
+    page: `/${"a".repeat(254)}`, action: "a".repeat(64), stage: "outcome", reader: "Perplexity-User", outcome: "unavailable",
+  });
+  const text = serializeQueueEnvelope(envelope({ idempotencyKey: "k".repeat(128), event: largest }));
+  assert.ok(text !== null && text.length < MAX_QUEUE_ENVELOPE_BYTES / 4, String(text?.length));
+  assert.deepEqual(parseQueueEnvelope(text).envelope.event, largest);
+});
+
+test("a malformed or tampered action event invalidates its envelope", async () => {
+  const throwing = Object.defineProperty(action(), "action", { get: boom, enumerable: true });
+  for (const bad of [throwing, ...MALFORMED_ACTION_EVENTS]) {
+    assert.equal(createQueueEnvelope(bad), null, inspect(bad));
+    assert.equal(serializeQueueEnvelope(envelope({ event: bad })), null);
+    for (const check of [validateQueueEnvelope, parseQueueEnvelope]) {
+      assert.deepEqual(check(envelope({ event: bad })), { ok: false, reason: "invalid_event" }, inspect(bad));
+    }
+    const { sink, calls } = producer();
+    const result = await sink(bad);
+    assert.deepEqual([...pickEnqueue(result), calls.length], [false, "invalid_event", 0, false, 0]);
+    assert.doesNotMatch(inspect(result), /s3cr3t|availability/);
+  }
+  // Text changed in the queue, and envelopes and events that name each other's schema.
+  const texts = Object.fromEntries([action({ stage: "outcome", outcome: "success" }), event(), observation()]
+    .map(each => [each.schema, JSON.stringify(envelope({ event: each }))]));
+  const [ACTION, RESPONSE, OBSERVATION, QUEUE] = ["marque.action.v1", "marque.response.v1", "marque.agent_observation.v1", "marque.queue.v1"];
+  for (const [schema, from, to, reason] of [
+    [ACTION, '"check_availability"', '"/api/s3cr3t"', "invalid_event"], [ACTION, '"stage":"outcome"', '"stage":"conversion"', "invalid_event"],
+    [ACTION, '"outcome":"success"', '"outcome":null', "invalid_event"], [ACTION, '"format":null', '"format":"html"', "invalid_event"],
+    ...[RESPONSE, OBSERVATION, QUEUE].map(other => [ACTION, ACTION, other, "invalid_event"]),
+    [RESPONSE, RESPONSE, ACTION, "invalid_event"], [OBSERVATION, OBSERVATION, ACTION, "invalid_event"],
+    ...[ACTION, RESPONSE, OBSERVATION].map(inner => [inner, QUEUE, ACTION, "invalid_schema"]),
+  ]) {
+    assert.ok(texts[schema].includes(from));
+    assert.deepEqual(parseQueueEnvelope(texts[schema].replace(from, to)), { ok: false, reason }, `${schema}: ${from} to ${to}`);
+  }
+  // A getter that changes its answer cannot get another value in, whichever read it changes on.
+  for (let good = 1; good < 6; good += 1) {
+    let reads = 0;
+    const get = () => (reads++ < good ? "check_availability" : "/s3cr3t");
+    const made = createQueueEnvelope(Object.defineProperty(action(), "action", { get, enumerable: true }));
+    if (made !== null) assert.deepEqual(made.event, action());
+  }
+});
+
+test("the sink stores a frozen action event, the same for every attempt", async () => {
+  for (const each of ACTION_EVENTS) {
+    const attempts = [];
+    const vandal = item => {
+      const { envelope: given, body, idempotencyKey } = item;
+      assert.ok([item, given, given.event].every(Object.isFrozen));
+      assert.throws(() => { given.event.action = "changed"; }, TypeError);
+      assert.throws(() => { delete given.event.reader; }, TypeError);
+      assert.throws(() => { given.event.metrics = {}; }, TypeError);
+      attempts.push([JSON.stringify(given), body, idempotencyKey]);
+      return attempts.length < 3 ? { ok: false, reason: "queue_unavailable" } : stored();
+    };
+    const { sink } = producer(vandal, { maxRetries: 5 });
+    const mine = reversed(each);
+    const pending = sink(mine, { idempotencyKey: KEY });
+    mine.action = "changed";
+    assert.deepEqual(pickEnqueue(await pending), [true, "enqueued", 3, false]);
+    const want = JSON.stringify(envelope({ enqueuedAt: "2026-12-21T17:51:16Z", event: each }));
+    assert.deepEqual(attempts, Array(3).fill([want, want, KEY]));
+    assert.equal(Object.isFrozen(mine), false, "the caller's object is left alone");
+  }
+});
+
+test("a worker delivers all three schemas, keeps the key through retries and replays, and dead-letters malformed actions", async () => {
+  const good = {
+    response: event(), measured: readerEvent({ metrics: metrics() }), observed: observation(),
+    ...Object.fromEntries(ACTION_EVENTS.map((each, i) => [`action-${i}`, each])), stuck: action({ stage: "conversion", reader: null }),
+  };
+  const broken = {
+    endpoint: action({ action: "/api/availability" }), s3cr3t: action({ s3cr3t: 1 }), renamed: event({ schema: "marque.action.v1" }),
+  };
+  const items = Object.entries({ ...good, ...broken })
+    .map(([id, each]) => message(id, { body: JSON.stringify(envelope({ idempotencyKey: keyOf(id), event: each })) }));
+  const bodyById = Object.fromEntries(items.map(({ id, body }) => [id, body]));
+  const memory = memoryQueue(items);
+  const { deadLetter } = memory.queue;
+  const deadBodies = [];
+  memory.queue.deadLetter = (original, info) => { deadBodies.push(original.body); return deadLetter(original, info); };
+  const attempts = {};
+  let isStuck = true;
+  const sink = (given, options) => {
+    const { idempotencyKey: key } = options;
+    (attempts[key] ??= []).push(JSON.stringify(given));
+    return ((key === keyOf("stuck") && isStuck) || attempts[key].length < 2 ? unavailable : acked)(given, options);
+  };
+  const decisions = [];
+  const work = queue => createQueueWorker({
+    queue, sink, batchSize: 100, defaultRetryDelayMs: 0, maxDeliveries: 2, onDelivery: decision => { decisions.push(decision); },
+  }).drainOnce({ waitTimeMs: 0 });
+
+  const [all, ok] = [items.length, Object.keys(good).length];
+  assert.deepEqual(counts(await work(memory.queue)), [all, 0, ok, 0, 3, ok]);
+  for (const entry of memory.pending.values()) entry.dueAt = 0;
+  assert.deepEqual(counts(await work(memory.queue)), [ok, ok - 1, 0, 0, 1, 0]);
+  assert.deepEqual(deadBodies, ["endpoint", "s3cr3t", "renamed", "stuck"].map(id => bodyById[id]), "a dead letter is the stored text");
+  assert.deepEqual(memory.dead.map(info => [info.reason, info.poison, info.exhausted, info.idempotencyKey]), [
+    ...Array(3).fill(["invalid_event", true, false, null]), ["server_error", false, true, keyOf("stuck")],
+  ]);
+  const visible = decisions.map(({ id: _, ...decision }) => decision);
+  assert.doesNotMatch(inspect([visible, memory.dead.map(({ originalId: _, ...info }) => info)], { depth: 9 }), /s3cr3t|availability/);
+
+  // Replaying the stored text delivers the same event under the same key.
+  isStuck = false;
+  const replayed = memoryQueue([{ id: "again", body: deadBodies.at(-1), deliveryCount: 1 }]);
+  assert.equal((await work(replayed.queue)).delivered, 1);
+  assert.deepEqual(attempts, Object.fromEntries(Object.entries(good).map(([id, each]) => [
+    keyOf(id), Array(id === "stuck" ? 3 : 2).fill(JSON.stringify(each)),
+  ])));
+});

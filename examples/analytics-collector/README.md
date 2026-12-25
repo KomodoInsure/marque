@@ -3,8 +3,8 @@
 A small server that receives `marque.response.v1` events from
 [`createHttpSink`](../../analytics/README.md#reliable-http-delivery) and stores
 them in a local file for `marque report`. One Node file, no dependencies, Node 22
-or newer. It can also take [agent observations](#observing-agents), which are off by
-default.
+or newer. It can also take [agent observations](#observing-agents) and events for
+[configured actions](#configured-actions). Both are off by default.
 
 - **Durable before the ACK.** An event is confirmed only after it is fsynced.
 - **Deduplicated.** Retries with the same `Idempotency-Key` are stored once, also
@@ -95,6 +95,7 @@ the internet without TLS.
 | `--path <path>` | | `/v1/events` |
 | `--max-body-bytes <n>` | | `4096` |
 | `--observe-agents` | | off. See [Observing agents](#observing-agents) |
+| `--include-actions` | | off. See [Configured actions](#configured-actions) |
 
 `SIGINT` and `SIGTERM` finish the requests in progress, then stop. Exit codes: `0`
 ok, `4` error, `5` usage.
@@ -133,12 +134,23 @@ same key with other `metrics` is a `409`, while another order of the JSON keys i
 a duplicate.
 
 The same goes for `agent` and `format`, which a site with `observeAgents` adds to a
-`marque.response.v1` event. They need no option here. A `marque.agent_observation.v1`
-event does: without `--observe-agents` it is a `400 invalid_event`.
+`marque.response.v1` event. They need no option here. The other two schemas do. Without
+its option, an event is a `400 invalid_event` and reaches no file:
+
+| Event | Taken |
+|---|---|
+| `marque.response.v1` | Always |
+| `marque.agent_observation.v1` | With `--observe-agents` |
+| `marque.action.v1` | With `--include-actions` |
+
+The two options are independent: use either, both or neither.
 
 Only events that match their schema exactly are stored. An unknown field, an unknown agent
 name, or an agent that contradicts the event's `reader` is a `400` with a fixed `reason`,
-such as `invalid_agent`. The value itself is never echoed or logged.
+such as `invalid_agent` or `invalid_action`. The value itself is never echoed or logged.
+
+Senders do not retry a `400`, so a refused event is lost, and a queue worker in front of
+this collector dead-letters it as `poison`.
 
 ## Storage and recovery
 
@@ -147,6 +159,7 @@ such as `invalid_agent`. The value itself is never echoed or logged.
 | `journal.jsonl` | The authority: each event with its `Idempotency-Key` |
 | `events.jsonl` | The same events alone, in the same order, for `marque report`. Only `marque.response.v1` |
 | `agent-observations.jsonl` | The `marque.agent_observation.v1` events alone, in the same order. Only with `--observe-agents` |
+| `actions.jsonl` | The `marque.action.v1` events alone, in the same order. Only with `--include-actions` |
 | `.collector.lock` | Which process is using the directory |
 
 Each event is written and fsynced to the journal, then to the file for its schema,
@@ -154,8 +167,9 @@ then confirmed. At startup the collector checks all its files in full:
 
 - **An unfinished last line**, as a crash leaves, is dropped. It was never
   confirmed.
-- **Events missing from the end of `events.jsonl` or `agent-observations.jsonl`** are
-  restored from the journal. A file that is missing altogether is made again.
+- **Events missing from the end of `events.jsonl`, `agent-observations.jsonl` or
+  `actions.jsonl`** are restored from the journal. A file that is missing altogether is
+  made again.
 - **Anything else** stops startup and changes no file: an invalid line, an
   edited event, or an event the journal does not have. Look before you repair,
   since confirmed events may be affected.
@@ -194,7 +208,7 @@ read it keep counting reader visits only. For the other agents, run:
 node cli/check.mjs report "${HOME}/.local/state/marque-collector/data/agent-observations.jsonl"
 ```
 
-Both kinds share `journal.jsonl` and its keys: one key stands for one event, whichever
+All kinds share `journal.jsonl` and its keys: one key stands for one event, whichever
 schema it has.
 
 **To turn it on**, in this order:
@@ -217,6 +231,66 @@ schema it has.
 would mean dropping events it has confirmed. Your data is fine: add the option again, or
 archive the files first. Until the first observation arrives, you can remove the option
 freely. A version from before agents also stops on events with `agent`.
+
+### Configured actions
+
+A site that publishes events for its
+[configured actions](../../README.md#optional-configured-actions) sends `marque.action.v1`:
+one event for each exposure, invocation, outcome or conversion. Start the collector with
+`--include-actions` to take them:
+
+```sh
+COLLECTOR_DIR="${HOME}/.local/state/marque-collector"
+node examples/analytics-collector/collector.mjs \
+  --data-dir "$COLLECTOR_DIR/data" --token-file "$COLLECTOR_DIR/token" --include-actions
+```
+
+Add `--observe-agents` too if you use it. In code it is `includeActions: true`, for
+`createCollectorServer` and `createCollectorStore`. Anything but a boolean is an
+`invalid_options` error.
+
+Once events have arrived, in another terminal:
+
+```sh
+node cli/check.mjs report "${HOME}/.local/state/marque-collector/data/actions.jsonl"
+```
+
+With the package installed, that is `marque report <file>`. The report counts production
+events only, so add `--environment all` while you test with `environment: "test"`.
+
+**Actions are counted on their own.** They go to `actions.jsonl` and never to
+`events.jsonl` or `agent-observations.jsonl`, so they change neither reader visits nor agent
+observations. The report on `actions.jsonl` counts them by action, page, stage and reader.
+It also counts exposures by format and outcome events by outcome, as only those carry one.
+The file holds only actions, so the text report leaves out the reader totals, and with
+`--json` they are zero. These are independent counts: nothing in an event joins an
+invocation to its outcome, or to a visit.
+
+They use the same `journal.jsonl` and keys as the other events. The same key with another
+field or schema is a `409`, while another order of the JSON keys is a duplicate.
+
+**To turn it on**, in this order:
+
+1. Upgrade the collector, and restart it with `--include-actions`. An existing data
+   directory needs no conversion: the first start adds an empty `actions.jsonl` and leaves
+   the other files as they are.
+2. Upgrade any queue workers and ingress in front of it, as described in
+   [`QUEUE.md`](../../analytics/QUEUE.md#events-for-configured-actions).
+3. Turn on action events at the sites. A site that is ahead of its collector loses them,
+   because a `400` is final.
+
+**To turn it off** or go back to an older version:
+
+1. Turn action events off at the sites, and wait until no older deployment serves traffic.
+   Empty any queue in front of the collector.
+2. Stop the collector and archive its files as described in [Limits](#limits).
+3. Start it without `--include-actions`.
+
+**Once the journal holds an action, the collector does not start without
+`--include-actions`.** Like with `--observe-agents`, it stops with `corrupt_journal` and
+changes no file, and your data is fine: add the option again, or archive the files first.
+Until the first action arrives, you can remove the option freely. A version from before
+`--include-actions` stops on a journal with an action too.
 
 ## Custom store
 
@@ -246,8 +320,9 @@ storage, recovery and deduplication described above belong to the file store; a
 custom store provides its own.
 
 Add `observeAgents: true` to give your store `marque.agent_observation.v1` events too.
-They have an `agent` and no `reader`, so tell the two kinds apart by `event.schema`.
-Without it, your store never sees one.
+Add `includeActions: true` to give it `marque.action.v1` events. Tell the kinds apart by
+`event.schema`: an observation has an `agent` and no `reader`, and an action has neither a
+`result` nor a `reason`. Without its option, your store never sees an event of that kind.
 
 ## Limits
 
@@ -272,8 +347,8 @@ use and startup time grow with them. `marque report` reads at most 1,000,000 lin
 and 256 MiB. To archive:
 
 1. Stop the collector.
-2. Move `journal.jsonl`, `events.jsonl` and, if present, `agent-observations.jsonl` away
-   together.
+2. Move `journal.jsonl`, `events.jsonl` and, if present, `agent-observations.jsonl` and
+   `actions.jsonl` away together.
 3. Start it again.
 
 Keys in the archive are forgotten, so a retry that spans the move is stored again.

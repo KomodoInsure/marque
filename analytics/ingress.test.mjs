@@ -9,7 +9,7 @@ import { createHttpSink } from "./http.mjs";
 import { createAnalyticsIngressHandler, createNodeIngressHandler, INGRESS_DEFAULTS } from "./ingress.mjs";
 import {
   AGENT_OBSERVATION_EXTENDED_KEYS, AGENT_OBSERVATION_KEYS, EVENT_AGENT_KEYS, EVENT_EXTENDED_KEYS, EVENT_KEYS, EVENT_METRICS_KEYS, serializeAnalyticsEvent,
-  serializeEvent,
+  serializeEvent, validateAnalyticsEvent,
 } from "./schema.mjs";
 
 const URL_OK = "https://ingress.example/v1/events?secret-query=1";
@@ -1122,4 +1122,155 @@ test("createHttpSink delivers an observation, and a lost ACK is retried to a dup
   };
   assert.deepEqual(pick(await sinkFor(handler, { fetch })(reversed(observation()))), [true, "ack", 200, 2]);
   assert.deepEqual(store.calls.map(([, line]) => line), Array(2).fill(JSON.stringify(observation())));
+});
+
+// --- Configured actions ----------------------------------------------------------
+
+/** One step of an action the site owner configured. */
+const action = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  action: "check_availability", stage: "invocation", reader: "Claude-User", format: null, outcome: null, ...overrides,
+});
+/** Every stage, with each format and outcome it can have. */
+const ACTION_STEPS = [
+  { stage: "exposure", format: "html" }, { stage: "exposure", format: "markdown" }, { stage: "invocation" },
+  ...["success", "unavailable", "invalid", "error"].map(outcome => ({ stage: "outcome", outcome })), { stage: "conversion" },
+];
+/** Each step by a known reader, and by nobody in particular. */
+const ACTION_EVENTS = ACTION_STEPS.flatMap(step => ["ChatGPT-User", null].map(reader => action({ ...step, reader })));
+/** Every way an action event can be invalid. Neither SECRET nor an endpoint must ever come back. */
+const MALFORMED_ACTION_EVENTS = [
+  // An alias is never an endpoint, a URL or free text.
+  ...["/api/availability", `https://${SECRET}.example/`, `${SECRET} text`, "Check_availability", "1check", "", "a".repeat(65), null, 7]
+    .map(alias => action({ action: alias })),
+  ...[SECRET, "Exposure", "", null].map(stage => action({ stage })),
+  ...["invocation", "conversion"].map(stage => action({ stage, format: "html" })), action({ stage: "outcome", outcome: "success", format: "markdown" }),
+  action({ stage: "exposure" }), action({ stage: "exposure", format: SECRET }),
+  ...["invocation", "conversion"].map(stage => action({ stage, outcome: "success" })), action({ stage: "exposure", format: "html", outcome: "success" }),
+  action({ stage: "outcome" }), action({ stage: "outcome", outcome: SECRET }),
+  ...[SECRET, "GPTBot", "", undefined].map(reader => action({ reader })),
+  action({ [SECRET]: 1 }), action({ metrics: metrics() }), action({ agent: agent() }), action({ result: "compact", reason: "optimized" }),
+  action({ page: `/pricing?${SECRET}=1` }), action({ environment: SECRET }), action({ adapter: SECRET }), action({ ts: SECRET }),
+  // One schema's fields under another's name.
+  action({ schema: "marque.action.v2" }), action({ schema: "marque.response.v1" }), action({ schema: "marque.agent_observation.v1" }),
+  action({ schema: "marque.queue.v1" }), event({ schema: "marque.action.v1" }), observation({ schema: "marque.action.v1" }),
+  ...Object.keys(action()).map(key => Object.fromEntries(Object.entries(action()).filter(([name]) => name !== key))),
+];
+const ACTION_KEYS = ["schema", "ts", "environment", "adapter", "page", "action", "stage", "reader", "format", "outcome"];
+/** What an answer or a log entry must never hold. */
+const ACTION_TEXT = new RegExp(`${SECRET}|${SECRET_PAGE}|${TOKEN}|availability|ChatGPT|Claude`, "i");
+
+for (const [name, sendAll] of Object.entries(TRANSPORTS)) {
+  test(`${name}: action events reach the store whole and in canonical order, next to both other schemas`, async () => {
+    const events = [event(), ...ACTION_EVENTS, observation(), readerEvent({ metrics: metrics() })];
+    const { answers, store, logs } = await sendAll(events.map((value, i) => [`action-key-${i}`, JSON.stringify(reversed(value))]));
+    assert.deepEqual(answers, events.map(() => CREATED));
+    assert.deepEqual(store.calls.map(([key, line, given]) => [key, line, JSON.stringify(given)]), events.map((value, i) => {
+      const line = JSON.stringify(value);
+      return [`action-key-${i}`, line, line];
+    }));
+    const actions = store.calls.map(([, , given]) => given).filter(({ schema }) => schema === "marque.action.v1");
+    assert.equal(actions.length, ACTION_EVENTS.length);
+    for (const given of actions) assert.deepEqual(Object.keys(given), ACTION_KEYS);
+    assert.doesNotMatch(inspect([answers, logs]), ACTION_TEXT);
+  });
+
+  test(`${name}: a reordered action is a duplicate, and another action, stage, reader, format, outcome or schema a conflict`, async () => {
+    const exposure = action({ stage: "exposure", format: "html" });
+    const outcome = action({ stage: "outcome", outcome: "success" });
+    for (const [original, changed] of [
+      [exposure, [
+        { ...exposure, action: "book_demo" }, action(), { ...exposure, reader: null }, { ...exposure, reader: "ChatGPT-User" },
+        { ...exposure, format: "markdown" }, event(), observation(),
+      ]],
+      [outcome, [{ ...outcome, outcome: "unavailable" }, action({ stage: "conversion" }), { ...outcome, reader: null }, event()]],
+      [event(), [exposure, outcome]],
+    ]) {
+      const { answers, store } = await sendAll([original, reversed(original), ...changed, original].map(value => [KEY, JSON.stringify(value)]));
+      assert.deepEqual(answers, [CREATED, DUPLICATE, ...changed.map(() => CONFLICT), DUPLICATE]);
+      assert.deepEqual([...store.lines], [[KEY, JSON.stringify(original)]]);
+    }
+  });
+
+  test(`${name}: actions pass the same allowlists as responses`, async () => {
+    const cases = [
+      [{ environment: "test" }, "environment_not_allowed"], [{ adapter: "vercel" }, "adapter_not_allowed"], [{ page: SECRET_PAGE }, "page_not_allowed"],
+      [{ environment: "test", adapter: "aws", page: SECRET_PAGE }, "environment_not_allowed"],
+    ].flatMap(([overrides, reason]) => ACTION_STEPS.map(step => [action({ ...step, ...overrides }), reason]));
+    const { answers, store, logs } = await sendAll(cases.map(([value]) => [KEY, JSON.stringify(value)]));
+    assert.deepEqual(answers, cases.map(([, reason]) => [403, JSON.stringify({ ok: false, error: "forbidden", reason })]));
+    assert.deepEqual(logs.map(entry => entry.reason), cases.map(([, reason]) => reason));
+    assert.equal(store.calls.length, 0);
+    assert.doesNotMatch(inspect([answers, logs]), ACTION_TEXT);
+
+    const options = { allowedEnvironments: ["test"], allowedAdapters: ["vercel"], allowedPages: [SECRET_PAGE] };
+    const listed = action({ environment: "test", adapter: "vercel", page: SECRET_PAGE });
+    assert.deepEqual((await sendAll([[KEY, JSON.stringify(listed)]], options)).answers, [CREATED]);
+  });
+
+  test(`${name}: a malformed action is a 400 with the schema's own code, and reveals nothing`, async () => {
+    const lines = MALFORMED_ACTION_EVENTS.map(value => JSON.stringify(value));
+    const reasons = lines.map(line => validateAnalyticsEvent(JSON.parse(line)).reason);
+    for (const reason of reasons) assert.match(reason, /^[a-z][a-z0-9_]{0,63}$/);
+    const { answers, store, logs } = await sendAll(lines.map(line => [KEY, line]));
+    assert.deepEqual(answers, reasons.map(reason => [400, JSON.stringify({ ok: false, error: "invalid_event", reason })]));
+    assert.deepEqual(logs.map(entry => entry.reason), reasons);
+    assert.equal(store.calls.length, 0);
+    assert.doesNotMatch(inspect([answers, logs]), ACTION_TEXT);
+  });
+
+  test(`${name}: a store that does not take actions is a 503, and only the log says why`, async () => {
+    // As createPostgresQueue() answers.
+    const kept = [];
+    const store = {
+      async commit(_key, line, given) {
+        if (given.schema === "marque.action.v1") return { status: "failed", reason: "unsupported_event", retryable: false };
+        kept.push(line);
+        return { status: "created" };
+      },
+    };
+    const events = [event(), ...ACTION_EVENTS];
+    const { answers, logs } = await sendAll(events.map(value => [KEY, JSON.stringify(value)]), { store });
+    assert.deepEqual(answers, [CREATED, ...ACTION_EVENTS.map(() => [503, '{"ok":false,"error":"storage_unavailable"}'])]);
+    assert.deepEqual(logs.slice(1).map(entry => ({ ...entry, durationMs: 0 })), ACTION_EVENTS.map(() => ({
+      method: "POST", status: 503, outcome: "failed", error: "storage_unavailable", reason: null, storageReason: "unsupported_event", durationMs: 0,
+    })));
+    assert.deepEqual(kept, [JSON.stringify(event())], "the other schemas are stored as usual");
+    assert.doesNotMatch(inspect([answers, logs]), ACTION_TEXT);
+  });
+}
+
+test("Node: an action that a framework already parsed is stored whole", async () => {
+  for (const stored of ACTION_EVENTS) assert.deepEqual(await sendConsumed({ body: reversed(stored) }, { stored }), [201]);
+  const malformed = action({ action: "/api/availability" });
+  assert.deepEqual(await sendConsumed({ body: malformed }), [400, "invalid_event", validateAnalyticsEvent(malformed).reason]);
+});
+
+test("createHttpSink delivers actions over both transports, and a lost ACK is retried to a duplicate", async () => {
+  const losingFirst = deliver => {
+    let sent = 0;
+    return async (url, init) => {
+      const response = await deliver(url, init);
+      if (++sent % 2 === 1) throw new TypeError("connection reset");
+      return response;
+    };
+  };
+  const check = async (sink, store) => {
+    for (const each of ACTION_EVENTS) assert.deepEqual(pick(await sink(reversed(each))), [true, "ack", 200, 2]);
+    assert.deepEqual(store.calls.map(([, line]) => line), ACTION_EVENTS.flatMap(each => Array(2).fill(JSON.stringify(each))));
+    assert.equal(store.lines.size, ACTION_EVENTS.length);
+  };
+  const { handler, store } = setup();
+  await check(sinkFor(handler, { fetch: losingFirst((url, init) => handler(new Request(url, init))) }), store);
+  await withServer({}, async ({ url, store: nodeStore }) => {
+    const options = { url, token: TOKEN, allowLoopbackHttp: true, sleep: async () => {}, fetch: losingFirst((target, init) => fetch(target, init)) };
+    await check(createHttpSink(options), nodeStore);
+  });
+});
+
+test("createHttpSink gives up on a store that does not take actions, without reporting success", async () => {
+  const store = memoryStore(Array(3).fill(() => ({ status: "failed", reason: "unsupported_event", retryable: false })));
+  const { handler } = setup({ store });
+  assert.deepEqual(pick(await sinkFor(handler)(action())), [false, "server_error", 503, 3]);
+  assert.equal(store.lines.size, 0);
 });

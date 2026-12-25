@@ -91,6 +91,10 @@ node cli/check.mjs check --file products.html --public --url https://example.com
 
 Every host needs your site's public origin for this, even with Markdown off. To roll back, remove the setting and redeploy, rebuilding if your pages are built ahead of time. On Cloudflare, set `MARQUE_ACTIONS = "[]"` if your code also sets `actions`. On AWS, `SiteActions=false` is enough. [Routing by host](integration/ADAPTER_ROUTES.md#configured-actions-actions) has the field rules, limits, and fallbacks.
 
+On AWS with Markdown on, if your origin serves its own Markdown when asked for `text/markdown`, also set `FetchHtmlForActions=true`. Marque then asks it for HTML on pages with actions, so it can add the action and make the Markdown itself.
+
+**Counting actions.** This is optional and off by default. Marque only shows the actions you approve, and can count each time it does (`exposure`) under a short alias you choose. On AWS, with [reporting](#optional-reporting) on, set `ActionIds` to a JSON map of endpoint paths to aliases, such as `{"/api/availability":"check_stock"}`. A custom Web handler can count from the `onActionDelivery` callback in `optimize()`. Your site runs the endpoint, so only your code can record `invocation`, `outcome`, and `conversion`, using `createActionEvent` from `marque/analytics`. The four counts are independent totals, never joined to people. Comparing them doesn't tell you what any one visitor did.
+
 ## Optional support for other agents
 
 By default Marque optimizes only for three reader names: `ChatGPT-User`, `Claude-User`, and `Perplexity-User`. When [reporting](#optional-reporting) is enabled, only those three are counted. Two more options cover other agents. Both are off by default, and neither turns on the other.
@@ -140,7 +144,7 @@ Compact responses always send `Cache-Control: private, no-store` and include `Us
 
 ## Optional reporting
 
-Reporting is off by default. Turn it on to count compact, original, and error responses by page and assistant. Every host uses the same `marque.response.v1` events and `marque report` command. With `observeAgents`, other agents get separate `marque.agent_observation.v1` events, so your assistant totals don't change. Events omit the raw `User-Agent`, URL, query, headers, cookies, and IP.
+Reporting is off by default. Turn it on to count compact, original, and error responses by page and assistant. Every host uses the same `marque.response.v1` events and `marque report` command. With `observeAgents`, other agents get separate `marque.agent_observation.v1` events, so your assistant totals don't change. If you [count actions](#optional-configured-actions), those are separate `marque.action.v1` events with their own section in `marque report`. They identify an action only by its alias and stage, never by its endpoint, parameters, or user. Events omit the raw `User-Agent`, URL, query, headers, cookies, and IP.
 
 | Send events to | Choose it when | How |
 | --- | --- | --- |

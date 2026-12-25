@@ -111,6 +111,9 @@ export const CONDITIONAL_REQUEST_HEADERS = Object.freeze([
   "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
 ]);
 
+/** A signature can cover `accept`, so fetchHtmlForActions leaves a request with any of these as it is. */
+export const SIGNED_REQUEST_HEADERS = Object.freeze(["signature", "signature-input", "signature-agent"]);
+
 /** The ONLY viewer headers copied onto every outbound origin fetch. */
 export const ORIGIN_REQUEST_HEADER_ALLOWLIST = Object.freeze(["accept", "accept-language"]);
 
@@ -228,6 +231,7 @@ export function validateLambdaUrlConfig({
   observeAgents = false,
   markdownByAccept = false,
   actions,
+  fetchHtmlForActions = false,
   core,
 } = {}) {
   if (typeof originBaseUrl !== "string" || originBaseUrl === "") throw new TypeError("originBaseUrl is required");
@@ -250,7 +254,7 @@ export function validateLambdaUrlConfig({
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0 || maxResponseBytes > MAX_RESPONSE_BYTES_LIMIT) {
     throw new TypeError(`maxResponseBytes must be an integer in 1..${MAX_RESPONSE_BYTES_LIMIT}`);
   }
-  for (const [name, value] of Object.entries({ requireServiceAuth, markdown, metrics, observeAgents, markdownByAccept })) {
+  for (const [name, value] of Object.entries({ requireServiceAuth, markdown, metrics, observeAgents, markdownByAccept, fetchHtmlForActions })) {
     if (typeof value !== "boolean") throw new TypeError(`${name} must be a boolean`);
   }
   const publicOrigin = normalizeSiteOrigin(siteOrigin, functionUrlDomain);
@@ -277,6 +281,7 @@ export function validateLambdaUrlConfig({
     observeAgents,
     markdownByAccept: markdown && markdownByAccept, // does nothing without markdown
     actions: preparedActions,
+    fetchHtmlForActions: preparedActions !== null && fetchHtmlForActions, // does nothing without actions
   });
 }
 
@@ -324,6 +329,9 @@ function parseIntegerEnv(name, value) {
  *                                Does nothing without MARQUE_MARKDOWN
  *   MARQUE_ACTIONS_ENABLED       exactly "true" uses the actions bundled as marque.actions.json, if this
  *                                build has any. They need MARQUE_SITE_ORIGIN. Otherwise the file is not opened
+ *   MARQUE_FETCH_HTML_FOR_ACTIONS  exactly "true" asks the origin for HTML when a reader's Accept names
+ *                                Markdown and the page has an action, for origins that answer with Markdown
+ *                                of their own. Does nothing without actions
  *   MARQUE_OBSERVE_AGENTS        exactly "true" also counts agents other than the named readers in
  *                                analytics. It does nothing without analytics. Behind CloudFront, both of
  *                                these need a viewer-request function built with the same options
@@ -335,6 +343,9 @@ function parseIntegerEnv(name, value) {
  *   MARQUE_ANALYTICS_ENABLED       exactly "false" turns those lines off again
  *   MARQUE_ANALYTICS_ENV           "production" (default) | "test"
  *   MARQUE_ANALYTICS_PAGE_ALIASES  JSON object, enrolled path -> page ID
+ *   MARQUE_ACTION_IDS              JSON object, endpoint path of an action -> its alias, such as
+ *                                  {"/api/availability":"check_stock"}. With analytics on, also records
+ *                                  each page served with one of these actions, as marque.action.v1
  * Optional durable analytics, also off by default and also never affecting serving. Once a page
  * is finished, its event is queued within a bounded wait (consumer.mjs delivers it). An event that
  * could not be queued writes one JSON line of fixed codes to stderr:
@@ -370,6 +381,7 @@ export function configFromEnv(env = process.env) {
     observeAgents: env.MARQUE_OBSERVE_AGENTS === "true",
     markdownByAccept: env.MARQUE_MARKDOWN_BY_ACCEPT === "true",
     actions: actionsFromEnv(env),
+    fetchHtmlForActions: env.MARQUE_FETCH_HTML_FOR_ACTIONS === "true",
   };
   const timeoutMs = parseIntegerEnv("MARQUE_ORIGIN_TIMEOUT_MS", env.MARQUE_ORIGIN_TIMEOUT_MS);
   if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
@@ -380,6 +392,7 @@ export function configFromEnv(env = process.env) {
     jsonLog: env.MARQUE_ANALYTICS_ENABLED !== "false" && env.MARQUE_ANALYTICS_JSON === "true",
     environment: env.MARQUE_ANALYTICS_ENV || undefined,
     pageAliases: envAliasEntries(env.MARQUE_ANALYTICS_PAGE_ALIASES),
+    actionIds: env.MARQUE_ANALYTICS_ENABLED !== "false" ? envActionIdEntries(env.MARQUE_ACTION_IDS) : [],
     durable: durableFromEnv(env),
   };
   return config;
@@ -419,6 +432,15 @@ function envAliasEntries(json) {
   } catch {
     return [];
   }
+}
+
+/** Valid own entries of an action alias object or Map, as analytics reads them. Anything else is ignored. */
+const actionIdEntries = (actionIds) => [...(analyticsModule.buildActionTable?.(actionIds) ?? [])];
+
+/** Valid entries of MARQUE_ACTION_IDS. Anything else is ignored. */
+function envActionIdEntries(json) {
+  if (typeof json !== "string" || json === "") return [];
+  try { return actionIdEntries(JSON.parse(json)); } catch { return []; }
 }
 
 /**
@@ -482,11 +504,12 @@ function agentEvidenceSource(getAgentEvidence) {
 }
 
 /**
- * The collector for one handler, or null when analytics is off. `analytics` is a function that
- * receives each event, or createAnalyticsCollector() options; `analyticsEnv` comes from
- * configFromEnv() and its labels win. JSON lines always go through writeLine, never console.log.
+ * What the collector and the action publisher share, or null when analytics is off: `base`, the
+ * programmatic options, and `options`, those with the sinks and labels in effect. `analytics` is a
+ * function that receives each event, or createAnalyticsCollector() options; `analyticsEnv` comes
+ * from configFromEnv() and its labels win. JSON lines always go through writeLine, never console.log.
  */
-function createCollector({ analytics, analyticsEnv, writeLine }, cfg, durable, evidenceFor) {
+function analyticsOptions({ analytics, analyticsEnv, writeLine }, cfg, durable) {
   const base = typeof analytics === "function" ? { onEvent: analytics }
     : analytics !== null && typeof analytics === "object" ? analytics : null;
   if (base === null && !analyticsEnv?.jsonLog && !durable) return null;
@@ -494,20 +517,90 @@ function createCollector({ analytics, analyticsEnv, writeLine }, cfg, durable, e
   const jsonLog = base?.jsonLog === true ? write : base?.jsonLog;
   // Skip a writer the programmatic options already use: one event, one line.
   const envSinks = analyticsEnv?.jsonLog && jsonLog !== write ? [analyticsModule.createJsonLineSink(write)] : [];
-  // handle() queues the event that recordOutcome() returns. The collector only has to be enabled.
+  // handle() queues the events that are recorded. The collector and the publisher only have to be enabled.
   if (durable) envSinks.push(() => {});
+  return {
+    base,
+    options: {
+      ...base,
+      jsonLog,
+      sinks: [...(Array.isArray(base?.sinks) ? base.sinks : []), ...envSinks],
+      environment: analyticsEnv?.environment ?? base?.environment,
+      pageAliases: new Map([...aliasEntries(base?.pageAliases), ...(analyticsEnv?.pageAliases ?? [])]),
+      paths: cfg.paths,
+      adapter: "aws",
+    },
+  };
+}
+
+/** The collector for one handler, or null when analytics is off. */
+function createCollector(deps, cfg, durable, evidenceFor) {
+  const shared = analyticsOptions(deps, cfg, durable);
+  if (shared === null) return null;
+  const { base, options } = shared;
   const collector = analyticsModule.createAnalyticsCollector({
-    ...base,
-    jsonLog,
-    sinks: [...(Array.isArray(base?.sinks) ? base.sinks : []), ...envSinks],
-    environment: analyticsEnv?.environment ?? base?.environment,
-    pageAliases: new Map([...aliasEntries(base?.pageAliases), ...(analyticsEnv?.pageAliases ?? [])]),
-    paths: cfg.paths,
-    adapter: "aws",
+    ...options,
     observeAgents: cfg.observeAgents || base?.observeAgents === true,
     getAgentEvidence: evidenceFor ? (request) => evidenceFor(request) ?? {} : base?.getAgentEvidence,
   });
   return collector.enabled ? collector : null;
+}
+
+/** As many exposures as one request can have: core accepts no more actions for one page. */
+const MAX_ACTION_EXPOSURES_PER_REQUEST = 8;
+
+/**
+ * The marque.action.v1 publisher for one handler, or null unless there are actions, analytics and at
+ * least one valid alias. It is separate from the collector, whose events it never changes. A bad
+ * setting only turns it off. `isInternal` is the collector's own rule for requests nobody counts.
+ */
+function createActionExposurePublisher(deps, cfg, durable) {
+  if (cfg.actions === null || typeof analyticsModule.createActionPublisher !== "function") return null;
+  try {
+    const shared = analyticsOptions(deps, cfg, durable);
+    if (shared === null) return null;
+    const { base, options } = shared;
+    const { actionIds: ownIds, analyticsEnv } = deps;
+    const envIds = analyticsEnv?.actionIds;
+    // Like the other options, a programmatic list replaces the environment's, also when it is empty.
+    const actionIds = new Map(ownIds !== undefined ? actionIdEntries(ownIds)
+      : [...actionIdEntries(base?.actionIds), ...actionIdEntries(Array.isArray(envIds) ? new Map(envIds) : envIds)]);
+    if (actionIds.size === 0) return null;
+    const publisher = analyticsModule.createActionPublisher({ ...options, actionIds });
+    if (!publisher.enabled) return null;
+    const isInternal = (request) => {
+      if (analyticsModule.isInternalSubrequest(request, base?.internalHeaders)) return true;
+      if (typeof base?.isInternalSubrequest !== "function") return false;
+      try {
+        const answer = base.isInternalSubrequest(request);
+        if (typeof answer?.then === "function") Promise.resolve(answer).catch(() => {});
+        return answer === true;
+      } catch {
+        return false;
+      }
+    };
+    return { publisher, isInternal };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Record one exposure for each mapped action in the page that was served, and return the events. All
+ * of a request's events have one timestamp. A client served by Accept has no reader, and is counted
+ * here even when nothing else counts it.
+ */
+function recordActionExposures(actionExposure, deliveredActions, coreRequest, page, recorded) {
+  const reader = analyticsModule.readerFamily(coreRequest.headers.get("user-agent"));
+  const events = [];
+  let ts = recorded?.ts;
+  for (const { endpoint, format } of deliveredActions) {
+    const event = actionExposure.publisher.recordExposure({ ts, page, endpoint, reader, format }); // null when not mapped
+    if (event === null) continue;
+    ts ??= event.ts;
+    events.push(event);
+  }
+  return events;
 }
 
 /** Analytics reason for each fail-safe that serveFromOrigin() can return. */
@@ -628,9 +721,10 @@ function durableOptions(programmatic, fromEnv) {
 class QueueModulesError extends Error {}
 
 /**
- * `async (event, context) => void`: queue one event within a bounded wait. It never rejects and
- * never throws for a bad setting: that is a queue_misconfigured diagnostic, because analytics
- * must not take serving down. Null when durable analytics is off.
+ * `async (events, context) => void`: queue the events of one request, at once and within one bounded
+ * wait, however many there are. It never rejects and never throws for a bad setting: that is a
+ * queue_misconfigured diagnostic, because analytics must not take serving down. Every event gets one
+ * diagnostic. Null when durable analytics is off.
  */
 function createDurableEnqueue(options) {
   if (options === null) return null;
@@ -665,12 +759,13 @@ function createDurableEnqueue(options) {
     }
   };
 
-  return async function enqueueDurably(event, context) {
+  return async function enqueueDurably(events, context) {
     const startedAt = performance.now();
     const elapsedMs = () => performance.now() - startedAt;
+    const reportAll = (diagnostic) => { for (const _ of events) report(diagnostic); };
     const timedOut = () => notEnqueued("queue_timeout", true, driver, elapsedMs());
     const budgetMs = budgetFor(context);
-    if (budgetMs <= 0) return report(timedOut());
+    if (budgetMs <= 0) return reportAll(timedOut());
 
     // This timer covers only the load. After it the sink's timeout is the one deadline, so that it
     // aborts the send and its own diagnostic, with the key and the attempts, is what is reported.
@@ -679,22 +774,23 @@ function createDurableEnqueue(options) {
     const timeout = new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, null); });
     const loaded = load();
     loaded.catch(() => {}); // it can still fail after the timeout has won
-    let diagnostic;
+    let diagnostics;
     try {
       const modules = await Promise.race([loaded, timeout]);
       clearTimeout(timer);
       const remainingMs = Math.min(Math.floor(budgetMs - elapsedMs()), budgetFor(context));
-      if (modules === null || remainingMs <= 0) return report(timedOut());
+      if (modules === null || remainingMs <= 0) return reportAll(timedOut());
       const { createQueueSink, queue } = modules;
-      diagnostic = await createQueueSink({ queue, timeoutMs: remainingMs, maxTotalMs: remainingMs, maxRetries })(event);
+      const sink = createQueueSink({ queue, timeoutMs: remainingMs, maxTotalMs: remainingMs, maxRetries });
+      diagnostics = await Promise.all(events.map((event) => sink(event)));
     } catch (error) {
       // Never the error itself: it can hold a URL or a path.
       const isUnavailable = error instanceof QueueModulesError;
-      diagnostic = notEnqueued(isUnavailable ? "queue_unavailable" : "queue_misconfigured", isUnavailable, driver, elapsedMs());
+      return reportAll(notEnqueued(isUnavailable ? "queue_unavailable" : "queue_misconfigured", isUnavailable, driver, elapsedMs()));
     } finally {
       clearTimeout(timer);
     }
-    report(diagnostic);
+    diagnostics.forEach(report);
   };
 }
 
@@ -911,15 +1007,28 @@ function buildCoreRequest(event, headers, cfg, auth, method) {
 }
 
 /**
- * `passThrough` also sends the viewer's conditional headers. Never when optimizing: core needs the
- * whole page, not a 304.
+ * Whether to ask the origin for HTML instead of what the viewer's Accept names. Some origins answer
+ * an Accept that names Markdown with Markdown of their own, which core cannot add an action to.
+ * Same rule as requestForHtml() in ../cloudflare/index.mjs. Core still gets the viewer's Accept.
  */
-function buildOriginHeaders(headers, { passThrough = false } = {}) {
+function needsHtmlForActions(headers, rawPath, eligible, cfg) {
+  return eligible && cfg.fetchHtmlForActions && cfg.actions !== null &&
+    cfg.actions.actions.some(({ path }) => path === rawPath) &&
+    /text\/markdown/i.test(headers.accept || "") &&
+    ![...CONDITIONAL_REQUEST_HEADERS, ...SIGNED_REQUEST_HEADERS].some((n) => n in headers);
+}
+
+/**
+ * `passThrough` also sends the viewer's conditional headers. Never when optimizing: core needs the
+ * whole page, not a 304. `asHtml` replaces the viewer's Accept, see needsHtmlForActions().
+ */
+function buildOriginHeaders(headers, { passThrough = false, asHtml = false } = {}) {
   const out = new Headers();
   const copied = passThrough ? [...ORIGIN_REQUEST_HEADER_ALLOWLIST, ...CONDITIONAL_REQUEST_HEADERS] : ORIGIN_REQUEST_HEADER_ALLOWLIST;
   for (const name of copied) {
     if (headers[name] !== undefined) try { out.set(name, headers[name]); } catch { /* drop */ }
   }
+  if (asHtml) out.set("accept", "text/html");
   for (const [k, v] of Object.entries(ORIGIN_REQUEST_FIXED_HEADERS)) out.set(k, v);
   return out;
 }
@@ -1023,7 +1132,7 @@ function upstreamFailure(error, signal, method) {
 // Handler
 // ---------------------------------------------------------------------------
 
-async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably, evidenceFor) {
+async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably, evidenceFor, actionExposure) {
   if (!isLambdaUrlV2Event(event)) return failSafe("invalid-event");
   const method = event.requestContext.http.method.toUpperCase();
   const headers = normalizeEventHeaders(event.headers);
@@ -1075,15 +1184,21 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
 
   // 7. Every request that gets this far leaves through this one return. The envelope is final
   // here: size and timeout failures have already replaced a rewrite with a 502 or 504. So this,
-  // and never core's onDecision, is where the request's one analytics event is recorded.
+  // and never core's onDecision or onActionDelivery, is where the request's analytics are recorded:
+  // at most one event about the response, and one for each mapped action in a rewrite that was served.
   const tracker = collector ? collector.startRequest(coreRequest, { path: event.rawPath }) : null;
+  const originHeaders = buildOriginHeaders(headers, { passThrough: !eligible, asHtml: needsHtmlForActions(headers, event.rawPath, eligible, cfg) });
   const { envelope, outcome } = await serveFromOrigin({
-    originUrl, originHeaders: buildOriginHeaders(headers, { passThrough: !eligible }), method, rawPath: event.rawPath, coreRequest, eligible, delivery, privatePartition, tracker,
+    originUrl, originHeaders, method, rawPath: event.rawPath, coreRequest, eligible, delivery, privatePartition, tracker, recordsActions: actionExposure !== null,
   }, cfg, core, fetchImpl);
   const recorded = tracker ? recordOutcome(tracker, outcome, coreRequest, cfg, core, evidenceFor) : null;
-  // Lambda freezes once the response is returned, so a durable event is queued first. This is the
+  // A tracker proves that the request is not internal. Without one, nobody has asked yet.
+  const actionEvents = actionExposure !== null && outcome.deliveredActions?.length > 0 && (tracker || !actionExposure.isInternal(coreRequest))
+    ? recordActionExposures(actionExposure, outcome.deliveredActions, coreRequest, event.rawPath, recorded) : [];
+  // Lambda freezes once the response is returned, so durable events are queued first. This is the
   // only analytics the page ever waits for, briefly, and nothing it does can change the envelope.
-  if (enqueueDurably && recorded) await enqueueDurably(recorded, context);
+  const events = recorded ? [recorded, ...actionEvents] : actionEvents;
+  if (enqueueDurably && events.length > 0) await enqueueDurably(events, context);
   return envelope;
 }
 
@@ -1091,10 +1206,11 @@ async function handle(event, context, cfg, core, fetchImpl, collector, enqueueDu
  * Fetch the origin page, optimize it or pass it through, and build the final Lambda v2
  * envelope. Upstream, timeout and size failures come back as fail-safe envelopes. `outcome`
  * says what was served, for recordOutcome(): an origin can send any header, including
- * x-marque-fail-safe, so the envelope itself cannot.
+ * x-marque-fail-safe, so the envelope itself cannot. Only a rewrite that was served has
+ * `deliveredActions`, what core said it added to that page.
  */
 async function serveFromOrigin(
-  { originUrl, originHeaders, method, rawPath, coreRequest, eligible, delivery, privatePartition, tracker }, cfg, core, fetchImpl,
+  { originUrl, originHeaders, method, rawPath, coreRequest, eligible, delivery, privatePartition, tracker, recordsActions }, cfg, core, fetchImpl,
 ) {
   // The ref'd timer bounds fetch, core and body reads.
   const controller = new AbortController();
@@ -1150,6 +1266,15 @@ async function serveFromOrigin(
           tracker.observeDecision(cfg.markdown || cfg.metrics ? snapshot : withoutFormat(snapshot));
         };
       }
+      // Only remembered, too. Keyed by endpoint, so a core that repeats itself counts once.
+      const delivered = new Map();
+      if (recordsActions) {
+        options.onActionDelivery = (added) => {
+          const endpoint = added?.endpoint;
+          if (signal.aborted || typeof endpoint !== "string" || delivered.has(endpoint) || delivered.size >= MAX_ACTION_EXPOSURES_PER_REQUEST) return;
+          delivered.set(endpoint, { endpoint, format: added.format });
+        };
+      }
       // Core calls this once it has read the whole body, so the download is not timed. A core
       // that never calls it leaves the time unknown.
       let startedAt = null;
@@ -1165,7 +1290,7 @@ async function serveFromOrigin(
       if (startedAt !== null) processingUs = elapsedMicroseconds(startedAt);
       if (isRewrittenResponse(result)) {
         cancelQuietly(original);
-        return await serve(result, { rewritten: true, format: formatOf(result, decidedFormat), processingUs });
+        return await serve(result, { rewritten: true, format: formatOf(result, decidedFormat), processingUs, deliveredActions: [...delivered.values()] });
       }
       if (result && result !== origin) cancelQuietly(result);
       cancelQuietly(origin);
@@ -1187,13 +1312,18 @@ async function serveFromOrigin(
  *         markdown? (default false), markdownByAccept? (default false; nothing without markdown),
  *         actions? (default: none; the site's read-only GET actions, as core's prepareActions() takes them.
  *         Only configFromEnv() reads the bundled file, so this option replaces it),
+ *         fetchHtmlForActions? (default false; nothing without actions. Asks the origin for HTML when a
+ *         reader's Accept names Markdown and the page has an action. Never for a signed or conditional request),
  *         metrics? (default false), observeAgents? (default false; nothing without analytics),
  *         getAgentEvidence? (synchronous (request) => evidence for core's classifyAgent(), such as
  *         { host: { verified: true, family } }. Never take a family from a request header. It applies
  *         to serving whatever the other options are; analytics.getAgentEvidence only informs events),
  *         region? (for metrics; default: the runtime's AWS_REGION), core? (default: real core), fetch? (default: globalThis.fetch),
  *         analytics? (default: off; a function receiving each event, or
- *         createAnalyticsCollector() options), writeLine? (JSON line writer, default: stdout),
+ *         createAnalyticsCollector() options),
+ *         actionIds? (default: none; nothing without actions and analytics. Aliases by endpoint path, such as
+ *         { "/api/availability": "check_stock" }, whose actions are recorded as marque.action.v1 exposures.
+ *         It replaces analytics.actionIds and the environment's. Invalid entries are ignored), writeLine? (JSON line writer, default: stdout),
  *         durableAnalytics? (default: off) }
  * The result of configFromEnv() can be spread in; its analyticsEnv adds to `analytics` and to
  * `durableAnalytics`, whose own options win (false turns durable analytics off).
@@ -1220,8 +1350,9 @@ export function createHandler(deps = {}) {
   const enqueueDurably = createDurableEnqueue(durableOptions(deps.durableAnalytics, deps.analyticsEnv?.durable));
   const evidenceFor = agentEvidenceSource(deps.getAgentEvidence);
   const collector = createCollector(deps, cfg, enqueueDurably !== null, evidenceFor);
+  const actionExposure = createActionExposurePublisher(deps, cfg, enqueueDurably !== null);
   return async function marqueLambdaUrlHandler(event, context = undefined) {
-    return handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably, evidenceFor);
+    return handle(event, context, cfg, core, fetchImpl, collector, enqueueDurably, evidenceFor, actionExposure);
   };
 }
 
@@ -1233,6 +1364,7 @@ const ENV_KEYS = [
   "MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS", "MARQUE_ANALYTICS_AWS_REGION", "MARQUE_ANALYTICS_AWS_ENDPOINT",
   "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
   "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT", "MARQUE_ACTIONS_ENABLED",
+  "MARQUE_FETCH_HTML_FOR_ACTIONS", "MARQUE_ACTION_IDS",
 ];
 let cached = { key: null, handler: null, error: null };
 

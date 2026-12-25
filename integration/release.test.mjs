@@ -50,7 +50,7 @@ import {
   buildPackageRelease,
   collectPackageFiles,
 } from "../scripts/release-package.mjs";
-import { createEvent, serializeEvent } from "../analytics/schema.mjs";
+import { createActionEvent, createEvent, serializeActionEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const VERSION = "0.4.0";
@@ -186,6 +186,7 @@ const SHIPPED = [
   "integration/measure.test.mjs",
   "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
+  "integration/report-actions.test.mjs",
   ...AGENT_OBSERVATION_EXAMPLE_FILES,
   ...CONFIGURED_ACTIONS_EXAMPLE_FILES,
   "examples/analytics-collector/collector.mjs",
@@ -278,6 +279,17 @@ const REPORT_JSONL = [
   { result: "compact", reason: "optimized", environment: "test" },
 ]
   .map((over) => `${serializeEvent(createEvent({ ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/pricing", reader: "Claude-User", ...over }))}\n`)
+  .join("");
+
+/** Valid marque.action.v1 lines: one event of each stage in production and 1 test probe. */
+const ACTION_JSONL = [
+  { stage: "exposure", format: "markdown" },
+  { stage: "invocation" },
+  { stage: "outcome", outcome: "success" },
+  { stage: "conversion" },
+  { stage: "invocation", environment: "test" },
+]
+  .map((over) => `${serializeActionEvent(createActionEvent({ ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/products", action: "check_stock", reader: "Claude-User", ...over }))}\n`)
   .join("");
 
 /** Start of every module smoke script: any network call fails the check, and `event` is one valid event. */
@@ -508,8 +520,9 @@ async function checkInstalledPackage(t, consumer) {
         const request = new Request(url, { headers: { "user-agent": "Claude-User/1.0", accept } });
         const original = new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
         let decision;
-        const response = await optimize(request, original, ["/products"], { actions: prepared, url, markdown: true, onDecision: (d) => { decision = d; } });
-        served.push({ type: response.headers.get("content-type"), rewritten: response !== original, body: await response.text(), decision });
+        const deliveries = [];
+        const response = await optimize(request, original, ["/products"], { actions: prepared, url, markdown: true, onDecision: (d) => { decision = d; }, onActionDelivery: (d) => { deliveries.push(d); } });
+        served.push({ type: response.headers.get("content-type"), rewritten: response !== original, body: await response.text(), decision, deliveries });
       }
       console.log(JSON.stringify({ empty, refused, paths: prepared.paths, preview: { ok, reason, html, markdown }, served }));`;
     const { empty, refused, paths, preview, served } = withHidden(["cli", "cache", "analytics", "adapters"], () => evaluate(actionsScript, "consumer declared actions"));
@@ -523,11 +536,12 @@ async function checkInstalledPackage(t, consumer) {
       assert.ok(preview.markdown?.includes(text), `the Markdown preview has ${text}:\n${preview.markdown}`);
     }
     for (const [i, type] of ["text/html", "text/markdown"].entries()) {
-      const { body, decision, ...response } = served[i];
+      const { body, decision, deliveries, ...response } = served[i];
       assert.equal(response.rewritten, true, `${type}: ${JSON.stringify(decision)}`);
       assert.ok(response.type.startsWith(type), `${type} was asked for, ${response.type} was served: ${JSON.stringify(decision)}`);
       assert.ok(Buffer.byteLength(body) < Buffer.byteLength(ACTIONS_HTML), `${type} with the action is smaller than the original`);
       for (const text of [ACTIONS_PAGE_TEXT, ...DECLARED_ACTION_TEXTS]) assert.ok(body.includes(text), `${type} has ${text}:\n${body}`);
+      assert.deepEqual(deliveries, [{ endpoint: "/api/availability", format: type.slice("text/".length) }], `${type}: onActionDelivery reports the action once`);
     }
   });
 
@@ -607,6 +621,41 @@ async function checkInstalledPackage(t, consumer) {
       observations: ["function", "marque.agent_observation.v1"],
       transports: [],
     });
+
+    // Action events are a schema of their own, built and checked by the same entry point.
+    const actionsScript = `${OFFLINE}
+      const analytics = await import("marque/analytics");
+      const { canonicalizeActionEvent, createActionEvent, parseAnalyticsEventLine, serializeAnalyticsEvent, validateActionEvent, validateAnalyticsEvent } = analytics;
+      const input = { ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/products", action: "check_stock", reader: "Claude-User" };
+      const exposure = createActionEvent({ ...input, stage: "exposure", format: "markdown" });
+      const outcome = createActionEvent({ ...input, stage: "outcome", outcome: "success" });
+      console.log(JSON.stringify({
+        schema: analytics.ACTION_EVENT_SCHEMA,
+        missing: ["createActionEvent", "validateActionEvent", "canonicalizeActionEvent", "createActionPublisher", "emitActionEvent"].filter((name) => typeof analytics[name] !== "function"),
+        events: [exposure, outcome].map((created) => ({
+          created,
+          valid: [validateActionEvent(created), validateAnalyticsEvent(created)],
+          canonical: canonicalizeActionEvent(created),
+          parsed: parseAnalyticsEventLine(serializeAnalyticsEvent(created)),
+        })),
+        endpoint: createActionEvent({ ...input, action: "/api/availability", stage: "exposure", format: "markdown" }),
+        extraKey: validateActionEvent({ ...exposure, extra: 1 }),
+        strayFormat: validateActionEvent({ ...outcome, format: "markdown" }),
+      }));`;
+    const { events, ...actions } = withHidden(without("http", "queue", "redis", "aws", "postgres", "ingress", "posthog"), () => evaluate(actionsScript, "marque/analytics action events"));
+    assert.deepEqual(actions, {
+      schema: "marque.action.v1",
+      missing: [],
+      endpoint: null, // an endpoint never stands in for its alias
+      extraKey: { ok: false, reason: "invalid_keys" },
+      strayFormat: { ok: false, reason: "invalid_format" },
+    });
+    assert.deepEqual(events.map(({ created }) => [created.stage, created.format, created.outcome]), [["exposure", "markdown", null], ["outcome", null, "success"]]);
+    for (const { created, valid, canonical, parsed } of events) {
+      assert.equal(created.schema, "marque.action.v1");
+      assert.deepEqual(valid, [{ ok: true }, { ok: true }], created.stage);
+      assert.deepEqual([canonical, parsed], [created, created], created.stage);
+    }
   });
 
   await t.test("marque/analytics/http loads without cli/, cache/ or the queue modules", () => {
@@ -939,12 +988,22 @@ async function checkInstalledPackage(t, consumer) {
   await t.test("marque bin reports piped marque.response.v1 lines", () => {
     const bin = path.join(consumer, "node_modules", ".bin", "marque");
     const r = ok(run(bin, ["report", "--json"], { cwd: consumer, input: REPORT_JSONL }), "marque report --json");
-    const { environment, input, totals, byPage } = JSON.parse(r.stdout);
+    const { environment, input, totals, byPage, actions } = JSON.parse(r.stdout);
     assert.equal(environment, "production");
     assert.deepEqual([totals.compact, totals.original, totals.errors, totals.compactShare], [2, 1, 1, 0.6667]);
     assert.deepEqual(input.environments, { production: 4, test: 1 });
     assert.deepEqual([input.excludedByEnvironment, input.invalidLines], [1, 0]);
     assert.deepEqual(byPage.map((p) => p.page), ["/pricing", "pricing-page"]);
+    assert.deepEqual([actions, input.actionEvents], [undefined, undefined], "without action events the report has no action keys");
+
+    // Action events get a section of their own and leave every reader total as it was.
+    const mixed = JSON.parse(ok(run(bin, ["report", "--json"], { cwd: consumer, input: REPORT_JSONL + ACTION_JSONL }), "marque report --json (with action events)").stdout);
+    assert.deepEqual(mixed.totals, totals);
+    assert.deepEqual([mixed.input.actionEvents, mixed.input.excludedByEnvironment, mixed.input.invalidLines], [4, 2, 0]);
+    assert.deepEqual([mixed.actions.schema, mixed.actions.totals.events, mixed.actions.totals.outcomes.success], ["marque.action.v1", 4, 1]);
+    assert.deepEqual(mixed.actions.totals.stages, { exposure: 1, invocation: 1, outcome: 1, conversion: 1 });
+    assert.deepEqual(mixed.actions.byAction.map((row) => row.action), ["check_stock"]);
+    assert.deepEqual(mixed.actions.byPage.map((row) => row.page), ["/products"]);
   });
 }
 
@@ -1183,6 +1242,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "integration/check-agents.test.mjs",
       "integration/check-configured-actions.test.mjs",
       "integration/configured-actions.test.mjs",
+      "integration/report-actions.test.mjs",
       "integration/analytics-collector.test.mjs",
       "integration/analytics-queue.test.mjs",
       "integration/analytics-queue-redis.live.mjs",
@@ -2359,6 +2419,21 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   for (const f of ["core/actions.mjs", "core/agents.mjs", "core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
   assert.ok(pack.includes(`const expected = [${CORE_EXPORTS.map((name) => `"${name}"`).join(", ")}];`), "pack smoke test expects exactly CORE_EXPORTS");
   for (const call of ["m.prepareActions(null)", 'm.previewActions(prepared, "/products"']) assert.ok(pack.includes(call), `pack smoke test calls ${call}`);
+  const analyticsSmoke = pack.slice(pack.indexOf("smoke marque/analytics "), pack.indexOf("smoke marque/analytics/http "));
+  for (const check of ['m.ACTION_EVENT_SCHEMA === "marque.action.v1"', "m.validateActionEvent(exposure).ok", "m.parseAnalyticsEventLine(m.serializeAnalyticsEvent(exposure))", 'm.createActionEvent({ ...exposure, action: "/api/availability" }) === null']) {
+    assert.ok(analyticsSmoke.includes(check), `marque/analytics smoke test checks action events: ${check}`);
+  }
+  for (const step of [
+    '"actions" in report',
+    `printf '%s\\n' "$event" "$exposure" "$outcome" | ./node_modules/.bin/marque report --json > report-actions.json`,
+    "input.actionEvents !== 2",
+    'actions.schema !== "marque.action.v1"',
+    "actions.totals.stages.exposure !== 1",
+    "actions.totals.stages.outcome !== 1",
+    "actions.totals.outcomes.success !== 1",
+  ]) {
+    assert.ok(pack.includes(step), `pack smoke test counts action events apart from reader totals: ${step}`);
+  }
   const packCheck = "marque check --file actions-fixture.html --public --url https://site.example/products --actions actions.json";
   for (const step of [
     `${packCheck} --preview-out actions-preview.html`,

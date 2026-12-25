@@ -1350,16 +1350,22 @@ function provenance(sourceUrl, canonical) {
  * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string, actions?: object[] | object | null, path?: string }} [options]
  */
 export function inspectMarkdown(compactHtml, options) {
-  return convertPage(compactHtml, options);
+  const { appliedEndpoints, ...report } = convertPage(compactHtml, options);
+  return report;
 }
 
-/** inspectMarkdown() for optimize() alone, which may read the original's forms itself: see projectHtmlActions(). */
+/**
+ * inspectMarkdown() for optimize() alone, which may read the original's forms itself:
+ * see projectHtmlActions(). The result also has `appliedEndpoints`, the endpoints of
+ * the declared actions in the Markdown, as configured.
+ */
 export function convertPage(compactHtml, options, readNative) {
   const stats = { visibleCharsBefore: 0, visibleCharsAfter: 0, headings: 0, links: 0, tables: 0, hasCanonical: false };
   let robotsDirectives = [];
   let canonical = null;
   let ambiguousCanonical = false;
   let declaredActions = null;
+  let appliedEndpoints = [];
   const result = (markdown, reason) => ({
     markdown,
     reason,
@@ -1369,6 +1375,7 @@ export function convertPage(compactHtml, options, readNative) {
     ambiguousCanonical,
     stats,
     ...(declaredActions && { declaredActions }),
+    appliedEndpoints,
   });
   try {
     const maxBytes = positiveInt(options?.maxBytes, DEFAULT_MAX_BYTES);
@@ -1440,7 +1447,7 @@ export function convertPage(compactHtml, options, readNative) {
     let complete = withActions(actions);
     if (utf8Exceeds(complete, maxBytes)) return result(null, "output_too_large");
     if (selection?.reason === null) {
-      const { reason, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, doc.baseHref, doc.ambiguousBase);
+      const { reason, declared, contracts, skippedDuplicate } = admitDeclaredActions(selection, native, doc.baseHref, doc.ambiguousBase);
       const extended = reason === null ? withActions([...actions, ...contracts]) : "";
       const problem = reason ?? (utf8Exceeds(extended, maxBytes) ? "over_budget" : null);
       const counts = { configured: selection.declared.length, skippedDuplicate };
@@ -1448,6 +1455,7 @@ export function convertPage(compactHtml, options, readNative) {
       else {
         const bytesAdded = utf8Bytes(extended) - utf8Bytes(complete);
         declaredActions = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", { ...counts, applied: contracts.length, bytesAdded });
+        appliedEndpoints = declared.map(action => action.endpoint);
         actions = [...actions, ...contracts];
         complete = extended;
       }

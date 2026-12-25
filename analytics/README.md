@@ -7,6 +7,8 @@ for a person, how often did Marque serve the compact copy?
   `Perplexity-User` on the exact pages you configure. Nothing else is counted,
   so this is not site-wide analytics. [Observing agents](#observe-agents) adds other
   AI agents as separate events, and leaves these counts as they are.
+  [Action events](#action-events), `marque.action.v1`, are a third schema with its own
+  opt-in, for counting the actions you configure on any host.
 - **An estimate:** the assistant name comes from the `User-Agent`, an unverified
   hint that anyone can send.
 - **Off by default:** nothing is recorded until you configure a destination.
@@ -369,6 +371,173 @@ observation. An older HTTP collector or ingress answers `400`, which is final, a
 
 [Agents in the queue](./QUEUE.md#events-with-agents) has the details for queues.
 
+### Action events
+
+`marque.action.v1` counts what happens to the [actions you declare](../core/README.md#declared-actions-actions),
+such as a stock check. It is off by default and has its own switch, `createActionPublisher`. Turning
+it on changes neither `marque.response.v1` nor `marque.agent_observation.v1`.
+
+| `stage` | Who records it | What it counts |
+|---|---|---|
+| `exposure` | Marque | A page served with the action that Marque added |
+| `invocation` | Your site | A call to the endpoint |
+| `outcome` | Your site | How a call ended |
+| `conversion` | Your site | A result that you define, such as an order |
+
+**Each stage is an independent count.** Nothing joins one stage to another or to a person, and Marque
+never assumes a conversion. A difference between two stages does not show what any visitor did.
+
+#### The event
+
+An event is one flat object with exactly these ten keys:
+
+```json
+{"schema":"marque.action.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","action":"check_stock","stage":"exposure","reader":"Claude-User","format":"markdown","outcome":null}
+{"schema":"marque.action.v1","ts":"2026-12-01T09:00:05Z","environment":"production","adapter":"custom","page":"/pricing","action":"check_stock","stage":"outcome","reader":null,"format":null,"outcome":"success"}
+```
+
+| Field | Value |
+|---|---|
+| `schema` | `marque.action.v1` |
+| `ts` | UTC time in whole seconds |
+| `environment` | `production` or `test` |
+| `adapter` | `cloudflare`, `vercel`, `aws`, `static` or `custom` |
+| `page` | The page path or alias you configured |
+| `action` | An alias you choose, matching `/^[a-z][a-z0-9_-]{0,63}$/`. Never the endpoint path |
+| `stage` | `exposure`, `invocation`, `outcome` or `conversion` |
+| `reader` | `ChatGPT-User`, `Claude-User`, `Perplexity-User` or `null` |
+| `format` | `html` or `markdown` for an `exposure`, `null` for every other stage |
+| `outcome` | `success`, `unavailable`, `invalid` or `error` for an `outcome`, `null` for every other stage |
+
+It has no place for a header, URL, query parameter, endpoint path, user ID, lead data or other
+personal data. An event with any other key is invalid.
+
+#### Create a publisher
+
+Create one per deployment. It uses standard Web APIs only, so it works on any host:
+
+```js
+import { createActionPublisher } from "marque/analytics";
+
+const paths = ["/pricing"];
+const publisher = createActionPublisher({
+  adapter: "custom",
+  environment: process.env.MARQUE_ENV, // as in your own handler
+  paths,                               // optional: record these pages only
+  pageAliases: { "/pricing": "/plans" }, // optional, needs `paths`
+  actionIds: { "/api/availability": "check_stock" }, // endpoint -> alias
+  jsonLog: true,
+});
+```
+
+- **Destinations** are `jsonLog`, `onEvent`, `sink` and `sinks`, as in a collector. Each takes any sink
+  or callback: `createHttpSink`, `createQueueSink` and `createPostHogSink`, each from
+  [its own package path](#reliable-http-delivery), `createActionEventSink` or your own function.
+  Without one, the publisher is disabled.
+- **`paths` and `actionIds` are allowlists.** A page or action outside them is not recorded, and a list
+  without a valid entry disables the publisher. If you leave one out, only the shape of the page or
+  alias is checked.
+- **Exposures need `actionIds`.** An endpoint without a valid alias emits nothing. The endpoint never
+  stands in for it.
+
+#### Record exposures
+
+An exposure is the only stage Marque can see. Pass a delivery callback to `optimize`, where `actions`
+is what [`prepareActions`](../core/README.md#declared-actions-actions) returned:
+
+```js
+import { optimize } from "marque";
+import { readerFamily } from "marque/analytics";
+
+async function servePage(request, { waitUntil } = {}) {
+  const { pathname } = new URL(request.url);
+  return optimize(request, await upstream(request), paths, {
+    actions,
+    url: `https://example.com${pathname}`, // your public origin
+    onActionDelivery: publisher.createDeliveryCallback({
+      page: pathname, // records nothing for a page outside `paths`
+      reader: readerFamily(request.headers.get("user-agent")),
+      waitUntil,
+    }),
+  });
+}
+```
+
+Core calls it once for each action that it added to the page it returns. A form that was already on
+the page, a duplicate or a skipped action never counts. The callback looks up the alias for the
+endpoint, and leaves the endpoint out of the event.
+
+#### Record the other stages
+
+Your site runs the endpoint, so record these from its handler or your backend:
+
+```js
+async function handleAvailability(request, { waitUntil } = {}) {
+  const seen = {
+    page: "/pricing", // the page that offers the action, never from a request header
+    action: "check_stock",
+    reader: readerFamily(request.headers.get("user-agent")), // or null
+  };
+  publisher.recordInvocation(seen, { waitUntil });
+  const response = await checkStock(request); // your code
+  publisher.recordOutcome({ ...seen, outcome: response.ok ? "success" : "error" }, { waitUntil });
+  return response;
+}
+
+// Wherever your site confirms the result you count:
+publisher.recordConversion({ page: "/pricing", action: "check_stock", reader: null });
+```
+
+Each method returns the event, or `null` when it is invalid or not configured. `emit(input, { waitUntil })`
+does the same for any `stage`, and `build(input)` returns the event without sending it.
+
+If you already have an emitter, use the parts without a publisher. They check the shape of `page` and
+`action` only, so pass values you configured:
+
+- `createActionEvent(input)` returns one valid event, or `null`.
+- `emitActionEvent(sink, input, { waitUntil })` builds one event and sends it to one sink.
+- `createActionEventSink(fn)` calls `fn` with action events only, and drops the other schemas.
+
+#### Failures and durable delivery
+
+A sink that throws or rejects, or a `waitUntil` that fails, never affects the served response. That
+event may be lost.
+
+**Without `waitUntil`,** as on AWS Lambda, collect the pending work and await it before you return:
+
+```js
+const pending = [];
+publisher.recordOutcome(input, { waitUntil: promise => pending.push(promise) });
+await Promise.all(pending); // never rejects
+```
+
+Use a [durable queue](#using-a-durable-queue) as the destination, and set its `maxTotalMs` to the longest
+you are willing to wait. A sink of your own needs its own timeout. You can also await your own
+enqueue of the event that `emit` or `record*` returns. Then leave that queue out of the publisher's
+destinations, or each event is stored twice.
+
+#### Where action events go
+
+| Destination | Takes action events |
+|---|---|
+| `jsonLog`, `onEvent`, `sink` and `sinks` | Yes. Tell the schemas apart by `schema`, or filter with `createActionEventSink` |
+| `createJsonLineSink`, `createCallbackSink` and `createCompositeSink` | Yes |
+| `createHttpSink` and the HTTP ingress | Yes, if your collector or the ingress's store takes them |
+| Redis, Valkey, SQS and SNS | [Yes](./QUEUE.md#events-for-configured-actions) |
+| Postgres | [No](./QUEUE.md#events-for-configured-actions). It refuses them, and no migration changes that |
+| The reference collector | With [`--include-actions`](../examples/analytics-collector/README.md) (`includeActions`), off by default. They go to a separate `actions.jsonl` |
+| PostHog | Yes, as [`marque_action`](./POSTHOG.md#marque_action) |
+| `marque report` | Yes, in a section of their own. They never enter reader totals or the compact share |
+| Workers Analytics Engine | No. `analyticsEngine` and `agentAnalyticsEngine` have fixed columns, so their sinks drop these events and both datasets stay as they are |
+
+**Upgrade everything that receives events first,** in the order for
+[metrics](#turn-metrics-on-safely), and only then turn on action events. If you use the reference
+collector, start it with `--include-actions`, which is off by default. Without it, or on an older HTTP
+collector or ingress, the answer is `400`, which is final, and the event is lost. In a receiver of
+your own, use the helpers that take all three schemas: `validateAnalyticsEvent`, `canonicalizeAnalyticsEvent`,
+`serializeAnalyticsEvent` and `parseAnalyticsEventLine`. `validateEvent`, `canonicalizeEvent`,
+`serializeEvent` and `parseEventLine` take `marque.response.v1` only.
+
 ## Reliable HTTP delivery
 
 `createHttpSink` POSTs each event to a collector you run: best-effort delivery
@@ -414,8 +583,8 @@ invalid. The error never quotes them.
 ### What the collector receives
 
 - **Body:** one event as plain JSON, with no wrapper: a `marque.response.v1`, or with
-  [`observeAgents`](#observe-agents) also a `marque.agent_observation.v1`. Invalid events are
-  never sent.
+  [`observeAgents`](#observe-agents) also a `marque.agent_observation.v1`. An
+  [action publisher](#action-events) sends `marque.action.v1`. Invalid events are never sent.
 - **`Authorization: Bearer <token>`:** your runtime secret.
 - **`Idempotency-Key`:** random for each event and the same on every retry. Two
   identical events get different keys.
@@ -566,6 +735,8 @@ checkout is a minimal Node collector that follows this contract. Its bearer toke
 can only add events. It writes them to a local `events.jsonl` for `marque report`
 and has no remote endpoint for reading them back. With `--observe-agents` it also takes
 [agent observations](#observe-agents), and keeps them in a separate `agent-observations.jsonl`.
+With `--include-actions` (`includeActions`, off by default) it also takes
+[action events](#action-events), and keeps them in a separate `actions.jsonl`.
 
 ### Send events to PostHog
 
@@ -648,8 +819,9 @@ the measurements are missing.
   `readerAgentSignals`. `totals`, `byPage` and the other tables keep their meaning.
 - **An older `marque report`** counts these lines as `invalid`, so upgrade it first.
 
-The reference collector keeps the two kinds in separate files, so its `events.jsonl` gives a report
-of readers alone. Run `marque report` on `agent-observations.jsonl` for the rest.
+The reference collector keeps each schema in its own file, so its `events.jsonl` gives a report of
+readers alone. Run `marque report` separately on `agent-observations.jsonl` and `actions.jsonl`, which
+the collector writes when started with `--observe-agents` and `--include-actions`.
 
 The percentiles are exact, with no interpolation or sampling. `marque report`, the PostHog
 dashboard and the `report-sql` queries of
@@ -673,6 +845,10 @@ microseconds when you need an exact match.
   your own host. With `observeAgents`, they add an agent's name and kind from a fixed list,
   whether it was verified and whether it asked for Markdown. They never hold a requested URL,
   query, IP address, header or raw `User-Agent`.
+- `marque.action.v1` events hold only the page ID and action alias you configured, a timestamp and
+  fixed codes for the environment, adapter, stage, reader, format and outcome. They never hold an
+  endpoint, request parameter, user ID, lead data or other personal data, so keep these out of the
+  aliases you choose too.
 - The report is offline and read-only. Lines that are not valid events are
   counted as `invalid` and never printed.
 - It reads at most 8 KiB per line, 1,000,000 lines and 256 MiB, and says so when

@@ -1,8 +1,9 @@
-// The marque.response.v1 and marque.agent_observation.v1 event contracts: closed
-// enums, validation and the Cloudflare Workers Analytics Engine mapping. Pure
-// functions on standard Web APIs. Every string an event can carry is a constant from this file, a page ID
-// the site owner configured or a region code from the host's own runtime
-// metadata; request, response and error text never is.
+// The marque.response.v1, marque.agent_observation.v1 and marque.action.v1 event
+// contracts: closed enums, validation and the Cloudflare Workers Analytics Engine
+// mapping, which has no columns for marque.action.v1. Pure functions on standard
+// Web APIs. Every string an event can carry is a constant from this file, a page
+// ID or action alias the site owner configured or a region code from the host's
+// own runtime metadata; request, response and error text never is.
 import {
   AGENT_FAMILIES,
   AGENT_KINDS,
@@ -224,6 +225,32 @@ export const AGENT_OBSERVATION_REASONS_BY_RESULT = Object.freeze({
   error: EVENT_REASONS_BY_RESULT.error,
 });
 
+/**
+ * One step of an action the site owner configured. It is a separate schema, so
+ * that everything that counts responses or agent observations keeps doing so.
+ * `action` is an alias, never the endpoint. Stages are independent counts:
+ * nothing in an event joins one to another, or to a person.
+ */
+export const ACTION_EVENT_SCHEMA = "marque.action.v1";
+
+export const ACTION_EVENT_KEYS = Object.freeze([
+  "schema",
+  "ts",
+  "environment",
+  "adapter",
+  "page",
+  "action",
+  "stage",
+  "reader",
+  "format",
+  "outcome",
+]);
+
+export const ACTION_EVENT_STAGES = Object.freeze(["exposure", "invocation", "outcome", "conversion"]);
+
+/** What an "outcome" event reports. Every other stage has a null outcome. */
+export const ACTION_EVENT_OUTCOMES = Object.freeze(["success", "unavailable", "invalid", "error"]);
+
 /** The extra reasons for which core turned the request itself down. */
 const AGENT_REQUEST_VETO_REASONS = new Set([
   "markdown_not_preferred",
@@ -244,6 +271,7 @@ const MAX_ROUTE_LENGTH = 255;
 // Leaves printable ASCII only, without URL syntax, wildcards, escapes or HTML delimiters.
 const UNSAFE_ROUTE_CHARS = /[\s?#%*\\<>"`\u0000-\u001f\u007f-\uffff]/;
 const PAGE_ALIAS = /^[A-Za-z0-9/_-][A-Za-z0-9_./-]{0,127}$/;
+const ACTION_ALIAS = /^[a-z][a-z0-9_-]{0,63}$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 // A date alone (UTC by definition) or a date-time with an explicit offset. An
 // offset-less date-time would be read in the host's local zone.
@@ -288,6 +316,16 @@ export function isSafePageAlias(value) {
   return typeof value === "string" && PAGE_ALIAS.test(value) && !hasUnsafeSegments(value);
 }
 
+/**
+ * An action alias chosen by the site owner: up to 64 lowercase ASCII letters,
+ * digits, `_` and `-`, letter first.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isSafeActionAlias(value) {
+  return typeof value === "string" && ACTION_ALIAS.test(value);
+}
+
 function lookupAlias(pageAliases, path) {
   if (pageAliases instanceof Map) return pageAliases.get(path);
   if (pageAliases !== null && typeof pageAliases === "object" && Object.hasOwn(pageAliases, path)) return pageAliases[path];
@@ -309,6 +347,30 @@ export function buildPageTable(paths, pageAliases) {
     if (!isSafeRoutePath(route)) continue;
     const alias = lookupAlias(pageAliases, route);
     table.set(route, isSafePageAlias(alias) ? alias : route);
+  }
+  return table;
+}
+
+/**
+ * Map each valid configured endpoint path to the alias its events carry. An
+ * entry whose endpoint or alias is not valid is dropped: an endpoint never
+ * stands in for its alias. Never throws.
+ * @param {Record<string, string> | Map<string, string>} actionIds aliases by
+ *   root-relative endpoint path
+ * @returns {Map<string, string>}
+ */
+export function buildActionTable(actionIds) {
+  const table = new Map();
+  try {
+    if (actionIds === null || typeof actionIds !== "object" || Array.isArray(actionIds)) return table;
+    const entries = actionIds instanceof Map
+      ? actionIds
+      : Object.keys(actionIds).map(endpoint => [endpoint, readQuietly(actionIds, endpoint)]);
+    for (const [endpoint, alias] of entries) {
+      if (isSafeRoutePath(endpoint) && isSafeActionAlias(alias)) table.set(endpoint, alias);
+    }
+  } catch {
+    // A hostile object configures nothing more.
   }
   return table;
 }
@@ -578,6 +640,40 @@ export function createAgentObservationEvent(input) {
   };
 }
 
+/**
+ * Build a plain action event in ACTION_EVENT_KEYS order. `page` and `action`
+ * must already be trusted, configured IDs: this checks their shape only. Other
+ * properties of the input are ignored. Never throws.
+ *
+ * `format` belongs to an "exposure" and `outcome` to an "outcome", where each is
+ * required. Any other stage takes neither.
+ * @param {object} input
+ * @returns {object | null} null when page, action, stage, reader, format or
+ *   outcome is not valid
+ */
+export function createActionEvent(input) {
+  try {
+    if (input === null || typeof input !== "object") return null;
+    const { ts, environment, adapter, page, action, stage, reader, format, outcome } = input;
+    // validateActionEvent() checks the rest. Unset means null, which only some stages allow.
+    const event = {
+      schema: ACTION_EVENT_SCHEMA,
+      ts: formatTimestamp(ts),
+      environment: normalizeEnvironment(environment),
+      adapter: normalizeAdapter(adapter),
+      page,
+      action,
+      stage,
+      reader: reader ?? null,
+      format: format ?? null,
+      outcome: outcome ?? null,
+    };
+    return validateActionEvent(event).ok ? event : null;
+  } catch {
+    return null;
+  }
+}
+
 const invalid = reason => ({ ok: false, reason });
 
 const isPlainObject = value =>
@@ -623,7 +719,7 @@ function agentProblem(agent, { requireSignal, reader }) {
   return requireSignal && !hasAgentSignal({ family, prefersMarkdown }) ? "agent_no_signal" : null;
 }
 
-/** The fixed code for what is wrong with the fields both schemas start with, or null. */
+/** The fixed code for what is wrong with the fields every schema starts with, or null. */
 function originProblem(value) {
   if (!isTimestamp(value.ts)) return "invalid_ts";
   if (!EVENT_ENVIRONMENTS.includes(value.environment)) return "invalid_environment";
@@ -701,17 +797,46 @@ export function validateAgentObservationEvent(value) {
   }
 }
 
-const isAgentObservation = value => isPlainObject(value) && value.schema === AGENT_OBSERVATION_SCHEMA;
+/**
+ * Strict contract check for marque.action.v1, with the same guarantees as
+ * validateEvent().
+ * @param {unknown} value
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function validateActionEvent(value) {
+  try {
+    if (!isPlainObject(value)) return invalid("not_plain_object");
+    if (!hasExactKeys(value, ACTION_EVENT_KEYS)) return invalid("invalid_keys");
+    // Read once, so that a getter cannot give each check a different answer.
+    const { schema, ts, environment, adapter, page, action, stage, reader, format, outcome } = value;
+    if (schema !== ACTION_EVENT_SCHEMA) return invalid("invalid_schema");
+    const origin = originProblem({ ts, environment, adapter, page });
+    if (origin !== null) return invalid(origin);
+    if (!isSafeActionAlias(action)) return invalid("invalid_action");
+    if (!ACTION_EVENT_STAGES.includes(stage)) return invalid("invalid_stage");
+    if (reader !== null && !READER_FAMILIES.includes(reader)) return invalid("invalid_reader");
+    if (stage === "exposure" ? !EVENT_FORMATS.includes(format) : format !== null) return invalid("invalid_format");
+    if (stage === "outcome" ? !ACTION_EVENT_OUTCOMES.includes(outcome) : outcome !== null) return invalid("invalid_outcome");
+    return { ok: true };
+  } catch {
+    return invalid("not_plain_object");
+  }
+}
 
 /**
- * validateEvent() or validateAgentObservationEvent(), whichever the event's
- * schema asks for. For code that carries events of both schemas.
+ * validateEvent(), validateAgentObservationEvent() or validateActionEvent(),
+ * whichever the event's schema asks for. For code that carries events of all
+ * three schemas.
  * @param {unknown} value
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
 export function validateAnalyticsEvent(value) {
   try {
-    return isAgentObservation(value) ? validateAgentObservationEvent(value) : validateEvent(value);
+    if (!isPlainObject(value)) return invalid("not_plain_object");
+    const { schema } = value;
+    if (schema === AGENT_OBSERVATION_SCHEMA) return validateAgentObservationEvent(value);
+    if (schema === ACTION_EVENT_SCHEMA) return validateActionEvent(value);
+    return validateEvent(value);
   } catch {
     return invalid("not_plain_object");
   }
@@ -759,13 +884,33 @@ export function canonicalizeAgentObservationEvent(event) {
 }
 
 /**
- * canonicalizeEvent() for events of both schemas.
+ * canonicalizeEvent() for action events, in ACTION_EVENT_KEYS order.
+ * @param {unknown} event
+ * @returns {object | null} null for an invalid event
+ */
+export function canonicalizeActionEvent(event) {
+  if (!validateActionEvent(event).ok) return null;
+  try {
+    const copy = pickInOrder(event, ACTION_EVENT_KEYS);
+    return validateActionEvent(copy).ok ? copy : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * canonicalizeEvent() for events of all three schemas: marque.response.v1,
+ * marque.agent_observation.v1 and marque.action.v1.
  * @param {unknown} event
  * @returns {object | null} null for an invalid event
  */
 export function canonicalizeAnalyticsEvent(event) {
   try {
-    return isAgentObservation(event) ? canonicalizeAgentObservationEvent(event) : canonicalizeEvent(event);
+    if (!isPlainObject(event)) return null;
+    const { schema } = event;
+    if (schema === AGENT_OBSERVATION_SCHEMA) return canonicalizeAgentObservationEvent(event);
+    if (schema === ACTION_EVENT_SCHEMA) return canonicalizeActionEvent(event);
+    return canonicalizeEvent(event);
   } catch {
     return null;
   }
@@ -783,7 +928,18 @@ export function serializeEvent(event) {
 }
 
 /**
- * serializeEvent() for events of both schemas.
+ * serializeEvent() for action events.
+ * @param {unknown} event
+ * @returns {string | null}
+ */
+export function serializeActionEvent(event) {
+  const canonical = canonicalizeActionEvent(event);
+  return canonical === null ? null : JSON.stringify(canonical);
+}
+
+/**
+ * serializeEvent() for events of all three schemas: marque.response.v1,
+ * marque.agent_observation.v1 and marque.action.v1.
  * @param {unknown} event
  * @returns {string | null}
  */
@@ -813,7 +969,17 @@ export function parseEventLine(line) {
 }
 
 /**
- * Parse and validate one JSON line that holds an event of either schema.
+ * Parse and validate one JSON line that holds a marque.action.v1 event.
+ * @param {unknown} line
+ * @returns {object | null}
+ */
+export function parseActionEventLine(line) {
+  return parseLine(line, validateActionEvent);
+}
+
+/**
+ * Parse and validate one JSON line that holds an event of any of the three
+ * schemas: marque.response.v1, marque.agent_observation.v1 or marque.action.v1.
  * @param {unknown} line
  * @returns {object | null}
  */
@@ -849,8 +1015,8 @@ export const ANALYTICS_ENGINE_DOUBLES = Object.freeze([
 ]);
 
 /**
- * The data point for one marque.response.v1 event; an agent observation has none,
- * so it cannot inflate stored reader counts. Analytics Engine samples, so queries weight
+ * The data point for one marque.response.v1 event; an agent observation or action
+ * event has none, so it cannot inflate stored reader counts. Analytics Engine samples, so queries weight
  * every double: SUM(_sample_interval * double1). Byte doubles are 0 unless both
  * counts were measured; htmlBytesMeasured counts the events where they were.
  * An event's `metrics` and `agent` are checked but have no column here.

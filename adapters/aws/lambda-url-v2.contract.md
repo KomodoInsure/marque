@@ -19,7 +19,7 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 ## Runtime and packaging
 
 - `export async function handler(event, context)` is an async ESM entrypoint with no callback and no npm or native dependencies. `context` is optional and is read only by [durable analytics](#durable-analytics), for `getRemainingTimeInMillis()`. It runs on `nodejs22.x` and `nodejs24.x`. Configuration loads lazily from `process.env` on the first call and reloads only when those environment variables change, so importing the module never throws.
-- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, siteOrigin?, markdown?, markdownByAccept?, actions?, metrics?, region?, observeAgents?, getAgentEvidence?, core?, fetch?, analytics?, writeLine?, durableAnalytics? }`, defaulting `actions` to none (see [Site actions](#site-actions)), `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
+- `createHandler(deps)` validates configuration once. `deps` accepts `{ originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?, functionUrlDomain?, siteOrigin?, markdown?, markdownByAccept?, actions?, fetchHtmlForActions?, metrics?, region?, observeAgents?, getAgentEvidence?, core?, fetch?, analytics?, actionIds?, writeLine?, durableAnalytics? }`, defaulting `actions` to none and `fetchHtmlForActions` to `false` (see [Site actions](#site-actions)), `core` to real core, `fetch` to `globalThis.fetch` (resolved per call), `actionIds` to none (see [Action exposures](#action-exposures)), and `analytics` and `durableAnalytics` to off (see [Response analytics](#response-analytics) and [Durable analytics](#durable-analytics)).
 - Module resolution tries `#marque/core`, `#marque/core/policy`, and `#marque/analytics` first via `package.json` `imports` (`./core/index.mjs`, `./core/policy.mjs`, and `./analytics/index.mjs`, because Node rejects `imports` targets that leave the package with `ERR_INVALID_PACKAGE_TARGET`). In the packaged zip (`handler.mjs`, `package.json`, `LICENSE`, `core/*.mjs`, `analytics/*.mjs`, and `marque.actions.json` if built with `--actions`, at the zip root, Lambda handler `handler.handler`), those map directly inside the bundle. In a repository checkout where `adapters/aws/core/` does not exist, a resolution error triggers a fallback to `../../core/index.mjs`, `../../core/policy.mjs`, and `../../analytics/index.mjs`. All three always load from the same copy, and non-resolution errors are rethrown. `#marque/analytics/queue` and `#marque/analytics/aws` resolve the same way, but load only when durable analytics has its first event.
 - Core APIs imported by `handler.mjs` are `shouldOptimize`, `optimize`, `isReader`, `DEFAULT_MAX_BYTES`, `UNSAFE_REQUEST_HEADERS`, and `prepareActions` (needed only for [actions](#site-actions)) from `core/index.mjs`, plus `CDN_CACHE_HEADERS`, `directives`, `parseDirectives`, `inspectResponseEligibility`, and `responseEligibility` (the fallback when a core has no `inspectResponseEligibility`) from `core/policy.mjs`. No core regex, header list, or directive parser is duplicated in `handler.mjs`.
 
@@ -36,6 +36,7 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_MARKDOWN` | Exactly `true` passes `markdown: true` to core (default off). Needs `MARQUE_SITE_ORIGIN` |
 | `MARQUE_MARKDOWN_BY_ACCEPT` | Exactly `true` also lets clients other than the named readers get Markdown (default off). Does nothing without `MARQUE_MARKDOWN`, and is then not an error. See [Agent routing](#agent-routing) |
 | `MARQUE_ACTIONS_ENABLED` | Exactly `true` uses the bundled [`marque.actions.json`](#site-actions), if it exists (default off). Needs `MARQUE_SITE_ORIGIN` when that file has actions. With any other value the file is not opened |
+| `MARQUE_FETCH_HTML_FOR_ACTIONS` | Exactly `true` asks the origin for HTML when a reader's `Accept` names Markdown and the page has an action (default off). Does nothing without actions, and is then not an error. See [Site actions](#site-actions) |
 | `MARQUE_OBSERVE_AGENTS` | Exactly `true` also counts other agents in analytics (default off). Does nothing without analytics. See [Agent routing](#agent-routing) |
 | `MARQUE_SITE_ORIGIN` | The site's public origin, such as `https://www.example.com`, for the source line and links in Markdown, and for the endpoints of [actions](#site-actions). Unset or empty means none. Any other invalid value is a configuration error, even with Markdown off |
 | `MARQUE_METRICS` | Exactly `true` adds [serving metrics](#serving-metrics) to analytics events (default off) |
@@ -44,6 +45,7 @@ MARQUE_LAMBDA_URL_V2_SUBJECT=/tmp/zip/handler.mjs \
 | `MARQUE_ANALYTICS_ENABLED` | Exactly `false` turns those lines and durable analytics off again |
 | `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Any other value is recorded as `test` |
 | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID. Invalid JSON and invalid aliases are ignored |
+| `MARQUE_ACTION_IDS` | JSON object from an action's endpoint path to its alias, such as `{"/api/availability":"check_stock"}`. Turns on [action exposures](#action-exposures), together with actions and analytics (default off). Invalid JSON and invalid entries are ignored |
 | `MARQUE_ANALYTICS_DURABLE_MODE` | Exactly `sqs` or `sns` turns on [durable analytics](#durable-analytics). Anything else is off (default) |
 | `MARQUE_ANALYTICS_SQS_QUEUE_URL` | Queue URL, needed for `sqs` |
 | `MARQUE_ANALYTICS_SNS_TOPIC_ARN` | Topic ARN, needed for `sns` |
@@ -119,7 +121,7 @@ Per-request checks run in this order, with zero upstream fetches on the first fi
 
 | Header | Rule |
 | --- | --- |
-| `accept`, `accept-language` | Copied from the viewer (the only viewer headers sent when the page may be optimized) |
+| `accept`, `accept-language` | Copied from the viewer (the only viewer headers sent when the page may be optimized). The one exception is `accept`, which `fetchHtmlForActions` replaces with `text/html` under the conditions in [Site actions](#site-actions) |
 | `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since` | Copied from the viewer only on a pass-through, see [Conditional requests](#conditional-requests). Never sent when the page may be optimized |
 | `user-agent` | Fixed `Marque-Origin-Fetch/1` (`core.isReader` is `false`, preventing loops through CloudFront) |
 | `accept-encoding` | Fixed `identity` |
@@ -160,7 +162,8 @@ A request is optimized only when every condition below holds, otherwise the orig
 - **`siteOrigin` is required** with any action, also when `markdown` is `false`. A custom `core` without `prepareActions` is refused with one, and works as before without.
 - **Per request.** `core.optimize()` gets `actions`, the prepared list, and `url`, which is `siteOrigin + rawPath`. The URL never comes from `originBaseUrl`, `Host`, `X-Forwarded-Host`, or `requestContext.domainName`. Core picks the actions of that path.
 - **Core decides whether an action fits.** The page must stay smaller than the original with it. If it does not, the response is the one that the reader would get without `actions`. Markdown without the action never replaces compact HTML that has it.
-- **Nothing else changes.** Eligibility, the [private partition](#private-partition-invariant), the size limits, the fetch to the origin, and the analytics events are the same. The handler never calls an endpoint. The viewer-request function does not know about actions, and an endpoint is not enrolled, so a call to it goes to the site.
+- **`fetchHtmlForActions`** is for origins that answer an `Accept` naming Markdown with Markdown of their own, which core cannot add an action to. It is a boolean, `false` by default, and stays `false` in the validated configuration without actions. With it, the outbound `accept` becomes `text/html` only when all of these hold: the request is eligible, an action has exactly this `rawPath`, the viewer's `Accept` contains `text/markdown` in any case, and none of `CONDITIONAL_REQUEST_HEADERS` or `SIGNED_REQUEST_HEADERS` (`signature`, `signature-input`, `signature-agent`) is present. Core still gets the viewer's own `Accept` and picks the format from it. When the HTML cannot be rewritten, the reader gets that HTML, not the origin's Markdown.
+- **Nothing else changes.** Eligibility, the [private partition](#private-partition-invariant), the size limits, the rest of the fetch to the origin, and the `marque.response.v1` and `marque.agent_observation.v1` events are the same. [Action exposures](#action-exposures) are a separate opt-in. The handler never calls an endpoint. The viewer-request function does not know about actions, and an endpoint is not enrolled, so a call to it goes to the site.
 
 Where the list comes from:
 
@@ -288,9 +291,21 @@ With `metrics: true`, every event gets a `metrics` object (`marque.metrics.v1`).
 | `region` | `region` from `deps`, or `AWS_REGION`. Never a request header |
 | `compression`, `compressedBytesBefore`, `compressedBytesAfter` | Always `null` |
 
+### Action exposures
+
+Off by default. With `actions`, analytics, and at least one valid `actionIds` entry, the handler also emits one `marque.action.v1` event with `stage: "exposure"` for each mapped action in a page that it served. Without any of the three, core gets no `onActionDelivery` and nothing is emitted.
+
+- **Where the aliases come from.** `deps.actionIds`, an object or a `Map` from endpoint path to alias, replaces everything else, also when it is empty. Without it, `analytics.actionIds` and `MARQUE_ACTION_IDS` are merged, and the variable wins. `MARQUE_ANALYTICS_ENABLED=false` ignores the variable.
+- **Invalid settings never throw** and are never `config-invalid`. An entry counts only when it is the object's own, its key is a safe root-relative path, and its alias matches `/^[a-z][a-z0-9_-]{0,63}$/`. Inherited keys, a getter that throws, an array, `null`, and invalid JSON add nothing.
+- **Only finalized responses count.** `onActionDelivery` only remembers what core reports. The events are recorded after the final envelope exists, and only for a rewrite. When core throws, declines, or runs out of time, or the envelope is over a size limit, they are discarded.
+- **Never the endpoint.** An action without an alias emits nothing. A core that reports an endpoint twice counts once, and one request has at most 8 exposures.
+- **Independent of the event for the response**, which stays the same. A client served through `markdownByAccept` has `reader: null`, and is recorded even while `observeAgents` is off and there is no other event. Internal subrequests are not.
+- **One timestamp.** All events of a request have the same `ts`, that of the response's event when there is one.
+- **The same destinations.** The sinks, JSON lines, labels, and page IDs are those of the other events, and so is the durable queue.
+
 ## Durable analytics
 
-Off by default. With `durableAnalytics` or `MARQUE_ANALYTICS_DURABLE_MODE` set, the handler queues the request's one event, the same event as above, and waits for the queue to confirm it before returning the response. This is the only analytics a response ever waits for.
+Off by default. With `durableAnalytics` or `MARQUE_ANALYTICS_DURABLE_MODE` set, the handler queues the request's events, the same as above, and waits for the queue to confirm them before returning the response. This is the only analytics a response ever waits for.
 
 ```js
 import { configFromEnv, createHandler } from "./handler.mjs";
@@ -316,7 +331,7 @@ export const handler = createHandler({
 These options win over the environment one by one. `durableAnalytics: false` turns off both.
 
 - **The response never changes.** The envelope is final before the event is queued. A queue outage, a refused call, a timeout, a bad setting, and a hook that throws all leave it byte for byte the same, and none of them can reject the handler.
-- **The wait is bounded.** It ends after `enqueueTimeoutMs`, or `minRemainingMs` before `context.getRemainingTimeInMillis()` runs out, whichever is first. Loading the queue modules and the SDK counts. When no time is left, nothing is sent and the response is returned at once. When the wait ends during a send, that send is aborted. It may still have reached the queue.
+- **The wait is bounded, once for each request.** With [action exposures](#action-exposures) a request can have several events. They are sent at the same time and share one wait. It ends after `enqueueTimeoutMs`, or `minRemainingMs` before `context.getRemainingTimeInMillis()` runs out, whichever is first. Loading the queue modules and the SDK counts. When no time is left, nothing is sent and the response is returned at once. When the wait ends during a send, that send is aborted. It may still have reached the queue.
 - **Only a `MessageId` confirms.** Without one the event counts as lost, with `queue_unconfirmed_ack`.
 - **A bad queue setting does not stop serving.** Each event then fails with `queue_misconfigured`, unlike the `500 config-invalid` of the serving settings.
 
@@ -350,7 +365,8 @@ These constraints are enforced by [`template.yaml`](template.yaml) and [`scripts
 - Configure CloudFront OAC with origin type `lambda` and signing behavior `always`.
 - Pin `LoggingConfig: LogFormat: Text` so analytics lines reach CloudWatch Logs unwrapped.
 - Run arm64 Lambda on `nodejs22.x` or `nodejs24.x`, handler `handler.handler`, zero provisioned concurrency, and a Lambda timeout greater than `MARQUE_ORIGIN_TIMEOUT_MS`, plus the enqueue timeout and `minRemainingMs` with durable analytics (the template uses 15 s instead of 10 s).
-- Allow `SiteActions=true` only in a template built with `--actions`, and refuse it without `PublicSiteOrigin` (`Rules`). It sets `MARQUE_ACTIONS_ENABLED`, whose template default is `false`. Deploy the template and the Lambda from the same build.
+- Allow `SiteActions=true` only in a template built with `--actions`, and refuse it without `PublicSiteOrigin` (`Rules`). It sets `MARQUE_ACTIONS_ENABLED`, whose template default is `false`. `FetchHtmlForActions` sets `MARQUE_FETCH_HTML_FOR_ACTIONS`, also `false` by default, and every build allows it. Deploy the template and the Lambda from the same build.
+- `ActionIds` sets `MARQUE_ACTION_IDS`, and its default `{}` is off. The rule `ActionIdsNeedAnalytics` refuses any other non-empty value without `AnalyticsJson=true` or `AnalyticsDurable=true`. It does not ask for `SiteActions=true`, so `SiteActions=false` alone is still a complete rollback.
 - Verify extracted zip bundles by running the contract suite with `MARQUE_LAMBDA_URL_V2_SUBJECT` set to the extracted `handler.mjs`.
 
 ## Operational notes

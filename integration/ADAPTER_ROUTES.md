@@ -134,7 +134,7 @@ Every adapter validates with core's `prepareActions(config, { paths })`. `previe
 | `vercel`, static site | `--actions <file>` and `--site-origin` on `prebuilt.mjs` or `overlay.mjs`, or `actions` and `siteOrigin` in code. See [the guide](../adapters/vercel/PREBUILT-ACTIONS.md) | Rendered at build time | Rebuild without `--actions` and redeploy. `overlay.mjs --off` also works, but removes Marque from the build entirely |
 | `static`, Node | `--actions <file>` and `--site-origin` on `build.mjs`, or `actions` and `siteOrigin` on `generateStaticDir` or `createHandleRequest` | Rendered at build time | Rebuild without `--actions`, which prunes stale variants |
 | `static`, nginx and Caddy | The same build | Compact HTML only, as with [Markdown](#markdown-markdown-true) | The same rebuild |
-| `aws` | Build with `--actions <file>`, then deploy with `SiteActions=true` and `PublicSiteOrigin=https://example.com`. In code, `actions` and `siteOrigin` on `createHandler` | Rendered per request | Deploy with `SiteActions=false`, with no rebuild, or rebuild without `--actions` |
+| `aws` | Build with `--actions <file>`, then deploy with `SiteActions=true` and `PublicSiteOrigin=https://example.com`. In code, `actions` and `siteOrigin` on `createHandler` | Rendered per request | Deploy with `SiteActions=false`, with no rebuild, or rebuild without `--actions`. See [AWS settings](#aws-settings) |
 | Custom handler | `optimize(request, response, paths, { actions, url })` | Rendered per request | Remove `actions` |
 
 ### Cloudflare settings
@@ -142,6 +142,11 @@ Every adapter validates with core's `prepareActions(config, { paths })`. `previe
 - **Size.** Cloudflare allows 5 KB per variable. Put a longer list in code, as [the guide](../adapters/cloudflare/README.md#large-lists) shows.
 - **Rollback.** Set `MARQUE_ACTIONS = "[]"` and deploy. If your code sets `actions`, deleting the variable, or leaving it empty, brings that list back.
 - **Origins that serve their own Markdown.** Some origins, such as Framer, answer `Accept: text/markdown` with their own Markdown. Marque only rewrites HTML, so that Markdown passes through without the action. Set `MARQUE_FETCH_HTML_FOR_ACTIONS = "true"`, or `fetchHtmlForActions: true` in code, and the Worker asks the origin for `Accept: text/html` instead. This is off by default. It applies only to an eligible request that names `text/markdown`, for a page with an action, and never to a conditional or signed request. Turn on `MARQUE_MARKDOWN` too, so that these readers get Marque's Markdown with the action, not compact HTML. [Read the tradeoffs](../adapters/cloudflare/README.md#origins-that-serve-their-own-markdown) first.
+
+### AWS settings
+
+- **Origins that serve their own Markdown.** As on Cloudflare, an origin's own Markdown passes through without the action. Set `FetchHtmlForActions=true` (`MARQUE_FETCH_HTML_FOR_ACTIONS = "true"` on the Lambda), or `fetchHtmlForActions: true` in code, and the Lambda asks the origin for `Accept: text/html` instead. This is off by default and does nothing unless `SiteActions=true`, or `actions` in code, is set. It applies only to an eligible request that names `text/markdown`, for a page with an action, and never to a conditional or signed request. Turn on `Markdown=true` too, so that these readers get Marque's Markdown with the action, not compact HTML. [Read the tradeoffs](../adapters/aws/README.md#origins-that-serve-their-own-markdown) first.
+- **Action exposure counts.** The `ActionIds` stack parameter (`MARQUE_ACTION_IDS` on the Lambda) is a JSON map from exact configured endpoints to safe aliases you choose, such as `{"/api/availability":"check_stock"}`. The default, `{}`, counts nothing. It needs `AnalyticsJson=true` or `AnalyticsDurable=true`. The Lambda then emits a `marque.action.v1` `exposure` event only for a mapped action that Marque added to the page it returned. See [Action lifecycle analytics](#action-lifecycle-analytics-marqueactionv1).
 
 ### Size and fallback
 
@@ -155,13 +160,13 @@ A rewritten page must be strictly smaller than the original, action included. Wh
 
 **Markdown may be larger than compact HTML only in the first case, on a per-request host.** A named reader then gets the same Markdown as a `markdownByAccept` client. On a page with no configured action, or where both formats carry it or neither does, a reader's Markdown must still be smaller than the compact HTML.
 
-**Per-request hosts leave an action out silently.** Events and logs do not mention it, so request the page in both formats after you deploy and look for the endpoint. In a custom handler, `optimize()` also reports it to `onActions`, for example with `status: "skipped"` and `reason: "over_budget"`.
+**Per-request hosts leave an action out silently.** Events and logs do not mention it, so request the page in both formats after you deploy and look for the endpoint. In a custom handler, `optimize()` also reports it to `onActions`, for example with `status: "skipped"` and `reason: "over_budget"`. `onActionDelivery({ endpoint, format })` is the reverse: it fires only for a configured action that is in the returned rewrite, so a skipped or deduplicated action gives no `exposure` event either.
 
 ### Converters, cache, and analytics
 
 - **Custom converters.** A converter of your own must not drop or change a configured action. On these paths the `vercel` Route Handler and custom middleware ignore `htmlToMarkdown` and use core's converter. `static` keeps a custom converter's Markdown only if every action is in it unchanged. In a custom handler, use core's converter or check the output your site actually serves.
 - **Compact-page cache.** Paths with a configured action bypass `marque/cache` on `vercel`, so a page cached without the action is never served in its place. Other paths are cached as usual.
-- **Analytics.** The event schemas do not change, and events never describe an action. Marque does not see calls to your endpoint, so count those in your own logs.
+- **Analytics.** `marque.response.v1` and `marque.agent_observation.v1` do not change, and neither describes an action. Counting actions is optional and uses a separate stream, [`marque.action.v1`](#action-lifecycle-analytics-marqueactionv1). Marque can emit `exposure` there, by alias. Marque does not see calls to your endpoint, so your site, which runs it, records `invocation`, `outcome`, and `conversion`.
 
 ## Test harnesses
 
@@ -399,6 +404,36 @@ Never take the family from a header the client could have sent. If the function 
 | `static`, Node | `getAgentEvidence` on either handler or in the options of `selectVariant` |
 | `static`, nginx and Caddy | Not available |
 | `vercel` | `trustVercelVerifiedBot: true` on the Route Handler or custom middleware, or `--trust-vercel-verified-bot` on a build, takes Vercel's word for bots it verified. It works only with `observeAgents`, and only when Vercel marks the bot as verified and its name matches an agent Marque knows. Use it only where Vercel itself serves the site, because elsewhere a client could send those headers. For analytics-only custom evidence on a handler or middleware, pass `getAgentEvidence` inside `analytics` |
+
+### Action lifecycle analytics (`marque.action.v1`)
+
+Off by default, with its own opt-in. It counts [configured actions](#configured-actions-actions) in a separate event stream, and `marque.response.v1` and `marque.agent_observation.v1` do not change.
+
+**Marque displays, and you execute.** Marque only shows the actions you approved. It can emit `exposure`, using a trusted map from each endpoint to an alias. Your site runs the endpoint, so only your code can record the other stages, with [`createActionPublisher`](../analytics/README.md#action-events) or `createActionEvent` from `marque/analytics` ([`analytics/schema.mjs`](../analytics/schema.mjs)).
+
+| Stage | Who records it | What it counts |
+| --- | --- | --- |
+| `exposure` | Marque | A returned page that Marque added the action to |
+| `invocation` | You | A call to the endpoint |
+| `outcome` | You | How a call ended |
+| `conversion` | You | A result you define, such as an order |
+
+An event is one flat object with exactly these keys. `validateActionEvent` rejects anything else.
+
+| Key | Rule |
+| --- | --- |
+| `schema` | `marque.action.v1` |
+| `ts`, `environment`, `adapter`, `page` | As in `marque.response.v1`. `environment` is `production` or `test`, and `page` is your configured path or alias |
+| `action` | An alias you choose, matching `/^[a-z][a-z0-9_-]{0,63}$/`. Never the endpoint |
+| `stage` | `exposure`, `invocation`, `outcome`, or `conversion` |
+| `reader` | One of the three reader families, or `null` |
+| `format` | `html` or `markdown` for `exposure`, otherwise `null` |
+| `outcome` | `success`, `unavailable`, `invalid`, or `error` for `outcome`, otherwise `null` |
+
+- **Independent counts.** Each stage is its own total, never joined to a person or to another stage. A difference between two stages does not show what any visitor did, or that an exposure led to a conversion. `marque report` lists these counts separately from reader totals and compact share.
+- **Privacy.** Events never hold raw headers, URLs, query parameters, raw endpoints, user IDs, lead data, or other personal data. Keep all of these out of aliases too.
+- **Turning on `exposure`.** On `aws`, set [`ActionIds`](#aws-settings) (`MARQUE_ACTION_IDS`) with analytics on. Other hosts have no setting for it. A custom handler can give `createActionPublisher` the same map as `actionIds`, and pass [`publisher.createDeliveryCallback({ page, reader, waitUntil })`](../analytics/README.md#record-exposures) to `core.optimize` as `onActionDelivery`. It looks up the alias for each delivered `endpoint` and emits the event, or nothing if there is no alias. A callback of your own must do the same.
+- **Destinations.** One that stores only `marque.response.v1`, such as the `MARQUE_ANALYTICS` binding with its fixed columns or `access-log.mjs`, drops `marque.action.v1`. PostHog gets it as [`marque_action`](../analytics/POSTHOG.md#marque_action), personless and with a `distinct_id` per stage. See [where action events go](../analytics/README.md#where-action-events-go) for the rest.
 
 ### Serving metrics (`marque.metrics.v1`)
 

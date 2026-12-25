@@ -3,6 +3,7 @@
 // here never throw, and any promise they return never rejects, so telemetry
 // cannot affect serving.
 import {
+  canonicalizeActionEvent,
   serializeAnalyticsEvent,
   toAgentObservationAnalyticsEngineDataPoint,
   toAnalyticsEngineDataPoint,
@@ -77,8 +78,25 @@ export function createCallbackSink(fn) {
 }
 
 /**
- * A sink that writes each valid event, of either schema, as one JSON line
- * without a newline.
+ * A sink that calls `fn` with a fresh, validated copy of each marque.action.v1
+ * event, in ACTION_EVENT_KEYS order. It drops events of any other schema and
+ * invalid ones.
+ * @param {(event: object) => unknown} fn
+ * @returns {Function | null} null when fn is not a function
+ */
+export function createActionEventSink(fn) {
+  if (typeof fn !== "function") return null;
+  return markIsolated((event, options) =>
+    isolate(() => {
+      const canonical = canonicalizeActionEvent(event);
+      return canonical === null ? undefined : fn(canonical);
+    }, options?.waitUntil));
+}
+
+/**
+ * A sink that writes each valid event as one JSON line without a newline. It
+ * takes all three schemas: marque.response.v1, marque.agent_observation.v1 and
+ * marque.action.v1.
  * @param {(line: string) => unknown} [write] defaults to console.log
  * @returns {Function | null} null when write is given but is not a function
  */
@@ -92,8 +110,10 @@ export function createJsonLineSink(write = line => globalThis.console?.log?.(lin
 }
 
 /**
- * A sink for a Cloudflare Workers Analytics Engine dataset binding. It drops
- * agent observations, whose data points would inflate the stored reader counts.
+ * A sink for a Cloudflare Workers Analytics Engine dataset binding. It takes
+ * marque.response.v1 events only. It drops marque.agent_observation.v1 and
+ * marque.action.v1 events, whose data points would inflate the stored reader
+ * counts.
  * @param {{ writeDataPoint: (point: object) => unknown }} dataset
  * @returns {Function | null} null when the binding is missing or not a dataset
  */
@@ -108,7 +128,8 @@ export function createAnalyticsEngineSink(dataset) {
 
 /**
  * A sink for the Workers Analytics Engine dataset that holds agent observations.
- * It drops marque.response.v1 events. Do not give it the dataset of
+ * It takes marque.agent_observation.v1 events only, and drops marque.response.v1
+ * and marque.action.v1 events. Do not give it the dataset of
  * createAnalyticsEngineSink(): the two have different columns.
  * @param {{ writeDataPoint: (point: object) => unknown }} dataset
  * @returns {Function | null} null when the binding is missing or not a dataset

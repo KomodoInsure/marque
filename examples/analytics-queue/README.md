@@ -8,7 +8,7 @@ capacity, while your collector is down:
 - **`worker.mjs`** delivers the stored events to your collector.
 
 [`analytics/QUEUE.md`](../../analytics/QUEUE.md) explains the delivery rules and the
-library behind them.
+library behind them. Other kinds of events need [a different way in](#other-events).
 
 ## Before you start
 
@@ -248,6 +248,30 @@ marked `poison`, which the [replay script](#dead-letters) refuses.
   its pending events are [empty](#watch-it), and replay or drop dead letters that hold
   `metrics`. Only then roll back the ingress and the workers. For the collector, see
   [its own notes](../analytics-collector/README.md#turning-metrics-on).
+
+## Other events
+
+The two programs do not take the same events:
+
+| | `marque.response.v1` | `marque.agent_observation.v1` | `marque.action.v1` |
+|---|---|---|---|
+| `ingress.mjs` | Yes | `400` | `400` |
+| The stream and `worker.mjs` | Yes | Yes | Yes |
+| The [reference collector](../analytics-collector/README.md) | Yes | With `--observe-agents` | With `--include-actions` |
+
+- **`worker.mjs` forwards any valid `marque.queue.v1` envelope**, whichever of these events it holds.
+- **`ingress.mjs` takes `marque.response.v1` only.** It is the reference collector's server without
+  its `observeAgents` option, and has no option for other events. A `400` is final, so the sender
+  does not try again.
+
+**To queue action events**, put them in the stream another way: from a server with
+[`createQueueSink` and `createRedisQueue`](#b-from-a-node-server), or over HTTP with an ingress of
+your own built on [`marque/analytics/ingress`](../../analytics/ingress.mjs), with a `store` that adds
+to the queue.
+
+**Then point the worker at a collector that takes them.** Start the reference collector with
+[`--include-actions`](../analytics-collector/README.md#configured-actions). Without it, the collector
+answers `400`, and the worker dead-letters the event at once as `poison`.
 
 ## Watch it
 

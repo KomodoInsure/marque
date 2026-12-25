@@ -188,6 +188,7 @@ export const REQUIRED_FILES = Object.freeze([
   "integration/measure.test.mjs",
   "integration/portability-boundaries.test.mjs",
   "integration/report.test.mjs",
+  "integration/report-actions.test.mjs",
   "examples/agent-discovery/discovery.test.mjs",
   "examples/agent-discovery/transform-check.mjs",
   "examples/agent-observation/README.md",

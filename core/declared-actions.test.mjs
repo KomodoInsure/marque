@@ -990,3 +990,259 @@ test("onActions errors never affect serving", async () => {
     assert.equal(await result.text(), project(CLEAN).html);
   }
 });
+
+// ---------------------------------------------------------------------------
+// onActionDelivery
+
+const LEAN = page(MAIN, "<!-- build 41 -->"); // no room for a form, nor for LONG as Markdown
+const ROOMY = page(MAIN + "<p>".repeat(400), BLOAT); // Markdown with the actions is smaller than HTML with them
+const PARTIAL = page(`<body><main>${PROSE}${FORM()}</main>${"<p class='some-long-class-name'>Text</p>".repeat(60)}</body>`, BLOAT);
+const TWO = [AVAILABILITY, SECOND];
+const delivery = (format, ...endpoints) => endpoints.map(endpoint => ({ endpoint, format }));
+
+/** serve(), with what onActionDelivery was given. */
+async function deliver(html, options = {}) {
+  const delivered = [];
+  const result = await serve(html, { ...options, onActionDelivery: (...args) => { assert.equal(args.length, 1); delivered.push(args[0]); } });
+  assert.equal(delivered.length, result.report.applied, "one call for each applied action");
+  return { ...result, delivered };
+}
+/** The same for optimizeHtml(). */
+function deliverHtml(html, options = {}) {
+  const delivered = [];
+  const reports = [];
+  const out = optimizeHtml(html, { actions: [AVAILABILITY], url: URL_, ...options, onActions: r => reports.push(r), onActionDelivery: d => delivered.push(d) });
+  assert.equal(out, optimizeHtml(html, { actions: [AVAILABILITY], url: URL_, ...options }), "observing changes nothing");
+  assert.equal(reports.length, 1);
+  return { out, delivered, reason: reports[0].reason };
+}
+/** optimize() with only the options given. */
+const bare = (html, options, accept = "text/html") => optimize(
+  new Request(URL_, { headers: { "user-agent": READER, accept } }),
+  new Response(html, { headers: { "content-type": "text/html", "cache-control": "public" } }),
+  [PATH], { actions: TWO, url: URL_, ...options },
+);
+
+test("onActionDelivery names each added action once, in configured order", async () => {
+  for (const actions of [TWO, prepareActions(TWO), [...TWO].reverse()]) {
+    const endpoints = (actions.actions ?? actions).map(action => action.endpoint);
+    assert.deepEqual((await deliver(ROOMY, { actions })).delivered, delivery("html", ...endpoints));
+    for (const options of [MD, OTHER]) {
+      const md = await deliver(ROOMY, { ...options, actions });
+      assert.deepEqual(md.delivered, delivery("markdown", ...endpoints));
+      assert.deepEqual(parseMarkdownActions(md.text).map(a => a.endpoint), endpoints.map(e => new URL(e, URL_).href));
+    }
+    assert.deepEqual(deliverHtml(ROOMY, { actions }).delivered, delivery("html", ...endpoints));
+  }
+});
+
+test("onActionDelivery gives the endpoint exactly as configured", async () => {
+  const endpoint = "/api/availability/";
+  const options = { actions: [{ ...AVAILABILITY, endpoint }], url: `${URL_}#details` };
+  const all = [await deliver(ROOMY, options), await deliver(ROOMY, { ...options, ...MD }), deliverHtml(ROOMY, options)];
+  assert.deepEqual(all.map(({ delivered }) => delivered), [delivery("html", endpoint), delivery("markdown", endpoint), delivery("html", endpoint)]);
+  for (const { delivered: [value] } of all) {
+    assert.deepEqual(Object.keys(value), ["endpoint", "format"]);
+    assert.equal(Object.getPrototypeOf(value), Object.prototype);
+  }
+});
+
+test("onActionDelivery gets a new object each time", async () => {
+  const prepared = prepareActions(TWO);
+  const expected = project(CLEAN, { actions: TWO }).html;
+  const seen = [];
+  const onActionDelivery = value => {
+    seen.push({ ...value });
+    value.endpoint = value.format = "changed";
+  };
+  for (let run = 0; run < 2; run++) {
+    assert.equal(await (await bare(ORIGINAL, { actions: prepared, onActionDelivery })).text(), expected);
+    assert.equal(optimizeHtml(ORIGINAL, { actions: prepared, url: URL_, onActionDelivery }), expected);
+  }
+  assert.deepEqual(seen, Array(4).fill(delivery("html", AVAILABILITY.endpoint, SECOND.endpoint)).flat());
+});
+
+test("onActionDelivery needs no other callback, and comes after them", async () => {
+  for (const [accept, options, format] of [["text/html", {}, "html"], ["text/html", { markdown: true }, "html"], ["text/markdown", { markdown: true }, "markdown"]]) {
+    const alone = [];
+    await bare(ROOMY, { ...options, onActionDelivery: d => alone.push(d) }, accept);
+    assert.deepEqual(alone, delivery(format, AVAILABILITY.endpoint, SECOND.endpoint));
+
+    const record = calls => ({ onDecision: d => calls.push(["decision", d]), onActions: a => calls.push(["actions", a]) });
+    const without = [];
+    const together = [];
+    await bare(ROOMY, { ...options, ...record(without) }, accept);
+    await bare(ROOMY, { ...options, ...record(together), onActionDelivery: d => together.push(["delivery", d]) }, accept);
+    assert.deepEqual(together.map(([name]) => name), ["decision", "actions", "delivery", "delivery"]);
+    assert.deepEqual(together.slice(0, 2), without, "the other two snapshots are what they were");
+  }
+  const alone = [];
+  optimizeHtml(ORIGINAL, { actions: TWO, url: URL_, onActionDelivery: d => alone.push(d) });
+  assert.deepEqual(alone, delivery("html", AVAILABILITY.endpoint, SECOND.endpoint));
+  const order = [];
+  optimizeHtml(ORIGINAL, { actions: [AVAILABILITY], url: URL_, onActionDelivery: () => order.push("delivery"), onActions: () => order.push("actions") });
+  assert.deepEqual(order, ["actions", "delivery"]);
+});
+
+test("onActionDelivery is never called for the page's own forms", async () => {
+  for (const [options, format] of [[{}, "html"], [MD, "markdown"], [OTHER, "markdown"]]) {
+    const partial = await deliver(PARTIAL, { ...options, actions: TWO });
+    assert.deepEqual(facts(partial), ["applied", "applied_partial", format]);
+    assert.deepEqual(partial.delivered, delivery(format, SECOND.endpoint));
+
+    const covered = await deliver(PARTIAL, options);
+    assert.equal(covered.report.reason, "duplicate_native_action");
+    for (const actions of [undefined, null, [], prepareActions([]), [LINDEN]]) {
+      const own = await deliver(PARTIAL, { ...options, actions });
+      assert.equal(own.report.status, "none");
+      assert.equal(own.decision.outcome, "optimized");
+      assert.ok(own.text.includes(AVAILABILITY.endpoint), "the page's own form is there");
+      assert.deepEqual(own.delivered, []);
+    }
+  }
+  assert.deepEqual(deliverHtml(PARTIAL, { actions: TWO }).delivered, delivery("html", SECOND.endpoint));
+  for (const actions of [[AVAILABILITY], undefined, null, [], prepareActions([]), [LINDEN]]) assert.deepEqual(deliverHtml(PARTIAL, { actions }).delivered, []);
+});
+
+test("onActionDelivery is not called when the configuration adds nothing", async () => {
+  const cases = [
+    [{ actions: "x" }, "invalid_actions"], [{ actions: [null] }, "invalid_actions"], [{ url: undefined }, "missing_public_url"],
+    [{ url: "http://site.example/products" }, "invalid_public_url"], [{ url: "https://site.example/pricing", path: PATH }, "url_path_mismatch"],
+  ];
+  for (const [options, reason] of [...cases, [{ path: 1 }, "invalid_path"]]) {
+    const { delivered, ...result } = deliverHtml(ORIGINAL, options);
+    assert.deepEqual([result.out, result.reason, delivered], [CLEAN, reason, []]);
+  }
+  for (const [options, reason] of [...cases, [{ paths: [PATH, AVAILABILITY.endpoint] }, "invalid_actions"]]) {
+    for (const format of [{}, MD, OTHER]) {
+      const result = await deliver(ORIGINAL, { ...options, ...format });
+      assert.deepEqual([result.decision.outcome, result.report.reason, result.delivered], ["optimized", reason, []]);
+    }
+  }
+});
+
+test("onActionDelivery is not called when the original page is returned", async () => {
+  const unconvertible = page(`<body><p aria-hidden="true">${PROSE.replace(/<[^>]*>/g, "")}</p></body>`, BLOAT);
+  for (const [html, options, reason] of [
+    [ORIGINAL, { ua: "GPTBot/1.0" }, "not_reader"], [ORIGINAL, { method: "POST" }, "method_not_get"], [ORIGINAL, { path: "/products?a=1" }, "query_string"],
+    [ORIGINAL, { responseHeaders: { "set-cookie": "a=b" } }, "response_set_cookie"], [ORIGINAL, { maxBytes: 100 }, "too_large"],
+    ["", {}, "empty_body"], [new Uint8Array([0x3c, 0x70, 0x3e, 0xff]), {}, "invalid_utf8"],
+    [ORIGINAL.replace("Every", "Évery"), { responseHeaders: { "content-type": "text/html; charset=us-ascii" } }, "unsupported_charset"],
+    ["<p", {}, "malformed_html"], ['<div id="root"></div><script src="/a.js"></script>', {}, "html_shell"],
+    [page(`<body><main>${PROSE}<!--$?--><template id="B:0"></template>Loading<!--/$--></main><div hidden id="S:0"><p>Late</p></div><script>$RC("B:0","S:0")</script></body>`, BLOAT), {}, "streamed_suspense"],
+    [unconvertible, OTHER, "markdown_unavailable"], [CLEAN, {}, "no_change"],
+  ]) {
+    const result = await deliver(html, options);
+    assert.deepEqual([result.untouched, result.decision.reason, result.delivered], [true, reason, []]);
+  }
+  for (const [html, reason] of [[CLEAN, "no_change"], ["<p", "page_fallback"], [null, "page_fallback"], ["", "page_fallback"]]) {
+    const result = deliverHtml(html);
+    assert.deepEqual([result.out, result.reason, result.delivered], [html, reason, []]);
+  }
+});
+
+test("onActionDelivery is not called when the page cannot take the actions", async () => {
+  const own = many(32, i => FORM("", `action="/f${i}"`)).join("");
+  for (const [html, reason] of [
+    [page(MAIN, `<base href="https://evil.example/">${BLOAT}`), "unsafe_document_base"],
+    [page(`<body><main>${PROSE}${"<form></form>".repeat(201)}</main></body>`, BLOAT), "unsafe_document_structure"],
+    [page(`<body><main>${PROSE}${own}</main></body>`, BLOAT.repeat(3)), "action_limit_exceeded"],
+  ]) {
+    for (const options of [{}, MD, OTHER]) {
+      const result = await deliver(html, options);
+      assert.deepEqual([result.decision.outcome, result.report.reason, result.delivered], ["optimized", reason, []]);
+    }
+    const result = deliverHtml(html);
+    assert.deepEqual([result.reason, result.delivered], [reason, []]);
+  }
+});
+
+test("onActionDelivery names only the format that was served", async () => {
+  // Both formats have room for the action: the smaller one is served.
+  assert.deepEqual((await deliver(ROOMY, MD)).delivered, delivery("markdown", AVAILABILITY.endpoint));
+  const larger = await deliver(ORIGINAL, { ...MD, actions: LONG });
+  assert.equal(larger.decision.format, "html");
+  assert.deepEqual(larger.delivered, delivery("html", LONG[0].endpoint));
+
+  // HTML has the action, and the page has no usable Markdown.
+  const priced = page(`<body><main>${PROSE}<p>Costs $19<sup>99</sup> today.</p></main></body>`, BLOAT);
+  assert.equal(inspectMarkdown(compact(priced), { url: URL_ }).markdown, null);
+  const unavailable = await deliver(priced, MD);
+  assert.equal(unavailable.decision.format, "html");
+  assert.deepEqual(unavailable.delivered, delivery("html", AVAILABILITY.endpoint));
+
+  // Only Markdown has room, or a place, for the action.
+  const options50 = withField({ options: values(50).map(v => option(v)) });
+  const form = bytes(renderDeclaredActionsHtml(prepareActions(options50).actions));
+  for (const [html, actions, reason] of [
+    [page(MAIN, `<!--${"x".repeat(form - 7)}-->`), options50, "over_budget"],
+    [page(`<body>${PROSE}<details>`, BLOAT), [AVAILABILITY], "unsafe_document_structure"],
+  ]) {
+    for (const options of [MD, OTHER]) assert.deepEqual((await deliver(html, { ...options, actions })).delivered, delivery("markdown", AVAILABILITY.endpoint));
+    const plain = await deliver(html, { actions });
+    assert.deepEqual([plain.decision.outcome, plain.report.reason, plain.delivered], ["optimized", reason, []]);
+    assert.deepEqual([deliverHtml(html, { actions }).reason, deliverHtml(html, { actions }).delivered], [reason, []]);
+  }
+
+  // Neither has: plain Markdown for both kinds of client, or plain HTML where that is smaller.
+  const links = page(`<body><main>${PROSE}${values(9, "/").map(href => `<a href=${href}>x</a> `).join("")}</main></body>`, "<!-- build 41 -->");
+  for (const [html, options, format] of [[LEAN, MD, "markdown"], [LEAN, OTHER, "markdown"], [links, MD, "html"]]) {
+    const neither = await deliver(html, { ...options, actions: LONG });
+    assert.deepEqual([neither.decision.format, neither.report.reason, neither.delivered], [format, "over_budget", []]);
+  }
+});
+
+test("onActionDelivery errors affect neither serving nor the other calls", async () => {
+  const unhandled = [];
+  const onUnhandled = error => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const expected = { html: project(CLEAN, { actions: TWO }).html, markdown: fullMarkdown(ROOMY, TWO) };
+    for (const fail of [() => { throw new Error("x"); }, () => Promise.reject(new Error("x"))]) {
+      const seen = [];
+      const onActionDelivery = ({ endpoint }) => {
+        seen.push(endpoint);
+        return fail();
+      };
+      assert.equal(await (await bare(ORIGINAL, { onActionDelivery })).text(), expected.html);
+      assert.equal(await (await bare(ROOMY, { markdown: true, onActionDelivery }, "text/markdown")).text(), expected.markdown);
+      assert.equal(optimizeHtml(ORIGINAL, { actions: TWO, url: URL_, onActionDelivery }), expected.html);
+      assert.deepEqual(seen, Array(3).fill([AVAILABILITY.endpoint, SECOND.endpoint]).flat());
+    }
+    for (const onActionDelivery of [undefined, null, 123, "x", {}]) {
+      assert.equal(await (await bare(ORIGINAL, { onActionDelivery })).text(), expected.html);
+      assert.equal(optimizeHtml(ORIGINAL, { actions: TWO, url: URL_, onActionDelivery }), expected.html);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("options that cannot be read keep the original page, without a delivery", async () => {
+  const response = new Response(ORIGINAL, { headers: { "content-type": "text/html", "cache-control": "public" } });
+  const request = new Request(URL_, { headers: { "user-agent": READER } });
+  const delivered = [];
+  const decisions = [];
+  const options = {
+    actions: TWO, url: URL_, onDecision: d => decisions.push(d),
+    get onActionDelivery() { throw new Error("x"); },
+  };
+  assert.equal(await optimize(request, response, [PATH], options), response);
+  assert.deepEqual(decisions.map(d => [d.outcome, d.reason]), [["fallback", "runtime_error"]]);
+
+  // An error after the actions were added to the HTML, before the result exists.
+  const late = { actions: TWO, url: URL_, onDecision: d => decisions.push(d), onActionDelivery: d => delivered.push(d), get onOriginalHtml() { throw new Error("x"); } };
+  assert.equal(await optimize(request, response, [PATH], late), response);
+  assert.equal(decisions[1].reason, "runtime_error");
+  assert.deepEqual(delivered, []);
+  assert.equal(await response.text(), ORIGINAL);
+});
+
+test("inspectMarkdown's report has no list of endpoints", () => {
+  const base = ["markdown", "reason", "robots", "robotsDirectives", "canonical", "ambiguousCanonical", "stats"];
+  assert.deepEqual(Object.keys(inspectMarkdown(CLEAN, { url: URL_ })), base);
+  assert.deepEqual(Object.keys(inspectMarkdown(CLEAN, { url: URL_, actions: TWO })), [...base, "declaredActions", "actions"]);
+  assert.deepEqual(Object.keys(inspectMarkdown("<p", { url: URL_, actions: TWO })), [...base, "declaredActions"]);
+});

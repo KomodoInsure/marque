@@ -14,6 +14,10 @@
 // made with `includeAgentObservations`, or upgraded with the SQL that
 // createPostgresAgentObservationMigrationSql() returns, takes one.
 //
+// No table takes a marque.action.v1 event, which has no `result` or `reason` for the columns
+// and the reports. `commit` refuses it as `unsupported_event` and `enqueue` as `queue_rejected`,
+// both for good and before any statement is sent. The same goes for any schema added later.
+//
 // A message's receipt names the consumer, lease token and delivery count that hold
 // it. Every ack, nack, release and dead letter checks all three in the statement that makes
 // the change, so a worker that stalled past its lease cannot touch the row once
@@ -72,6 +76,9 @@ const FORWARDER_LIMITS = Object.freeze({
   maxRetryDelayMs: [0, MAX_DELAY_MS],
   deferDelayMs: [0, HOUR_MS],
 });
+
+/** The schemas that the table has columns for. Any other valid event is refused, never stored in part. */
+const SUPPORTED_SCHEMAS = new Set([EVENT_SCHEMA, AGENT_OBSERVATION_SCHEMA]);
 
 const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
 const MAX_IDENTIFIER_LENGTH = 63;
@@ -134,7 +141,7 @@ function toEpochMs(value) {
   return typeof value === "number" ? new Date(value).getTime() : NaN;
 }
 
-/** An event of either schema in the contract's key order, and its JSON line. Null when it is invalid. */
+/** An event of any schema in the contract's key order, and its JSON line. Null when it is invalid. */
 function canonicalize(event) {
   const canonical = canonicalizeAnalyticsEvent(event);
   return canonical === null ? null : { event: canonical, line: JSON.stringify(canonical) };
@@ -700,9 +707,13 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
   /**
    * Store one event under its idempotency key. After a failure, call it again with
    * the same key: an event that was stored after all is then a duplicate.
+   *
+   * Only marque.response.v1 and marque.agent_observation.v1 can be stored. A valid event of
+   * another schema, such as marque.action.v1, fails as `unsupported_event`, which is not
+   * retryable, and no statement is sent. enqueue() reports that as `queue_rejected`.
    * @param {string} idempotencyKey
    * @param {string | null | undefined} canonicalLine the event as JSON; checked against `event` when given
-   * @param {object} event a valid event of either schema. A marque.agent_observation.v1 needs a table that takes it
+   * @param {object} event a valid event of one of those two schemas. A marque.agent_observation.v1 needs a table that takes it
    * @param {{ signal?: AbortSignal }} [callOptions]
    * @returns {Promise<{ status: "created" | "duplicate", id: string } | { status: "conflict" } |
    *   { status: "failed", reason: string, retryable: boolean }>}
@@ -712,6 +723,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
       const canonical = canonicalize(event);
       const isSame = canonicalLine == null || canonicalize(parseAnalyticsEventLine(canonicalLine))?.line === canonical?.line;
       if (!isValidIdempotencyKey(idempotencyKey) || canonical === null || !isSame) return failed(refused("invalid_event"));
+      if (!SUPPORTED_SCHEMAS.has(canonical.event.schema)) return failed(refused("unsupported_event"));
       if (environment !== null && canonical.event.environment !== environment) return failed(refused("environment_mismatch"));
       return await store(idempotencyKey, canonical, read(callOptions, "signal"));
     } catch (error) {
@@ -739,10 +751,11 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
   // --- Consumer
 
   /**
-   * A queue message for a leased row. A row whose event cannot be read, or is for
-   * another environment, keeps its stored text as the body: the deliverer then
-   * dead-letters it, and the rest of the batch goes on. A column that is missing, for
-   * example because the client renames it, says nothing about the event: that throws.
+   * A queue message for a leased row. A row whose event cannot be read, has a schema
+   * that commit() refuses, or is for another environment, keeps its stored text as the
+   * body: the deliverer then dead-letters it, and the rest of the batch goes on. A
+   * column that is missing, for example because the client renames it, says nothing
+   * about the event: that throws.
    */
   function createMessage(row, leaseToken, reclaimed) {
     const [id, deliveryCount] = [toRowId(read(row, "id")), toCount(read(row, "delivery_count"))];
@@ -753,7 +766,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
     const receipt = Object.freeze({ id, consumer, leaseToken, deliveryCount });
     const [enqueuedAt, event] = [formatTimestamp(receivedAt), parseAnalyticsEventLine(stored)];
     const body = serializeQueueEnvelope({ schema: QUEUE_ENVELOPE_SCHEMA, idempotencyKey, enqueuedAt, event });
-    if (body === null || (environment !== null && event.environment !== environment)) {
+    if (body === null || !SUPPORTED_SCHEMAS.has(event.schema) || (environment !== null && event.environment !== environment)) {
       return Object.freeze({ id, body: stored ?? "", deliveryCount, receipt, reclaimed });
     }
     return Object.freeze({ id, body, deliveryCount, receipt, reclaimed, idempotencyKey, enqueuedAt, event: freezeEvent(event) });

@@ -65,6 +65,15 @@ Parameters:
       - nodejs22.x
       - nodejs24.x
     Description: Lambda runtime. nodejs22.x is supported to May 2027, nodejs24.x to April 2028.
+  ReaderMemorySize:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 10240
+    Description: >-
+      Reader Lambda memory in MB: a whole number from 128 to 10240, up to your account and region's
+      Lambda limit. Lambda allocates CPU in proportion to memory, so larger HTML pages may process
+      faster at higher settings. Default 256.
   OriginTimeoutMs:
     Type: Number
     Default: 5000
@@ -140,6 +149,15 @@ Parameters:
       true = add the read-only GET actions bundled by the build (--actions) to the pages readers get.
       Only a build with actions allows it. Needs PublicSiteOrigin. Off by default, and false turns
       them off again without a rebuild.
+  FetchHtmlForActions:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'false'
+      - 'true'
+    Description: >-
+      true = ask the site for HTML when a reader's Accept names Markdown and the page has an action, for
+      sites that answer with Markdown of their own. Does nothing unless SiteActions=true. Off by default.
   Metrics:
     Type: String
     Default: 'false'
@@ -171,7 +189,7 @@ Parameters:
     Description: >-
       true = write one JSON line per counted request to the Lambda's log group: marque.response.v1 for
       the named readers and, with ObserveAgents=true, marque.agent_observation.v1 for other agents.
-      Off by default.
+      With ActionIds, also one marque.action.v1 line per mapped action served. Off by default.
   AnalyticsEnv:
     Type: String
     Default: 'production'
@@ -185,6 +203,14 @@ Parameters:
     Description: >-
       Optional JSON object from enrolled path to the page ID used in analytics events. Empty =
       events carry the enrolled path. Invalid JSON and invalid aliases are ignored.
+  ActionIds:
+    Type: String
+    Default: '{}'
+    Description: >-
+      Optional JSON object from the endpoint path of an action to the alias that analytics uses for it,
+      such as {"/api/availability":"check_stock"}. Each page served with one of these actions is then also
+      recorded as a marque.action.v1 exposure. Needs AnalyticsJson=true or AnalyticsDurable=true, and does
+      nothing unless SiteActions=true. Empty or {} = off. Invalid JSON and invalid entries are ignored.
   AnalyticsDurable:
     Type: String
     Default: 'false'
@@ -281,6 +307,13 @@ Rules:
     Assertions:
       - Assert: !Or [!Equals [!Ref AnalyticsJson, 'true'], !Equals [!Ref AnalyticsDurable, 'true']]
         AssertDescription: a template built with --observe-agents needs AnalyticsJson=true or AnalyticsDurable=true
+  ActionIdsNeedAnalytics:
+    RuleCondition: !And
+      - !Not [!Equals [!Ref ActionIds, '']]
+      - !Not [!Equals [!Ref ActionIds, '{}']]
+    Assertions:
+      - Assert: !Or [!Equals [!Ref AnalyticsJson, 'true'], !Equals [!Ref AnalyticsDurable, 'true']]
+        AssertDescription: ActionIds needs AnalyticsJson=true or AnalyticsDurable=true
   DurableAnalyticsNeedsCollector:
     RuleCondition: !Equals [!Ref AnalyticsDurable, 'true']
     Assertions:
@@ -320,7 +353,7 @@ Resources:
       Runtime: !Ref NodeRuntime
       Architectures:
         - arm64
-      MemorySize: 256
+      MemorySize: !Ref ReaderMemorySize
       # Durable analytics adds a bounded enqueue wait after the page is finished.
       Timeout: !If [EnableDurableAnalytics, 15, 10]
       FunctionUrlConfig:
@@ -340,11 +373,13 @@ Resources:
           MARQUE_MARKDOWN_BY_ACCEPT: !Ref MarkdownByAccept
           MARQUE_SITE_ORIGIN: !Ref PublicSiteOrigin
           MARQUE_ACTIONS_ENABLED: !Ref SiteActions
+          MARQUE_FETCH_HTML_FOR_ACTIONS: !Ref FetchHtmlForActions
           MARQUE_METRICS: !Ref Metrics
           MARQUE_OBSERVE_AGENTS: !Ref ObserveAgents
           MARQUE_ANALYTICS_JSON: !Ref AnalyticsJson
           MARQUE_ANALYTICS_ENV: !Ref AnalyticsEnv
           MARQUE_ANALYTICS_PAGE_ALIASES: !Ref AnalyticsPageAliases
+          MARQUE_ACTION_IDS: !Ref ActionIds
           MARQUE_ANALYTICS_DURABLE_MODE: !If [EnableDurableAnalytics, !Ref AnalyticsDurableTransport, 'off']
           MARQUE_ANALYTICS_SQS_QUEUE_URL: !If [EnableDurableAnalyticsDirectSqs, !Ref AnalyticsQueue, '']
           MARQUE_ANALYTICS_SNS_TOPIC_ARN: !If [EnableDurableAnalyticsSns, !Ref AnalyticsTopic, '']

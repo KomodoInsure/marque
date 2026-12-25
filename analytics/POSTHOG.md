@@ -1,8 +1,8 @@
 # Send events to PostHog
 
 `createPostHogSink` sends `marque.response.v1` events, and
-[`marque.agent_observation.v1`](#marque_agent_observation) ones if you turn them on, straight to a PostHog
-project from your server or Edge function, so you can chart them next to your product data. It is opt-in, has no
+[`marque.agent_observation.v1`](#marque_agent_observation) and [`marque.action.v1`](#marque_action) ones if you
+turn them on, straight to a PostHog project from your server or Edge function, so you can chart them next to your product data. It is opt-in, has no
 dependency and does not use the PostHog SDK. Marque itself stays vendor-neutral: this is one
 destination among [several](./README.md#record-events), and nothing loads it until you do.
 
@@ -288,7 +288,7 @@ the two middle ones, not their average.
 #### Upgrade in this order
 
 An older version of Marque's analytics refuses an event with `metrics` as `invalid_event`. The same goes for
-`agent` and for `marque.agent_observation.v1`. What that costs depends on where it happens:
+`agent`, for `marque.agent_observation.v1` and for `marque.action.v1`. What that costs depends on where it happens:
 
 - **An older HTTP ingress loses the event.** It answers `400`, which is final: the sender does not
   retry, and nothing is dead-lettered.
@@ -302,14 +302,17 @@ So:
 2. With a Postgres outbox from an earlier version, run the migration SQL that [QUEUE.md](./QUEUE.md) documents,
    from `createPostgresAgentObservationMigrationSql()`, before you turn on `observeAgents`. The old table cannot store `marque.agent_observation.v1`, and **Marque never migrates
    it by itself**. Metrics alone need no migration, and direct delivery has no table.
-3. Only then turn on metrics, Markdown or `observeAgents` where events are made. Markdown adds `metrics` too.
-4. Update the [dashboard](#build-the-dashboard) whenever you like. It shows both kinds of event.
+   The Postgres outbox cannot store `marque.action.v1`, and no migration changes that. Send [actions](#marque_action)
+   directly, or through Redis, Valkey or SQS.
+3. Only then turn on metrics, Markdown, `observeAgents` or action events where events are made. Markdown adds `metrics` too.
+4. Update the [dashboard](#build-the-dashboard) whenever you like. It shows events with and
+   without metrics, but has no panels for actions.
 
 **To go back:**
 
-1. Turn metrics, Markdown and `observeAgents` off where events are made, and wait until no older deployment
+1. Turn metrics, Markdown, `observeAgents` and action events off where events are made, and wait until no older deployment
    serves traffic.
-2. Empty the queue or outbox of events with `metrics` or `agent`, observations included, while the new workers still run: pending,
+2. Empty the queue or outbox of events with `metrics` or `agent`, observations included, and of action events, while the new workers still run: pending,
    leased **and dead-lettered** ones. Replay the dead letters, or remove those you do not need.
 3. Downgrade the ingress first, then the workers, forwarders and the PostHog sink in them. An ingress
    that is still new could otherwise accept an event that the older worker cannot read.
@@ -362,6 +365,59 @@ Reader responses from before `observeAgents` have no `marque_agent_schema`, so t
 [The dashboard README](../examples/analytics-posthog/README.md#query-agent-visits-yourself) has queries for
 verification and for the format that was asked for and served.
 
+### `marque_action`
+
+One step of an action that you [configured](../README.md#optional-configured-actions), from a `marque.action.v1`
+event. It has its own opt-in: a collector never makes these, and turning them on changes neither of the other two events.
+
+Marque only shows an action, so `exposure` is the one stage it can report. Your site runs the endpoint, and records
+the rest itself:
+
+```js
+import { createActionEvent } from "marque/analytics";
+
+await sink(createActionEvent({
+  environment: "production", adapter: "custom", page: "/pricing",
+  action: "check_stock", // an alias you choose, never the endpoint
+  stage: "outcome", outcome: "success",
+}), { waitUntil });
+```
+
+`distinct_id` is `marque:v1:<site>:<environment>:action:<stage>`. The event has `marque_schema` (`marque.action.v1`),
+`marque_site`, `marque_environment`, `marque_is_test`, `marque_adapter`, `marque_page` and `marque_test_run_id` as
+above, plus:
+
+| Property | Value |
+|---|---|
+| `marque_action` | Your alias: up to 64 lowercase letters, digits, `_` and `-`, starting with a letter |
+| `marque_action_stage` | `exposure`, `invocation`, `outcome` or `conversion` |
+| `marque_reader` | `ChatGPT-User`, `Claude-User` or `Perplexity-User`. Left out when the event names none |
+| `marque_format` | `html` or `markdown`, only on an `exposure` |
+| `marque_action_outcome` | `success`, `unavailable`, `invalid` or `error`, only on an `outcome` |
+
+It has no other properties: nothing about results, bytes, agents or metrics. What an event does not have is left out,
+never sent as `null`.
+
+- **Four independent counts.** Nothing joins two stages, or a stage to a person. Each stage has a `distinct_id` of its
+  own that all its events share, so PostHog funnels and unique user counts over them mean nothing.
+  A difference between two stages is not a conversion rate, and does not show that an exposure led to anything.
+- **Apart from reader totals.** An action event is never a `marque_reader_response`, so it does not change reader
+  totals or compact share. It can have a `marque_reader`, so **always filter on the event name**, not on that property alone.
+- **Keep private data out of what you choose.** The sink refuses an endpoint or URL as an alias, but it cannot tell
+  that an alias, page alias or `idempotencyKey` is made from an order or a customer. Leave `idempotencyKey` out for a random one.
+- **No dashboard panels.** The [dashboard command](#build-the-dashboard) creates none for actions. Count them yourself:
+
+```sql
+-- Action events by stage
+SELECT properties.marque_action AS action, properties.marque_action_stage AS stage,
+  coalesce(nullIf(toString(properties.marque_action_outcome), ''), '(none)') AS outcome, count() AS events
+FROM events
+WHERE event = 'marque_action'
+  AND properties.marque_site = 'site.example' AND properties.marque_environment = 'production'
+  AND timestamp >= now() - INTERVAL 14 DAY
+GROUP BY action, stage, outcome ORDER BY action ASC, stage ASC, outcome ASC LIMIT 1000
+```
+
 ### `marque_worker_heartbeat`
 
 `distinct_id` is `marque:v1:<site>:<environment>:worker:<workerId>`. It has `marque_schema`
@@ -408,13 +464,15 @@ node examples/analytics-posthog/provision-dashboard.mjs --site site.example \
 ## Privacy and your product metrics
 
 - **No person is created.** Every event has `$process_person_profile: false`, and its
-  `distinct_id` names a site and an assistant, agent or worker, not a visitor. Every visit by the same
+  `distinct_id` names a site and an assistant, agent, action stage or worker, not a visitor. Every visit by the same
   agent shares it. Leave these events out of insights that count unique users.
-- **No `$pageview`.** The three event names are Marque's own, so page views, sessions and web
+- **No `$pageview`.** The four event names, `marque_reader_response`, `marque_agent_observation`, `marque_action` and
+  `marque_worker_heartbeat`, are Marque's own, so page views, sessions and web
   analytics do not change.
 - **No location.** `$geoip_disable: true` is always set. `$lib` is `marque`.
 - **No request data.** No visitor IP, URL, query, header or raw `User-Agent` is sent. The agent properties
-  hold only words from fixed lists and one boolean. An unknown client is `unknown`, without a name. PostHog
+  hold only words from fixed lists and one boolean. An unknown client is `unknown`, without a name. An action is
+  only your alias, without its endpoint, parameters or answer. PostHog
   still sees the address your server connects from and may store it as `$ip`. Turn on its
   setting to discard client IP data if you do not want that.
 - **Project tokens only.** A project token can only write events. A personal API key (`phx_`)

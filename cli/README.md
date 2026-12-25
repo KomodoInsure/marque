@@ -700,7 +700,7 @@ node integration/analytics-demo.mjs --jsonl | node cli/check.mjs report
 | 4 | Input missing, unreadable or not a regular file |
 | 5 | Bad arguments |
 
-It reads both kinds of event, mixed in any order:
+It reads three kinds of event, mixed in any order:
 
 - `marque.response.v1`, one of the three named readers, with or without `metrics`
   and `agent`. Reader totals and `compactShare` come from these alone.
@@ -708,6 +708,39 @@ It reads both kinds of event, mixed in any order:
   `observeAgents` on. These get their own summary, `agentObservations` in `--json`.
   They never count toward reader totals or `compactShare`, and are not reported as
   invalid lines.
+- `marque.action.v1`, opt-in events for the actions a site configures. When any are
+  counted, they get their own summary too, `actions` in `--json` and an "Action
+  events" section in the text. A log without them gives exactly the same JSON and
+  text as before.
+
+Action events are counted by:
+
+- action identifier, the alias the site chose, and page
+- stage: `exposure`, `invocation`, `outcome` or `conversion`
+- reader, which is optional: `null` in the event when unknown or unreported, shown as
+  `unknown/unreported` in the text and as `unreported` (in `readers`) or
+  `(unreported)` (in `byReader`) in `--json`
+- exposure format, `html` or `markdown`, for `exposure` events only: `exposure formats`
+  and the "Exposure formats" table in the text, `formats` and `byFormat` in `--json`.
+  Events of the other stages have no format and are not listed as unreported, so
+  `byFormat` is `[]` when there are no exposures.
+- outcome: `success`, `unavailable`, `invalid` or `error`, recorded on `outcome` only
+
+When action events are all a log has, the text leaves out the empty reader totals and
+the notes about them. In a mixed log, the scope note says it applies to the reader
+totals above it, not to action events.
+
+Each count is independent. The report derives no conversion ratios or attribution
+from them and joins no users or sessions. An event that carries anything else, such
+as a raw URL, endpoint, parameter or personal data, is an invalid line, and its
+content is never printed.
+
+Up to 200 actions (`maxActions`) and 200 pages (`maxPages`) get rows of their own.
+Later ones are added up as `(other)` and the report says so. These limits are
+separate from the ones for reader events and agent observations, so neither can use
+up the other's rows. Like the report's other limits, `maxActions` and `maxPages` are
+programmatic (`limits` in `cli/report.mjs`), not CLI flags. `--environment` filters
+action events like any other.
 
 Two things to know when you read a report:
 

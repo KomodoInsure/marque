@@ -312,8 +312,8 @@ To see all other agents alone, use `event = 'marque_agent_observation'`. The pan
 Marque's events create no person and are not `$pageview`s, so visitors, sessions and web analytics
 do not change. Two things still need care:
 
-- An insight over **all events** includes them. Exclude `marque_reader_response`, `marque_agent_observation`
-  and `marque_worker_heartbeat` there.
+- An insight over **all events** includes them. Exclude `marque_reader_response`, `marque_agent_observation`,
+  `marque_action` and `marque_worker_heartbeat` there.
 - Every query pins one `marque_site` and one `marque_environment`, so test events never reach the
   production dashboard. Do the same in insights you add.
 

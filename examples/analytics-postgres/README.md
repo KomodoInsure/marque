@@ -28,6 +28,7 @@ reader visit → Edge function (--analytics-http, in waitUntil)
   once the row is committed.
 - **The destination is replaceable.** `analytics/postgres.mjs` knows nothing about PostHog. Only
   `createSinkFromEnv()` in the forwarder does.
+- **Action events are not stored.** See [Action events](#action-events).
 
 ## Set it up
 
@@ -229,6 +230,32 @@ An older forwarder cannot read an event with `metrics`, and dead-letters it as `
 happened, the rows are still intact: upgrade again, then run `replay --include-poison`. Delivered rows
 are never read again, so they can stay.
 
+## Action events
+
+**This outbox does not store `marque.action.v1` events.** The table is made for responses and agent
+observations: every row needs a `result` and a `reason`, and the reports count rows as visits. An action
+event has neither field, so it is refused, not stored in part. The refusal comes before any statement is
+sent, so nothing in the database is read or changed:
+
+| Where | Result |
+|---|---|
+| `commit()` | `{ status: "failed", reason: "unsupported_event", retryable: false }` |
+| `enqueue()`, also behind `createQueueSink` | `{ ok: false, reason: "queue_rejected", retryable: false }` |
+| `ingress-handler.mjs` | `503`, with `storageReason: "unsupported_event"` in its log. The sender takes a `503` for an outage and tries again, then **the event is lost** |
+
+No setting or migration changes this. If a row with an action event is put into the table by other means,
+the forwarder dead-letters it as `poison` and never sends it.
+
+**Do not send action events to this ingress.** Use one of these instead:
+
+- To buffer them: [Redis or Valkey](../../analytics/QUEUE.md#redis-and-valkey), or AWS SQS or SNS with
+  `marque/analytics/aws`. Both carry the whole event and have no columns for it.
+- To deliver them directly: `createHttpSink` to a collector that takes them, or `createPostHogSink`. The
+  [reference file collector](../analytics-collector/README.md#configured-actions) does with
+  `--include-actions`, and answers `400` without it.
+
+Responses and agent observations can keep using this outbox at the same time.
+
 ## Who can do what
 
 | Role | Can | Cannot | `statement_timeout` |
@@ -309,7 +336,7 @@ Each run of the forwarder logs one JSON line, and `inspect` prints the same `que
 | `poisonDeadLetterCount` above 0 | Events were refused for their content. Find out why first |
 | `driverErrors` above 0 | The forwarder cannot use Postgres. See `reasons` |
 | `deferred` above 0 | The destination refuses the setup, such as its token |
-| Ingress `503` | Postgres or a setting. `storageReason` or `reason` says which |
+| Ingress `503` | Postgres or a setting. `storageReason` or `reason` says which. `unsupported_event` is an [action event](#action-events) sent to the wrong place |
 | Ingress `401`, `403` | A wrong token, or a page, adapter or environment that is not listed |
 | `analytics_http_error` from the Edge function | An event did not arrive |
 

@@ -1878,3 +1878,130 @@ test("an observation never crosses environments, and one that is invalid in the 
   assert.ok(db.row(3).dead_letter_poison && db.row(4).dead_letter_poison);
   assert.deepEqual(await run(other, "test"), [[["test-key-1", "test"]], 0]);
 });
+
+// --- Actions: refused, never stored --------------------------------------------------------
+
+/** An alias that must not reach a result, a log or the database. */
+const ACTION_ALIAS = "s3cr3t_quote";
+const action = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  action: ACTION_ALIAS, stage: "invocation", reader: "Claude-User", format: null, outcome: null, ...overrides,
+});
+/** Every stage, with a named reader and without one. */
+const ACTIONS = ["Claude-User", null].flatMap(reader => [
+  action({ reader, stage: "exposure", format: "html" }),
+  action({ reader, stage: "exposure", format: "markdown" }),
+  action({ reader }),
+  ...["success", "unavailable", "invalid", "error"].map(outcome => action({ reader, stage: "outcome", outcome })),
+  action({ reader, stage: "conversion" }),
+]);
+
+test("a valid action event is refused for good by every producer, before anything is sent", async () => {
+  // The refusal does not depend on the queue's options: maxPending would otherwise read first.
+  for (const options of [{}, { environment: "production" }, { environment: "test" }, { maxPending: 1 }]) {
+    const { db, queue } = setup(options);
+    const diagnostics = [];
+    const sink = createQueueSink({ queue, maxRetries: 3, onError: diagnostic => { diagnostics.push(diagnostic); } });
+    for (const value of ACTIONS) {
+      // The contract accepts it, so this is the driver's own refusal.
+      assert.equal(parseQueueEnvelope(envelopeOf(value)).ok, true, inspect(value));
+      for (const given of [undefined, null, JSON.stringify(value), JSON.stringify(backwards(value))]) {
+        for (const same of [value, backwards(value)]) {
+          const result = await queue.commit(KEY, given, same);
+          assert.deepEqual(result, failure("unsupported_event"), inspect(value));
+          assert.ok(Object.isFrozen(result));
+          noSecret(result);
+        }
+      }
+      for (const item of [{ envelope: envelopeOf(value) }, { body: JSON.stringify(envelopeOf(value)) }]) {
+        const result = await queue.enqueue(item);
+        assert.deepEqual(result, refusal("queue_rejected"), inspect(value));
+        noSecret(result);
+      }
+      const { ok, outcome, reason, retryable, attempts, messageId } = await sink(value, { idempotencyKey: KEY });
+      assert.deepEqual([ok, outcome, reason, retryable, attempts], [false, "failed", "queue_rejected", false, 1]);
+      assert.equal(messageId ?? null, null);
+    }
+    assert.equal(diagnostics.length, ACTIONS.length);
+    noSecret(diagnostics);
+    assert.equal(db.log.length, 0, "nothing was sent");
+    assert.equal(db.table.size, 0);
+  }
+});
+
+test("an action event that is malformed, or not the same as its line, is invalid before it is unsupported", async () => {
+  const { db, queue } = setup();
+  const invalid = failure("invalid_event");
+  const { outcome: _, ...withoutOutcome } = action();
+  for (const value of [
+    action({ action: "S3cr3t Quote" }), action({ action: null }), action({ stage: "click" }), action({ reader: "s3cr3t" }), action({ page: "/a?s3cr3t" }),
+    action({ stage: "exposure" }), action({ format: "html" }), action({ stage: "outcome" }), action({ outcome: "success" }), action({ result: "compact" }),
+    action({ schema: "marque.action.v2" }), withoutOutcome, new Proxy(action(), { get: boom }),
+  ]) {
+    assert.deepEqual(await queue.commit(KEY, null, value), invalid);
+    assert.deepEqual(await queue.enqueue({ envelope: envelopeOf(value) }), refusal("invalid_event"));
+  }
+  for (const [given, value] of [
+    [JSON.stringify(action({ stage: "conversion" })), action()], [JSON.stringify(action({ reader: null })), action()],
+    [line(), action()], [JSON.stringify(action()), event()], [JSON.stringify(observation()), action()], [SECRET, action()], ["", action()], [7, action()],
+  ]) assert.deepEqual(await queue.commit(KEY, given, value), invalid);
+  assert.deepEqual(await queue.commit("short", null, action()), invalid);
+  assert.equal(db.log.length, 0);
+});
+
+test("responses and observations are stored and forwarded as before, also after a refused action", async () => {
+  const { db, queue } = setup({ environment: "production" });
+  const stored = [event(), ...OBSERVED];
+  for (const [i, value] of stored.entries()) {
+    // The refused action does not take the key either.
+    assert.deepEqual(await queue.commit(agentKey(i), null, action()), failure("unsupported_event"));
+    assert.deepEqual(await queue.commit(agentKey(i), JSON.stringify(value), value), { status: "created", id: String(i + 1) });
+    assert.deepEqual(await queue.enqueue({ envelope: envelopeOf(value, agentKey(i)) }), { ok: true, messageId: String(i + 1), duplicate: true });
+  }
+  assert.deepEqual([...db.table.values()].map(row => row.canonical_event), stored.map(value => JSON.stringify(value)));
+  noSecret(db.log, [...db.table.values()]);
+
+  const seen = [];
+  const summary = await createPostgresForwarder({
+    queue, environment: "production",
+    sink: async (value, options) => { seen.push([options.idempotencyKey, JSON.stringify(value)]); return acked(value, options); },
+  }).runOnce();
+  assert.deepEqual([summary.ok, summary.delivered, summary.deadLettered], [true, stored.length, 0]);
+  assert.deepEqual(seen.sort(), stored.map((value, i) => [agentKey(i), JSON.stringify(value)]));
+});
+
+test("an action row that something else put in the table is dead-lettered as poison, never forwarded", async () => {
+  const { db, queue } = setup({ environment: "production" });
+  for (const [i, value] of ACTIONS.entries()) {
+    const text = JSON.stringify(value);
+    db.insert({ idempotency_key: `action-key-${i + 1}`, payload_sha256: sha256(text), environment: "production", canonical_event: text });
+  }
+  db.seed("event-key-1");
+
+  const messages = await queue.receive({ maxMessages: ACTIONS.length + 1 });
+  for (const [i, value] of ACTIONS.entries()) {
+    assert.equal(messages[i].body, JSON.stringify(value), "the stored text, not an envelope");
+    assert.deepEqual(Object.keys(messages[i]), ["id", "body", "deliveryCount", "receipt", "reclaimed"]);
+  }
+  for (const message of messages) assert.equal((await queue.release(message)).ok, true);
+
+  const [delivered, diagnostics] = [[], []];
+  const summary = await createPostgresForwarder({
+    queue, environment: "production", onDelivery: decision => { diagnostics.push(decision); }, onError: problem => { diagnostics.push(problem); },
+    sink: async (value, options) => { delivered.push(value); return acked(value, options); },
+  }).runOnce();
+  assert.deepEqual([summary.ok, summary.delivered, summary.deadLettered, summary.failed], [true, 1, ACTIONS.length, 0]);
+  assert.deepEqual(delivered, [event()]);
+  noSecret(summary, diagnostics);
+  for (const row of db.table.values()) {
+    const isAction = row.idempotency_key.startsWith("action-key-");
+    assert.deepEqual([row.delivery_state, row.dead_letter_poison, row.dead_letter_exhausted], [isAction ? "dead_letter" : "delivered", isAction, false]);
+  }
+  assert.equal((await queue.replayDeadLetters()).replayedCount, 0, "a replay leaves poison out");
+});
+
+test("no generated SQL mentions actions: the table stays as it is", () => {
+  for (const sql of [
+    createPostgresSchemaSql(), createPostgresSchemaSql({ includeAgentObservations: true }), createPostgresAgentObservationMigrationSql(), createPostgresGrantsSql(),
+  ]) assert.doesNotMatch(sql, /marque\.action/);
+});

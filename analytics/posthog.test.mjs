@@ -10,7 +10,7 @@ import { createAnalyticsCollector } from "./index.mjs";
 import {
   classifyDeliveryOutcome, createQueueDeliverer, createQueueEnvelope, createQueueSink, createQueueWorker, serializeQueueEnvelope,
 } from "./queue.mjs";
-import { AGENT_FAMILIES } from "./schema.mjs";
+import { ACTION_EVENT_SCHEMA, AGENT_FAMILIES, READER_FAMILIES, createActionEvent } from "./schema.mjs";
 
 const {
   POSTHOG_EVENTS, POSTHOG_HOSTS, POSTHOG_SINK_DEFAULTS, WORKER_HEALTH_SCHEMA, WORKER_HEALTH_STATUSES,
@@ -59,6 +59,12 @@ const observation = (overrides = {}) => ({
   schema: "marque.agent_observation.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "vercel", page: "/pricing",
   agent: agentOf({ family: "OAI-SearchBot", kind: "search" }), result: "original", reason: "crawler_not_eligible", format: null,
   htmlBytesBefore: null, htmlBytesAfter: null, ...overrides,
+});
+
+/** A marque.action.v1 event. By default, one that needs neither a format nor an outcome. */
+const actionEvent = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "aws", page: "/pricing",
+  action: "check_stock", stage: "invocation", reader: null, format: null, outcome: null, ...overrides,
 });
 const UNCOMPRESSED = { compression: null, compressedBytesBefore: null, compressedBytesAfter: null };
 
@@ -139,7 +145,8 @@ test("the module exports only its public API, and imports only the HTTP helpers 
 test("constants and defaults are frozen", () => {
   assert.deepEqual(POSTHOG_HOSTS, { us: "https://us.i.posthog.com", eu: "https://eu.i.posthog.com" });
   assert.deepEqual(POSTHOG_EVENTS, {
-    response: "marque_reader_response", agentObservation: "marque_agent_observation", workerHealth: "marque_worker_heartbeat",
+    response: "marque_reader_response", agentObservation: "marque_agent_observation", action: "marque_action",
+    workerHealth: "marque_worker_heartbeat",
   });
   assert.equal(WORKER_HEALTH_SCHEMA, "marque.worker_health.v1");
   assert.deepEqual(WORKER_HEALTH_STATUSES, ["ok", "degraded", "error"]);
@@ -746,6 +753,196 @@ test("the sink sends an observation as it was at the call, and repeats its body 
   assert.deepEqual(calls.map(({ body }) => body), Array(3).fill(expected));
 });
 
+// --- Action events -------------------------------------------------------------
+
+/** What each stage can carry, and the properties that gives. */
+const ACTIONS = [
+  [{ stage: "exposure", format: "html" }, { marque_format: "html" }],
+  [{ stage: "exposure", format: "markdown" }, { marque_format: "markdown" }],
+  [{ stage: "invocation" }, {}],
+  [{ stage: "outcome", outcome: "success" }, { marque_action_outcome: "success" }],
+  [{ stage: "outcome", outcome: "unavailable" }, { marque_action_outcome: "unavailable" }],
+  [{ stage: "outcome", outcome: "invalid" }, { marque_action_outcome: "invalid" }],
+  [{ stage: "outcome", outcome: "error" }, { marque_action_outcome: "error" }],
+  [{ stage: "conversion" }, {}],
+];
+const STAGES = ["exposure", "invocation", "outcome", "conversion"];
+/** One event of each stage. */
+const actionAt = (stage, overrides = {}) =>
+  actionEvent({ stage, format: stage === "exposure" ? "html" : null, outcome: stage === "outcome" ? "success" : null, ...overrides });
+
+test("an action event gives exactly the documented event at every stage, with and without a reader", async () => {
+  assert.equal(ACTION_EVENT_SCHEMA, "marque.action.v1");
+  for (const [fields, added] of ACTIONS) {
+    for (const reader of ["Claude-User", null]) {
+      for (const [environment, testRunId] of [["production"], ["test"], ["test", "run-1"]]) {
+        const sample = actionEvent({ ...fields, reader, environment });
+        // Exact, so a null field is left out, and nothing about responses, bytes, agents or metrics is there.
+        const expected = {
+          event: "marque_action",
+          distinct_id: `marque:v1:example.com:${environment}:action:${fields.stage}`,
+          uuid: KEY,
+          timestamp: "2026-12-21T17:51:16Z",
+          properties: {
+            $process_person_profile: false,
+            $geoip_disable: true,
+            $lib: "marque",
+            marque_schema: "marque.action.v1",
+            marque_site: "example.com",
+            marque_environment: environment,
+            marque_is_test: environment === "test",
+            marque_adapter: "aws",
+            marque_page: "/pricing",
+            marque_action: "check_stock",
+            marque_action_stage: fields.stage,
+            ...(reader === null ? {} : { marque_reader: reader }),
+            ...added,
+            ...(testRunId === undefined ? {} : { marque_test_run_id: testRunId }),
+          },
+        };
+        assert.deepEqual(await toPostHogEvent(sample, mapOptions({ testRunId })), expected);
+        assert.deepEqual(await toPostHogEvent(createActionEvent(sample), mapOptions({ testRunId })), expected);
+        const { sink, calls } = setup(ok, { testRunId });
+        assert.equal((await sink(sample, { idempotencyKey: KEY })).ok, true);
+        assert.deepEqual(calls.map(({ body }) => body), [{ api_key: TOKEN, ...expected }]);
+      }
+    }
+  }
+});
+
+test("an action's distinct_id is bounded, one per stage, and never that of a reader, agent or worker", async () => {
+  const siteId = "a".repeat(128);
+  const idOf = async sample => (await toPostHogEvent(sample, mapOptions({ siteId }))).distinct_id;
+  const ids = [];
+  for (const stage of STAGES) {
+    const distinctId = await idOf(actionAt(stage, { action: "z".repeat(64) }));
+    assert.equal(distinctId, `marque:v1:${siteId}:production:action:${stage}`);
+    assert.ok(distinctId.length <= 200, `${distinctId.length}`);
+    // The same whatever the action, reader and page are.
+    assert.equal(await idOf(actionAt(stage, { reader: "Claude-User", page: "/other" })), distinctId);
+    ids.push(distinctId);
+  }
+  assert.equal(Math.max(...ids.map(id => id.length)), 167);
+  for (const reader of READER_FAMILIES) ids.push(await idOf(event({ reader })));
+  for (const [, sample] of OBSERVATIONS) ids.push(await idOf(sample));
+  for (const workerId of ["default", "action", ...STAGES]) {
+    ids.push((await toPostHogWorkerHealthEvent(createWorkerHealthSnapshot({ site: siteId, status: "ok", workerId }), { idempotencyKey: KEY })).distinct_id);
+  }
+  const sources = new Set(OBSERVATIONS.map(([source]) => source)); // some observations share an agent
+  assert.equal(new Set(ids).size, STAGES.length + READER_FAMILIES.length + sources.size + STAGES.length + 2);
+});
+
+test("action events obey the same site, environment and test run rules", async () => {
+  const other = "other.example";
+  const many = { siteId: undefined, allowedSiteIds: [SITE, other] };
+  for (const stage of STAGES) {
+    const [live, staged] = [actionAt(stage), actionAt(stage, { environment: "test" })];
+    for (const [options, sample, callOptions, reason] of [
+      [{ environment: "production" }, staged, {}, "environment_mismatch"],
+      [{ environment: "test" }, live, {}, "environment_mismatch"],
+      [{}, live, { testRunId: "run-1" }, "invalid_test_run_id"],
+      [{ testRunId: "run-1" }, live, {}, "invalid_test_run_id"],
+      [{}, staged, { testRunId: "bad run" }, "invalid_test_run_id"],
+      [{}, live, { siteId: other }, "site_id_mismatch"],
+      [{}, live, { siteId: "Bad Site" }, "invalid_site_id"],
+      [many, live, { siteId: "third.example" }, "site_id_mismatch"],
+      [many, live, {}, "missing_site_id"],
+      [{}, live, { idempotencyKey: "short" }, "idempotency_key_unavailable"],
+    ]) {
+      const { sink, calls } = setup(ok, options);
+      const diagnostic = await sink(sample, { idempotencyKey: KEY, ...callOptions });
+      assert.deepEqual(pick(diagnostic), [false, reason, null, 0, false]);
+      assert.deepEqual([action(diagnostic), calls.length], ["defer", 0]);
+    }
+    assert.equal(await toPostHogEvent(live, mapOptions({ testRunId: "run-1" })), null);
+
+    const run = setup(ok, { environment: "test", testRunId: "run-1" });
+    assert.equal((await run.sink(staged)).ok, true);
+    assert.equal(run.calls[0].body.properties.marque_test_run_id, "run-1");
+    const shared = setup(ok, { ...many, environment: "production" });
+    assert.equal((await shared.sink(live, { siteId: other })).ok, true);
+    assert.equal(shared.calls[0].body.distinct_id, `marque:v1:other.example:production:action:${stage}`);
+  }
+});
+
+test("the sink sends an action event as it was at the call, in one key order, and repeats its body and UUID", async () => {
+  const sample = actionAt("outcome", { reader: "ChatGPT-User" });
+  const live = Object.fromEntries(Object.entries(sample).reverse());
+  const { sink, calls, sleeps } = setup([fail(503), boom, ok]);
+  const sending = sink(live, { idempotencyKey: "outbox-row-1" });
+  live.action = "changed";
+  live.outcome = "error";
+  assert.deepEqual(pick(await sending), [true, "ack", 200, 3, false]);
+  assert.equal(sleeps.length, 2);
+  const expected = { api_key: TOKEN, ...await toPostHogEvent(sample, mapOptions({ idempotencyKey: "outbox-row-1" })) };
+  assert.equal(expected.uuid, "c67d3b6c-13d1-51d3-9b1c-e32775dffd82");
+  // A later redelivery with the stored key is the same event again.
+  assert.equal((await sink(sample, { idempotencyKey: "outbox-row-1" })).eventUuid, expected.uuid);
+  assert.deepEqual(calls.map(({ init }) => init.body), Array(4).fill(JSON.stringify(expected)));
+});
+
+test("invalid action events are refused before any request, and none of their text gets out", async () => {
+  const canary = "s3cr3t-canary";
+  let reads = 0;
+  // Valid while it is checked, then something else.
+  const shifting = Object.defineProperty(actionEvent(), "action", { get: () => (reads++ < 1 ? "check_stock" : `/api/${canary}`), enumerable: true });
+  const throwing = name => Object.defineProperty(actionEvent(), name, { get: () => { throw new Error(canary); }, enumerable: true });
+  const { outcome: dropped, ...withoutOutcome } = actionEvent();
+  const cases = {
+    "an endpoint as action": actionEvent({ action: "/api/availability" }),
+    "an endpoint with a query as action": actionEvent({ action: `/api/availability?token=${canary}` }),
+    "a URL as action": actionEvent({ action: `https://${canary}.example/api` }),
+    "an uppercase alias": actionEvent({ action: "Check_Stock" }),
+    "an alias that starts with a digit": actionEvent({ action: "1check" }),
+    "an alias with a newline": actionEvent({ action: "check_stock\n" }),
+    "an empty alias": actionEvent({ action: "" }),
+    "an alias that is too long": actionEvent({ action: "a".repeat(65) }),
+    "no alias": actionEvent({ action: null }),
+    "unknown stage": actionEvent({ stage: canary }),
+    "no stage": actionEvent({ stage: null }),
+    "an exposure without a format": actionEvent({ stage: "exposure" }),
+    "an exposure with an unknown format": actionEvent({ stage: "exposure", format: canary }),
+    "an exposure with an outcome": actionAt("exposure", { outcome: "success" }),
+    "an invocation with a format": actionAt("invocation", { format: "html" }),
+    "an invocation with an outcome": actionAt("invocation", { outcome: "success" }),
+    "an outcome without one": actionEvent({ stage: "outcome" }),
+    "an unknown outcome": actionEvent({ stage: "outcome", outcome: canary }),
+    "an outcome with a format": actionAt("outcome", { format: "markdown" }),
+    "a conversion with a format": actionAt("conversion", { format: "html" }),
+    "a conversion with an outcome": actionAt("conversion", { outcome: "success" }),
+    "unknown reader": actionEvent({ reader: canary }),
+    "an agent as reader": actionEvent({ reader: "GPTBot" }),
+    "undefined reader": actionEvent({ reader: undefined }),
+    "extra key": actionEvent({ userId: canary }),
+    "a response's result": actionEvent({ result: "compact" }),
+    "missing key": withoutOutcome,
+    "a URL as page": actionEvent({ page: `/a?token=${canary}` }),
+    "unknown schema": actionEvent({ schema: "marque.action.v2" }),
+    "a reader response's schema": actionEvent({ schema: "marque.response.v1", reader: "Claude-User" }),
+    "a throwing action": throwing("action"),
+    "a throwing schema": throwing("schema"),
+    shifting,
+  };
+  for (const [label, bad] of Object.entries(cases)) {
+    if (label !== "shifting") assert.equal(await toPostHogEvent(bad, mapOptions()), null, label);
+    const { sink, calls, results } = setup();
+    const diagnostic = await sink(bad, { idempotencyKey: KEY });
+    assert.deepEqual(pick(diagnostic), [false, "invalid_event", null, 0, false], label);
+    assert.deepEqual([action(diagnostic), calls.length], ["dead_letter", 0], label);
+    assert.doesNotMatch(inspect([diagnostic, results]), /canary|availability|check/i, label);
+  }
+});
+
+test("diagnostics about an action event never hold its alias, page or the project's settings", async () => {
+  const canary = "s3cr3t-canary";
+  for (const step of [ok, () => { throw new Error(canary); }, text(canary), json({ type: canary }, 400), fail(401), fail(302, { Location: `https://${canary}.example` })]) {
+    const { sink, results } = setup(step, { host: `https://${canary}.example`, token: `phc_${canary}` });
+    const diagnostic = await sink(actionEvent({ action: "canary_action", page: "/canary-page" }), { idempotencyKey: KEY });
+    assert.deepEqual(Object.keys(diagnostic), DIAGNOSTIC_KEYS);
+    assert.ok(!inspect([diagnostic, results]).includes("canary"), inspect(diagnostic));
+  }
+});
+
 // --- Worker health -------------------------------------------------------------
 
 const idle = (overrides = {}) => ({ site: SITE, status: "ok", ts: START, ...overrides });
@@ -833,6 +1030,8 @@ test("POSTHOG.md documents every event and property", { skip: !existsSync(DOCS) 
     await toPostHogEvent(extended({}, { environment: "test" }), { ...options, siteId: SITE }),
     await toPostHogEvent(observed({ environment: "test", format: "html" }), { ...options, siteId: SITE }),
     await toPostHogEvent(observation({ environment: "test", format: "html" }), { ...options, siteId: SITE }),
+    await toPostHogEvent(actionEvent({ environment: "test", stage: "exposure", reader: "Claude-User", format: "html" }), { ...options, siteId: SITE }),
+    await toPostHogEvent(actionEvent({ environment: "test", stage: "outcome", outcome: "success" }), { ...options, siteId: SITE }),
     await toPostHogWorkerHealthEvent(createWorkerHealthSnapshot(idle({ environment: "test", ...gauges })), options),
   ]) {
     for (const name of [sent.event, ...Object.keys(sent.properties)]) assert.ok(new RegExp(`\`${name.replace("$", "\\$")}\\b`).test(docs), name);
@@ -1670,4 +1869,24 @@ test("a queue worker redelivers every kind of visit with one UUID until PostHog 
   const expected = await Promise.all(envelopes.map(async ({ event: item, idempotencyKey }) => (
     JSON.stringify({ api_key: TOKEN, ...await toPostHogEvent(item, mapOptions({ idempotencyKey })) }))));
   assert.deepEqual(sent, [...expected, ...expected].sort());
+});
+
+test("a queue worker sends responses, observations and actions as separate events, and redelivers each unchanged", async () => {
+  const queue = memoryQueue();
+  const samples = [event(), observation(), ...STAGES.map(stage => actionAt(stage, { reader: "Claude-User" }))];
+  const names = ["marque_reader_response", "marque_agent_observation", ...STAGES.map(() => "marque_action")];
+  const envelopes = samples.map((sample, i) => createQueueEnvelope(sample, { idempotencyKey: `mixed-row-${i}` }));
+  for (const envelope of envelopes) await queue.enqueue({ body: serializeQueueEnvelope(envelope) });
+  const { sink, calls } = setup([...samples.map(() => fail(503)), ok], { environment: "production", maxRetries: 0 });
+  const worker = createQueueWorker({ queue, sink, waitTimeMs: 0 });
+  for (let run = 0; run < 2 * samples.length; run++) await worker.drainOnce();
+  assert.deepEqual([queue.acked.length, queue.waiting, queue.dead], [samples.length, [], []]);
+
+  const byUuid = (a, b) => a.uuid.localeCompare(b.uuid);
+  const expected = await Promise.all(samples.map(async (sample, i) => (
+    { api_key: TOKEN, ...await toPostHogEvent(sample, mapOptions({ idempotencyKey: `mixed-row-${i}` })) })));
+  assert.deepEqual(expected.map(({ event: name }) => name), names);
+  assert.equal(new Set(expected.map(({ uuid }) => uuid)).size, samples.length);
+  assert.equal(new Set(expected.map(({ distinct_id: distinctId }) => distinctId)).size, samples.length);
+  assert.deepEqual(calls.map(({ body }) => body).sort(byUuid), [...expected, ...expected].sort(byUuid));
 });

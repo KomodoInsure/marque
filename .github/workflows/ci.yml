@@ -162,6 +162,10 @@ jobs:
           smoke marque/analytics "cli cache adapters analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             check(typeof m.createAnalyticsCollector === "function" && m.parseEventLine(process.env.EVENT) !== null, "rejected a valid event");
             check(typeof m.parseAnalyticsEventLine === "function" && m.AGENT_OBSERVATION_SCHEMA === "marque.agent_observation.v1", "has no agent observation schema");
+            const exposure = m.createActionEvent({ ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/products", action: "check_stock", stage: "exposure", reader: "Claude-User", format: "markdown" });
+            check(m.ACTION_EVENT_SCHEMA === "marque.action.v1" && m.validateActionEvent(exposure).ok, "rejected a valid action event: " + JSON.stringify(exposure));
+            check(JSON.stringify(m.parseAnalyticsEventLine(m.serializeAnalyticsEvent(exposure))) === JSON.stringify(exposure), "changed an action event on the way through a JSON line");
+            check(m.createActionEvent({ ...exposure, action: "/api/availability" }) === null, "accepted an endpoint as an action alias");
             for (const name of ["createHttpSink", "createQueueSink", "createRedisQueue", "createSqsQueue", "createPostgresQueue", "createPostgresForwarder", "createAnalyticsIngressHandler", "createPostHogSink"]) check(!(name in m), "re-exports " + name);
           '
           smoke marque/analytics/http "cli cache adapters analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
@@ -216,9 +220,22 @@ jobs:
           ./node_modules/.bin/marque measure --help | grep -q 'marque measure'
           printf '%s\n' "$event" | ./node_modules/.bin/marque report --json > report.json
           node -e '
-            const { input, totals } = JSON.parse(require("fs").readFileSync("report.json", "utf8"));
+            const report = JSON.parse(require("fs").readFileSync("report.json", "utf8"));
+            const { input, totals } = report;
             if (totals.compact !== 1 || totals.compactShare !== 1 || input.invalidLines !== 0) throw new Error("unexpected report: " + JSON.stringify({ input, totals }));
+            if ("actions" in report) throw new Error("report has actions without action events");
             console.log("report ok");
+          '
+          # Action events are counted on their own and leave the reader totals alone.
+          exposure='{"schema":"marque.action.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/products","action":"check_stock","stage":"exposure","reader":"Claude-User","format":"markdown","outcome":null}'
+          outcome='{"schema":"marque.action.v1","ts":"2026-12-01T09:00:01Z","environment":"production","adapter":"custom","page":"/products","action":"check_stock","stage":"outcome","reader":"Claude-User","format":null,"outcome":"success"}'
+          printf '%s\n' "$event" "$exposure" "$outcome" | ./node_modules/.bin/marque report --json > report-actions.json
+          node -e '
+            const { input, totals, actions } = JSON.parse(require("fs").readFileSync("report-actions.json", "utf8"));
+            const readers = totals.compact !== 1 || totals.compactShare !== 1 || input.invalidLines !== 0;
+            const counted = input.actionEvents !== 2 || actions.schema !== "marque.action.v1" || actions.totals.stages.exposure !== 1 || actions.totals.stages.outcome !== 1 || actions.totals.outcomes.success !== 1;
+            if (readers || counted) throw new Error("unexpected action report: " + JSON.stringify({ input, totals, actions }));
+            console.log("action report ok");
           '
           cat > fixture.html <<'HTML'
           <!doctype html>

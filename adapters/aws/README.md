@@ -206,8 +206,40 @@ Lambda allows 4 KB for all environment variables together, and a list of actions
 | Stack parameter | `SiteActions` (default `false`) | Sets `MARQUE_ACTIONS_ENABLED` |
 | Lambda variable | `MARQUE_ACTIONS_ENABLED` | Exactly `true` uses the bundled list, if there is one. Unset, empty, `false`, or anything else is off, and the file is not opened |
 | Your own handler | `createHandler({ actions })` | Uses exactly this list. It reads neither the file nor the variable, see the [contract](lambda-url-v2.contract.md#site-actions) |
+| Stack parameter | `FetchHtmlForActions` (default `false`) | Sets `MARQUE_FETCH_HTML_FOR_ACTIONS`. Does nothing unless `SiteActions=true` |
+| Lambda variable | `MARQUE_FETCH_HTML_FOR_ACTIONS` | Exactly `true` asks an [origin that serves its own Markdown](#origins-that-serve-their-own-markdown) for HTML. Anything else is off |
+| Your own handler | `createHandler({ fetchHtmlForActions })` | The same as a boolean, default `false` |
+| Stack parameter | `ActionIds` (default `{}`) | Sets `MARQUE_ACTION_IDS`. Needs analytics |
+| Lambda variable | `MARQUE_ACTION_IDS` | JSON object from endpoint path to alias. [Counts the pages served with those actions](#count-the-actions-that-readers-see) |
+| Your own handler | `createHandler({ actionIds })` | The same as an object or a `Map`. It replaces the variable's |
 
 On a Lambda that you configure by hand, a zip with actions changes nothing by itself. To turn them on, set both `MARQUE_ACTIONS_ENABLED=true` and `MARQUE_SITE_ORIGIN`. With the first alone, every request is a `500 config-invalid`.
+
+### Origins that serve their own Markdown
+
+Some site builders choose a format by `Accept`, and answer a reader that names Markdown with their own `text/markdown`. Marque only rewrites HTML, so by default that answer passes through and **those readers never see the action**. To change that, add `FetchHtmlForActions=true`, normally together with `Markdown=true`:
+
+```sh
+sam deploy --template-file dist/template.yaml ... --parameter-overrides 'SiteOriginDomain=origin.example.com' \
+  'SiteActions=true' 'FetchHtmlForActions=true' 'Markdown=true' 'PublicSiteOrigin=https://www.example.com'
+```
+
+It needs no new build. The Lambda then asks your origin for `Accept: text/html`, but only when all of these hold:
+
+- the request is one Marque may rewrite, and actions are on
+- this exact page has an action
+- the request's `Accept` names `text/markdown`
+- it is not conditional (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`)
+- it is not signed (`Signature`, `Signature-Input`, `Signature-Agent`)
+
+Every other request keeps its own `Accept`. Core always sees the original one, so a reader that prefers Markdown gets Marque's Markdown with the action, within the [limits](#limits) below.
+
+Know the tradeoffs before you turn it on:
+
+- With `Markdown=false`, those readers get compact HTML instead of your origin's Markdown.
+- If core cannot rewrite the page, for example because it is over 1 MiB, not public, or an empty JavaScript shell, they get your origin's full HTML, not its Markdown.
+
+To undo only this, deploy with `FetchHtmlForActions=false`. With `SiteActions=false` it does nothing, so you can leave it on.
 
 ### Turn them off
 
@@ -228,7 +260,7 @@ None of these needs a cache invalidation.
 - **By default, only the three named readers see it.** People, crawlers, and requests that Marque passes through, such as one with a cookie or a query string, get your page as it is.
 - **With [`--markdown-by-accept`](#opt-in-agent-routing) and `Markdown=true`, other eligible clients that prefer Markdown can see it too.** They get Markdown with the action if that fits, ordinary Markdown without it if only that is smaller than the original, or else your origin's page. They never get compact HTML, with or without the action.
 - **A form that the page already has wins.** An action with the same endpoint as one of the page's own forms is not added again.
-- **Analytics does not change.** Events never name an action, and calls to the endpoint are not counted.
+- **Analytics does not count actions unless you ask it to.** `marque.response.v1` and `marque.agent_observation.v1` stay the same with or without actions, and never name one. With [`ActionIds`](#count-the-actions-that-readers-see) and analytics on, a separate `marque.action.v1` event also counts each page served with an action, by an alias that you choose. Calls to the endpoint are your site's own to count: Marque never sees them.
 
 ## Opt-in agent routing
 
@@ -322,6 +354,7 @@ The Lambda then writes one `marque.response.v1` JSON line per counted request to
 | `AnalyticsEnv` | `MARQUE_ANALYTICS_ENV` | `production` (default) or `test`. Use `test` on staging, because smoke tests send real reader requests. |
 | `AnalyticsPageAliases` | `MARQUE_ANALYTICS_PAGE_ALIASES` | JSON object from enrolled path to page ID, such as `{"/pricing":"pricing"}`. Invalid JSON and invalid aliases are ignored. |
 | `Metrics` | `MARQUE_METRICS` | `true` adds the serving metrics below to each event. Default `false`. It does nothing without analytics. |
+| `ActionIds` | `MARQUE_ACTION_IDS` | JSON object from an action's endpoint path to an alias. Adds [`marque.action.v1` events](#count-the-actions-that-readers-see). Default `{}`, which is off. |
 
 Setting `MARQUE_ANALYTICS_ENABLED=false` on the function also turns the lines off.
 
@@ -347,6 +380,39 @@ With `Metrics=true`, each event also carries a `metrics` object:
 **Only requests that reach the Lambda are counted.** The CloudFront function sends browsers, crawlers, `HEAD`, and any reader request with cookies, credentials, a query string, a conditional header, or another bypass header straight to your site, so none of those appear. [`--observe-agents`](#opt-in-agent-routing) adds other agents, within the same limits. Compact share, `compact / (compact + original)`, therefore covers eligible reader requests, not all reader traffic. Requests the Lambda rejects before contacting your origin, such as an unsigned call, are not counted either.
 
 A path containing `<`, `>`, `"`, a backtick, or non-ASCII characters is not a safe page ID, so its requests are not counted even with an alias.
+
+### Count the actions that readers see
+
+With [site actions](#opt-in-site-actions) on, `ActionIds` gives an action an alias for analytics, by its endpoint path:
+
+```sh
+sam deploy --template-file dist/template.yaml ... --parameter-overrides 'SiteOriginDomain=origin.example.com' \
+  'SiteActions=true' 'PublicSiteOrigin=https://www.example.com' 'AnalyticsJson=true' \
+  'ActionIds="{\"/api/availability\":\"check_stock\"}"'
+```
+
+The SAM CLI needs the inner quotes escaped like this. A value that arrives damaged is ignored without an error, so check that `MARQUE_ACTION_IDS` on the reader function reads `{"/api/availability":"check_stock"}`.
+
+Each page served with that action then adds one `marque.action.v1` event, next to the unchanged `marque.response.v1`:
+
+```json
+{"schema":"marque.action.v1","ts":"2026-12-21T17:51:16Z","environment":"production","adapter":"aws","page":"/products","action":"check_stock","stage":"exposure","reader":"Claude-User","format":"html","outcome":null}
+```
+
+- **It counts pages served, not calls.** `stage` is always `exposure` here. Your site runs the endpoint, so it counts calls, results, and conversions itself, for example with the [same schema](../../analytics/README.md#action-events). Nothing joins these counts to one another or to a person.
+- **Only what was served counts.** A page without room for its action, an original page, an error, and a timeout add nothing.
+- **Only aliases leave the Lambda.** An event never holds an endpoint, URL, parameter, header, or personal data. An action without an alias is not counted, and its endpoint is never used instead.
+- **An alias** is up to 64 lowercase letters, digits, `_`, and `-`, starting with a letter. Invalid JSON and invalid entries are ignored, and never affect a page.
+- **`reader` is `null`** for a client that got Markdown through [`--markdown-by-accept`](#opt-in-agent-routing). It is counted even without `--observe-agents`.
+- **JSON lines and [durable analytics](#durable-analytics-with-sqs-and-optional-sns) both carry it**, over SQS and SNS. The stack is refused with `ActionIds` and neither of them. Your collector must accept `marque.action.v1`.
+
+To read these lines in CloudWatch Logs, use the commands below with `marque.action.v1` as the schema. You can pipe them into `marque report` too, which summarizes action events separately from reader responses. Or query them in Logs Insights:
+
+```
+filter schema = "marque.action.v1" and environment = "production"
+| stats count(*) as exposures by page, action, reader, format
+| sort exposures desc
+```
 
 ### Read the events
 
@@ -383,7 +449,7 @@ The template pins `LoggingConfig: LogFormat: Text`, and the handler writes lines
 
 ### In code
 
-A custom handler can pass `analytics` to `createHandler()`: a function that receives each event, or an options object (`onEvent`, `sinks`, `jsonLog`, `pageAliases`, `environment`). `writeLine` replaces the stdout writer. Responses never wait for a sink, and Lambda can freeze as soon as the response is sent, so delivery is best effort. Prefer the JSON lines, or `durableAnalytics`, to a sink that makes its own network call, which has more time to be cut off.
+A custom handler can pass `analytics` to `createHandler()`: a function that receives each event, or an options object (`onEvent`, `sinks`, `jsonLog`, `pageAliases`, `actionIds`, `environment`). `writeLine` replaces the stdout writer. Responses never wait for a sink, and Lambda can freeze as soon as the response is sent, so delivery is best effort. Prefer the JSON lines, or `durableAnalytics`, to a sink that makes its own network call, which has more time to be cut off.
 
 `durableAnalytics` queues each event before the response is returned. It takes a queue URL, a topic ARN, your own send callback, or any [queue driver](../../analytics/QUEUE.md#write-your-own-driver). See the [contract](lambda-url-v2.contract.md#durable-analytics).
 
@@ -455,10 +521,11 @@ In this stack, the visibility timeout alone sets when SQS delivers a failed even
 Lambda freezes once a response is returned, so the reader waits for SQS or SNS to confirm the event first. The page is already finished by then, and nothing the queue does can change it.
 
 - The wait ends after `AnalyticsEnqueueTimeoutMs`, or 250 ms before the Lambda timeout if that comes first (`minRemainingMs`). With less time than that left, the page is returned at once.
+- This is one wait for the whole request. With `ActionIds`, the events of a page are sent at the same time and share it, so more actions do not make it longer.
 - The first event in a new Lambda environment also loads the AWS SDK and opens a connection, within the same limit. That event can be lost if the limit is too low. We have not measured this on AWS: watch for `queue_timeout` in the log before you lower the limit.
 - **An event that could not be queued is lost.** Durability starts when SQS or SNS confirms.
 
-Each lost event writes one JSON line to the reader's stderr, and so to its log group:
+Each lost event, including a lost action event, writes one JSON line to the reader's stderr, and so to its log group:
 
 ```json
 {"source":"marque-aws-reader","level":"error","code":"analytics_enqueue_failed","driver":"sqs","reason":"queue_timeout","retryable":true,"timedOut":true,"attempts":1}
@@ -568,6 +635,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 ```
 
 - **Regional Lambda for body access.** CloudFront Functions and Lambda@Edge response triggers cannot read origin response bodies. A regional Lambda fetches the approved origin itself and scales to zero while idle.
+- **Reader memory and CPU.** The stack parameter `ReaderMemorySize` sets the reader Lambda's memory: 256 MB by default, or any whole number from 128 to 10240 that your account and region support. It changes neither the consumer Lambda nor any environment variable. Lambda allocates CPU in proportion to memory, so if your pages are large, try a few sizes and compare `processingUs` ([analytics](#opt-in-response-analytics) with `Metrics=true`) and `Duration` in Lambda's `REPORT` log line with the cost in GB-seconds, memory × billed duration. More memory can cut the time when processing dominates. When waiting for your origin dominates, it mostly raises the GB-seconds.
 - **No shared cache on enrolled paths.** `Managed-CachingDisabled` prevents browser and reader responses from mixing in either order. Every OAC Lambda response also returns `Cache-Control: private, no-store`, including unoptimized fallbacks, so even a custom cache policy partitioned by `x-marque-variant` keeps the `reader` and `observe` partitions empty.
 - **Reader eligibility.** The viewer-request function routes to `reader` only when the request is a `GET` on an exact case-sensitive enrolled path, carries an empty query string (bare `?` counts as empty in both layers), matches `core.isReader`, has no cookies, no `Authorization` or `Proxy-Authorization`, none of `core.UNSAFE_REQUEST_HEADERS` (including preview, bypass, and the 7 Next.js/RSC headers read from core at build time), none of the conditional headers below, no `x-marque-origin-fetch` loop guard, and a well-formed `Cache-Control` without a `no-transform` directive. [Agent routing](#opt-in-agent-routing) replaces only the `core.isReader` condition. Any exception or malformed header falls back to `origin`.
 - **Conditional requests.** A request with `If-Match`, `If-None-Match`, `If-Modified-Since`, or `If-Unmodified-Since` is never optimized, because a compact copy has no `ETag` or `Last-Modified` of its own. The viewer-request function sends it straight to your site origin, which answers `304`, `412`, or the full page. If one reaches the Lambda anyway, the Lambda passes it through with those four headers and returns your origin's answer. It never sends them on a request it may optimize.

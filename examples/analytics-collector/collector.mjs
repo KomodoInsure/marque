@@ -12,6 +12,10 @@
 // the journal, but go to agent-observations.jsonl instead of events.jsonl, which
 // stays a file of marque.response.v1 events only.
 //
+// With `includeActions` it also takes marque.action.v1 events. They share the
+// journal too, and go to actions.jsonl. The two options are independent. Without its
+// option, a schema is a 400, so it can never end up in events.jsonl.
+//
 // No token, path, URL, header, body or error text reaches a response, a log
 // entry or an error message.
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -23,8 +27,8 @@ import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IDEMPOTENCY_KEY_HEADER, isValidBearerToken, isValidIdempotencyKey } from "../../analytics/http.mjs";
 import {
-  AGENT_OBSERVATION_SCHEMA, canonicalizeAnalyticsEvent, canonicalizeEvent, EVENT_SCHEMA, isSafeRoutePath, serializeAnalyticsEvent, serializeEvent,
-  validateAnalyticsEvent, validateEvent,
+  ACTION_EVENT_SCHEMA, AGENT_OBSERVATION_SCHEMA, canonicalizeActionEvent, canonicalizeAgentObservationEvent, canonicalizeEvent,
+  EVENT_SCHEMA, isSafeRoutePath, validateActionEvent, validateAgentObservationEvent, validateEvent,
 } from "../../analytics/schema.mjs";
 
 export const DEFAULT_COLLECTOR_OPTIONS = Object.freeze({
@@ -35,6 +39,7 @@ export const DEFAULT_COLLECTOR_OPTIONS = Object.freeze({
   maxBodyBytes: 4096,
   requestTimeoutMs: 5000,
   observeAgents: false,
+  includeActions: false,
 });
 
 const MAX_BODY_BYTES_LIMIT = 1024 * 1024;
@@ -69,8 +74,9 @@ const USAGE_ERRORS = Object.freeze({
   invalid_max_body_bytes: `--max-body-bytes must be an integer from 1 to ${MAX_BODY_BYTES_LIMIT}`,
 });
 
-/** The message of `corrupt_events` when it is the other projection that is damaged. */
+/** The messages of `corrupt_events` when it is one of the other projections that is damaged. */
 const CORRUPT_OBSERVATIONS = "agent-observations.jsonl does not match journal.jsonl; nothing was changed";
+const CORRUPT_ACTIONS = "actions.jsonl does not match journal.jsonl; nothing was changed";
 
 /** An expected failure. Its code and message are fixed and safe to print. */
 export class CollectorError extends Error {
@@ -275,16 +281,50 @@ function createDirectoryLock(dir) {
 // ---------------------------------------------------------------------------
 // Store
 
-/** How events are checked and written: marque.response.v1 only, or both schemas. */
-const RESPONSES_ONLY = Object.freeze({ validate: validateEvent, canonicalize: canonicalizeEvent, serialize: serializeEvent });
-const BOTH_SCHEMAS = Object.freeze({
-  validate: validateAnalyticsEvent, canonicalize: canonicalizeAnalyticsEvent, serialize: serializeAnalyticsEvent,
-});
-const contractFor = observeAgents => (observeAgents ? BOTH_SCHEMAS : RESPONSES_ONLY);
+/** Whether a value says it has this schema. False when reading it throws: validateEvent() then refuses it. */
+function hasSchema(value, schema) {
+  try {
+    return value?.schema === schema;
+  } catch {
+    return false;
+  }
+}
+const isObservation = value => hasSchema(value, AGENT_OBSERVATION_SCHEMA);
+const isAction = value => hasSchema(value, ACTION_EVENT_SCHEMA);
+
+const RESPONSE_CONTRACT = Object.freeze({ validate: validateEvent, canonicalize: canonicalizeEvent });
+const OBSERVATION_CONTRACT = Object.freeze({ validate: validateAgentObservationEvent, canonicalize: canonicalizeAgentObservationEvent });
+const ACTION_CONTRACT = Object.freeze({ validate: validateActionEvent, canonicalize: canonicalizeActionEvent });
+
+/**
+ * How events are checked and written: marque.response.v1, and the schemas that are
+ * turned on. Not validateAnalyticsEvent() and its siblings, which take every schema
+ * of the contract, also one this store has no file for.
+ */
+function contractFor({ observeAgents, includeActions }) {
+  const contractOf = value => {
+    if (observeAgents && isObservation(value)) return OBSERVATION_CONTRACT;
+    if (includeActions && isAction(value)) return ACTION_CONTRACT;
+    return RESPONSE_CONTRACT;
+  };
+  const canonicalize = value => contractOf(value).canonicalize(value);
+  return {
+    validate: value => contractOf(value).validate(value),
+    canonicalize,
+    serialize(value) {
+      const canonical = canonicalize(value);
+      return canonical === null ? null : JSON.stringify(canonical);
+    },
+  };
+}
 
 /** Which schema a canonical line has. `schema` is always its first key. */
+const RESPONSE_PREFIX = `{"schema":${JSON.stringify(EVENT_SCHEMA)},`;
 const OBSERVATION_PREFIX = `{"schema":${JSON.stringify(AGENT_OBSERVATION_SCHEMA)},`;
+const ACTION_PREFIX = `{"schema":${JSON.stringify(ACTION_EVENT_SCHEMA)},`;
+const isResponseLine = canonicalLine => canonicalLine.startsWith(RESPONSE_PREFIX);
 const isObservationLine = canonicalLine => canonicalLine.startsWith(OBSERVATION_PREFIX);
+const isActionLine = canonicalLine => canonicalLine.startsWith(ACTION_PREFIX);
 
 const encodeEvent = canonicalLine => Buffer.from(`${canonicalLine}\n`);
 const encodeRecord = (key, canonicalLine) => Buffer.from(`{"k":${JSON.stringify(key)},"e":${canonicalLine}}\n`);
@@ -314,13 +354,14 @@ function journaledLine(line, { k: key, e: event }, canonicalLine) {
 
 /**
  * Rebuild the dedup index and what each projection must hold. Any bad complete
- * line, wherever it is, is corruption. So is an observation when `serialize` is
- * for responses only: a collector must not drop events it has confirmed.
+ * line, wherever it is, is corruption. So is an observation or action that
+ * `serialize` does not take: a collector must not drop events it has confirmed.
  */
 function parseJournal(bytes, serialize) {
   const committed = new Map(); // key -> digest
   const projectedEvents = [];
   const projectedObservations = [];
+  const projectedActions = [];
   const { lines, end } = completeLines(bytes);
   for (const line of lines) {
     let record;
@@ -340,9 +381,11 @@ function parseJournal(bytes, serialize) {
     if (known !== undefined) throw new CollectorError("corrupt_journal");
     committed.set(record.k, digest);
     // A projection has the same bytes as the journal.
-    (isObservationLine(canonicalLine) ? projectedObservations : projectedEvents).push(storedLine);
+    if (isObservationLine(canonicalLine)) projectedObservations.push(storedLine);
+    else if (isActionLine(canonicalLine)) projectedActions.push(storedLine);
+    else projectedEvents.push(storedLine);
   }
-  return { committed, projectedEvents, projectedObservations, end };
+  return { committed, projectedEvents, projectedObservations, projectedActions, end };
 }
 
 /** Check that the complete lines of a projection are exactly the first of the events it must hold, byte for byte. */
@@ -361,6 +404,8 @@ const DEFAULT_FS_OPS = Object.freeze({
   syncEvents: handle => handle.sync(),
   writeObservations: writeFully,
   syncObservations: handle => handle.sync(),
+  writeActions: writeFully,
+  syncActions: handle => handle.sync(),
 });
 
 /**
@@ -370,12 +415,18 @@ const DEFAULT_FS_OPS = Object.freeze({
  * @param {string} options.dataDir created if missing
  * @param {boolean} [options.observeAgents] also store marque.agent_observation.v1
  *   events, in agent-observations.jsonl. Without it, a journal that holds one is refused
+ * @param {boolean} [options.includeActions] the same for marque.action.v1 events, in actions.jsonl
  * @param {Partial<typeof DEFAULT_FS_OPS>} [options.fsOps]
  */
-export function createCollectorStore({ dataDir, observeAgents = DEFAULT_COLLECTOR_OPTIONS.observeAgents, fsOps } = {}) {
+export function createCollectorStore({
+  dataDir,
+  observeAgents = DEFAULT_COLLECTOR_OPTIONS.observeAgents,
+  includeActions = DEFAULT_COLLECTOR_OPTIONS.includeActions,
+  fsOps,
+} = {}) {
   if (typeof dataDir !== "string" || dataDir === "") throw new CollectorError("missing_data_dir");
-  if (typeof observeAgents !== "boolean") throw new CollectorError("invalid_options");
-  const { serialize } = contractFor(observeAgents);
+  if (typeof observeAgents !== "boolean" || typeof includeActions !== "boolean") throw new CollectorError("invalid_options");
+  const { serialize } = contractFor({ observeAgents, includeActions });
   const dir = resolvePath(dataDir); // Also drops a trailing slash, which would make lstat follow a symlink.
   const ops = { ...DEFAULT_FS_OPS, ...fsOps };
   const lock = createDirectoryLock(dir);
@@ -385,7 +436,8 @@ export function createCollectorStore({ dataDir, observeAgents = DEFAULT_COLLECTO
   const journal = newFile("journal.jsonl", ops.writeJournal, ops.syncJournal);
   const events = newFile("events.jsonl", ops.writeEvents, ops.syncEvents);
   const observations = observeAgents ? newFile("agent-observations.jsonl", ops.writeObservations, ops.syncObservations) : null;
-  const files = [journal, events, observations].filter(file => file !== null);
+  const actions = includeActions ? newFile("actions.jsonl", ops.writeActions, ops.syncActions) : null;
+  const files = [journal, events, observations, actions].filter(file => file !== null);
 
   let isOpen = false;
   let committed = new Map(); // key -> digest, for events durable in the journal and their projection
@@ -451,17 +503,22 @@ export function createCollectorStore({ dataDir, observeAgents = DEFAULT_COLLECTO
     const journalBytes = await readExisting(journal);
     const eventsBytes = await readExisting(events);
     const observationsBytes = observations === null ? null : await readExisting(observations);
+    const actionsBytes = actions === null ? null : await readExisting(actions);
     const parsed = parseJournal(journalBytes ?? Buffer.alloc(0), serialize);
     const hasJournal = journalBytes !== null;
     const checkedEvents = checkProjection(events, eventsBytes, parsed.projectedEvents, hasJournal);
     const checkedObservations = observations === null
       ? null
       : checkProjection(observations, observationsBytes, parsed.projectedObservations, hasJournal, CORRUPT_OBSERVATIONS);
+    const checkedActions = actions === null
+      ? null
+      : checkProjection(actions, actionsBytes, parsed.projectedActions, hasJournal, CORRUPT_ACTIONS);
 
     await createIfMissing(journal);
     const journalTruncatedBytes = await keepPrefix(journal, journalBytes?.byteLength ?? 0, parsed.end);
     const restoredEvents = await restoreProjection(checkedEvents);
     const restoredObservations = checkedObservations === null ? null : await restoreProjection(checkedObservations);
+    const restoredActions = checkedActions === null ? null : await restoreProjection(checkedActions);
     await syncDirectory(dir);
 
     committed = parsed.committed;
@@ -474,6 +531,10 @@ export function createCollectorStore({ dataDir, observeAgents = DEFAULT_COLLECTO
       ...(restoredObservations !== null && {
         observationsTruncatedBytes: restoredObservations.truncatedBytes,
         observationsReplayed: restoredObservations.replayed,
+      }),
+      ...(restoredActions !== null && {
+        actionsTruncatedBytes: restoredActions.truncatedBytes,
+        actionsReplayed: restoredActions.replayed,
       }),
     };
   }
@@ -502,11 +563,17 @@ export function createCollectorStore({ dataDir, observeAgents = DEFAULT_COLLECTO
     file.dirty = false;
   }
 
+  /** The file for a line that commit() or parseJournal() has let through. */
+  function projectionFor(canonicalLine) {
+    if (isObservationLine(canonicalLine)) return observations;
+    return isActionLine(canonicalLine) ? actions : events;
+  }
+
   /** Copy journaled events to their projections in journal order. A failure leaves the rest pending. */
   async function flushPending() {
     while (pendingProjection.size > 0) {
       const [key, { digest, canonicalLine }] = pendingProjection.entries().next().value;
-      await append(isObservationLine(canonicalLine) ? observations : events, encodeEvent(canonicalLine));
+      await append(projectionFor(canonicalLine), encodeEvent(canonicalLine));
       committed.set(key, digest); // Before the delete, so commit() always finds the key in one of them.
       pendingProjection.delete(key);
     }
@@ -528,14 +595,16 @@ export function createCollectorStore({ dataDir, observeAgents = DEFAULT_COLLECTO
     journalPath: journal.path,
     eventsPath: events.path,
     observationsPath: observations?.path ?? null,
+    actionsPath: actions?.path ?? null,
 
     /**
      * Lock the directory, then recover and open the files. Only an unterminated
      * final line is dropped. Any other damage throws and leaves every file as it
-     * was. `events` counts all stored events, and the last two fields are only there
-     * with `observeAgents`.
+     * was. `events` counts all stored events. The `observations` fields are only there
+     * with `observeAgents`, and the `actions` fields only with `includeActions`.
      * @returns {Promise<{ events: number, journalTruncatedBytes: number, eventsTruncatedBytes: number, eventsReplayed: number,
-     *   observationsTruncatedBytes?: number, observationsReplayed?: number }>}
+     *   observationsTruncatedBytes?: number, observationsReplayed?: number,
+     *   actionsTruncatedBytes?: number, actionsReplayed?: number }>}
      */
     async open() {
       try {
@@ -559,13 +628,20 @@ export function createCollectorStore({ dataDir, observeAgents = DEFAULT_COLLECTO
      * Store one event under its key. Resolves once the event is durable in the
      * journal and its projection, and rejects when it is not.
      * @param {string} key a valid Idempotency-Key
-     * @param {string} canonicalLine from serializeEvent(), or with `observeAgents` from serializeAnalyticsEvent()
+     * @param {string} canonicalLine a marque.response.v1 event in canonical key order, as from
+     *   serializeEvent(), or with `observeAgents` also a marque.agent_observation.v1, or with
+     *   `includeActions` also a marque.action.v1. Rejects for any other
      * @returns {Promise<{ status: "created" | "duplicate" | "conflict" }>}
      */
     async commit(key, canonicalLine) {
       if (!isOpen) throw new CollectorError("storage_error");
       // Journaling it would leave a directory that this store cannot open again.
-      if (observations === null && isObservationLine(canonicalLine)) throw new CollectorError("storage_error");
+      const isStorable = typeof canonicalLine === "string" && (
+        isResponseLine(canonicalLine) ||
+        (observations !== null && isObservationLine(canonicalLine)) ||
+        (actions !== null && isActionLine(canonicalLine))
+      );
+      if (!isStorable) throw new CollectorError("storage_error");
       const digest = sha256Hex(canonicalLine);
       if (committed.has(key)) return { status: committed.get(key) === digest ? "duplicate" : "conflict" };
       // The journaled event owns the key. A different one must not become the leader that its retries are compared with.
@@ -654,9 +730,12 @@ function readBody(req, maxBodyBytes, timeoutMs) {
 
 const isIntegerIn = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 
-function checkServerOptions({ host, port, ingestPath, healthPath, maxBodyBytes, requestTimeoutMs, observeAgents, onLog }) {
+function checkServerOptions({
+  host, port, ingestPath, healthPath, maxBodyBytes, requestTimeoutMs, observeAgents, includeActions, onLog,
+}) {
   return (
     typeof observeAgents === "boolean" &&
+    typeof includeActions === "boolean" &&
     typeof host === "string" && host !== "" &&
     isIntegerIn(port, 0, 65_535) &&
     isSafeRoutePath(ingestPath) &&
@@ -675,8 +754,8 @@ const isOptionalFunction = value => value === undefined || typeof value === "fun
  * filled in. Errors a custom open() or close() throws are replaced, since their
  * text could hold a URL or a credential. ingest() does the same for commit().
  */
-function resolveStore({ store, dataDir, observeAgents, fsOps }) {
-  if (store === undefined) return createCollectorStore({ dataDir, observeAgents, fsOps });
+function resolveStore({ store, dataDir, observeAgents, includeActions, fsOps }) {
+  if (store === undefined) return createCollectorStore({ dataDir, observeAgents, includeActions, fsOps });
   const isUsable =
     store !== null && typeof store === "object" &&
     typeof store.commit === "function" && isOptionalFunction(store.open) && isOptionalFunction(store.close);
@@ -695,6 +774,7 @@ function resolveStore({ store, dataDir, observeAgents, fsOps }) {
     journalPath: store.journalPath ?? null,
     eventsPath: store.eventsPath ?? null,
     observationsPath: store.observationsPath ?? null,
+    actionsPath: store.actionsPath ?? null,
     open: () => guarded(() => (store.open === undefined ? nothingRecovered : store.open())),
     commit: (key, canonicalLine, event) => store.commit(key, canonicalLine, event),
     close: () => guarded(() => store.close?.()),
@@ -710,7 +790,8 @@ function resolveStore({ store, dataDir, observeAgents, fsOps }) {
  * "duplicate" only once the event is durable: these become the ACK, after which
  * the sender forgets the event. Anything else but "conflict" is a 503, so the
  * sender retries. With `observeAgents` the event can also be a
- * marque.agent_observation.v1, which has no `reader`: tell them apart by `schema`.
+ * marque.agent_observation.v1, and with `includeActions` a marque.action.v1: tell
+ * them apart by `schema`.
  *
  * close() may run while a commit() is still pending, and should wait for it. An
  * open() that rejects cleans up after itself.
@@ -722,6 +803,7 @@ function resolveStore({ store, dataDir, observeAgents, fsOps }) {
  * @property {string} [journalPath]
  * @property {string} [eventsPath]
  * @property {string} [observationsPath]
+ * @property {string} [actionsPath]
  */
 
 /**
@@ -738,6 +820,7 @@ function resolveStore({ store, dataDir, observeAgents, fsOps }) {
  * @param {number} [options.requestTimeoutMs] limit for receiving one request body
  * @param {boolean} [options.observeAgents] also accept marque.agent_observation.v1 events. By default they
  *   are a 400, like any other event that is not a marque.response.v1
+ * @param {boolean} [options.includeActions] the same for marque.action.v1 events
  * @param {(entry: { method: string | null, route: string, status: number | null, outcome: string,
  *   error: string | null, reason: string | null, durationMs: number }) => unknown} [options.onLog]
  * @param {Partial<typeof DEFAULT_FS_OPS>} [options.fsOps] fault injection for tests
@@ -748,7 +831,7 @@ export function createCollectorServer(options) {
   if (!checkServerOptions(config)) throw new CollectorError("invalid_options");
   const { host, port, ingestPath, healthPath, maxBodyBytes, requestTimeoutMs, onLog } = config;
   const expectedDigest = sha256(config.token);
-  const { validate, canonicalize, serialize } = contractFor(config.observeAgents);
+  const { validate, canonicalize, serialize } = contractFor(config);
   const store = resolveStore(config);
   const activeResponses = new WeakMap(); // socket -> how many of its requests are not fully received and answered
   let closing = null;
@@ -899,6 +982,7 @@ export function createCollectorServer(options) {
     journalPath: store.journalPath,
     eventsPath: store.eventsPath,
     observationsPath: store.observationsPath,
+    actionsPath: store.actionsPath,
 
     /** Recover the store, then start listening. */
     async listen() {
@@ -950,6 +1034,8 @@ Options:
   --max-body-bytes <n>   default ${DEFAULT_COLLECTOR_OPTIONS.maxBodyBytes}
   --observe-agents       also accept marque.agent_observation.v1 events, and store
                          them in <dir>/agent-observations.jsonl
+  --include-actions      also accept marque.action.v1 events, and store them in
+                         <dir>/actions.jsonl
   -h, --help             Show this help
 
 Exit codes:
@@ -965,7 +1051,10 @@ const OPTION_NAMES = new Map([
   ["--max-body-bytes", "maxBodyBytes"],
 ]);
 /** Options that take no value. */
-const FLAG_NAMES = new Map([["--observe-agents", "observeAgents"]]);
+const FLAG_NAMES = new Map([
+  ["--observe-agents", "observeAgents"],
+  ["--include-actions", "includeActions"],
+]);
 
 function parseInteger(text, min, max, code) {
   const value = /^\d{1,9}$/.test(text) ? Number(text) : NaN;
@@ -1020,6 +1109,7 @@ export function parseCollectorArgs(argv, env = {}) {
       given.maxBodyBytes ?? String(defaults.maxBodyBytes), 1, MAX_BODY_BYTES_LIMIT, "invalid_max_body_bytes",
     ),
     observeAgents: given.observeAgents ?? defaults.observeAgents,
+    includeActions: given.includeActions ?? defaults.includeActions,
   };
 }
 
@@ -1083,13 +1173,15 @@ export async function runCollector(argv, io = {}) {
     });
     const { url, recovery } = await collector.listen();
     const { events, journalTruncatedBytes, eventsTruncatedBytes, eventsReplayed } = recovery;
-    const { observationsTruncatedBytes = 0, observationsReplayed = 0 } = recovery;
+    const { observationsTruncatedBytes = 0, observationsReplayed = 0, actionsTruncatedBytes = 0, actionsReplayed = 0 } = recovery;
     const hasRestoredObservations = observationsTruncatedBytes + observationsReplayed > 0;
-    if (journalTruncatedBytes + eventsTruncatedBytes + eventsReplayed > 0 || hasRestoredObservations) {
+    const hasRestoredActions = actionsTruncatedBytes + actionsReplayed > 0;
+    if (journalTruncatedBytes + eventsTruncatedBytes + eventsReplayed > 0 || hasRestoredObservations || hasRestoredActions) {
       stderr.write(
         `marque collector: recovered from an interrupted write: dropped ${journalTruncatedBytes} journal and ` +
           `${eventsTruncatedBytes} events bytes, restored ${eventsReplayed} events` +
-          `${hasRestoredObservations ? `; dropped ${observationsTruncatedBytes} agent-observations bytes, restored ${observationsReplayed}` : ""}\n`,
+          `${hasRestoredObservations ? `; dropped ${observationsTruncatedBytes} agent-observations bytes, restored ${observationsReplayed}` : ""}` +
+          `${hasRestoredActions ? `; dropped ${actionsTruncatedBytes} actions bytes, restored ${actionsReplayed}` : ""}\n`,
       );
     }
     stdout.write(`marque collector: listening on ${url} with ${events} stored events\n`);

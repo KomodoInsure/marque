@@ -15,11 +15,12 @@ Markdown lives in `core/` under the same rules. `core/negotiation.mjs` decides w
 Operators can also configure actions: read-only `GET` endpoints on their own site that Marque describes on enrolled pages. Marque never calls them. Keep these rules:
 
 - **Core validates and renders.** `prepareActions` and `previewActions` in `core/actions.mjs` use Web APIs only. An adapter passes the configuration through and never writes its own validator or markup.
-- **Off means unchanged.** With `actions` left out, `undefined` or `[]`, default serving stays exactly as it is. `null` is an error. `marque.response.v1` does not change either way.
+- **Off means unchanged.** With `actions` left out, `undefined` or `[]`, default serving stays exactly as it is. `null` is an error. `marque.response.v1` and `marque.agent_observation.v1` do not change either way.
 - **The public origin is explicit.** Require `url` or `siteOrigin` even without Markdown. Never fall back to a private backend origin or the `Host` header.
 - **The result is always strictly smaller than the original.** When compact HTML cannot carry the action (`over_budget`, `unsafe_document_structure` and so on), hosts that render per request serve HTML readers the ordinary compact HTML without it, or the original if that is not smaller either, and `optimize()` tells `onActions` why. Builds fail instead, and leave no variant without the action.
 - **Markdown with the action may be larger than compact HTML without it.** This applies only per request, when compact HTML cannot carry the action. A reader that prefers Markdown then gets the Markdown that has it whenever that is strictly smaller than the original, as a `markdownByAccept` client does. In every other case, with no action configured or with both formats or neither carrying it, a reader's Markdown must be smaller than both the original and the compact HTML.
 - **Markdown never replaces HTML that has more.** When only the Markdown cannot carry the action, a named reader gets the compact HTML that does. A client that qualifies only through `markdownByAccept` never gets compact HTML. It gets smaller Markdown without the action, or the original. On a build-time host it always gets the original, because the build skips that page's Markdown and says why.
+- **`onActionDelivery` reports what was added.** `optimize()` and `optimizeHtml()` call `onActionDelivery({ endpoint, format })` once for each configured action in the page they return, in configured order, after a successful rewrite. `endpoint` is the root-relative path exactly as configured. Native forms, duplicates and skipped actions never trigger it, its errors never affect serving, and `onActions` stays as it was.
 - **Configured paths bypass `marque/cache`.** A page stored without the action must never replace one that has it.
 - **Custom converters keep the action.** They must not silently drop or change it on a configured path. Use core there, or verify the actual output.
 - **The overlay stays at five modules and `PREBUILT-ACTIONS.md`.** Do not add to `VERCEL_OVERLAY_PACKAGE_FILES` for this.
@@ -54,6 +55,13 @@ A `marque.response.v1` event has ten keys, and may carry one more, `metrics`, ho
 
 Other observed agents get their own event, `marque.agent_observation.v1`, with `agent` in place of `reader`. In PostHog it is `marque_agent_observation`, personless and with its own `distinct_id`, beside `marque_reader_response`. Never add the two together: reader totals and compact share cover the three named readers only. Neither event ever records raw request headers or private data.
 
+Configured actions have a third event, `marque.action.v1`. It is additive and has its own opt-in, so turning it on changes neither of the other two. Its `stage` is `exposure`, `invocation`, `outcome` or `conversion`. `analytics/schema.mjs` exports `ACTION_EVENT_SCHEMA`, `createActionEvent`, `validateActionEvent` and `canonicalizeActionEvent`, and `analytics/index.mjs` re-exports them and adds `createActionPublisher` and `emitActionEvent`. In PostHog it is `marque_action`, personless and with a separate `distinct_id` per stage, so stages are never joined into a funnel. Keep these rules:
+
+- **Marque displays, the publisher executes.** Marque only shows approved actions, and may emit `exposure`. The publisher runs the endpoint and records `invocation`, `outcome` and `conversion`. Marque never infers them.
+- **Actions go by alias.** `action` is a safe alias the publisher maps to the exact configured endpoint path. Without one, emit nothing. Never fall back to the endpoint.
+- **Counts stay independent.** Never join stages to a person or to each other, and never present a difference between them as user attribution.
+- **No private data.** Raw endpoints, URLs, query parameters, raw headers, user IDs, lead data and any other PII stay out.
+
 Three details are easy to get wrong:
 
 - **Reasons.** The reason list of `marque.response.v1` is closed and unchanged since `0.3.0`. When core turns a named reader down for `navigation_request`, `interactive_agent`, `crawler_not_eligible`, `ambiguous_agent` or `signed_browser_hint`, the event says `request_bypass`. `marque.agent_observation.v1` carries those five as they are, plus `markdown_not_preferred` and `markdown_unavailable`.
@@ -69,7 +77,7 @@ Every adapter follows this checklist.
 - Route the exact enrolled paths only.
 - Pass browser page loads, listed crawlers, non-`GET` requests, query strings, unsafe headers and ineligible responses through unchanged.
 - Send compact pages with `Cache-Control: private, no-store` and `User-Agent` in `Vary`, plus `Accept` when Markdown is on, so shared caches store only the original.
-- Leave `markdownByAccept` and `observeAgents` off by default, and emit at most one event per request. Ordinary browsers emit none.
+- Leave `markdownByAccept` and `observeAgents` off by default, and emit at most one response or observation event per request. Ordinary browsers emit none.
 - Create analytics with `createAnalyticsCollector`, off by default. Pass `waitUntil` along when the host has one, and skip internal subrequests.
 - Add the name to `EVENT_ADAPTERS` in `analytics/schema.mjs`, or its events will be labeled `custom`.
 - Run `registerAcceptanceSuite` from `integration/acceptance/harness.mjs` in the adapter's own tests if it takes a Web `Request`.
@@ -79,7 +87,7 @@ Document setup, caveats and rollback in the adapter's README, and its routes and
 
 ## Adding an analytics destination
 
-Every destination starts from the events in `analytics/schema.mjs` and stores them in the form that suits the host. If it cannot hold `marque.agent_observation.v1`, it drops those events and its guide says so.
+Every destination starts from the events in `analytics/schema.mjs` and stores them in the form that suits the host. If it cannot hold `marque.agent_observation.v1`, it drops those events and its guide says so. The same goes for `marque.action.v1`, which never counts toward reader totals or compact share.
 
 - Callbacks and JSON lines receive the flat event directly.
 - Host-native bindings map its fields into their own columns. For Cloudflare Workers Analytics Engine, `toAnalyticsEngineDataPoint` produces ordered index, blob and double columns, and the dataset supplies the timestamp. The columns have fixed positions, so they hold `marque.response.v1` only, without `agent`, `format` or `metrics`. Observations go to a second dataset with columns of its own, through `agentAnalyticsEngine`.

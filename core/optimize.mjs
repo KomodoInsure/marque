@@ -239,9 +239,10 @@ const utf8 = s => new TextEncoder().encode(s);
  * prepareActions()'s result. They need `options.url`, the page's public URL, and
  * are left out when the page would not be smaller than `html` or they cannot be
  * added safely. `options.path` defaults to the URL's path. `options.onActions` is
- * called once with what became of them, see optimize().
+ * called once with what became of them, and `options.onActionDelivery` once for
+ * each action added, always with format "html", see optimize().
  * @param {string} html
- * @param {{ maxBytes?: number, minTextLength?: number, actions?: object[] | object | null, url?: string | URL, path?: string, onActions?: (result: object) => void }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, actions?: object[] | object | null, url?: string | URL, path?: string, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "html" }) => void }} [options]
  * @returns {string}
  */
 export function optimizeHtml(html, options) {
@@ -251,19 +252,24 @@ export function optimizeHtml(html, options) {
     if (options?.onActions) notify(options.onActions, { ...NOT_CONFIGURED });
     return result;
   }
-  const { maxBytes, minTextLength, url, path, onActions } = options;
+  const { maxBytes, minTextLength, url, path, onActions, onActionDelivery } = options;
   const inspected = inspectHtml(html, { maxBytes, minTextLength });
   let result = inspected.html ?? html;
   let diagnostic;
+  let deliveredEndpoints = [];
   if (inspected.html === null) diagnostic = without(NOT_CONFIGURED, "page_fallback");
   else {
     const projected = projectHtmlActions(result, { originalHtml: html, actions, url, path, maxBytes });
     diagnostic = projected.diagnostic;
     if (projected.changed && !inspected.changed) diagnostic = without(diagnostic, "no_change");
     else if (projected.changed && utf8(projected.html).byteLength >= utf8(html).byteLength) diagnostic = without(diagnostic, "over_budget");
-    else result = projected.html;
+    else {
+      result = projected.html;
+      deliveredEndpoints = projected.appliedEndpoints;
+    }
   }
   notify(onActions, diagnostic);
+  for (const endpoint of deliveredEndpoints) notify(onActionDelivery, { endpoint, format: "html" });
   return result;
 }
 
@@ -322,21 +328,29 @@ export function optimizeHtml(html, options) {
  * status is "applied", "skipped" or "none", and format is that of the rewrite that
  * has the actions. When the page's own forms already covered some of them, the
  * reason for "applied" is "applied_partial". Its errors never affect serving.
+ *
+ * `options.onActionDelivery`, when a function, is called after both of these, once
+ * for each declared action that the returned rewrite has, in configured order, with
+ * a new `{ endpoint, format }`: the root-relative path exactly as configured, and
+ * "html" or "markdown", also when `markdown` is off. It is never called for the
+ * page's own forms, nor for an action left to one of them or not added. An error in
+ * one call affects neither serving nor the calls for the other actions.
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "markdown" | "html" }) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
   let onDecision = null;
   let onActions = null;
+  let onActionDelivery = null;
   let reported = false;
   let markdownEnabled = false;
   let actions = null; // the declared actions, or null
   let stage = "request_bypass"; // why declared actions are skipped when nothing is served from here on
   let declared = null; // what became of them, once the page is read
-  const report = (outcome, reason, bytesBefore = null, bytesAfter = null, format = null) => {
+  const report = (outcome, reason, bytesBefore = null, bytesAfter = null, format = null, deliveredEndpoints = []) => {
     if (reported) return;
     reported = true;
     if (onDecision) {
@@ -344,15 +358,20 @@ export async function optimize(request, response, paths, options = {}) {
       if (markdownEnabled) decision.format = format;
       notify(onDecision, decision);
     }
-    if (!onActions) return;
-    if (actions === null) declared = { ...NOT_CONFIGURED };
-    else if (declared === null || (outcome !== "optimized" && declared.applied > 0)) declared = without(declared ?? NOT_CONFIGURED, stage);
-    notify(onActions, declared);
+    if (onActions) {
+      if (actions === null) declared = { ...NOT_CONFIGURED };
+      else if (declared === null || (outcome !== "optimized" && declared.applied > 0)) declared = without(declared ?? NOT_CONFIGURED, stage);
+      notify(onActions, declared);
+    }
+    if (onActionDelivery && outcome === "optimized") {
+      for (const endpoint of deliveredEndpoints) notify(onActionDelivery, { endpoint, format });
+    }
   };
 
   try {
     onDecision = typeof options?.onDecision === "function" ? options.onDecision : null;
     onActions = typeof options?.onActions === "function" ? options.onActions : null;
+    onActionDelivery = typeof options?.onActionDelivery === "function" ? options.onActionDelivery : null;
     actions = options?.actions ?? null;
     const onProcessingStart = typeof options?.onProcessingStart === "function" ? options.onProcessingStart : null;
     markdownEnabled = options?.markdown === true;
@@ -416,6 +435,7 @@ export async function optimize(request, response, paths, options = {}) {
 
     // Declared actions go into the compact HTML when it stays smaller than the original.
     let selected = null; // set while they may still be added
+    let htmlEndpoints = []; // of the declared actions in compactBytes
     let readNative; // the page's own forms, read at most once for both formats
     if (actions !== null) {
       const path = new URL(request.url).pathname;
@@ -436,13 +456,16 @@ export async function optimize(request, response, paths, options = {}) {
         const projectedBytes = projected.changed ? utf8(projected.html) : null;
         const isTooLarge = projectedBytes !== null && projectedBytes.byteLength >= size;
         declared = isTooLarge ? without(projected.diagnostic, "over_budget") : projected.diagnostic;
-        if (declared.applied > 0) compactBytes = projectedBytes;
+        if (declared.applied > 0) {
+          compactBytes = projectedBytes;
+          htmlEndpoints = projected.appliedEndpoints;
+        }
       }
     }
 
     // Build the rewrite first, so that anything that throws leaves the original
     // unread, then release the original's buffered tee branch.
-    const rewrite = (body, format, md = null) => {
+    const rewrite = (body, format, md = null, deliveredEndpoints = []) => {
       const headers = new Headers(response.headers);
       for (const name of STALE_HEADERS) headers.delete(name);
       headers.set("cache-control", "private, no-store");
@@ -455,7 +478,7 @@ export async function optimize(request, response, paths, options = {}) {
       }
       const result = new Response(body, { status: 200, statusText: response.statusText, headers });
       response.body?.cancel().catch(() => {});
-      report("optimized", "optimized", size, body.byteLength, format);
+      report("optimized", "optimized", size, body.byteLength, format, deliveredEndpoints);
       return result;
     };
 
@@ -467,7 +490,7 @@ export async function optimize(request, response, paths, options = {}) {
       // Markdown is served only when it is the smallest version that this
       // client may have, and never in place of HTML with actions it lacks.
       // When only the Markdown has them, it need not be smaller than that HTML.
-      const serve = (md, result) => {
+      const serve = (md, result, endpoints) => {
         const mdHasActions = result?.applied > 0;
         if (md.markdown === null || (htmlHasActions && !mdHasActions)) return null;
         const onlyMdHasActions = mdHasActions && !htmlHasActions;
@@ -475,17 +498,17 @@ export async function optimize(request, response, paths, options = {}) {
         const mdBytes = utf8(md.markdown);
         if (mdBytes.byteLength >= limit) return null;
         if (result) declared = { ...result, format: mdHasActions ? "markdown" : null };
-        return rewrite(mdBytes, "markdown", md);
+        return rewrite(mdBytes, "markdown", md, mdHasActions ? endpoints : []);
       };
       const md = convertPage(inspected.html, selected ? { ...mdOptions, actions: selected.actions, path: selected.path } : mdOptions, readNative);
       const result = md.declaredActions ?? null;
-      const served = serve(md, result);
+      const served = serve(md, result, md.appliedEndpoints);
       if (served) return served;
       // Without compact HTML, what kept them out of the Markdown is the reason.
       if (result?.applied === 0 && declared.reason === "no_change") declared = { ...result, format: null };
       if (md.markdown === null && !delivery.allowCompactHtml) return fallback("markdown_unavailable");
       if (md.markdown !== null && result?.applied > 0 && !htmlHasActions) {
-        const plain = serve(convertPage(inspected.html, mdOptions, readNative), without(result, "over_budget"));
+        const plain = serve(convertPage(inspected.html, mdOptions, readNative), without(result, "over_budget"), []);
         if (plain) return plain;
       }
     }
@@ -495,7 +518,7 @@ export async function optimize(request, response, paths, options = {}) {
       return response;
     }
     notify(options?.onOriginalHtml, html);
-    return rewrite(compactBytes, "html");
+    return rewrite(compactBytes, "html", null, htmlEndpoints);
   } catch {
     report("fallback", "runtime_error");
     return response;

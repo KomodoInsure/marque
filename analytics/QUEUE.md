@@ -1,7 +1,8 @@
 # Durable analytics queue
 
-Buffers **accepted** analytics events, `marque.response.v1` and `marque.agent_observation.v1`, in a
-queue you run until your collector confirms them. A collector outage then does not drop them, up to the queue's capacity and
+Buffers **accepted** analytics events, `marque.response.v1`, `marque.agent_observation.v1` and
+`marque.action.v1`, in a queue you run until your collector confirms them. The
+[Postgres outbox](#events-for-configured-actions) does not take `marque.action.v1`. A collector outage then does not drop them, up to the queue's capacity and
 retention limits. It is opt-in, and a failing queue never changes a served response.
 
 Events can still be lost:
@@ -16,7 +17,7 @@ Events can still be lost:
 | `marque/analytics/queue` | The envelope, producer, delivery helper and polling worker. Web APIs only |
 | `marque/analytics/redis` | A driver for Redis 6.2+ and Valkey. You pass in the client |
 | `marque/analytics/aws` | Drivers for SQS and SNS, and a Lambda handler for SQS batches |
-| `marque/analytics/postgres` | A Postgres outbox and a forwarder for cron jobs. You pass in the client |
+| `marque/analytics/postgres` | A Postgres outbox and a forwarder for cron jobs. You pass in the client. No `marque.action.v1` |
 | `marque/analytics/ingress` | An authenticated HTTP endpoint that stores events. Web and Node handlers |
 
 The worker delivers through a sink: `createHttpSink` for your own collector, or the opt-in
@@ -127,6 +128,59 @@ If a step was missed:
 | The ingress is too old | `400`. The event is lost | Upgrade it |
 | The worker or collector is too old, or the reference collector runs without `--observe-agents` | Dead-lettered with `poison` set | Fix it, then replay as described under [Events with metrics](#events-with-metrics) |
 | The Postgres table was not migrated | Each observation fails as `queue_rejected`, which is a `503` from the ingress. Readers' events are stored as usual | Run the migration. Until then, observations are lost once the site's few retries are used up |
+
+### Events for configured actions
+
+A site that publishes events for its [configured actions](../README.md#optional-configured-actions),
+with `createActionPublisher` from `marque/analytics`, sends `marque.action.v1`: one small, flat event
+for each `exposure`, `invocation`, `outcome` or `conversion`. It names the action by the alias you
+chose, never by its endpoint.
+
+It travels in the same `marque.queue.v1` envelope, well within the same 4096 bytes. **Redis, Valkey,
+SQS and SNS need no change,** and one queue can hold all three schemas:
+
+```json
+{"schema":"marque.queue.v1","idempotencyKey":"9d3e6b1f-52c7-4f0e-b8a4-7c21d5e0a963","enqueuedAt":"2026-12-01T09:00:00Z","event":{"schema":"marque.action.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","action":"check_availability","stage":"outcome","reader":"Claude-User","format":null,"outcome":"success"}}
+```
+
+- **The producer, the ingress and the worker each check the whole event.** The ingress answers
+  anything outside the contract with `400` and a fixed code. A malformed item already in the queue is
+  dead-lettered without a request.
+- **The ingress's own limits apply:** `allowedEnvironments`, `allowedAdapters` and `allowedPages`. An
+  event outside them is a `403`. There is no list of allowed actions, so filter by `action` in the
+  collector if you need one.
+- **The same key with any other field or schema is a `409`.** Another order of the JSON keys is a
+  duplicate. Retries, dead letters and replays keep the key and the event.
+
+**Postgres does not store `marque.action.v1`.** The table and its reports are made for responses and
+observations, and no migration changes that. `marque/analytics/postgres` refuses the event before it
+sends anything to the database:
+
+| Where | What you see |
+|---|---|
+| `commit()` | `{ status: "failed", reason: "unsupported_event", retryable: false }` |
+| `enqueue()`, also through `createQueueSink` | `queue_rejected`, not retryable |
+| An ingress in front of it | `503`, with `storageReason: "unsupported_event"` in its log. `createHttpSink` retries a few times, then the event is lost |
+
+Give action events a sink of their own instead: Redis or Valkey, SQS or SNS, or directly
+`createHttpSink` to your own collector or `createPostHogSink`. The other two schemas can stay in
+Postgres.
+
+**The reference collector stores them with `--include-actions`.**
+[`collector.mjs`](../examples/analytics-collector/README.md#configured-actions) then keeps them in
+`actions.jsonl`, apart from `events.jsonl`. Without that option it answers `400`, also with
+`--observe-agents`, and a worker in front of it dead-letters them with `poison` set.
+
+Older versions refuse these events too, so the order matters:
+
+| | Order |
+|---|---|
+| **Turn action events on** | 1. Upgrade the collector, and make sure it takes `marque.action.v1`. 2. Upgrade every worker and Lambda consumer, with its sink. 3. Upgrade the ingress, with a store other than Postgres. 4. Turn on action events at the sites |
+| **Roll back** | 1. Turn them off at the sites, and wait until no older deployment serves traffic. 2. Let the queue drain, including pending, leased and waiting items. 3. Replay or remove the dead letters that hold a `marque.action.v1` event. 4. Downgrade the ingress, then the workers, then the collector |
+
+An ingress that is too old answers `400`, and the event is lost. Behind a worker or collector that is
+too old, the event is dead-lettered with `poison` set: upgrade, then replay as described under
+[Events with metrics](#events-with-metrics).
 
 ## Producer
 
@@ -365,7 +419,7 @@ A dead letter holds the original item in `body`, plus:
 | Field | Meaning |
 |---|---|
 | `reason`, `status`, `deliveryCount` | Why and when it was given up |
-| `poison` | `1`: the item itself was refused. Replaying it unchanged fails again, unless [an older version](#events-with-metrics) or a collector [without `--observe-agents`](#events-with-agents) refused it |
+| `poison` | `1`: the item itself was refused. Replaying it unchanged fails again, unless [an older version](#events-with-metrics) or a collector [without `--observe-agents`](#events-with-agents) or [without support for actions](#events-for-configured-actions) refused it |
 | `exhausted` | `1`: a temporary failure reached `maxDeliveries`. Safe to replay |
 | `truncated` | `1`: the body was over 16 KiB and is incomplete. Never replay it |
 | `idempotencyKey` | The stored key, empty when the item was unreadable |
@@ -456,7 +510,8 @@ console.log(createPostgresGrantsSql()); // then this, once both roles exist
 #### Let a table take agent observations
 
 By default the table holds `marque.response.v1` events only, and refuses any other. That is on
-purpose: a query that counts its rows counts reader visits.
+purpose: a query that counts its rows counts reader visits. It can take agent observations too, but
+never [`marque.action.v1`](#events-for-configured-actions).
 
 **For a new table,** ask for both schemas:
 
@@ -589,7 +644,7 @@ The site needs no code change, only a new `MARQUE_ANALYTICS_URL` and
 `MARQUE_ANALYTICS_TOKEN`.
 
 The [Postgres ingress](#postgres-outbox-and-authenticated-ingress) can take the place of `ingress.mjs`
-and Redis. The same rules apply:
+and Redis, except for [action events](#events-for-configured-actions). The same rules apply:
 
 - **Use two tokens.** The site's token can only add events to the queue. Only the worker
   has the collector's.

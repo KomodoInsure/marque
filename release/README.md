@@ -66,7 +66,8 @@ the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and P
 `integration/agent-observation.test.mjs`, the agent flags of `marque check`,
 `integration/check-agents.test.mjs`, `marque check --actions`,
 `integration/check-configured-actions.test.mjs`, configured actions on every adapter,
-`integration/configured-actions.test.mjs`, and the import boundaries,
+`integration/configured-actions.test.mjs`, action events in `marque report`,
+`integration/report-actions.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
 (`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md` and the
 eight `assets/hosts/` files (seven icons and their `README.md`). If any is missing the
@@ -200,7 +201,8 @@ optional compact-page cache and never imports `cache/redis.mjs`, `analytics/` or
 The store conformance suite `cache/conformance.mjs`, the live suite `cache/redis-live.mjs` and the PostHog
 dashboard blueprint `analytics/posthog-dashboard.mjs`, which has no package export, are only in
 the source archive.
-`import "marque/analytics"` adds the optional event collector. It never imports `cache/` or
+`import "marque/analytics"` adds the optional event collector, and `createActionEvent` and
+`createActionPublisher` for `marque.action.v1` events. It never imports `cache/` or
 `cli/`, and neither imports nor re-exports the opt-in delivery modules:
 
 - `marque/analytics/http`: the HTTP sink, `createHttpSink`
@@ -295,6 +297,8 @@ An ordinary reader request is not affected. In `marque.response.v1`, a refused o
 **What is new in events.** With `observeAgents` on, `marque.response.v1` can carry an `agent` object
 (`marque.agent.v1`) and `format`. It gets a `metrics` object only if you turn on `metrics` too. Other agents get
 `marque.agent_observation.v1`. Reader totals and compact share do not include the new events.
+Optional `marque.action.v1` events record the lifecycle of configured actions: they are separate from `marque.response.v1`
+and `marque.agent_observation.v1`, do not change reader totals or compact share, and stay off by default.
 
 **What `markdownByAccept` does not exclude.** It keeps the original page for page navigations, browser agents and the
 [crawlers Marque lists](../integration/ADAPTER_ROUTES.md#listed-crawlers). A crawler that is not listed can get Markdown
@@ -303,9 +307,11 @@ if it asks for it, and so can a client with a browser-like `User-Agent` and no n
 **To upgrade a site,** put `marque-0.4.0.tgz` and its `.sha256` in `vendor/`, change the path in `package.json`
 from `marque-0.3.0.tgz`, run `npm install` as above, and commit the result.
 
-**To turn on `observeAgents`,** first upgrade everything that reads the events: collectors, queue workers, ingress
-endpoints, forwarders and `marque report`. `0.3.0` rejects both the `agent` object and the new event. Then see
-[how to turn it on for each host](../integration/ADAPTER_ROUTES.md#agent-observation-observeagents-true).
+**To turn on `observeAgents` or action events,** first upgrade everything that reads the events: collectors, queue
+workers, ingress endpoints, forwarders and `marque report`. `0.3.0` rejects the `agent` object and both new events.
+Then see how to turn on [`observeAgents` for each host](../integration/ADAPTER_ROUTES.md#agent-observation-observeagents-true)
+or [action events](../integration/ADAPTER_ROUTES.md#action-lifecycle-analytics-marqueactionv1), which
+[some destinations do not take](../analytics/README.md#where-action-events-go) even after the upgrade.
 
 **To go back,** remove the new options, let any queue or outbox drain, then pin `marque-0.3.0.tgz` again and rebuild.
 
@@ -365,7 +371,7 @@ committed yet are included and nothing else is:
 - `integration/`, including `analytics-queue.test.mjs`, the opt-in live suite
   `analytics-queue-redis.live.mjs`, `aws-queue.test.mjs`, `analytics-overlay-postgres-posthog.test.mjs`,
   `analytics-vercel-posthog-direct.test.mjs`, `agent-observation.test.mjs`, `check-agents.test.mjs`,
-  `check-configured-actions.test.mjs` and `configured-actions.test.mjs`
+  `check-configured-actions.test.mjs`, `configured-actions.test.mjs` and `report-actions.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
 - `examples/agent-observation/`: only `README.md`, `schema.mjs`, `handler.mjs`, `server.mjs` and
   `observation.test.mjs`, by exact name. Trial outputs, manifests and logs never ship

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { EVENT_EXTENDED_KEYS, EVENT_KEYS, isValidRegion, parseAnalyticsEventLine, parseEventLine, validateAgentObservationEvent, validateEvent } from "../../analytics/index.mjs";
+import { ACTION_EVENT_KEYS, ACTION_EVENT_SCHEMA, createActionEventSink, EVENT_EXTENDED_KEYS, EVENT_KEYS, isValidRegion, parseAnalyticsEventLine, parseEventLine, validateAgentObservationEvent, validateAnalyticsEvent, validateEvent } from "../../analytics/index.mjs";
 import { parseQueueEnvelope } from "../../analytics/queue.mjs";
 import { extractActions, parseMarkdownActions } from "../../core/actions.mjs";
 import { createConsumerHandler } from "./consumer.mjs";
@@ -775,7 +775,7 @@ describe("env-backed handler(event) entrypoint", () => {
     "MARQUE_MAX_RESPONSE_BYTES", "MARQUE_REQUIRE_SERVICE_AUTH", "MARQUE_FUNCTION_URL_DOMAIN",
     "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
     "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
-    "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT", "MARQUE_ACTIONS_ENABLED"];
+    "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT", "MARQUE_ACTIONS_ENABLED", "MARQUE_FETCH_HTML_FOR_ACTIONS", "MARQUE_ACTION_IDS"];
 
   async function withEnv(env, fn) {
     const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
@@ -858,6 +858,79 @@ describe("env-backed handler(event) entrypoint", () => {
       assert.deepEqual(logs, []);
     });
   });
+
+  /** Run `fn` with the entrypoint of a copy of the handler with bundled actions, on this checkout's own core and analytics. */
+  async function withBundledActions(fn) {
+    const dir = mkdtempSync(join(tmpdir(), "marque-aws-actions-"));
+    try {
+      copyFileSync(subjectPath ? resolve(subjectPath) : fileURLToPath(new URL("./handler.mjs", import.meta.url)), join(dir, "handler.mjs"));
+      const modules = { "#marque/core": ["core.mjs", "core/index.mjs"], "#marque/core/policy": ["policy.mjs", "core/policy.mjs"], "#marque/analytics": ["analytics.mjs", "analytics/index.mjs"] };
+      for (const [file, source] of Object.values(modules)) writeFileSync(join(dir, file), `export * from ${JSON.stringify(new URL(`../../${source}`, import.meta.url).href)};\n`);
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module", imports: Object.fromEntries(Object.entries(modules).map(([name, [file]]) => [name, `./${file}`])) }));
+      writeFileSync(join(dir, "marque.actions.json"), JSON.stringify([{ path: "/pricing", title: "Check availability", endpoint: "/api/availability", fields: [{ name: "in_stock", label: "In stock", type: "checkbox" }] }]));
+      const { handler } = await import(pathToFileURL(join(dir, "handler.mjs")).href);
+      await withEnv({
+        MARQUE_ORIGIN_BASE_URL: DEFAULT_ORIGIN_BASE_URL, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_SITE_ORIGIN: SITE_ORIGIN, MARQUE_ACTIONS_ENABLED: "true",
+      }, (logs) => fn(handler, logs));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("a warm handler follows MARQUE_FETCH_HTML_FOR_ACTIONS when it changes, and any value works without actions", () => withBundledActions(async (handler, logs) => {
+    const accept = "text/markdown, text/html;q=0.9";
+    const sent = async (value) => {
+      if (value === undefined) delete process.env.MARQUE_FETCH_HTML_FOR_ACTIONS;
+      else process.env.MARQUE_FETCH_HTML_FOR_ACTIONS = value;
+      const fetch = createRecordingFetch("public-html");
+      globalThis.fetch = fetch;
+      assert.equal((await handler(createOacSignedEvent({ headers: { accept } }))).statusCode, 200);
+      return fetch.calls[0].headers.accept;
+    };
+    for (const value of [undefined, "true", "false", "true", "", "TRUE", "1", " true"]) {
+      assert.equal(await sent(value), value === "true" ? "text/html" : accept, JSON.stringify(value));
+    }
+    // Turning actions off is enough, and then no public origin is needed either.
+    process.env.MARQUE_ACTIONS_ENABLED = "false";
+    delete process.env.MARQUE_SITE_ORIGIN;
+    assert.equal(await sent("true"), accept);
+    assert.deepEqual(logs, []);
+  }));
+
+  test("a warm handler follows MARQUE_ACTION_IDS when it changes, and no value or missing analytics is an error", () => withBundledActions(async (handler, logs) => {
+    // With enough to remove for the action to fit.
+    globalThis.fetch = createRecordingFetch(() => createOriginResponse({ body: SAMPLE_HTML.replace("<main>", `<style>${".card{margin:0 auto}".repeat(100)}</style><main>`) }));
+    const IDS = '{"/api/availability":"check_stock"}';
+    const actionsWith = async (env) => {
+      for (const [name, value] of Object.entries({ MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_ENABLED: undefined, MARQUE_ACTIONS_ENABLED: "true", ...env })) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      const lines = [];
+      const real = process.stdout.write;
+      process.stdout.write = function write(chunk, ...rest) {
+        if (typeof chunk !== "string" || !chunk.startsWith('{"schema":"marque.')) return Reflect.apply(real, process.stdout, [chunk, ...rest]);
+        lines.push(chunk);
+        return true;
+      };
+      let res;
+      try { res = await handler(createOacSignedEvent()); } finally { process.stdout.write = real; }
+      assert.equal(res.statusCode, 200);
+      const events = lines.map((line) => JSON.parse(line));
+      const counted = process.env.MARQUE_ANALYTICS_JSON === "true" && process.env.MARQUE_ANALYTICS_ENABLED !== "false" ? 1 : 0;
+      assert.equal(events.filter(({ schema }) => schema === "marque.response.v1").length, counted);
+      return events.filter(({ schema }) => schema === "marque.action.v1").map(({ action }) => action);
+    };
+    for (const [value, expected] of [
+      [undefined, []], [IDS, ["check_stock"]], ["{}", []], ['{"/api/availability":"stock-2"}', ["stock-2"]], ["", []], ["{", []], ["null", []], ["[]", []],
+      ['{"/api/availability":"Not Safe"}', []], ['{"__proto__":{"/api/availability":"evil"},"constructor":"evil","toString":"evil"}', []], [IDS, ["check_stock"]],
+    ]) assert.deepEqual(await actionsWith({ MARQUE_ACTION_IDS: value }), expected, String(value));
+    assert.deepEqual(await actionsWith({ MARQUE_ACTION_IDS: IDS, MARQUE_ANALYTICS_JSON: undefined }), []);
+    assert.deepEqual(await actionsWith({ MARQUE_ACTION_IDS: IDS, MARQUE_ANALYTICS_ENABLED: "false" }), []);
+    assert.deepEqual(await actionsWith({ MARQUE_ACTION_IDS: IDS, MARQUE_ACTIONS_ENABLED: "false" }), []);
+    assert.deepEqual(await actionsWith({ MARQUE_ACTION_IDS: IDS }), ["check_stock"]);
+    assert.deepEqual(logs, []);
+  }));
 });
 
 // ---------------------------------------------------------------------------
@@ -2777,6 +2850,430 @@ describe("site-configured actions", () => {
       assert.deepEqual(facts(event), facts(baseline.events[i]));
     });
     assert.doesNotMatch(JSON.stringify([actual.events, actual.lines, actual.sent]), /Check availability|\/api\/|sku|store|Chair/);
+  });
+
+  const OWN_MARKDOWN = "# Products\n\nWe make office furniture.\n";
+  const PREFERS_MARKDOWN = "text/markdown, text/html;q=0.9";
+  const HTML_FIRST = "text/html, text/markdown;q=0.5";
+  const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+  const FETCHER = "some-client/1.0";
+  /** Its own Markdown, without an action, for an Accept that names it. Otherwise `html()`. */
+  const varying = (html = serves(PAGE_HTML)) => ({ init }) => (/text\/markdown/i.test(new Headers(init.headers).get("accept") ?? "")
+    ? createOriginResponse({ body: OWN_MARKDOWN, headers: { "content-type": MARKDOWN_TYPE, vary: "Accept" } })
+    : html());
+  /** The real core, recorded. */
+  const recordedCore = (options) => Object.assign(spyCore(options), { prepareActions: defaultCore.prepareActions });
+  const runRecorded = (event, options) => run(event, { core: recordedCore(), ...options });
+
+  describe("fetchHtmlForActions: an origin that answers with Markdown of its own", () => {
+    const OPTIONS = { ...CONFIG, actions: ACTIONS, markdown: true, origin: varying() };
+    const ON = { ...OPTIONS, fetchHtmlForActions: true };
+    const BY_ACCEPT = { ...ON, markdownByAccept: true };
+
+    /** One request went out, with this Accept and everything else as always. */
+    function assertSent(fetch, accept, label, { path = PAGE, ...options } = {}) {
+      assert.equal(fetch.calls.length, 1, label);
+      const [call] = fetch.calls;
+      assert.equal(call.headers.accept, accept, label);
+      assert.equal(call.headers["accept-language"], "de", label);
+      assert.equal(call.headers["accept-encoding"], "identity", label);
+      assertCleanOriginFetch(call, { expectedUrl: BACKEND + path, ...options });
+    }
+    const from = (accept, { headers, ...options } = {}) => ask(accept, { ...options, headers: { "accept-language": "de", ...headers } });
+
+    test("configuration: a boolean, exactly \"true\" from the environment, and nothing without actions", () => {
+      const validate = (options) => validateLambdaUrlConfig({ originBaseUrl: BACKEND, paths: CONFIG.paths, ...options }).fetchHtmlForActions;
+      assert.equal(validate({}), false);
+      assert.equal(validate({ siteOrigin: PUBLIC, actions: ACTIONS }), false);
+      assert.equal(validate({ siteOrigin: PUBLIC, actions: ACTIONS, fetchHtmlForActions: true }), true);
+      for (const actions of [undefined, []]) assert.equal(validate({ actions, fetchHtmlForActions: true }), false, "and no siteOrigin is needed");
+      assert.throws(() => validate({ actions: ACTIONS, fetchHtmlForActions: true }), { name: "TypeError", message: "siteOrigin is required when actions are configured" });
+      for (const bad of ["true", 1, null]) {
+        for (const actions of [undefined, ACTIONS]) {
+          assert.throws(() => validate({ siteOrigin: PUBLIC, actions, fetchHtmlForActions: bad }), { name: "TypeError", message: "fetchHtmlForActions must be a boolean" });
+        }
+      }
+      assert.equal(configFromEnv({}).fetchHtmlForActions, false);
+      assert.equal(configFromEnv({ MARQUE_FETCH_HTML_FOR_ACTIONS: "true" }).fetchHtmlForActions, true);
+      for (const value of ["", "false", "TRUE", "1", " true"]) assert.equal(configFromEnv({ MARQUE_FETCH_HTML_FOR_ACTIONS: value }).fetchHtmlForActions, false, JSON.stringify(value));
+    });
+
+    test("off by default, and without actions: the viewer's Accept goes out, and the origin's own Markdown comes back", async () => {
+      const fromEnv = (value) => ({ fetchHtmlForActions: configFromEnv({ MARQUE_FETCH_HTML_FOR_ACTIONS: value }).fetchHtmlForActions });
+      for (const change of [
+        {}, { fetchHtmlForActions: undefined }, { fetchHtmlForActions: false }, ...["", "false", "TRUE", "1", " true"].map(fromEnv),
+        { fetchHtmlForActions: true, actions: undefined }, { fetchHtmlForActions: true, actions: [] },
+        { fetchHtmlForActions: true, actions: undefined, siteOrigin: undefined, markdown: false },
+      ]) {
+        const label = JSON.stringify(change);
+        const { res, fetch } = await runRecorded(from(PREFERS_MARKDOWN), { ...OPTIONS, ...change });
+        assertSent(fetch, PREFERS_MARKDOWN, label);
+        assert.deepEqual([res.statusCode, res.headers["content-type"], res.body], [200, MARKDOWN_TYPE, OWN_MARKDOWN], label);
+        assertPrivateFallback(res, label);
+      }
+    });
+
+    test("on: the origin is asked for HTML, and the reader gets the action in the format its own Accept chose", async () => {
+      const spoofed = { host: "evil.example", "x-forwarded-host": "evil.example", forwarded: "host=evil.example" };
+      const env = { fetchHtmlForActions: configFromEnv({ MARQUE_FETCH_HTML_FOR_ACTIONS: "true" }).fetchHtmlForActions };
+      const readers = READER_USER_AGENTS.map((userAgent) => [userAgent, ON]);
+      const cases = [...readers, [READER_USER_AGENTS[0], { ...OPTIONS, ...env }]].flatMap(([userAgent, options]) => [
+        [PREFERS_MARKDOWN, userAgent, options, true], ["TEXT/MARKDOWN", userAgent, options, true], [HTML_FIRST, userAgent, options, false],
+        [PREFERS_MARKDOWN, userAgent, { ...options, markdown: false }, false],
+      ]);
+      for (const [accept, userAgent, options, isMarkdown] of [...cases, ["text/markdown", FETCHER, BY_ACCEPT, true], [PREFERS_MARKDOWN, FETCHER, BY_ACCEPT, true]]) {
+        const label = `${userAgent}, ${accept}, markdown: ${options.markdown}`;
+        const { res, fetch, core } = await runRecorded(from(accept, { userAgent, headers: spoofed }), options);
+        assertSent(fetch, "text/html", label);
+        for (const seen of [...core.calls.shouldOptimize, ...core.calls.optimize]) assert.equal(seen.headers.accept, accept, `${label}: core sees the viewer's own Accept`);
+        assert.equal(core.calls.optimize.length, 1, label);
+        assert.equal(core.calls.optimize[0].options.url, PUBLIC + PAGE, label);
+        assert.deepEqual([res.statusCode, res.headers["content-type"]], [200, isMarkdown ? MARKDOWN_TYPE : "text/html; charset=utf-8"], label);
+        if (isMarkdown) assertAction(parseMarkdownActions(res.body), label);
+        else assertHtmlAction(res.body, label);
+        assertPrivateFallback(res, label);
+        assert.doesNotMatch(JSON.stringify(res), /backend\.internal|tenant-7|lambda-url|evil\.example/, label);
+      }
+    });
+
+    test("on: an Accept that does not name Markdown goes out as it is", async () => {
+      for (const accept of ["text/html", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"]) {
+        const { res, fetch } = await runRecorded(from(accept), ON);
+        assertSent(fetch, accept, accept);
+        assertHtmlAction(res.body, accept);
+      }
+    });
+
+    test("on: a signed request keeps its Accept, even when it is eligible", async () => {
+      for (const name of ["signature", "signature-input", "signature-agent"]) {
+        for (const [userAgent, options] of [[READER_USER_AGENTS[0], ON], [READER_USER_AGENTS[0], BY_ACCEPT], [FETCHER, BY_ACCEPT]]) {
+          for (const forceEligible of [false, true]) { // whatever core thinks of the signature
+            const label = `${name}, ${userAgent}, forced: ${forceEligible}`;
+            const { res, fetch, core } = await runRecorded(from(PREFERS_MARKDOWN, { userAgent, headers: { [name]: "sig1" } }), { ...options, core: recordedCore({ forceEligible }) });
+            assert.equal(core.calls.shouldOptimize.length, 1, `${label}: the adapter's own gates let it through`);
+            assertSent(fetch, PREFERS_MARKDOWN, label);
+            assert.equal(res.body, OWN_MARKDOWN, label);
+          }
+        }
+      }
+    });
+
+    test("on: every request that is not eligible, or whose page has no action, keeps its Accept", async () => {
+      const DATE = "Tue, 01 Dec 2026 09:00:00 GMT";
+      const conditional = { "if-match": '"v1"', "if-none-match": '"v1"', "if-modified-since": DATE, "if-unmodified-since": DATE };
+      assert.deepEqual(Object.keys(conditional), [...CONDITIONAL_REQUEST_HEADERS]);
+      const withHeader = (headers) => [JSON.stringify(headers), { headers }];
+      const cases = [
+        ...Object.entries(conditional).map(([name, value]) => withHeader({ [name]: value })),
+        ...["cookie", "proxy-authorization", "poppy-session", VIEWER_CREDENTIALS_SIGNAL_HEADER].map((name) => withHeader({ [name]: "a=b" })),
+        ...NON_CREDENTIAL_BYPASS_HEADERS.map((name) => withHeader({ [name]: "1" })),
+        withHeader({ "cache-control": "no-transform" }), withHeader({ "cache-control": 'ext="unclosed' }),
+        ["cookies[]", { cookies: ["session=1"] }],
+        ["query string", { rawQueryString: "sku=desk" }],
+        ["HEAD", { method: "HEAD" }],
+        ["observe", { variant: OBSERVE_VARIANT }],
+        ["no variant", { variant: null }],
+        ["a page without an action", { rawPath: PLAIN_PAGE }],
+      ];
+      assert.ok(NON_CREDENTIAL_BYPASS_HEADERS.includes("rsc"));
+      const browsersAndCrawlers = [...NON_READER_USER_AGENTS, "Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)"].map((userAgent) => [userAgent, { userAgent }]);
+      for (const [options, more] of [[ON, browsersAndCrawlers], [BY_ACCEPT, cases.map(([label, change]) => [`${label}, by Accept`, { ...change, userAgent: FETCHER }])]]) {
+        for (const [label, change] of [...cases, ...more]) {
+          const { res, fetch } = await runRecorded(from(PREFERS_MARKDOWN, change), options);
+          const { rawPath = PAGE, rawQueryString } = change;
+          assertSent(fetch, PREFERS_MARKDOWN, label, { path: rawPath + (rawQueryString ? `?${rawQueryString}` : ""), allowConditional: true });
+          assert.equal(res.body, change.method === "HEAD" ? "" : OWN_MARKDOWN, label);
+          assertPrivateFallback(res, label);
+        }
+      }
+    });
+
+    test("on: HTML that cannot be rewritten is served as it is, private and without the action", async () => {
+      const SHELL = '<!doctype html><html><head><title>App</title><style>.a{}</style></head><body><div id="root"></div><script src="/app.js"></script></body></html>';
+      for (const [label, response] of Object.entries({
+        private: { body: PAGE_HTML, headers: { "cache-control": "private" } },
+        "sets a cookie": { body: PAGE_HTML, setCookies: ["session=abc; Path=/"] },
+        "a JavaScript shell": { body: SHELL },
+      })) {
+        for (const [userAgent, options] of [[READER_USER_AGENTS[0], ON], [READER_USER_AGENTS[0], { ...ON, markdown: false }], [FETCHER, BY_ACCEPT]]) {
+          const { res, fetch } = await runRecorded(from(PREFERS_MARKDOWN, { userAgent }), { ...options, origin: varying(() => createOriginResponse(response)) });
+          assertSent(fetch, "text/html", label);
+          assert.deepEqual([res.statusCode, res.headers["content-type"], res.body], [200, "text/html; charset=utf-8", response.body], label);
+          assertPrivateFallback(res, label);
+          assert.doesNotMatch(res.body, MENTIONS_ACTION, label);
+        }
+      }
+    });
+  });
+
+  describe("action exposures: marque.action.v1", () => {
+    const ALIAS = "check_stock";
+    const IDS = { [ENDPOINT]: ALIAS };
+    const READER = READER_USER_AGENTS.find((userAgent) => userAgent.includes("Claude-User"));
+    const QUEUE = { queueUrl: "https://sqs.us-east-1.amazonaws.com/123456789012/marque" };
+    const TOPIC = { transport: "sns", topicArn: "arn:aws:sns:us-east-1:123456789012:marque" };
+    const never = () => new Promise(() => {});
+    const isAction = ({ schema }) => schema === ACTION_EVENT_SCHEMA;
+    const OPTIONS = { ...CONFIG, actions: ACTIONS };
+
+    /**
+     * Run one request with every destination on, and check that all of them got the same valid events.
+     * `now` moves on a minute for every reading, so equal timestamps are shared, not lucky.
+     */
+    async function observe(event, { analytics, durableAnalytics, ...options } = {}) {
+      const [events, lines, bodies, diagnostics] = [[], [], [], []];
+      let clock = Date.parse("2026-12-21T17:51:16Z");
+      const send = async (params) => { bodies.push(params.MessageBody ?? params.Message); return { MessageId: "m-1" }; };
+      const { res, core } = await runRecorded(event, {
+        ...OPTIONS, actionIds: IDS, ...options, writeLine: (line) => { lines.push(line); },
+        analytics: { onEvent: (e) => { events.push(e); }, jsonLog: true, now: () => { clock += 60_000; return clock; }, ...analytics },
+        durableAnalytics: { ...QUEUE, sendMessage: send, publish: send, onResult: (r) => { diagnostics.push(r); }, ...durableAnalytics },
+      });
+      for (const e of events) assert.deepEqual(validateAnalyticsEvent(e), { ok: true });
+      assert.deepEqual(lines, events.map((e) => JSON.stringify(e)), "one line for each event");
+      assert.deepEqual(bodies.map((body) => parseQueueEnvelope(body).envelope.event), events, "one message for each event");
+      assert.deepEqual(diagnostics.map(({ ok }) => ok), events.map(() => true), "one diagnostic for each event");
+      return { res, core, events, actions: events.filter(isAction), others: events.filter((e) => !isAction(e)) };
+    }
+
+    const exposure = (over) => ({
+      schema: ACTION_EVENT_SCHEMA, ts: "2026-12-21T17:52:16Z", environment: "production", adapter: "aws", page: PAGE, action: ALIAS,
+      stage: "exposure", reader: "Claude-User", format: "html", outcome: null, ...over,
+    });
+
+    /** A stand-in for core.optimize() that reports `deliveries` and then does `finish`. */
+    const coreThat = (deliveries, finish) => {
+      const core = recordedCore();
+      return Object.assign(core, {
+        async optimize(request, response, paths, options) {
+          core.calls.optimize.push({ options });
+          for (const delivery of deliveries) options.onActionDelivery?.(delivery);
+          return finish(response, options);
+        },
+      });
+    };
+    const rewrite = (body = "<p>Short.</p>") => new Response(body, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store", vary: "User-Agent" } });
+    const DELIVERY = { endpoint: ENDPOINT, format: "html" };
+
+    test("off without all of actions, analytics and a valid alias: core's options and every other event stay the same", async () => {
+      const withEnvIds = (env) => configFromEnv({ MARQUE_ACTION_IDS: JSON.stringify(IDS), ...env }).analyticsEnv;
+      const onEvent = (events) => (e) => { events.push(e); };
+      for (const [label, make] of Object.entries({
+        "no aliases": (events) => ({ analytics: onEvent(events) }),
+        "the template's default": (events) => ({ analytics: onEvent(events), analyticsEnv: configFromEnv({ MARQUE_ACTION_IDS: "{}" }).analyticsEnv }),
+        "an empty variable": (events) => ({ analytics: onEvent(events), analyticsEnv: configFromEnv({ MARQUE_ACTION_IDS: "" }).analyticsEnv }),
+        "an empty object over the variable": (events) => ({ analytics: onEvent(events), actionIds: {}, analyticsEnv: withEnvIds() }),
+        "no analytics": () => ({ actionIds: IDS }),
+        "only the variable": () => ({ analyticsEnv: withEnvIds() }),
+        "analytics turned off": () => ({ analyticsEnv: withEnvIds({ MARQUE_ANALYTICS_ENABLED: "false", MARQUE_ANALYTICS_JSON: "true", MARQUE_ANALYTICS_DURABLE_MODE: "sqs" }) }),
+        "options without a destination": () => ({ analytics: {}, actionIds: IDS }),
+        "no actions": (events) => ({ analytics: onEvent(events), actionIds: IDS, actions: undefined }),
+      })) {
+        const events = [];
+        const lines = [];
+        const { core } = await runRecorded(ask("text/html"), { ...OPTIONS, ...make(events), writeLine: (line) => { lines.push(line); } });
+        assert.ok(!("onActionDelivery" in core.calls.optimize[0].options), label);
+        assert.deepEqual([events.filter(isAction), lines], [[], []], label);
+        if (label !== "options without a destination") assert.equal(events.length, make([]).analytics ? 1 : 0, label);
+      }
+    });
+
+    test("invalid aliases never throw, and valid own ones beside them still count", async () => {
+      const throwing = Object.defineProperty({ ...IDS }, "/api/other", { enumerable: true, get() { throw new Error("CANARY"); } });
+      const hostile = new Proxy({}, { ownKeys() { throw new Error("CANARY"); } });
+      const withJunk = JSON.parse(`{"__proto__":"evil","constructor":"evil","toString":"evil","${ENDPOINT}":"${ALIAS}","/api/x?y=1":"evil","api/z":"evil","/api/b":"Not Safe","/api/c":7}`);
+      const bad = [null, [], "x", 7, true, () => {}, [[ENDPOINT, ALIAS]], hostile, Object.create(IDS), { [ENDPOINT]: "Not Safe" }, { [ENDPOINT]: "" }, { [ENDPOINT]: null }, { [`${ENDPOINT}?sku=1`]: ALIAS }, { [`${PUBLIC}${ENDPOINT}`]: ALIAS }];
+      for (const [values, expected] of [[bad, []], [[withJunk, throwing, new Map([...Object.entries(IDS), ["/api/b", {}]])], [ALIAS]]]) {
+        for (const value of values) {
+          for (const options of [{ actionIds: value }, { actionIds: undefined, analytics: { actionIds: value } }, { actionIds: undefined, analyticsEnv: { actionIds: value } }]) {
+            if (Array.isArray(value) && value.length && options.analyticsEnv) continue; // entries, which is what configFromEnv() gives
+            const { res, actions, others } = await observe(ask("text/html"), options);
+            assertHtmlAction(res.body);
+            assert.deepEqual(actions.map(({ action }) => action), expected);
+            assert.equal(others.length, 1);
+          }
+        }
+      }
+      for (const json of ["", "{", "null", "[]", "7", '"x"', `["${ENDPOINT}"]`, `{"${ENDPOINT}":"Not Safe"}`, '{"__proto__":{"/api/availability":"evil"}}']) {
+        assert.deepEqual(configFromEnv({ MARQUE_ACTION_IDS: json }).analyticsEnv.actionIds, [], json);
+      }
+      assert.deepEqual(configFromEnv({ MARQUE_ACTION_IDS: JSON.stringify(withJunk) }).analyticsEnv.actionIds, [[ENDPOINT, ALIAS]]);
+    });
+
+    test("where aliases come from: the option replaces everything, and else the variable wins over analytics.actionIds", async () => {
+      const analyticsEnv = configFromEnv({ MARQUE_ACTION_IDS: `{"${ENDPOINT}":"from_env"}` }).analyticsEnv;
+      const analytics = { actionIds: { [ENDPOINT]: "from_analytics" } };
+      for (const [options, expected] of [
+        [{ actionIds: { [ENDPOINT]: "own" }, analytics, analyticsEnv }, ["own"]], [{ actionIds: {}, analytics, analyticsEnv }, []], [{ actionIds: null, analytics, analyticsEnv }, []],
+        [{ actionIds: undefined, analytics, analyticsEnv }, ["from_env"]], [{ actionIds: undefined, analytics }, ["from_analytics"]], [{ actionIds: undefined, analyticsEnv }, ["from_env"]],
+      ]) assert.deepEqual((await observe(ask("text/html"), options)).actions.map(({ action }) => action), expected);
+    });
+
+    test("a named reader: one exposure in the format served, beside the unchanged response event, wherever events go", async () => {
+      const spoofed = { host: "CANARY.example", referer: "https://CANARY.example/", "x-forwarded-for": "203.0.113.9" };
+      const own = { markdown: true, origin: varying(), fetchHtmlForActions: true };
+      for (const [accept, options, format] of [
+        ["text/html", {}, "html"], ["text/markdown", { markdown: true }, "markdown"], ["text/html", { markdown: true, metrics: true, observeAgents: true }, "html"],
+        [PREFERS_MARKDOWN, own, "markdown"], [PREFERS_MARKDOWN, { ...own, markdown: false }, "html"], ["text/html", { durableAnalytics: TOPIC }, "html"],
+      ]) {
+        const label = `${accept}, ${JSON.stringify(Object.keys(options))}`;
+        const analytics = { pageAliases: { [PAGE]: "catalog" }, environment: "test" };
+        const event = ask(accept, { userAgent: READER, headers: spoofed });
+        const { res, actions, others, events } = await observe(event, { ...options, analytics });
+        const baseline = await observe(event, { ...options, analytics, actionIds: undefined });
+        assert.deepEqual(res, baseline.res, label);
+        const comparable = (list) => list.map((e) => ({ ...e, metrics: e.metrics && { ...e.metrics, processingUs: null } }));
+        assert.deepEqual(comparable(others), comparable(baseline.events), label);
+        assert.equal(others[0].schema, "marque.response.v1", label);
+        assert.deepEqual(actions, [exposure({ page: "catalog", environment: "test", format })], label);
+        assert.deepEqual(Object.keys(actions[0]), [...ACTION_EVENT_KEYS], label);
+        assert.equal(actions[0].ts, others[0].ts, label);
+        assert.doesNotMatch(JSON.stringify(events), /CANARY|\/api\/|availability|https?:|sku|store|203\.0|Mozilla/, label);
+      }
+      // A sink for this schema alone.
+      const only = [];
+      await runRecorded(ask("text/html"), { ...OPTIONS, actionIds: IDS, analytics: { sinks: [createActionEventSink((e) => { only.push(e); })] } });
+      assert.deepEqual(only.map(({ schema }) => schema), [ACTION_EVENT_SCHEMA]);
+    });
+
+    test("a client served by Accept has no reader, and is counted without any other event", async () => {
+      const event = ask("text/markdown", { userAgent: FETCHER });
+      const options = { markdown: true, markdownByAccept: true };
+      const { actions, others } = await observe(event, options);
+      assert.deepEqual([actions, others], [[exposure({ reader: null, format: "markdown" })], []]);
+      const observed = await observe(event, { ...options, observeAgents: true });
+      assert.deepEqual([observed.actions, observed.others.map(({ schema }) => schema)], [[exposure({ reader: null, format: "markdown" })], ["marque.agent_observation.v1"]]);
+      // Each destination alone is enough, the queue included.
+      const got = { callback: [], line: [], queue: [] };
+      for (const alone of [
+        { analytics: (e) => { got.callback.push(e); } }, { analytics: { jsonLog: true }, writeLine: (line) => { got.line.push(JSON.parse(line)); } },
+        { durableAnalytics: { ...QUEUE, sendMessage: async ({ MessageBody }) => { got.queue.push(parseQueueEnvelope(MessageBody).envelope.event); return { MessageId: "1" }; } } },
+      ]) assertAction(parseMarkdownActions((await runRecorded(event, { ...OPTIONS, ...options, actionIds: IDS, ...alone })).res.body), "Markdown");
+      for (const [name, events] of Object.entries(got)) {
+        assert.equal(events.length, 1, name);
+        assert.deepEqual({ ...events[0], ts: null }, exposure({ reader: null, format: "markdown", ts: null }), name);
+      }
+    });
+
+    test("internal subrequests are not counted, and a broken predicate hides nothing", async () => {
+      const event = ask("text/markdown", { userAgent: FETCHER, headers: { "x-internal": "1" } });
+      const options = { markdown: true, markdownByAccept: true };
+      for (const [analytics, count] of [
+        [{ internalHeaders: ["x-internal"] }, 0], [{ isInternalSubrequest: () => true }, 0], [{ isInternalSubrequest: () => false }, 1],
+        [{ isInternalSubrequest: () => { throw new Error("CANARY"); } }, 1], [{ isInternalSubrequest: async () => { throw new Error("CANARY"); } }, 1],
+      ]) {
+        assert.equal((await observe(event, { ...options, analytics })).events.length, count);
+        assert.equal((await observe(ask("text/html"), { analytics })).events.length, count === 0 && analytics.internalHeaders ? 2 : count * 2);
+      }
+    });
+
+    test("several actions: one event for each with an alias, in configured order, all with one timestamp", async () => {
+      const actionsFor = (names) => names.map((name) => ({ ...ACTION, title: `Check ${name}`, endpoint: `/api/${name}`, fields: [{ name: "in_stock", label: "In stock", type: "checkbox" }] }));
+      const names = ["stock", "price", "secret", "hours"];
+      const options = { actions: actionsFor(names), actionIds: { "/api/hours": "opening_hours", "/api/stock": "check_stock", "/api/price": "check_price", "/api/unused": "unused" } };
+      const roomy = PAGE_HTML.replace("<style>", `<style>${".pad{margin:0 auto}".repeat(300)}`);
+      for (const [event, extra, count] of [[ask("text/html"), {}, 1], [ask("text/markdown", { userAgent: FETCHER }), { markdown: true, markdownByAccept: true }, 0]]) {
+        const { res, actions, others, events } = await observe(event, { ...options, ...extra, origin: serves(roomy) });
+        for (const name of names) assert.ok(res.body.includes(`/api/${name}`), `fixture sanity: ${name}`);
+        assert.deepEqual(actions.map(({ action }) => action), ["check_stock", "check_price", "opening_hours"]);
+        assert.equal(others.length, count);
+        assert.equal(new Set(events.map(({ ts }) => ts)).size, 1);
+        assert.doesNotMatch(JSON.stringify(events), /secret|\/api\//);
+      }
+    });
+
+    test("a core that repeats itself or reports nonsense: each endpoint once, eight at most, and the page is served", async () => {
+      const endpoints = Array.from({ length: 12 }, (_, i) => `/api/a${i}`);
+      const deliveries = [undefined, null, {}, { endpoint: 7, format: "html" }, ...endpoints.flatMap((endpoint) => [{ endpoint, format: "html" }, { endpoint, format: "markdown" }])];
+      const { res, actions } = await observe(ask("text/html"), { core: coreThat(deliveries, () => rewrite()), actionIds: Object.fromEntries(endpoints.map((endpoint, i) => [endpoint, `a${i}`])) });
+      assert.equal(res.body, "<p>Short.</p>");
+      assert.deepEqual(actions.map(({ action, format }) => [action, format]), endpoints.slice(0, 8).map((_, i) => [`a${i}`, "html"]));
+      const invalid = await observe(ask("text/html"), { core: coreThat([{ endpoint: ENDPOINT, format: "pdf" }], () => rewrite()) });
+      assert.deepEqual([invalid.res.statusCode, invalid.actions, invalid.others.length], [200, [], 1]);
+    });
+
+    test("nothing is counted when the page served has no added action", async () => {
+      const NATIVE = PAGE_HTML.replace("</main>", `<form action="${ENDPOINT}" method="get"><label>Product <input type="number" name="sku" min="1" max="9" required></label><button>Go</button></form></main>`);
+      for (const [label, event, change] of [
+        ["no room", ask("text/html"), { origin: serves(SMALL_HTML) }], ["the page's own form", ask("text/html"), { origin: serves(NATIVE) }],
+        ["another page", ask("text/html", { rawPath: PLAIN_PAGE })], ["query string", ask("text/html", { rawQueryString: "sku=desk" })],
+        ["browser", ask("text/html", { userAgent: NON_READER_USER_AGENTS[0] })],
+        ["crawler", ask("text/markdown", { userAgent: "Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)" })],
+        ["observe", ask("text/html", { variant: OBSERVE_VARIANT })], ["cookie", ask("text/html", { headers: { cookie: "a=b" } })],
+        ["conditional", ask("text/html", { headers: { "if-none-match": '"v1"' } })],
+        ["private", ask("text/html"), { origin: () => createOriginResponse({ body: PAGE_HTML, headers: { "cache-control": "private" } }) }],
+        ["5xx", ask("text/html"), { origin: "server-error" }], ["fetch failure", ask("text/html"), { origin: () => new Error("down") }],
+      ]) {
+        const { actions } = await observe(event, { markdown: true, markdownByAccept: true, observeAgents: true, ...change });
+        assert.deepEqual(actions, [], label);
+      }
+    });
+
+    test("nothing is counted when core reported a delivery but its page was not served", async () => {
+      const late = [];
+      for (const [label, finish, change, status, reason] of [
+        ["throws", () => { throw new Error("CANARY"); }, {}, 200, "runtime_error"],
+        ["returns the original", (response) => response, {}, 200, "not_optimized"],
+        ["returns something else", () => new Response("x"), {}, 200, "not_optimized"],
+        ["times out", (_, options) => { late.push(options.onActionDelivery); return never(); }, { timeoutMs: 30 }, 504, "upstream_timeout"],
+        ["body never ends", () => rewrite(new ReadableStream({ pull: never })), { timeoutMs: 30 }, 504, "upstream_timeout"],
+        ["body fails", () => rewrite(new ReadableStream({ start(controller) { controller.error(new Error("CANARY")); } })), {}, 502, "upstream_error"],
+        ["over maxResponseBytes", () => rewrite("x".repeat(9000)), { maxResponseBytes: 8000 }, 502, "too_large"],
+        ["over the envelope limit", () => rewrite('"'.repeat(3_200_000)), {}, 502, "too_large"],
+      ]) {
+        const { res, actions, others } = await observe(ask("text/html"), { core: coreThat([DELIVERY], finish), ...change });
+        assert.equal(res.statusCode, status, label);
+        assert.deepEqual([actions, others.map((e) => e.reason)], [[], [reason]], label);
+      }
+      for (const report of late) assert.doesNotThrow(() => report(DELIVERY));
+      const { actions } = await observe(ask("text/html"), { core: coreThat([DELIVERY], () => rewrite()) });
+      assert.equal(actions.length, 1, "control: the same report counts once its page is served");
+    });
+
+    test("a broken destination changes no byte of the page", async () => {
+      const { res: expected } = await runRecorded(ask("text/html"), OPTIONS);
+      for (const broken of [
+        { analytics: () => { throw new Error("CANARY"); } }, { analytics: async () => { throw new Error("CANARY"); } }, { analytics: { jsonLog: true }, writeLine: () => { throw new Error("CANARY"); } },
+        { durableAnalytics: { ...QUEUE, sendMessage: async () => { throw new Error("CANARY"); } } }, { durableAnalytics: { queueUrl: "http://CANARY.example/q" } },
+      ]) assert.deepEqual((await runRecorded(ask("text/html"), { ...OPTIONS, actionIds: IDS, ...broken })).res, expected);
+    });
+
+    test("one wait for all of a request's events, however many there are", { timeout: 30_000 }, async () => {
+      const endpoints = Array.from({ length: 8 }, (_, i) => `/api/a${i}`);
+      const core = () => coreThat(endpoints.map((endpoint) => ({ endpoint, format: "html" })), () => rewrite());
+      const timed = async (durable, context) => {
+        const diagnostics = [];
+        let sends = 0;
+        const { handler } = setup({
+          ...OPTIONS, core: core(), actionIds: Object.fromEntries(endpoints.map((endpoint, i) => [endpoint, `a${i}`])),
+          durableAnalytics: { ...QUEUE, sendMessage: () => { sends++; return never(); }, onResult: (r) => { diagnostics.push(r); }, ...durable },
+        });
+        const startedAt = performance.now();
+        assert.equal((await handler(ask("text/html"), context)).statusCode, 200);
+        const elapsedMs = performance.now() - startedAt;
+        assert.deepEqual(diagnostics.map(({ ok, reason }) => [ok, reason]), Array(9).fill([false, "queue_timeout"]), "one diagnostic for each event");
+        return { elapsedMs, sends };
+      };
+      await timed({ enqueueTimeoutMs: 1000 }); // load the queue modules
+      const { elapsedMs, sends } = await timed({ enqueueTimeoutMs: 400 }, { getRemainingTimeInMillis: () => 9000 });
+      assert.equal(sends, 9, "all of them start at once");
+      assert.ok(elapsedMs >= 390 && elapsedMs < 1600, `${elapsedMs} ms, not 9 x 400`);
+      const tight = await timed({ enqueueTimeoutMs: 5000 }, { getRemainingTimeInMillis: () => 450 });
+      assert.ok(tight.elapsedMs < 2500, `${tight.elapsedMs} ms: only what is left above minRemainingMs`);
+      assert.equal((await timed({ enqueueTimeoutMs: 5000 }, { getRemainingTimeInMillis: () => 250 })).sends, 0);
+      // One event that fails does not take the others with it.
+      const results = [];
+      let count = 0;
+      await run(ask("text/html"), {
+        ...OPTIONS, core: core(), actionIds: { "/api/a0": "a0", "/api/a1": "a1" },
+        durableAnalytics: { ...QUEUE, sendMessage: async () => { if (++count === 2) throw new Error("CANARY"); return { MessageId: "m" }; }, onResult: (r) => { results.push(r.ok); } },
+      });
+      assert.deepEqual(results, [true, false, true]);
+      // A setting that cannot work is reported for each event.
+      const misconfigured = [];
+      await run(ask("text/html"), { ...OPTIONS, core: core(), actionIds: { "/api/a0": "a0" }, durableAnalytics: { queueUrl: "http://CANARY.example/q", onResult: (r) => { misconfigured.push(r.reason); } } });
+      assert.deepEqual(misconfigured, ["queue_misconfigured", "queue_misconfigured"]);
+    });
   });
 });
 

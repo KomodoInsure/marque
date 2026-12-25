@@ -1965,7 +1965,8 @@ export function admitDeclaredActions({ declared, url }, native, baseHref, ambigu
  *
  * `originalHtml` is the page before compaction, whose <style> elements say which
  * of its own forms are shown. The result is read back, and is used only when every
- * added form is an action with exactly the declared contract.
+ * added form is an action with exactly the declared contract. `appliedEndpoints`
+ * are the added actions' endpoints as configured, in that order.
  *
  * `readNative` is for optimize() alone: it returns what extractActions() says of
  * `originalHtml` for the same `url` and `maxBytes`, read once per request.
@@ -1974,7 +1975,7 @@ export function projectHtmlActions(compactHtml, options, readNative) {
   let configured = 0;
   let skippedDuplicates = 0;
   const unchanged = reason => ({
-    html: compactHtml, changed: false, appliedActions: [], skippedDuplicates,
+    html: compactHtml, changed: false, appliedActions: [], appliedEndpoints: [], skippedDuplicates,
     diagnostic: { ...declaredStatus(reason, { configured, skippedDuplicate: skippedDuplicates }), format: null },
   });
   try {
@@ -2004,7 +2005,10 @@ export function projectHtmlActions(compactHtml, options, readNative) {
     const applied = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", {
       configured, applied: contracts.length, skippedDuplicate, bytesAdded: utf8Bytes(section),
     });
-    return { html, changed: true, appliedActions: contracts, skippedDuplicates, diagnostic: { ...applied, format: "html" } };
+    return {
+      html, changed: true, appliedActions: contracts, appliedEndpoints: declared.map(action => action.endpoint), skippedDuplicates,
+      diagnostic: { ...applied, format: "html" },
+    };
   } catch {
     return unchanged("unsafe_document_structure");
   }

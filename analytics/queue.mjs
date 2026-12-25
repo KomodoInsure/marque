@@ -1,6 +1,7 @@
-// Durable delivery of marque.response.v1 and marque.agent_observation.v1 events
-// through a queue you run: a versioned envelope that carries either, a producer
-// sink, a delivery helper for push consumers such as Lambda, and a polling worker.
+// Durable delivery of marque.response.v1, marque.agent_observation.v1 and
+// marque.action.v1 events through a queue you run: a versioned envelope that
+// carries any of them, a producer sink, a delivery helper for push consumers such
+// as Lambda, and a polling worker.
 // Standard Web APIs only. The queue itself is injected as a small driver, such as
 // ./redis.mjs.
 //
@@ -247,7 +248,8 @@ function resolveKey(options, generate) {
 /**
  * Wrap one event for a queue. The key is created here, once, and stays with the
  * item for every redelivery.
- * @param {object} event a valid marque.response.v1 or marque.agent_observation.v1 event
+ * @param {object} event a valid marque.response.v1, marque.agent_observation.v1 or
+ *   marque.action.v1 event
  * @param {object} [options]
  * @param {string} [options.idempotencyKey] an unusable key gives null, not a new key
  * @param {() => string} [options.generateIdempotencyKey]
@@ -374,7 +376,7 @@ function classifyEnqueue(result) {
 }
 
 /**
- * A sink that stores each valid event in a durable queue. Pass it to
+ * A sink that stores each valid event, of any schema, in a durable queue. Pass it to
  * createAnalyticsCollector() as `onEvent`, or call it yourself.
  *
  * It throws on a bad configuration, with a fixed message. The sink itself never
@@ -495,6 +497,7 @@ export function createQueueSink(options) {
     if (key === null) return finish(failure("idempotency_key_unavailable"));
     idempotencyKey = key;
     // Built once and frozen, `metrics` and `agent` too: every attempt stores the same key and body.
+    // A marque.action.v1 event is flat and has neither.
     if (clone.metrics) Object.freeze(clone.metrics);
     if (clone.agent) Object.freeze(clone.agent);
     const envelope = Object.freeze(buildEnvelope(Object.freeze(clone), key, startedAt));

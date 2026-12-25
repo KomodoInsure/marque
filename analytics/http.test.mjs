@@ -1200,3 +1200,71 @@ test("a collector that observes agents delivers readers and other agents through
     ["marque.agent_observation.v1", null, "unknown"],
   ]);
 });
+
+// --- Configured actions ----------------------------------------------------------
+
+/** One step of an action the site owner configured. */
+const action = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: "2026-12-21T17:51:16Z", environment: "production", adapter: "cloudflare", page: "/pricing",
+  action: "check_availability", stage: "invocation", reader: "Claude-User", format: null, outcome: null, ...overrides,
+});
+/** Every stage, with each format and outcome it can have. */
+const ACTION_STEPS = [
+  { stage: "exposure", format: "html" }, { stage: "exposure", format: "markdown" }, { stage: "invocation" },
+  ...["success", "unavailable", "invalid", "error"].map(outcome => ({ stage: "outcome", outcome })), { stage: "conversion" },
+];
+/** Each step by a known reader, and by nobody in particular. */
+const ACTION_EVENTS = ACTION_STEPS.flatMap(step => ["ChatGPT-User", null].map(reader => action({ ...step, reader })));
+/** Every way an action event can be invalid. Neither "canary" nor an endpoint must ever come back. */
+const MALFORMED_ACTION_EVENTS = [
+  // An alias is never an endpoint, a URL or free text.
+  ...["/api/availability", "https://canary.example/", "canary text", "Check_availability", "1check", "", "a".repeat(65), null, 7]
+    .map(alias => action({ action: alias })),
+  ...["canary", "Exposure", "", null].map(stage => action({ stage })),
+  ...["invocation", "conversion"].map(stage => action({ stage, format: "html" })), action({ stage: "outcome", outcome: "success", format: "markdown" }),
+  action({ stage: "exposure" }), action({ stage: "exposure", format: "canary" }),
+  ...["invocation", "conversion"].map(stage => action({ stage, outcome: "success" })), action({ stage: "exposure", format: "html", outcome: "success" }),
+  action({ stage: "outcome" }), action({ stage: "outcome", outcome: "canary" }),
+  ...["canary", "GPTBot", "", undefined].map(reader => action({ reader })),
+  action({ canary: 1 }), action({ metrics: metrics() }), action({ agent: agent() }), action({ result: "compact", reason: "optimized" }),
+  action({ page: "/pricing?canary=1" }), action({ environment: "canary" }), action({ adapter: "canary" }), action({ ts: "canary" }),
+  // One schema's fields under another's name.
+  action({ schema: "marque.action.v2" }), action({ schema: "marque.response.v1" }), action({ schema: "marque.agent_observation.v1" }),
+  action({ schema: "marque.queue.v1" }), event({ schema: "marque.action.v1" }), observation({ schema: "marque.action.v1" }),
+  ...Object.keys(action()).map(key => Object.fromEntries(Object.entries(action()).filter(([name]) => name !== key))),
+];
+
+test("action events of every stage share one sink with both other schemas, each as its canonical body", async () => {
+  const events = ACTION_EVENTS.flatMap((each, i) => [each, [event(), readerEvent({ metrics: metrics() }), observation(), ambiguous()][i % 4]]);
+  const { sink, calls } = setup();
+  for (const each of events) assert.deepEqual(pick(await sink(reversed(each))), [true, "ack", 201, 1, false], inspect(each));
+  assert.deepEqual(calls.map(c => c.init.body), events.map(each => JSON.stringify(each)));
+  assert.equal(new Set(calls.map(c => sentKey(c.init))).size, events.length);
+});
+
+test("an action event keeps its key and body for every retry, whatever happens to the caller's object", async () => {
+  for (const given of ACTION_EVENTS) {
+    for (const callOptions of [undefined, { idempotencyKey: "stored-key-1" }]) {
+      const { sink, calls } = setup([fail(503), fail(500), ack]);
+      const mine = reversed(given);
+      const delivery = sink(mine, callOptions);
+      Object.assign(mine, { action: "canary", stage: "conversion", reader: "Perplexity-User", format: null, outcome: null });
+      const diagnostic = await delivery;
+      assert.deepEqual(pick(diagnostic), [true, "ack", 201, 3, false]);
+      if (callOptions) assert.equal(diagnostic.idempotencyKey, "stored-key-1");
+      assert.deepEqual(calls.map(c => [sentKey(c.init), c.init.body]), Array(3).fill([diagnostic.idempotencyKey, JSON.stringify(given)]));
+      assert.doesNotMatch(JSON.stringify(diagnostic), /check_availability|User|canary/);
+    }
+  }
+});
+
+test("a malformed action event fails as invalid_event before any request", async () => {
+  const throwing = ["action", "stage", "schema"].map(key => Object.defineProperty(action(), key, { get: boom, enumerable: true }));
+  for (const value of [...throwing, ...MALFORMED_ACTION_EVENTS]) {
+    const { sink, calls, results } = setup();
+    const diagnostic = await sink(value);
+    assert.deepEqual([...pick(diagnostic), diagnostic.idempotencyKey], [false, "invalid_event", null, 0, false, null], inspect(value));
+    assert.deepEqual([calls.length, results], [0, [diagnostic]]);
+    assert.doesNotMatch(inspect(diagnostic), /canary|availability/);
+  }
+});

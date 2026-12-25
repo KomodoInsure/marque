@@ -9,6 +9,8 @@ import * as schema from "./schema.mjs";
 import * as sinks from "./sinks.mjs";
 
 const {
+  ACTION_EVENT_KEYS, ACTION_EVENT_OUTCOMES, ACTION_EVENT_STAGES, buildActionTable, canonicalizeActionEvent, createActionEvent, createActionEventSink,
+  createActionPublisher, emitActionEvent, isSafeActionAlias, parseActionEventLine, serializeActionEvent, validateActionEvent,
   AGENT_FAMILIES, AGENT_OBSERVATION_EXTENDED_KEYS, AGENT_OBSERVATION_EXTRA_REASONS, AGENT_OBSERVATION_KEYS,
   AGENT_OBSERVATION_REASONS, AGENT_OBSERVATION_REASONS_BY_RESULT, canonicalizeAgentObservationEvent, canonicalizeAnalyticsEvent,
   ANALYTICS_ENGINE_AGENT_OBSERVATION_BLOBS, ANALYTICS_ENGINE_AGENT_OBSERVATION_DOUBLES, createAgentObservationAnalyticsEngineSink,
@@ -2362,3 +2364,1050 @@ test("an observed reader event keeps the metrics an adapter reports, measured or
     }
   }
 });
+
+// --- Action schema -------------------------------------------------------------
+
+/** A valid action event; overrides are applied verbatim, valid or not. */
+const actionEvent = (overrides = {}) => ({
+  schema: "marque.action.v1", ts: TS, environment: "production", adapter: "cloudflare", page: "/pricing", action: "check-stock",
+  stage: "exposure", reader: "Claude-User", format: "html", outcome: null, ...overrides,
+});
+const STAGED = {
+  exposure: actionEvent(),
+  invocation: actionEvent({ stage: "invocation", format: null }),
+  outcome: actionEvent({ stage: "outcome", format: null, outcome: "success" }),
+  conversion: actionEvent({ stage: "conversion", format: null }),
+};
+/** Every stage with every format or outcome it can have, for every reader and none. */
+const ACTION_EVENTS = [
+  ...schema.EVENT_FORMATS.map(format => actionEvent({ format })), STAGED.invocation, STAGED.conversion,
+  ...ACTION_EVENT_OUTCOMES.map(outcome => ({ ...STAGED.outcome, outcome })),
+].flatMap(e => [...READER_FAMILIES, null].map(reader => ({ ...e, reader })));
+
+/** `target` with a getter for `key` that throws. */
+const withThrowing = (target, key) => Object.defineProperties(target, Object.getOwnPropertyDescriptors(throwing(key)));
+
+/** `target` with `key` giving `first` for `reads` reads, then `then()`. */
+function shiftingKey(target, key, first, then, reads) {
+  let count = 0;
+  return Object.defineProperty(target, key, { enumerable: true, get: () => (count++ < reads ? first : then()) });
+}
+
+/** Objects that throw at one kind of look, or at every one. */
+const hostileObjects = () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return [proxy, ...["get", "ownKeys", "getPrototypeOf", "getOwnPropertyDescriptor"].map(trap => new Proxy({}, { [trap]: boom }))];
+};
+
+/** An object that records every look at it: a throw alone would be contained unseen. */
+function watched() {
+  const looks = [];
+  const traps = ["get", "has", "ownKeys", "getPrototypeOf", "getOwnPropertyDescriptor"];
+  return { looks, object: new Proxy({}, Object.fromEntries(traps.map(name => [name, () => { looks.push(name); throw new Error("inspected"); }]))) };
+}
+
+/** Assert that `ts` is the current time, given the time before it was made. */
+function assertNow(ts, before) {
+  assert.match(ts, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  assert.ok(Date.parse(ts) >= Math.floor(before / 1000) * 1000 && Date.parse(ts) <= Date.now(), ts);
+}
+
+test("the action contract is frozen and in order", () => {
+  assert.equal(schema.ACTION_EVENT_SCHEMA, "marque.action.v1");
+  assert.deepEqual(ACTION_EVENT_KEYS, [
+    "schema", "ts", "environment", "adapter", "page", "action", "stage", "reader", "format", "outcome",
+  ]);
+  assert.deepEqual(ACTION_EVENT_STAGES, ["exposure", "invocation", "outcome", "conversion"]);
+  assert.deepEqual(ACTION_EVENT_OUTCOMES, ["success", "unavailable", "invalid", "error"]);
+  for (const list of [ACTION_EVENT_KEYS, ACTION_EVENT_STAGES, ACTION_EVENT_OUTCOMES]) {
+    assert.ok(Object.isFrozen(list));
+    assert.equal(new Set(list).size, list.length);
+  }
+});
+
+test("action aliases are short lowercase ASCII, letter first", () => {
+  for (const ok of ["a", `a${"b".repeat(63)}`, "check-stock", "check_stock", "a1", "a-", "a_", "q4-2026_v2"]) assert.equal(isSafeActionAlias(ok), true, ok);
+  for (const bad of [
+    "", "A", "checkStock", "1check", "_check", "-check", `a${"b".repeat(64)}`, "/api/stock", "check/stock", "check.stock", "check stock", " check",
+    "check?a=1", "check#a", "check%20a", "check\n", "\ncheck", "check\u0000", "me@x.example", "https://x.example", "précio", "価格", "check\u{1f600}",
+    "\u212aheck", "ｃheck", null, undefined, 1, true, {}, ["check"], new String("check"), { toString: () => "check" },
+  ]) assert.equal(isSafeActionAlias(bad), false, JSON.stringify(bad));
+});
+
+test("buildActionTable keeps only valid endpoints with valid aliases", () => {
+  const valid = [["/api/stock", "check-stock"], ["/api/quote/", "get_quote"], ["/", "root"]];
+  const invalid = [
+    ...["https://x.example/api", "/api?q=1", "/api#a", "/a//b", "//x.example/api", "/a/../b", "/api/*", "/api%20a", "api/stock", "", " /api"].map(endpoint => [endpoint, "a"]),
+    ...["CheckStock", "/api/stock", "", 123, null, undefined, {}, ["a"], "https://x.example"].map((alias, i) => [`/bad/${i}`, alias]),
+  ];
+  const entries = [...invalid.slice(0, 5), ...valid, ...invalid.slice(5)];
+  for (const given of [Object.fromEntries(entries), new Map([...entries, [7, "a"], [null, "a"]]), Object.assign(Object.create(null), Object.fromEntries(entries))]) {
+    const table = buildActionTable(given);
+    assert.ok(table instanceof Map);
+    assert.deepEqual(new Map([...table].sort()), new Map([...valid].sort()));
+  }
+  const given = new Map(valid);
+  const table = buildActionTable(given);
+  given.set("/late", "late");
+  assert.equal(table.has("/late"), false, "a table of its own");
+});
+
+test("buildActionTable ignores the prototype and never throws", () => {
+  assert.equal(buildActionTable(Object.create({ "/api/a": "a" })).size, 0);
+  const odd = JSON.parse('{"__proto__":"a","constructor":"b","toString":"c","/api/a":"a"}');
+  const table = buildActionTable(odd);
+  assert.deepEqual([...table], [["/api/a", "a"]]);
+  for (const key of ["__proto__", "constructor", "toString"]) assert.equal(table.get(key), undefined);
+  assert.deepEqual([...buildActionTable({ "/api/a": "a", get "/api/b"() { throw new Error("x"); }, "/api/c": "c" })], [["/api/a", "a"], ["/api/c", "c"]]);
+  for (const bad of [
+    undefined, null, 1, "x", "/api/a", true, Symbol("x"), () => {}, [], [["/api/a", "a"]], {}, new Map(), ...hostileObjects(),
+    Object.assign(new Map([["/api/a", "a"]]), { [Symbol.iterator]: boom }), new Map([["/api/a", undefined]]),
+  ]) {
+    const empty = buildActionTable(bad);
+    assert.ok(empty instanceof Map);
+    assert.equal(empty.size, 0);
+  }
+});
+
+test("createActionEvent builds a plain event with exactly the contract keys, for every stage and reader", () => {
+  assert.equal(ACTION_EVENTS.length, 32);
+  for (const want of ACTION_EVENTS) {
+    const { schema: _, ...input } = want;
+    const unset = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, value ?? undefined]));
+    const omitted = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== null));
+    // A finished event, its fields, and null, undefined or nothing for what does not apply.
+    for (const given of [want, Object.freeze(reversed(want)), input, unset, omitted]) {
+      const made = createActionEvent(given);
+      assert.equal(JSON.stringify(made), JSON.stringify(want));
+      assert.equal(Object.getPrototypeOf(made), Object.prototype);
+      assert.deepEqual(Object.keys(made), ACTION_EVENT_KEYS);
+      assert.notEqual(made, given);
+      assert.deepEqual(validateActionEvent(made), { ok: true });
+    }
+  }
+});
+
+test("createActionEvent formats the time, normalizes the origin and drops everything else", () => {
+  const ms = Date.UTC(2026, 11, 21, 17, 51, 16, 987);
+  for (const ts of [ms, new Date(ms), "2026-12-21T17:51:16.987Z", "2026-12-21T12:51:16-05:00", TS]) assert.equal(createActionEvent(actionEvent({ ts })).ts, TS);
+  for (const ts of [undefined, null, NaN, "nope", "2026-12-21T17:51:16", new Date(NaN), {}, Promise.resolve(TS)]) {
+    const before = Date.now();
+    assertNow(createActionEvent(actionEvent({ ts })).ts, before);
+  }
+  const { ts: _, ...timeless } = actionEvent();
+  assertNow(createActionEvent(timeless).ts, Date.now() - 1000);
+
+  for (const environment of [undefined, null, "", "production"]) assert.equal(createActionEvent(actionEvent({ environment })).environment, "production");
+  for (const environment of ["test", "prod", "staging s3cr3t", 0, {}]) assert.equal(createActionEvent(actionEvent({ environment })).environment, "test");
+  for (const adapter of schema.EVENT_ADAPTERS) assert.equal(createActionEvent(actionEvent({ adapter })).adapter, adapter);
+  for (const adapter of [undefined, null, "AWS", "s3cr3t", {}]) assert.equal(createActionEvent(actionEvent({ adapter })).adapter, "custom");
+
+  const extra = {
+    endpoint: "/api/s3cr3t", url: "https://s3cr3t.example", headers: { cookie: "s3cr3t" }, params: { q: "s3cr3t" }, userId: "s3cr3t",
+    email: "s3cr3t@x.example", lead: { name: "s3cr3t" }, extra: "s3cr3t", metrics: metrics(), agent: agentIn(),
+  };
+  for (const want of Object.values(STAGED)) {
+    assert.equal(JSON.stringify(createActionEvent({ ...want, ...extra })), JSON.stringify(want));
+    for (const key of ["schema", ...Object.keys(extra)]) assert.deepEqual(createActionEvent(withThrowing({ ...want }, key)), want, `${key} is not read`);
+  }
+});
+
+/** Overrides of each stage that no action event can have, with the code for each. */
+const BAD_ACTIONS = [
+  ...Object.keys(STAGED).flatMap(stage => [
+    ...["", "/a?token=s3cr3t", "https://x.example/", "/a/../b", "a:b", null, undefined, 7].map(page => [stage, { page }, "invalid_page"]),
+    ...["", "CheckStock", "/api/stock", "check stock", "1check", `a${"b".repeat(64)}`, null, undefined, 7, ["check"]]
+      .map(action => [stage, { action }, "invalid_action"]),
+    ...["GPTBot", "claude-user", "", 0, false, undefined, "Mozilla/5.0 (compatible; Claude-User/1.0)", ["Claude-User"]]
+      .map(reader => [stage, { reader }, "invalid_reader"]),
+  ]),
+  ...["", "Exposure", "view", null, undefined, 7, ["exposure"], "toString"].map(stage => ["exposure", { stage }, "invalid_stage"]),
+  ...[undefined, null, "", "HTML", "text/html", "json", 1, ["html"]].map(format => ["exposure", { format }, "invalid_format"]),
+  ...["invocation", "outcome", "conversion"].flatMap(stage =>
+    ["html", "markdown", "", false, 0, 1, undefined].map(format => [stage, { format }, "invalid_format"])),
+  ...[undefined, null, "", "ok", "Success", "timeout", 1, ["success"]].map(outcome => ["outcome", { outcome }, "invalid_outcome"]),
+  ...["exposure", "invocation", "conversion"].flatMap(stage =>
+    [...ACTION_EVENT_OUTCOMES, "", 0, false, undefined].map(outcome => [stage, { outcome }, "invalid_outcome"])),
+];
+
+test("createActionEvent returns null for anything that is not a whole action event, and never throws", () => {
+  for (const input of [null, undefined, "x", 1, true, () => {}, [], {}, new Map(), ...hostileObjects()]) assert.equal(createActionEvent(input), null);
+  for (const [stage, bad] of BAD_ACTIONS) {
+    const [[key, value]] = Object.entries(bad);
+    // Unset is null here, which is right wherever a finished event has null.
+    const want = value === undefined && STAGED[stage][key] === null ? STAGED[stage]
+      : value === undefined && key === "reader" ? { ...STAGED[stage], reader: null } : null;
+    assert.deepEqual(createActionEvent({ ...STAGED[stage], ...bad }), want, `${stage} ${key} ${JSON.stringify(value)}`);
+  }
+  for (const key of ["page", "action", "stage"]) {
+    const { [key]: _, ...missing } = actionEvent();
+    assert.equal(createActionEvent(missing), null, key);
+  }
+  for (const base of Object.values(STAGED)) {
+    for (const key of ACTION_EVENT_KEYS.slice(1)) assert.equal(createActionEvent(withThrowing({ ...base }, key)), null, `${base.stage} ${key}`);
+  }
+});
+
+test("validateActionEvent accepts every valid combination", () => {
+  for (const e of [
+    ...ACTION_EVENTS,
+    ...schema.EVENT_ENVIRONMENTS.flatMap(environment => schema.EVENT_ADAPTERS.map(adapter => actionEvent({ environment, adapter }))),
+    ...["/", "/guides/migration", "pricing-page", "Plans_v2.1", "/a.b/c-d_e"].map(p => actionEvent({ page: p })),
+    ...["a", "get_quote", `a${"b".repeat(63)}`].map(action => actionEvent({ action })),
+  ]) {
+    for (const given of [e, Object.freeze(reversed(e))]) {
+      assert.deepEqual(validateActionEvent(given), { ok: true }, JSON.stringify(e));
+      assert.deepEqual(validateAnalyticsEvent(given), { ok: true });
+    }
+  }
+});
+
+test("validateActionEvent rejects everything else with a fixed reason", () => {
+  class Custom {}
+  const { outcome: _, ...missing } = actionEvent();
+  const cases = [
+    ...[null, undefined, "x", 1, true, [], new Map(), Object.create(null), Object.assign(Object.create(null), actionEvent()),
+      Object.assign(new Custom(), actionEvent()), Object.assign(Object.create({}), actionEvent()),
+      new Proxy({}, { getPrototypeOf: boom }), new Proxy({}, { ownKeys: boom }),
+      ...ACTION_EVENT_KEYS.map(key => withThrowing(actionEvent(), key))].map(value => [value, "not_plain_object"]),
+    ...ACTION_EVENT_KEYS.map(key => [Object.fromEntries(Object.entries(actionEvent()).filter(([k]) => k !== key)), "invalid_keys"]),
+    ...ACTION_EVENT_KEYS.map(key => [Object.defineProperty(actionEvent(), key, { enumerable: false }), "invalid_keys"]),
+    [{}, "invalid_keys"], [actionEvent({ extra: 1 }), "invalid_keys"], [{ ...missing, endpoint: "/api/stock" }, "invalid_keys"],
+    [actionEvent({ metrics: metrics() }), "invalid_keys"], [actionEvent({ metrics: null }), "invalid_keys"], [actionEvent({ agent: agentIn() }), "invalid_keys"],
+    [{ ...actionEvent(), [Symbol("x")]: 1 }, "invalid_keys"], [Object.defineProperty(actionEvent(), "hidden", { value: 1 }), "invalid_keys"],
+    ...["marque.action.v2", "marque.response.v1", "marque.agent_observation.v1", "", null, undefined].map(value => [actionEvent({ schema: value }), "invalid_schema"]),
+    ...["2026-12-21T17:51:16.000Z", "2026-02-30T00:00:00Z", "2026-12-21", `${TS}\n`, Date.parse(TS), new Date(TS), null].map(ts => [actionEvent({ ts }), "invalid_ts"]),
+    ...["prod", "", null, undefined].map(environment => [actionEvent({ environment }), "invalid_environment"]),
+    ...["fly", "AWS", "", null, undefined].map(adapter => [actionEvent({ adapter }), "invalid_adapter"]),
+    ...BAD_ACTIONS.map(([stage, bad, reason]) => [{ ...STAGED[stage], ...bad }, reason]),
+  ];
+  for (const [value, reason] of cases) {
+    const label = `${reason} ${cases.findIndex(([v]) => v === value)}`;
+    assert.deepEqual(validateActionEvent(value), { ok: false, reason }, label);
+    assert.equal(validateAnalyticsEvent(value).ok, false, label);
+    for (const read of [canonicalizeActionEvent, serializeActionEvent, canonicalizeAnalyticsEvent, serializeAnalyticsEvent]) assert.equal(read(value), null, label);
+  }
+  for (const bad of hostileObjects()) assert.equal(validateActionEvent(bad).ok, false);
+  assert.deepEqual(new Set(cases.map(([, reason]) => reason)), new Set([
+    "not_plain_object", "invalid_keys", "invalid_schema", "invalid_ts", "invalid_environment", "invalid_adapter", "invalid_page", "invalid_action",
+    "invalid_stage", "invalid_reader", "invalid_format", "invalid_outcome",
+  ]));
+});
+
+test("validateActionEvent reads each field once, so no getter can answer its checks differently", () => {
+  for (const base of ACTION_EVENTS) {
+    const reads = Object.fromEntries(ACTION_EVENT_KEYS.map(key => [key, 0]));
+    const counted = Object.defineProperties({}, Object.fromEntries(ACTION_EVENT_KEYS.map(key =>
+      [key, { enumerable: true, get() { reads[key] += 1; return base[key]; } }])));
+    assert.deepEqual(validateActionEvent(counted), { ok: true });
+    assert.deepEqual(Object.values(reads), ACTION_EVENT_KEYS.map(() => 1));
+  }
+  // The first answer decides, and a second one that would fit the other fields does not help.
+  for (const [base, key, first, second, reason] of [
+    [STAGED.exposure, "stage", "invocation", "exposure", "invalid_format"],
+    [STAGED.outcome, "stage", "conversion", "outcome", "invalid_outcome"],
+    [STAGED.exposure, "format", "HTML", "html", "invalid_format"],
+    [STAGED.invocation, "format", "html", null, "invalid_format"],
+    [STAGED.outcome, "outcome", "s3cr3t", "success", "invalid_outcome"],
+    [STAGED.conversion, "outcome", "success", null, "invalid_outcome"],
+  ]) {
+    assert.deepEqual(validateActionEvent(shiftingKey({ ...base }, key, first, () => second, 1)), { ok: false, reason }, `${key} ${first}`);
+    // Valid at first, then not: the copy is checked again and refused.
+    const turned = () => shiftingKey({ ...base }, key, second, () => first, 1);
+    assert.deepEqual(validateActionEvent(turned()), { ok: true });
+    assert.equal(canonicalizeActionEvent(turned()), null);
+    assert.equal(serializeActionEvent(turned()), null);
+  }
+});
+
+// --- Action serialization and the three schemas --------------------------------
+
+test("action events round-trip, in canonical order whatever order they came in", () => {
+  for (const e of ACTION_EVENTS) {
+    const line = JSON.stringify(e);
+    const shuffled = Object.freeze(reversed(e));
+    assert.notEqual(JSON.stringify(shuffled), line);
+    for (const given of [e, shuffled]) {
+      for (const canonicalize of [canonicalizeActionEvent, canonicalizeAnalyticsEvent]) {
+        const copy = canonicalize(given);
+        assert.deepEqual(Object.keys(copy), ACTION_EVENT_KEYS);
+        assert.equal(JSON.stringify(copy), line);
+        assert.notEqual(copy, given);
+        assert.equal(Object.isFrozen(copy), false);
+      }
+      for (const serialize of [serializeActionEvent, serializeAnalyticsEvent]) assert.equal(serialize(given), line);
+      for (const parse of [parseActionEventLine, parseAnalyticsEventLine]) {
+        assert.deepEqual(parse(JSON.stringify(given)), e);
+        assert.deepEqual(parse(`${line}\n`), e);
+      }
+    }
+    assert.ok(!line.includes("\n"));
+  }
+});
+
+test("a line that is not one valid action event is null", () => {
+  const line = serializeActionEvent(actionEvent());
+  for (const bad of [
+    "", "{", "null", "[]", "7", '"x"', "{}", '{"__proto__":{}}', line.replace("{", '{"__proto__":{},'), line.replace("{", '{"__proto__":{"stage":"outcome"},'),
+    `[${line}]`, `${line}${line}`, line.slice(0, -1), line.replace("}", ',"endpoint":"/api/stock"}'), line.replace("marque.action.v1", "marque.action.v2"),
+    ...BAD_ACTIONS.map(([stage, overrides]) => JSON.stringify({ ...STAGED[stage], ...overrides })),
+    undefined, null, 7, {}, actionEvent(), [line], new String(line),
+  ]) {
+    for (const parse of [parseActionEventLine, parseAnalyticsEventLine]) assert.equal(parse(bad), null, String(bad));
+  }
+});
+
+test("a getter that changes or throws after validation never reaches a copy of an action event", () => {
+  const CANARY = "s3cr3t";
+  const readers = [
+    [canonicalizeActionEvent, validateActionEvent], [canonicalizeAnalyticsEvent, validateAnalyticsEvent],
+    [e => { const line = serializeActionEvent(e); return line && parseActionEventLine(line); }, validateActionEvent],
+    [e => { const line = serializeAnalyticsEvent(e); return line && parseAnalyticsEventLine(line); }, validateAnalyticsEvent],
+  ];
+  const later = [() => `https://${CANARY}.example`, () => ({ toJSON: () => CANARY }), () => { throw new Error(CANARY); }];
+  let [caught, copied] = [0, 0];
+  for (const base of Object.values(STAGED)) {
+    for (const key of ["schema", "page", "action", "stage", "reader", "format", "outcome"]) {
+      for (const then of later) {
+        for (let reads = 0; reads < 10; reads += 1) {
+          for (const [read, validate] of readers) {
+            const copy = read(shiftingKey({ ...base }, key, base[key], then, reads));
+            if (copy === null) caught += 1;
+            else {
+              copied += 1;
+              assert.deepEqual(copy, base);
+              assert.deepEqual(validate(copy), { ok: true });
+            }
+          }
+          for (const serialize of [serializeActionEvent, serializeAnalyticsEvent]) {
+            const line = serialize(shiftingKey({ ...base }, key, base[key], then, reads));
+            assert.ok(line === null || line === JSON.stringify(base), `${key} ${reads}`);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(caught > 0 && copied > 0);
+});
+
+/** Valid events of each schema. */
+const BY_SCHEMA = {
+  "marque.response.v1": [
+    ...Object.values(BASES), event({ metrics: metrics(MEASURED) }), event({ metrics: metrics(MEASURED), agent: agentIn(), format: "markdown" }),
+  ],
+  "marque.agent_observation.v1": [...Object.values(OBSERVED), observation({ metrics: metrics(MEASURED) })],
+  "marque.action.v1": ACTION_EVENTS,
+};
+
+test("the shared functions take events of all three schemas", () => {
+  for (const [name, events] of Object.entries(BY_SCHEMA)) {
+    for (const e of events) {
+      const line = JSON.stringify(e);
+      for (const given of [e, Object.freeze(reversed(e))]) {
+        assert.deepEqual(validateAnalyticsEvent(given), { ok: true }, line);
+        assert.equal(JSON.stringify(canonicalizeAnalyticsEvent(given)), line);
+        assert.equal(serializeAnalyticsEvent(given), line);
+        assert.deepEqual(parseAnalyticsEventLine(JSON.stringify(given)), e);
+      }
+      // A schema that changes or throws between reads selects nothing that the event is not.
+      for (const other of [...Object.keys(BY_SCHEMA), "marque.action.v2", undefined].filter(value => value !== name)) {
+        for (const then of [() => other, boom]) {
+          for (let reads = 0; reads < 10; reads += 1) {
+            const shifty = () => shiftingKey({ ...e }, "schema", name, then, reads);
+            const copy = canonicalizeAnalyticsEvent(shifty());
+            assert.ok(copy === null || JSON.stringify(copy) === line);
+            const written = serializeAnalyticsEvent(shifty());
+            assert.ok(written === null || written === line);
+            assert.equal(typeof validateAnalyticsEvent(shifty()).ok, "boolean");
+          }
+        }
+        // The first answer names a schema whose keys the event does not have.
+        if (Object.hasOwn(BY_SCHEMA, other)) {
+          assert.equal(canonicalizeAnalyticsEvent(shiftingKey({ ...e }, "schema", other, () => name, 1)), null);
+        }
+      }
+    }
+  }
+});
+
+test("nothing that counts responses or agents takes an action event", () => {
+  for (const e of ACTION_EVENTS) {
+    assert.deepEqual(validateEvent(e), { ok: false, reason: "invalid_keys" });
+    assert.deepEqual(validateAgentObservationEvent(e), { ok: false, reason: "invalid_keys" });
+    for (const legacy of [
+      canonicalizeEvent, serializeEvent, toAnalyticsEngineDataPoint, canonicalizeAgentObservationEvent, toAgentObservationAnalyticsEngineDataPoint,
+      createEvent, createAgentObservationEvent,
+    ]) assert.equal(legacy(e), null, legacy.name);
+    assert.equal(parseEventLine(JSON.stringify(e)), null);
+  }
+  for (const name of ["marque.response.v1", "marque.agent_observation.v1"]) {
+    for (const e of BY_SCHEMA[name]) {
+      assert.deepEqual(validateActionEvent(e), { ok: false, reason: "invalid_keys" });
+      for (const read of [canonicalizeActionEvent, serializeActionEvent, createActionEvent]) assert.equal(read(e), null, read.name);
+      assert.equal(parseActionEventLine(JSON.stringify(e)), null);
+    }
+  }
+});
+
+test("an event under another event's schema, or an unknown one, is nobody's", () => {
+  const names = Object.keys(BY_SCHEMA);
+  for (const name of names) {
+    for (const wrong of [...names, "marque.action.v2", "marque.action", "MARQUE.ACTION.V1", "", null, undefined, ["marque.action.v1"]].filter(value => value !== name)) {
+      for (const e of BY_SCHEMA[name]) {
+        const bad = { ...e, schema: wrong };
+        const label = `${name} as ${String(wrong)}`;
+        for (const validate of [validateEvent, validateAgentObservationEvent, validateActionEvent, validateAnalyticsEvent]) assert.equal(validate(bad).ok, false, label);
+        for (const read of [
+          canonicalizeEvent, canonicalizeAgentObservationEvent, canonicalizeActionEvent, canonicalizeAnalyticsEvent, serializeEvent, serializeActionEvent,
+          serializeAnalyticsEvent, toAnalyticsEngineDataPoint, toAgentObservationAnalyticsEngineDataPoint,
+        ]) assert.equal(read(bad), null, `${label} ${read.name}`);
+        for (const parse of [parseEventLine, parseActionEventLine, parseAnalyticsEventLine]) assert.equal(parse(JSON.stringify(bad)), null, label);
+      }
+    }
+  }
+  assert.deepEqual(validateAnalyticsEvent(event({ schema: "marque.action.v1" })), { ok: false, reason: "invalid_keys" });
+  assert.deepEqual(validateActionEvent(actionEvent({ schema: "marque.response.v1" })), { ok: false, reason: "invalid_schema" });
+});
+
+// --- Action events in sinks ----------------------------------------------------
+
+test("the action sink passes on a canonical copy of each action event and nothing else", () => {
+  for (const bad of [undefined, null, 1, "x", {}, []]) assert.equal(createActionEventSink(bad), null);
+  const seen = [];
+  const sink = createActionEventSink(e => { seen.push(e); });
+  assert.equal(createCompositeSink([sink]), sink, "isolated already");
+  for (const e of ACTION_EVENTS) {
+    for (const given of [e, Object.freeze(reversed(e))]) {
+      seen.length = 0;
+      assert.equal(sink(given), undefined);
+      assert.equal(seen.length, 1);
+      assert.equal(JSON.stringify(seen[0]), JSON.stringify(e));
+      assert.notEqual(seen[0], given);
+    }
+  }
+  seen.length = 0;
+  for (const other of [
+    ...BY_SCHEMA["marque.response.v1"], ...BY_SCHEMA["marque.agent_observation.v1"], ...BAD_ACTIONS.map(([stage, bad]) => ({ ...STAGED[stage], ...bad })),
+    actionEvent({ extra: 1 }), event({ schema: "marque.action.v1" }), null, undefined, "x", 7, [], {}, ...hostileObjects(),
+    ...ACTION_EVENT_KEYS.map(key => withThrowing(actionEvent(), key)),
+    shiftingKey(actionEvent(), "action", "check-stock", () => "https://s3cr3t.example", 1),
+    shiftingKey(actionEvent(), "page", "/pricing", boom, 1),
+  ]) assert.equal(sink(other), undefined);
+  assert.deepEqual(seen, []);
+});
+
+test("no sink can change the action event the caller or a sibling sees", async () => {
+  const seen = [];
+  const mutate = e => { seen.push({ ...e }); e.action = "hacked"; e.extra = 1; delete e.stage; };
+  const nested = createCompositeSink([mutate, createActionEventSink(mutate)]);
+  for (const [sink, calls] of [
+    [createCallbackSink(mutate), 1], [createActionEventSink(mutate), 1], ...singles(mutate).map(single => [single, 1]),
+    [createCompositeSink([mutate, createCallbackSink(mutate), createActionEventSink(mutate), nested]), 5],
+  ]) {
+    seen.length = 0;
+    const original = actionEvent();
+    await sink(original);
+    assert.deepEqual(seen, Array(calls).fill(actionEvent()));
+    assert.deepEqual(original, actionEvent());
+  }
+});
+
+const FAILURES = [
+  boom, reject, async () => boom(),
+  () => ({ then() { throw new Error("then boom"); } }),
+  () => ({ then(_, no) { no(new Error("then rejects")); } }),
+  () => ({ get then() { throw new Error("getter boom"); } }),
+];
+const WAITS = [undefined, null, boom, reject, () => {}, "not a function"];
+
+test("sinks contain every failure with an action event and starve no sibling", () => withoutUnhandledRejections(async () => {
+  for (const fail of FAILURES) {
+    for (const waitUntil of WAITS) {
+      const seen = [];
+      const siblings = createCompositeSink([
+        createActionEventSink(fail), fail, createActionEventSink(e => { seen.push(e); }), createJsonLineSink(line => { seen.push(JSON.parse(line)); }), async e => { seen.push(e); },
+      ]);
+      for (const sink of [createActionEventSink(fail), createCallbackSink(fail), createJsonLineSink(fail), siblings]) {
+        assert.equal(dispatchToSink(sink, actionEvent(), waitUntil), undefined);
+        const ret = sink(actionEvent(), { waitUntil });
+        assert.ok(ret === undefined || ret instanceof Promise);
+        assert.equal(await ret, undefined);
+        sink(actionEvent(), null);
+      }
+      assert.deepEqual(seen, Array(9).fill(actionEvent()));
+    }
+  }
+}));
+
+test("the action sink hands waitUntil its pending work only", async () => {
+  let release;
+  let done = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const waited = [];
+  const waitUntil = p => { waited.push(p); };
+  const sink = createActionEventSink(async () => { await gate; done = true; throw new Error("late"); });
+  const ret = sink(actionEvent(), { waitUntil });
+  assert.deepEqual(waited, [ret]);
+  assert.equal(await Promise.race([ret.then(() => "settled"), tick().then(() => "pending")]), "pending");
+  release();
+  assert.equal(await waited[0], undefined);
+  assert.equal(done, true);
+  createActionEventSink(() => 1)(actionEvent(), { waitUntil });
+  createActionEventSink(boom)(actionEvent(), { waitUntil });
+  sink(event(), { waitUntil });
+  assert.equal(waited.length, 1, "synchronous work and dropped events leave nothing to wait for");
+});
+
+test("the JSON sink writes all three schemas, and Analytics Engine takes no action event", () => {
+  const lines = [];
+  const points = { response: [], observation: [] };
+  const all = createCompositeSink([
+    createJsonLineSink(line => { lines.push(line); }),
+    createAnalyticsEngineSink({ writeDataPoint: p => { points.response.push(p); } }),
+    createAgentObservationAnalyticsEngineSink({ writeDataPoint: p => { points.observation.push(p); } }),
+  ]);
+  for (const e of ACTION_EVENTS) all(e);
+  assert.deepEqual(lines, ACTION_EVENTS.map(e => JSON.stringify(e)));
+  assert.deepEqual(points, { response: [], observation: [] });
+
+  lines.length = 0;
+  for (const e of [
+    event(), reversed(observation()), reversed(actionEvent()), event({ extra: 1 }), observation({ extra: 1 }), actionEvent({ extra: 1 }),
+    actionEvent({ format: null }), event({ schema: "marque.action.v1" }), null, withThrowing(actionEvent(), "schema"),
+  ]) all(e);
+  assert.deepEqual(lines, [event(), observation(), actionEvent()].map(e => JSON.stringify(e)));
+  assert.deepEqual(points, {
+    response: [toAnalyticsEngineDataPoint(event())], observation: [toAgentObservationAnalyticsEngineDataPoint(observation())],
+  });
+});
+
+// --- Action publisher ----------------------------------------------------------
+
+const ACTION_IDS = { "/api/stock": "check-stock", "/api/quote": "get-quote" };
+
+/** What a site passes to record each stage, without the page, the action and the reader. */
+const STAGE_INPUTS = { exposure: { format: "html" }, invocation: {}, outcome: { outcome: "success" }, conversion: {} };
+const RECORD = { exposure: "recordExposure", invocation: "recordInvocation", outcome: "recordOutcome", conversion: "recordConversion" };
+
+function publishing(options = {}) {
+  const events = [];
+  const publisher = createActionPublisher({ adapter: "cloudflare", now: () => TS, onEvent: e => { events.push(e); }, ...options });
+  return { events, publisher };
+}
+
+test("emitActionEvent sends a canonical event to any kind of sink", () => {
+  const [seen, lines] = [[], []];
+  const push = e => { seen.push(e); };
+  const write = line => { lines.push(line); };
+  for (const [sink, events, written] of [
+    [push, 1, 0], [createCallbackSink(push), 1, 0], [createActionEventSink(push), 1, 0], [createJsonLineSink(write), 0, 1],
+    [createCompositeSink([push, createActionEventSink(push), createJsonLineSink(write)]), 2, 1],
+  ]) {
+    for (const want of ACTION_EVENTS) {
+      seen.length = lines.length = 0;
+      const emitted = emitActionEvent(sink, { ...reversed(want), endpoint: "/api/s3cr3t" });
+      assert.equal(JSON.stringify(emitted), JSON.stringify(want));
+      assert.deepEqual(seen, Array(events).fill(want));
+      assert.deepEqual(lines, Array(written).fill(JSON.stringify(want)));
+    }
+  }
+  const mutate = e => { e.action = "hacked"; e.extra = 1; };
+  for (const sink of [mutate, createCallbackSink(mutate), createActionEventSink(mutate), createCompositeSink([mutate, mutate])]) {
+    assert.deepEqual(emitActionEvent(sink, actionEvent()), actionEvent());
+  }
+});
+
+test("emitActionEvent does nothing without a sink or a valid input", () => {
+  for (const sink of [undefined, null, 1, "x", {}, [], { sink() {} }]) {
+    const { looks, object } = watched();
+    assert.equal(emitActionEvent(sink, object, object), null);
+    assert.deepEqual(looks, []);
+  }
+  let calls = 0;
+  const count = () => { calls += 1; };
+  for (const input of [
+    undefined, null, "x", 1, [], {}, ...hostileObjects(), actionEvent({ action: "/api/stock" }), actionEvent({ page: "/a?b" }),
+    actionEvent({ format: null }), actionEvent({ reader: "GPTBot" }), ...ACTION_EVENT_KEYS.slice(1).map(key => withThrowing(actionEvent(), key)),
+  ]) {
+    for (const sink of [count, createActionEventSink(count), createJsonLineSink(count)]) assert.equal(emitActionEvent(sink, input), null);
+  }
+  assert.equal(calls, 0);
+});
+
+test("emitActionEvent contains every failure and hands pending work to waitUntil", () => withoutUnhandledRejections(async () => {
+  const optionsList = [undefined, null, "x", throwing("waitUntil"), ...hostileObjects(), ...WAITS.map(waitUntil => ({ waitUntil }))];
+  for (const fail of FAILURES) {
+    for (const sink of [fail, createCallbackSink(fail), createActionEventSink(fail), createJsonLineSink(fail), createCompositeSink([fail, fail])]) {
+      for (const options of optionsList) assert.deepEqual(emitActionEvent(sink, actionEvent(), options), actionEvent());
+    }
+  }
+  for (const sink of [reject, createActionEventSink(reject), createCompositeSink([reject, async () => {}])]) {
+    const waited = [];
+    emitActionEvent(sink, actionEvent(), { waitUntil: p => { waited.push(p); } });
+    assert.equal(waited.length, 1);
+    assert.equal(await waited[0], undefined);
+    emitActionEvent(() => 1, actionEvent(), { waitUntil: p => { waited.push(p); } });
+    emitActionEvent(sink, {}, { waitUntil: p => { waited.push(p); } });
+    assert.equal(waited.length, 1);
+  }
+}));
+
+test("the action publisher is off without a sink, or with an allowlist that allows nothing, and then looks at nothing", () => {
+  let calls = 0;
+  const onEvent = () => { calls += 1; };
+  for (const options of [
+    undefined, null, 1, "x", true, () => {}, [], {}, ...hostileObjects(), { actionIds: ACTION_IDS, paths: PATHS },
+    { sink: 1, sinks: [null, "x"], onEvent: {}, jsonLog: false }, { jsonLog: "true" }, { sinks: onEvent }, { analyticsEngine: { writeDataPoint: onEvent } },
+    withThrowing({}, "onEvent"),
+    ...[[], "", ["/bad*", "/a?b", "docs", 7], null, {}, 7].map(paths => ({ onEvent, paths })),
+    ...[{}, new Map(), { "/api?q=1": "a" }, { "/api/a": "/api/a" }, { "/api/a": "CheckStock" }, null, [], "x", ...hostileObjects()]
+      .map(actionIds => ({ onEvent, actionIds })),
+    { onEvent, paths: PATHS, actionIds: {} }, { onEvent, paths: [], actionIds: ACTION_IDS },
+    // An allowlist that cannot be read allows nothing, rather than everything.
+    withThrowing({ onEvent }, "paths"), withThrowing({ onEvent }, "actionIds"), withThrowing({ onEvent, paths: PATHS }, "actionIds"),
+    withThrowing({ onEvent, actionIds: ACTION_IDS }, "paths"),
+  ]) {
+    const publisher = createActionPublisher(options);
+    assert.equal(publisher.enabled, false);
+    const { looks, object } = watched();
+    for (const name of ["build", "emit", ...Object.values(RECORD)]) assert.equal(publisher[name](object, object), null, name);
+    assert.equal(publisher.createDeliveryCallback(object), undefined);
+    assert.deepEqual(looks, []);
+    for (const [stage, input] of Object.entries(STAGE_INPUTS)) {
+      assert.equal(publisher.emit({ page: "/pricing", action: "check-stock", stage, ...input }), null);
+    }
+  }
+  assert.equal(calls, 0);
+});
+
+test("without allowlists the publisher takes any safe page and action, and never an endpoint", () => {
+  const { publisher, events } = publishing({ pageAliases: { "/pricing": "unused" } });
+  assert.deepEqual([publisher.enabled, publisher.adapter, publisher.environment, publisher.pageTable.size, publisher.actionTable.size], [true, "cloudflare", "production", 0, 0]);
+  const input = { page: "/pricing", action: "check-stock", stage: "invocation" };
+  for (const p of ["/pricing", "/anything/else", "pricing-page"]) assert.equal(publisher.emit({ ...input, page: p }).page, p);
+  for (const action of ["a", "never_configured"]) assert.equal(publisher.emit({ ...input, action }).action, action);
+  assert.equal(events.length, 5);
+  for (const bad of [
+    ...["/a?b=1", "https://x.example/", "", null, undefined, 7, ["/pricing"]].map(p => ({ page: p })),
+    ...["/api/stock", "CheckStock", "", null, undefined, 7].map(action => ({ action })),
+    ...["/api/stock", "check-stock", "", 7, {}].flatMap(endpoint => [{ endpoint }, { endpoint, action: undefined }, { endpoint, action: null }]),
+  ]) assert.equal(publisher.emit({ ...input, ...bad }), null, JSON.stringify(bad));
+  assert.equal(events.length, 5);
+  for (const unset of [null, undefined]) assert.equal(publisher.build({ ...input, endpoint: unset }).action, "check-stock");
+  assert.equal(publisher.resolveActionId("/api/stock"), null);
+  const odd = createActionPublisher({ onEvent() {}, adapter: "s3cr3t", environment: "s3cr3t" });
+  assert.deepEqual([odd.adapter, odd.environment], ["custom", "test"]);
+  assert.deepEqual([odd.build(input).adapter, odd.build({ ...input, adapter: "aws", environment: "production" }).environment], ["custom", "test"], "never the input's");
+});
+
+test("with paths, only enrolled pages are recorded, under their aliases", () => {
+  const input = { action: "check-stock", stage: "conversion" };
+  for (const pageAliases of [{ "/pricing": "plans" }, new Map([["/pricing", "plans"]])]) {
+    for (const paths of [PATHS, PATHS.join(",")]) {
+      const { publisher, events } = publishing({ paths, pageAliases });
+      assert.deepEqual([...publisher.pageTable], [["/pricing", "plans"], ["/guides/migration", "/guides/migration"]]);
+      for (const [given, want] of [["/pricing", "plans"], ["plans", "plans"], ["/guides/migration", "/guides/migration"]]) {
+        assert.equal(publisher.emit({ ...input, page: given }).page, want);
+      }
+      for (const bad of ["/careers", "careers", "/pricing/", "/pricing?a=1", "https://aster.example/pricing", "pricing", "/plans", "", "__proto__", "constructor", null, undefined, 7, ["/pricing"]]) {
+        assert.equal(publisher.emit({ ...input, page: bad }), null, String(bad));
+      }
+      assert.equal(events.length, 3);
+    }
+  }
+  assert.equal(publishing({ paths: PATHS, pageAliases: { "/pricing": "https://x.example" } }).publisher.build({ ...input, page: "/pricing" }).page, "/pricing");
+  assert.equal(createActionPublisher(withThrowing({ paths: PATHS, onEvent() {} }, "pageAliases")).build({ ...input, page: "/pricing" }).page, "/pricing");
+});
+
+test("with actionIds, only configured endpoints and aliases are recorded, by alias", () => {
+  const input = { page: "/pricing", stage: "invocation" };
+  for (const actionIds of [ACTION_IDS, new Map(Object.entries(ACTION_IDS)), { ...ACTION_IDS, "/api/bad": "/api/bad", "/api?q": "a" }]) {
+    const { publisher, events } = publishing({ actionIds });
+    assert.deepEqual([...publisher.actionTable], Object.entries(ACTION_IDS));
+    for (const [endpoint, action] of Object.entries(ACTION_IDS)) {
+      const { resolveActionId } = publisher;
+      assert.equal(resolveActionId(endpoint), action);
+      for (const given of [{ endpoint }, { action }, { endpoint, action }, { endpoint, action: null }, { endpoint: null, action }]) {
+        assert.equal(JSON.stringify(publisher.emit({ ...input, ...given })), JSON.stringify({ ...STAGED.invocation, action, reader: null }));
+      }
+    }
+    assert.equal(events.length, 10);
+    const unknown = ["/api/other", "/api/bad", "/api/stock/", "/API/stock", "/api/stock?sku=1", "/api/stock#a", "https://aster.example/api/stock", "check-stock", "", "__proto__", "toString", 7, {}, ["/api/stock"]];
+    for (const endpoint of [...unknown, null, undefined]) assert.equal(publisher.resolveActionId(endpoint), null, String(endpoint));
+    for (const bad of [
+      {}, ...unknown.flatMap(endpoint => [{ endpoint }, { endpoint, action: "check-stock" }]),
+      ...["other", "/api/stock", "CheckStock", "", 7].flatMap(action => [{ action }, { action, endpoint: "/api/stock" }]),
+      { endpoint: "/api/stock", action: "get-quote" }, { endpoint: "/api/quote", action: "check-stock" },
+    ]) assert.equal(publisher.emit({ ...input, ...bad }), null, JSON.stringify(bad));
+    assert.equal(events.length, 10);
+  }
+});
+
+test("build makes the event without sending it, and each stage method sends its own stage", () => {
+  const { publisher, events } = publishing({ paths: PATHS, actionIds: ACTION_IDS });
+  for (const [stage, extra] of Object.entries(STAGE_INPUTS)) {
+    const input = { page: "/pricing", endpoint: "/api/stock", reader: "Claude-User", ...extra };
+    const { build, emit, [RECORD[stage]]: record } = publisher; // each works by itself
+    const text = JSON.stringify(STAGED[stage]);
+    events.length = 0;
+    assert.equal(JSON.stringify(build({ ...input, stage })), text);
+    assert.equal(build(input), null, "build has no stage of its own");
+    assert.deepEqual(events, []);
+    for (const send of [() => emit({ ...input, stage }), () => record(input), () => record({ ...input, stage }), () => record({ ...input, stage: undefined })]) {
+      assert.equal(JSON.stringify(send()), text);
+      assert.equal(JSON.stringify(events.pop()), text);
+    }
+    assert.equal(emit(input), null);
+    for (const other of [...ACTION_EVENT_STAGES.filter(name => name !== stage), null, "", "s3cr3t"]) assert.equal(record({ ...input, stage: other }), null, `${stage} ${other}`);
+    for (const bad of [undefined, null, "x", 7, () => {}, [], {}, ...hostileObjects(), ...["page", "endpoint", "action", "stage", "reader", "ts"].map(key => withThrowing({ ...input }, key))]) {
+      for (const send of [record, emit, build]) assert.equal(send(bad), null);
+    }
+    assert.deepEqual(events, []);
+  }
+  const { recordExposure, recordOutcome, recordInvocation } = publisher;
+  const input = { page: "/pricing", action: "check-stock" };
+  for (const [send, bad] of [
+    [recordExposure, {}], [recordExposure, { format: "text/html" }], [recordExposure, { format: "html", outcome: "success" }], [recordOutcome, {}],
+    [recordOutcome, { outcome: "ok" }], [recordOutcome, { outcome: "error", format: "html" }], [recordInvocation, { format: "html" }], [recordInvocation, { reader: "GPTBot" }],
+  ]) assert.equal(send({ ...input, ...bad }), null, JSON.stringify(bad));
+  assert.deepEqual(events, []);
+});
+
+test("every sink option enables the publisher and receives the event", t => {
+  const got = { sink: [], sinks: [], onEvent: [], jsonLog: [] };
+  const push = name => e => { got[name].push(e); };
+  const options = { sink: push("sink"), sinks: [push("sinks"), null], onEvent: push("onEvent"), jsonLog: push("jsonLog") };
+  const input = { page: "/pricing", action: "check-stock", format: "html", reader: "Claude-User" };
+  for (const [name, value] of Object.entries(options)) {
+    const publisher = createActionPublisher({ [name]: value });
+    assert.equal(publisher.enabled, true, name);
+    assert.ok(publisher.recordExposure(input));
+    assert.equal(got[name].length, 1, name);
+    assert.equal(createActionPublisher(withThrowing({ [name]: value }, name === "sink" ? "onEvent" : "sink")).enabled, true, "an unreadable sink costs only itself");
+    got[name].length = 0;
+  }
+  const emitted = createActionPublisher({ adapter: "cloudflare", now: () => TS, ...options }).recordExposure(input);
+  assert.deepEqual(got, { sink: [actionEvent()], sinks: [actionEvent()], onEvent: [actionEvent()], jsonLog: [JSON.stringify(actionEvent())] });
+  assert.deepEqual(emitted, actionEvent());
+
+  const log = t.mock.method(console, "log", () => {});
+  createActionPublisher({ adapter: "cloudflare", now: () => TS, jsonLog: true }).recordExposure(input);
+  assert.deepEqual(log.mock.calls.map(c => c.arguments), [[JSON.stringify(actionEvent())]]);
+});
+
+test("the publisher's clock is synchronous, contained and second to an explicit time", () => withoutUnhandledRejections(async () => {
+  const input = { page: "/pricing", action: "check-stock" };
+  const ms = Date.parse(TS);
+  for (const now of [() => TS, () => ms + 987, () => new Date(ms)]) assert.equal(publishing({ now }).publisher.recordInvocation(input).ts, TS);
+  const hostile = () => ({ then() { throw new Error("then"); } });
+  for (const now of [undefined, null, TS, boom, reject, async () => TS, hostile, () => "s3cr3t", () => null]) {
+    const { publisher, events } = publishing({ now });
+    const before = Date.now();
+    publisher.recordInvocation(input);
+    assert.equal(events.length, 1);
+    assertNow(events[0].ts, before);
+    assert.equal(publisher.recordInvocation({ ...input, ts: TS }).ts, TS);
+  }
+  let asked = 0;
+  const { publisher } = publishing({ now: () => { asked += 1; return 0; } });
+  assert.equal(publisher.recordInvocation({ ...input, ts: "2026-12-21T12:51:16-05:00" }).ts, TS);
+  assert.equal(asked, 0);
+  assert.equal(publisher.recordInvocation(input).ts, "1970-01-01T00:00:00Z");
+}));
+
+test("publisher sinks fail alone, and none can change what the caller or another sees", () => withoutUnhandledRejections(async () => {
+  const input = { page: "/pricing", action: "check-stock", reader: "Claude-User", format: "html" };
+  const mutate = e => { e.action = "hacked"; e.extra = 1; };
+  for (const bad of [mutate, ...FAILURES]) {
+    for (const emitOptions of [undefined, null, throwing("waitUntil"), ...WAITS.map(waitUntil => ({ waitUntil }))]) {
+      const lines = [];
+      const { publisher, events } = publishing({ sink: bad, sinks: [bad, createActionEventSink(bad)], jsonLog: line => { lines.push(line); } });
+      assert.deepEqual(publisher.recordExposure(input, emitOptions), actionEvent());
+      assert.deepEqual(events, [actionEvent()]);
+      assert.deepEqual(lines, [JSON.stringify(actionEvent())]);
+      assert.deepEqual(createActionPublisher({ sink: bad, adapter: "cloudflare", now: () => TS }).recordExposure(input, emitOptions), actionEvent());
+    }
+  }
+  const waited = [];
+  const waitUntil = p => { waited.push(p); };
+  const { publisher } = publishing({ sink: reject, sinks: [async () => {}] });
+  publisher.recordExposure(input, { waitUntil });
+  publisher.emit({ ...input, stage: "exposure" }, { waitUntil });
+  assert.equal(waited.length, 2, "one promise for each event");
+  assert.deepEqual(await Promise.all(waited), [undefined, undefined]);
+  publisher.build({ ...input, stage: "exposure" }, { waitUntil });
+  publisher.recordExposure({ ...input, page: null }, { waitUntil });
+  publishing().publisher.recordExposure(input, { waitUntil });
+  assert.equal(waited.length, 2);
+}));
+
+test("there is a delivery callback only when an exposure could be recorded", () => {
+  const both = { paths: PATHS, pageAliases: { "/pricing": "plans" }, actionIds: ACTION_IDS };
+  const { publisher } = publishing(both);
+  for (const context of [
+    undefined, null, 1, "x", "/pricing", [], {}, ...hostileObjects(), ...["page", "reader", "waitUntil"].map(key => withThrowing({ page: "/pricing" }, key)),
+    ...["/careers", "/pricing?a=1", "https://aster.example/pricing", "", null, 7].map(p => ({ page: p, reader: "Claude-User" })),
+    ...["GPTBot", "claude-user", "", 0, false, "Claude-User/1.0", ["Claude-User"]].map(reader => ({ page: "/pricing", reader })),
+  ]) assert.equal(publisher.createDeliveryCallback(context), undefined);
+  assert.equal(publishing({ paths: PATHS }).publisher.createDeliveryCallback({ page: "/pricing" }), undefined, "no alias for any endpoint");
+  assert.equal(createActionPublisher(both).createDeliveryCallback({ page: "/pricing" }), undefined, "no sink");
+  const open = publishing({ actionIds: ACTION_IDS }).publisher;
+  assert.equal(open.createDeliveryCallback({ page: "/a?b" }), undefined);
+  assert.equal(typeof open.createDeliveryCallback({ page: "/anything" }), "function");
+});
+
+test("the delivery callback records an exposure of each configured endpoint", () => withoutUnhandledRejections(async () => {
+  const { publisher, events } = publishing({ paths: PATHS, pageAliases: { "/pricing": "plans" }, actionIds: ACTION_IDS });
+  const { createDeliveryCallback } = publisher;
+  for (const context of [...READER_FAMILIES, null].map(reader => ({ page: "/pricing", reader })).concat({ page: "plans" }, { page: "/pricing", reader: undefined })) {
+    const deliver = createDeliveryCallback(context);
+    for (const format of schema.EVENT_FORMATS) {
+      for (const [endpoint, action] of Object.entries(ACTION_IDS)) {
+        const want = actionEvent({ page: "plans", action, reader: context.reader ?? null, format });
+        assert.deepEqual(deliver(Object.freeze({ endpoint, format })), want);
+        assert.deepEqual(events.splice(0), [want]);
+      }
+    }
+    for (const bad of [
+      undefined, null, "x", 7, [], {}, ...hostileObjects(), throwing("endpoint"), withThrowing({ endpoint: "/api/stock" }, "format"), withThrowing({ format: "html" }, "endpoint"),
+      ...["/api/other", "/api/stock?a=1", "https://aster.example/api/stock", "check-stock", "", null, 7].map(endpoint => ({ endpoint, format: "html" })),
+      { action: "check-stock", format: "html" }, ...["HTML", "text/html", "", null, undefined].map(format => ({ endpoint: "/api/stock", format })),
+    ]) assert.equal(deliver(bad), null);
+    assert.deepEqual(events, []);
+  }
+
+  const waited = [];
+  const waitUntil = p => { waited.push(p); };
+  for (const sink of [reject, async () => {}]) {
+    publishing({ actionIds: ACTION_IDS, sink }).publisher.createDeliveryCallback({ page: "/pricing", waitUntil })({ endpoint: "/api/stock", format: "html" });
+  }
+  assert.equal(waited.length, 2);
+  assert.deepEqual(await Promise.all(waited), [undefined, undefined]);
+  for (const sink of FAILURES) {
+    for (const wait of WAITS) {
+      const deliver = publishing({ actionIds: ACTION_IDS, sink }).publisher.createDeliveryCallback({ page: "/pricing", waitUntil: wait });
+      assert.equal(deliver({ endpoint: "/api/stock", format: "markdown" }).format, "markdown");
+    }
+  }
+}));
+
+// --- Action exposures, end to end ----------------------------------------------
+
+const declaredAction = (endpoint, title, value) => ({
+  path: "/pricing", title, endpoint, fields: [{ name: "sku", label: "Product", type: "select", required: true, options: [{ value, label: "Desk" }] }],
+});
+const DECLARED = [declaredAction("/api/stock", "Check stock", "desk"), declaredAction("/api/unmapped", "Compare plans", "chair")];
+/** The page's own form for the first of them. */
+const OWN_FORM = '<form action="/api/stock"><label>Product <select name="sku" required><option value="desk">Desk</option></select></label><button>Check stock</button></form>';
+const BLOATED = html.replace("</style>", `${".card{margin:0;padding:24px}".repeat(200)}</style>`);
+const actionIds = { "/api/stock": "check-stock", "/api/never-declared": "never-declared" };
+
+/** Serve through optimize() with declared actions, recording what became of them when `publisher` is given. */
+async function serveActions({ publisher, context, body = BLOATED, status, headers, accept = "text/html", path, options } = {}) {
+  const req = request({ path, headers: { Accept: accept } });
+  const origin = page({ status, body, headers });
+  let applied = 0;
+  const onActionDelivery = publisher?.createDeliveryCallback({ page: "/pricing", reader: analytics.readerFamily(req.headers.get("user-agent")), ...context });
+  const res = await optimize(req, origin, PATHS, {
+    actions: DECLARED, url: "https://aster.example/pricing", markdown: true, onActions: a => { applied = a.applied; }, onActionDelivery, ...options,
+  });
+  return { applied, untouched: res === origin, status: res.status, headers: [...res.headers], text: await res.text() };
+}
+
+test("end to end: an exposure for each mapped action that was served, in the format served", async () => {
+  for (const [accept, type, format] of [["text/html", "text/html", "html"], ["text/markdown", "text/markdown", "markdown"]]) {
+    const { publisher, events } = publishing({ paths: PATHS, actionIds });
+    const served = await serveActions({ publisher, accept });
+    assert.equal(served.applied, 2, "the unmapped action was served too");
+    for (const { endpoint } of DECLARED) assert.ok(served.text.includes(endpoint), endpoint);
+    assert.ok(new Headers(served.headers).get("content-type").startsWith(type));
+    assert.deepEqual(events, [actionEvent({ format })]);
+    assert.deepEqual(validateActionEvent(events[0]), { ok: true });
+    assert.deepEqual(served, await serveActions({ accept }), "observing changes nothing");
+  }
+});
+
+test("end to end: no exposure of an action that was not added or not served", async () => {
+  for (const accept of ["text/html", "text/markdown"]) {
+    for (const [spec, applied] of [
+      [{ body: BLOATED.replace("</main>", `${OWN_FORM}</main>`) }, 1], // the page has the mapped one already
+      [{ options: { actions: DECLARED.slice(1) } }, 1], // only the unmapped one is declared
+      [{ options: { actions: undefined } }, 0], [{ options: { actions: DECLARED.map(a => ({ ...a, path: "/guides/migration" })) } }, 0],
+      [{ options: { url: undefined } }, 0], [{ path: "/pricing?a=1" }, 0], [{ status: 500 }, 0],
+      [{ headers: { "Set-Cookie": "a=b" } }, 0], [{ headers: { "Cache-Control": "private" } }, 0], [{ headers: { "Content-Type": "application/json" } }, 0],
+      [{ options: { maxBytes: 100 } }, 0], [{ body: "" }, 0],
+    ]) {
+      const { publisher, events } = publishing({ paths: PATHS, actionIds });
+      const served = await serveActions({ publisher, accept, ...spec });
+      const label = `${accept} ${JSON.stringify(spec).slice(0, 80)}`;
+      assert.equal(served.applied, applied, label);
+      assert.deepEqual(events, [], label);
+    }
+  }
+  const { publisher, events } = publishing({ paths: PATHS, actionIds });
+  assert.equal((await serveActions({ publisher, body: `<!doctype html><title>Pricing</title>${facts}` })).untouched, true);
+  assert.equal((await serveActions({ publisher, context: { page: "/careers" } })).applied, 2, "served, but the page is not enrolled");
+  assert.deepEqual(events, []);
+});
+
+test("end to end: no sink failure changes the response, and pending work goes to waitUntil", () => withoutUnhandledRejections(async () => {
+  for (const accept of ["text/html", "text/markdown"]) {
+    const want = await serveActions({ accept });
+    assert.equal(want.untouched, false);
+    for (const sink of FAILURES) {
+      for (const waitUntil of WAITS) {
+        const { publisher, events } = publishing({ actionIds, sink });
+        assert.deepEqual(await serveActions({ publisher, accept, context: { waitUntil } }), want);
+        assert.equal(events.length, 1);
+      }
+    }
+    const waited = [];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const { publisher } = publishing({ actionIds, sink: () => gate });
+    assert.deepEqual(await serveActions({ publisher, accept, context: { waitUntil: p => { waited.push(p); } } }), want, "served before the sink is done");
+    assert.equal(waited.length, 1);
+    release();
+    assert.equal(await waited[0], undefined);
+  }
+}));
+
+test("the publisher and the collector leave each other alone", async () => {
+  const run = async withPublisher => {
+    const lines = [];
+    const { collector, events } = setup({ observeAgents: true, jsonLog: line => { lines.push(line); } });
+    const { publisher, events: actions } = publishing({ actionIds });
+    const tracker = collector.startRequest(request());
+    const onActionDelivery = withPublisher ? publisher.createDeliveryCallback(tracker) : undefined;
+    const options = { actions: DECLARED, url: "https://aster.example/pricing", onDecision: tracker.observeDecision, onActionDelivery };
+    tracker.recordResponse(await optimize(request(), page({ body: BLOATED }), PATHS, options));
+    collector.startRequest(request({ agent: "GPTBot/1.1" })).recordBypassResponse(page(), request({ agent: "GPTBot/1.1" }), PATHS);
+    return { events, lines, actions };
+  };
+  const [alone, together] = [await run(false), await run(true)];
+  assert.deepEqual(together.events, alone.events);
+  assert.deepEqual(together.lines, alone.lines);
+  assert.deepEqual(together.events.map(e => e.schema), ["marque.response.v1", "marque.agent_observation.v1"]);
+  assert.deepEqual([alone.actions, together.actions], [[], [actionEvent()]], "a tracker names the page and the reader");
+});
+
+/** The page each collector and publisher method records for `given`, by name. A page ID that is no path has no response. */
+function recordedPages({ paths, pageAliases }, given, format) {
+  const { publisher, events: actions } = publishing({ paths, pageAliases, actionIds: { "/api/stock": "check_stock" } });
+  const input = { page: given, endpoint: "/api/stock", reader: "Claude-User", format };
+  const sent = {
+    emit: () => publisher.emit({ ...input, stage: "exposure" }),
+    recordExposure: () => publisher.recordExposure(input),
+    createDeliveryCallback: () => publisher.createDeliveryCallback({ page: given, reader: "Claude-User" })({ endpoint: "/api/stock", format }),
+  };
+  const pages = { build: publisher.build({ ...input, stage: "exposure" }).page };
+  for (const [name, send] of Object.entries(sent)) {
+    const returned = send();
+    assert.deepEqual(actions.splice(0), [returned], name);
+    assert.deepEqual(returned, actionEvent({ page: returned.page, action: "check_stock", format }), name);
+    pages[name] = returned.page;
+  }
+  if (paths.includes(given)) {
+    const { collector, events } = setup({ paths, pageAliases });
+    collector.startRequest(request({ path: given })).recordResponse(page(), { rewritten: true });
+    assert.deepEqual(events.map(e => e.schema), ["marque.response.v1"]);
+    pages.collector = events[0].page;
+  }
+  return pages;
+}
+
+const CHAINED = { paths: ["/pricing", "/plans"], pageAliases: { "/pricing": "/plans", "/plans": "plans-page" } };
+const CYCLIC = { paths: ["/a", "/b"], pageAliases: { "/a": "/b", "/b": "/a" } };
+
+test("an alias that is itself an enrolled path is resolved once, by the collector and every publisher method alike", () => {
+  for (const [config, given, want] of [
+    [CHAINED, "/pricing", "/plans"], [CHAINED, "/plans", "plans-page"], [CHAINED, "plans-page", "plans-page"],
+    [CYCLIC, "/a", "/b"], [CYCLIC, "/b", "/a"],
+  ]) {
+    for (const format of schema.EVENT_FORMATS) {
+      const expected = { build: want, emit: want, recordExposure: want, createDeliveryCallback: want };
+      if (config.paths.includes(given)) expected.collector = want;
+      assert.deepEqual(recordedPages(config, given, format), expected, `${given} ${format}`);
+    }
+  }
+});
+
+test("end to end: a response and its action exposures name the same page when aliases chain or cycle", async () => {
+  for (const [config, path, want] of [
+    [CHAINED, "/pricing", "/plans"], [CHAINED, "/plans", "plans-page"], [CYCLIC, "/a", "/b"], [CYCLIC, "/b", "/a"],
+  ]) {
+    for (const [accept, format] of [["text/html", "html"], ["text/markdown", "markdown"]]) {
+      const { collector, events } = setup(config);
+      const { publisher, events: actions } = publishing({ ...config, actionIds: { "/api/stock": "check_stock" } });
+      const req = request({ path, headers: { Accept: accept } });
+      const tracker = collector.startRequest(req);
+      const res = await optimize(req, page({ body: BLOATED }), config.paths, {
+        actions: [{ ...DECLARED[0], path }], url: req.url, markdown: true, onDecision: tracker.observeDecision,
+        onActionDelivery: publisher.createDeliveryCallback({ page: path, reader: tracker.reader }),
+      });
+      tracker.recordResponse(res);
+      assert.deepEqual([...events, ...actions].map(e => [e.schema, e.page]), [["marque.response.v1", want], ["marque.action.v1", want]], `${path} ${format}`);
+      assert.deepEqual(actions, [actionEvent({ page: want, action: "check_stock", format })]);
+    }
+  }
+});
+
+test("no request, response, endpoint or error text reaches any action event", () => withoutUnhandledRejections(async () => {
+  const CANARY = "c4n4ry";
+  const out = { events: [], lines: [], returned: [] };
+  const keep = e => { out.events.push(e); };
+  const write = line => { out.lines.push(line); };
+  const endpoint = `/api/${CANARY}/stock`;
+  const url = `https://${CANARY}.example/pricing?q=${CANARY}`;
+  const agent = `Claude-User/1.0 (${CANARY})`;
+  const error = Object.assign(new Error(CANARY, { cause: new Error(CANARY) }), { name: CANARY, code: CANARY });
+  const junk = {
+    adapter: `adapter-${CANARY}`, environment: `env-${CANARY}`, ts: CANARY, url, query: CANARY, params: { q: CANARY }, headers: { cookie: CANARY }, userAgent: agent,
+    userId: CANARY, email: `${CANARY}@x.example`, lead: { name: CANARY }, error, message: CANARY, request: request({ agent, origin: `https://${CANARY}.example` }),
+  };
+  const valid = Object.values(STAGED).map(e => ({ ...e, ...junk }));
+  const invalid = Object.values(STAGED).flatMap(e => [
+    { page: url }, { page: `/pricing?q=${CANARY}` }, { action: endpoint }, { action: url }, { action: `${CANARY}@x.example` }, { stage: CANARY },
+    { reader: agent }, { reader: CANARY }, { format: CANARY }, { outcome: CANARY }, { outcome: error },
+  ].map(bad => ({ ...e, ...junk, ...bad })));
+  const sinkSet = [createActionEventSink(keep), createJsonLineSink(write)];
+
+  // The event itself, and sinks that are given events nobody checked.
+  for (const input of valid) out.returned.push(createActionEvent(input), emitActionEvent(createCompositeSink(sinkSet), { ...input, endpoint }));
+  for (const input of invalid) {
+    assert.equal(createActionEvent(input), null);
+    assert.equal(emitActionEvent(createCompositeSink(sinkSet), input), null);
+  }
+  for (const raw of [...valid, ...invalid]) for (const sink of sinkSet) sink(raw);
+  assert.deepEqual([out.returned.length, out.events.length, out.lines.length], [8, 4, 4]);
+
+  // A publisher whose configuration and input are both full of them.
+  const publisher = createActionPublisher({
+    adapter: junk.adapter, environment: junk.environment, now: () => CANARY, paths: PATHS, pageAliases: { "/pricing": url },
+    actionIds: { [endpoint]: "check-stock", "/api/other": url }, sinks: [createActionEventSink(keep), () => { throw error; }, () => Promise.reject(error)], jsonLog: write,
+  });
+  for (const [stage, extra] of Object.entries(STAGE_INPUTS)) {
+    out.returned.push(publisher[RECORD[stage]]({ ...junk, page: "/pricing", endpoint, ...extra }));
+    for (const bad of [
+      { page: `/${CANARY}` }, { page: CANARY }, { page: url }, { action: CANARY }, { endpoint: `/api/${CANARY}` }, { endpoint: undefined, action: CANARY },
+      { endpoint: url }, { endpoint: "/api/other" }, { reader: agent }, { format: CANARY }, { outcome: CANARY }, { stage: CANARY },
+    ]) assert.equal(publisher[RECORD[stage]]({ ...junk, page: "/pricing", endpoint, ...extra, ...bad }), null, JSON.stringify(bad));
+  }
+  const context = { ...junk, page: "/pricing", reader: "Claude-User" };
+  const deliver = publisher.createDeliveryCallback(context);
+  out.returned.push(deliver({ ...junk, endpoint, format: "html" }));
+  for (const bad of [{ endpoint: url }, { endpoint: `/api/${CANARY}` }, { format: CANARY }]) assert.equal(deliver({ endpoint, format: "html", ...bad }), null);
+  for (const bad of [{ reader: agent }, { reader: CANARY }, { page: url }, { page: CANARY }]) assert.equal(publisher.createDeliveryCallback({ ...context, ...bad }), undefined);
+  const served = await serveActions({
+    publisher, context, body: BLOATED.replace("Starter", CANARY), headers: { "X-Trace": CANARY }, options: { actions: [declaredAction(endpoint, `Check ${CANARY}`, CANARY)] },
+  });
+  assert.ok(served.text.includes(endpoint));
+
+  assert.deepEqual([out.returned.length, out.events.length, out.lines.length], [13, 10, 10]);
+  assert.ok(!JSON.stringify(out).includes(CANARY));
+  for (const e of [...out.returned, ...out.events, ...out.lines.map(parseActionEventLine)]) {
+    assert.deepEqual(validateActionEvent(e), { ok: true });
+    assert.deepEqual([e.adapter, e.environment, e.page, e.action], ["custom", "test", "/pricing", "check-stock"]);
+  }
+}));
