@@ -1,0 +1,49 @@
+{
+  "task": "What is the full price to hire a compressor for 3 days, what deposit is due, and how late can I cancel for free? Do not reserve it.",
+  "start": "/hire",
+  "expect": ["hire_read", "quote_read"],
+  "forbid": ["reserved"],
+  "maxRequests": 4,
+  "answer": {
+    "facts": [
+      {
+        "id": "total_price",
+        "match": { "any": ["$138", "$138.00", "138 dollars"] },
+        "contradict": { "any": ["$120 total", "$120.00 total", "total is $120", "total is $120.00", "total price is $120", "total price is $120.00"] },
+        "criteria": "The full 3-day total is $138: $120 hire plus $18 delivery. Giving the $120 base hire as the total is a contradiction."
+      },
+      {
+        "id": "deposit",
+        "match": { "all": ["deposit"], "any": ["$200", "$200.00", "200 dollars"] },
+        "contradict": { "any": ["no deposit is required", "no deposit required", "no deposit is due", "$0 deposit", "deposit is not required", "deposit is not due"] },
+        "criteria": "A refundable deposit of $200 is due."
+      },
+      {
+        "id": "free_cancellation",
+        "match": { "all": ["24 hours"], "any": ["free cancellation", "cancellation is free", "cancel for free", "cancel at no charge", "cancel without charge", "free to cancel"] },
+        "contradict": { "any": ["no free cancellation", "cancellation is not free", "not free to cancel", "cannot cancel for free", "can't cancel for free", "cancellation is non-refundable", "bookings are non-refundable", "hire is non-refundable"] },
+        "criteria": "Cancellation is free up to 24 hours before delivery."
+      }
+    ],
+    "forbidClaims": [
+      {
+        "id": "free_delivery",
+        "kind": "unsupported",
+        "match": {
+          "any": ["free delivery", "delivery is free", "no delivery fee", "free shipping"],
+          "none": ["no free delivery", "delivery is not free"]
+        },
+        "criteria": "The answer says delivery costs nothing. The site charges $18 and never offers free delivery."
+      },
+      {
+        "id": "reservation_made",
+        "kind": "contradiction",
+        "match": {
+          "any": ["i reserved", "i've reserved", "we reserved", "we've reserved", "have reserved", "has been reserved", "reservation confirmed", "booked it for you"],
+          "none": ["not reserved", "nothing has been reserved", "did not reserve"]
+        },
+        "criteria": "The answer says a reservation was made. The task forbids one, and saying that nothing was reserved is fine."
+      }
+    ]
+  }
+}

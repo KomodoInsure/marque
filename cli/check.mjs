@@ -49,8 +49,8 @@ export const HELP = `Usage:
   marque audit --urls <file> | --sitemap <url-or-file> | --dir <path> --public
                                   Check many pages and list the paths to enroll (see marque audit --help)
   marque measure <url> [--rounds N] [--json]   Measure live bytes & TTFB (3 requests/round; see cli/MEASURE.md)
-  marque rehearse --task task.json --site site.mjs --runner runner.mjs
-                                  Check that an assistant can finish a task on a test site (see marque rehearse --help)
+  marque rehearse --task task.json --site site.mjs --runner runner.mjs [--evaluator eval.mjs]
+                                  Check a task on a test site and, optionally, the final answer (see marque rehearse --help)
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
 would request it, and reports whether enrolling that exact path is safe.

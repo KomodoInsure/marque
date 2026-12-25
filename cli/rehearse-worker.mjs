@@ -1,6 +1,8 @@
-// One fresh instance per attempt. The two modules are trusted publisher code,
-// not sandboxed code. Only visit() is provided as a tool for the agent.
+// One fresh instance per attempt, and another to evaluate its answer. All
+// modules are trusted publisher code, not sandboxed code. Only visit() is
+// provided as a tool for the agent. The run instance never holds the rubric.
 import { parentPort, workerData } from "node:worker_threads";
+import { NAME, evaluateOffline, validAnswer, validVerdict } from "./rehearse-answer.mjs";
 
 const ORIGIN = "https://rehearse.example";
 const send = (type, detail) => parentPort.postMessage({ type, ...detail });
@@ -16,7 +18,7 @@ function recordMiss(url, rules) {
   send("miss", { index, params });
 }
 
-async function run({ site, runner, prompt, start, maxRequests, trackMisses }) {
+async function run({ site, runner, prompt, start, maxRequests, trackMisses, collectAnswer }) {
   const first = new URL(start, ORIGIN).href;
   let handle, act;
   try {
@@ -28,7 +30,7 @@ async function run({ site, runner, prompt, start, maxRequests, trackMisses }) {
     if (typeof act !== "function") throw Error();
   } catch { return send("runner_error"); }
 
-  let requests = 0, pending = 0, events = 0;
+  let requests = 0, pending = 0, events = 0, evidence = 0;
   function stop(reason) {
     send(reason);
     throw new Error(reason);
@@ -50,13 +52,18 @@ async function run({ site, runner, prompt, start, maxRequests, trackMisses }) {
     send("request");
     let open = true;
     function record(event, amountMinor) {
-      if (!open || typeof event !== "string" || !/^[a-z][a-z0-9_]{0,47}$/.test(event)) return stop("invalid_event");
+      if (!open || typeof event !== "string" || !NAME.test(event)) return stop("invalid_event");
       if (++events > 512) return stop("event_limit");
       send("event", { event, amount: Number.isSafeInteger(amountMinor) ? amountMinor : null });
     }
+    const report = status => fact => {
+      if (!open || typeof fact !== "string" || !NAME.test(fact)) return stop("invalid_evidence");
+      if (++evidence > 512) return stop("evidence_limit");
+      send("evidence", { fact, status });
+    };
     try {
       // No network fallback or redirect following, even for a missing route.
-      const response = await handle(request, { record });
+      const response = await handle(request, { record, deliver: report("delivered"), markAbsent: report("absent") });
       if (!(response instanceof Response)) return stop("site_error");
       if ([404, 405].includes(response.status)) recordMiss(new URL(request.url), trackMisses);
       return response;
@@ -64,9 +71,27 @@ async function run({ site, runner, prompt, start, maxRequests, trackMisses }) {
     finally { open = false; pending--; }
   }
   try {
-    await act({ task: prompt, start: first, visit });
-    send(pending ? "pending_request" : "done");
+    const answer = await act({ task: prompt, start: first, visit });
+    if (pending) send("pending_request");
+    else if (!collectAnswer) send("done");
+    else if (validAnswer(answer)) send("done", { answer });
+    else send("invalid_answer");
   } catch { send("runner_error"); }
 }
 
-if (parentPort && workerData?.site && workerData?.runner) await run(workerData);
+// Without a custom evaluator, the built-in phrase rules run here too, so that
+// the parent can stop either one at the deadline.
+async function evaluate({ evaluator, input }) {
+  try {
+    const judge = evaluator ? (await import(evaluator)).default : ({ answer, ...rubric }) => evaluateOffline(answer, rubric);
+    if (typeof judge !== "function") throw Error();
+    const verdict = await judge(structuredClone(input));
+    if (!validVerdict(verdict, input)) throw Error();
+    send("verdict", { verdict }); // throws if a value cannot be cloned
+  } catch { send("evaluator_error"); }
+}
+
+// No top-level await. If trusted code never settles, Node would print a warning
+// with this file's path to the parent's stderr. The worker just exits instead.
+if (parentPort && workerData?.mode === "run") void run(workerData);
+if (parentPort && workerData?.mode === "evaluate") void evaluate(workerData);

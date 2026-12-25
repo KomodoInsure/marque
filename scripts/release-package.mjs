@@ -92,6 +92,7 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "cli/REHEARSE.md",
   "cli/rehearse.mjs",
   "cli/rehearse-worker.mjs",
+  "cli/rehearse-answer.mjs",
   ...VERCEL_OVERLAY_PACKAGE_FILES,
   ...HOST_ASSETS,
 ]);

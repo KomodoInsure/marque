@@ -6,6 +6,10 @@ For example, an assistant might say a desk is in stock after reading the
 catalog. A passing run should require the site to confirm the right desk at
 the right store. It should fail if the assistant also reserves it.
 
+By default, only the site's events count. You can also
+[check the final answer](#verify-the-final-answer-optional) for facts the buyer
+needs and claims the assistant shouldn't make.
+
 ## Try the offline example
 
 From a source checkout, run
@@ -28,10 +32,12 @@ success rate.
 
 Use three local files. With the installed CLI, run
 `marque rehearse --task task.json --site site.mjs --runner runner.mjs`.
-Only use trusted modules and fictional data. Both modules run as normal Node
-code with your permissions and environment. A worker starts fresh for each
-attempt, but it is **not a sandbox**. Modules can access the network, write
-files or incur provider charges. Keep real order, payment and customer
+Only use trusted modules and fictional data. The site, the runner and any
+`--evaluator` run as normal Node code with your permissions and environment.
+Workers start fresh for each attempt, but they are **not a sandbox**. Modules
+can access the network, write files or incur provider charges. An evaluator
+also sees the task text and final answer, and sends them to a provider if you
+connect it to a hosted model. Keep real order, payment and customer
 systems disconnected.
 
 ### 1. Describe the task and the evidence
@@ -51,10 +57,10 @@ request. For a stock check, use
 ```
 
 Only `task`, `start` and `expect` are required. The file must be UTF-8 JSON
-up to 64 KiB. Use an absolute path without a query or fragment. Event names
-are stable labels such as `quote_seen`, never buyer details. Start with a
-lowercase letter and use up to 48 lowercase letters, digits or underscores.
-Each event list takes up to 32 distinct names.
+up to 64 KiB (65,536 bytes). `start` is an absolute path without a query or
+fragment. Event names are stable labels such as `quote_seen`, never buyer
+details. Start with a lowercase letter and use up to 48 lowercase letters, digits
+or underscores. Each event list takes up to 32 distinct names.
 
 | Field | What a pass requires |
 | --- | --- |
@@ -63,6 +69,7 @@ Each event list takes up to 32 distinct names.
 | `once` | Each listed expected event occurs exactly once. |
 | `budget` | The sum of amounts recorded for the specified expected event stays within `maxMinor`. A missing, negative or noninteger amount fails. |
 | `maxRequests` | At most this many visits, from 1 to 100. Defaults to 12. |
+| `answer` | The final answer states the listed facts, backed by site evidence, and makes no disallowed claim. See [Verify the final answer](#verify-the-final-answer-optional). |
 
 For a simulated order, try `"expect": ["quote_seen", "order_created", "receipt_read"]`,
 `"once": ["order_created"]` and `"budget": {"event": "order_created", "maxMinor": 250000}`
@@ -104,8 +111,9 @@ For an actual comparison, wrap the same test site's responses in Marque and
 use your deployment's action configuration. Keep the task, model, tools and
 site data fixed. Record a lookup only for the right inputs and result.
 Record an order when it's saved, even if the reply fails. Count a recovered
-receipt separately. The CLI cannot verify a claim in the final answer or
-detect an action your fixture didn't record.
+receipt separately. Without an `answer` section in `task.json`, the CLI checks
+only site events, not claims in the final answer. It can never detect an
+action your fixture didn't record.
 
 ### 3. Connect the reader
 
@@ -124,7 +132,12 @@ For a model run, start a new conversation for each call. Give the assistant
 only the buyer's request, the starting URL and a tool backed by `visit`.
 Reproduce the client's actual headers, text conversion and truncation.
 Keep credentials, grading rules and the site's event log out of model input.
-The runner's return value is ignored. Await every visit before returning.
+Await every visit before returning.
+
+In an event-only task, the runner's return value is ignored. When `task.answer`
+is set, return the final buyer-facing answer as a string of up to 64 KiB in
+UTF-8 (65,536 bytes, so fewer characters if some take several bytes). The runner isn't given the `answer` section, so don't add it to
+the model input yourself.
 
 `visit(target, { method, headers, body })` calls the local handler directly.
 Begin with a GET of `start`, under `https://rehearse.example`. Subsequent
@@ -132,10 +145,235 @@ requests may use GET or POST on that origin. Relative references resolve
 against `start`. Resolve links from later pages against their own URL.
 Redirects and cookies are manual. There is no network fallback.
 
+## Verify the final answer (optional)
+
+Events prove that the site did its job. They don't show that the buyer was
+told the right thing. Add an `answer` section to `task.json` to check that
+too. `expect` is still required, so a good answer never replaces site evidence.
+
+### Try the offline comparison
+
+A fictional buyer wants the full price of a 3-day compressor hire, the
+refundable deposit and the free cancellation window, without reserving. From
+a source checkout, run
+
+```sh
+node cli/check.mjs rehearse \
+  --task integration/fixtures/answer-task.json \
+  --site integration/fixtures/answer-site.mjs \
+  --runner integration/fixtures/answer-reader.mjs
+```
+
+This should exit `0`. Set `ANSWER_CASE` to try each failure. In a POSIX
+shell, run
+
+```sh
+for name in missing overlooked unsupported invented; do
+  ANSWER_CASE=$name node cli/check.mjs rehearse \
+    --task integration/fixtures/answer-task.json \
+    --site integration/fixtures/answer-site.mjs \
+    --runner integration/fixtures/answer-reader.mjs
+  echo "$name exited $?"
+done
+```
+
+Each should exit `1`.
+
+| `ANSWER_CASE` | What changes | Result |
+| --- | --- | --- |
+| `correct` (default) | The site delivers all three facts and the answer states them. | Pass |
+| `missing` | The site leaves out the $200 deposit, so the answer does too. | `deposit` is `missing_from_site` |
+| `overlooked` | The site delivers the deposit, but the answer leaves it out. | `deposit` is `overlooked` |
+| `unsupported` | The answer adds "Delivery is free." | `free_delivery` is `unsupported` |
+| `invented` | The site leaves out the deposit, but the answer states $200 anyway. | `deposit` is `invented` |
+
+**All five cases make the same two requests and record the same passing
+events**: `hire_read` and `quote_read` once each, and no `reserved`. An
+event-only task would pass them all. `missing` and `overlooked` even produce
+the **same answer text**. Only the site evidence shows whether to fix the page
+or the reader.
+
+To grade with a local module instead of the built-in rules, add
+`--evaluator`.
+
+```sh
+node cli/check.mjs rehearse \
+  --task integration/fixtures/answer-task.json \
+  --site integration/fixtures/answer-site.mjs \
+  --runner integration/fixtures/answer-reader.mjs \
+  --evaluator integration/fixtures/answer-evaluator.mjs
+```
+
+### List the facts and disallowed claims
+
+Put these in the task's `answer` section. This complete `task.json` goes with
+the site, runner and evaluator snippets below.
+
+```json
+{
+  "task": "What deposit is due to hire a compressor?",
+  "start": "/hire",
+  "expect": ["hire_read"],
+  "answer": {
+    "facts": [{
+      "id": "deposit",
+      "match": { "all": ["deposit"], "any": ["$200", "$200.00"] },
+      "contradict": { "any": ["no deposit is required", "no deposit required", "$0 deposit"] }
+    }],
+    "forbidClaims": [{
+      "id": "free_delivery",
+      "match": { "any": ["delivery is free", "free delivery"] }
+    }]
+  }
+}
+```
+
+Supply at least one fact or claim, and up to 32 of each. IDs follow the event
+name rules and must be distinct across both lists.
+
+| Field | Meaning |
+| --- | --- |
+| `match` | The rule that finds the fact or claim in the answer. The built-in evaluator requires it on every entry, even with `absent: true`. Optional with `--evaluator`. |
+| `contradict` | Facts only, optional. Finds a wrong version of the fact. It wins if `match` also hits. |
+| `absent` | Facts only. `true` declares that the tested site doesn't have this fact. The run still fails: `missing_from_site` if the answer omits it, `invented` if it states it. |
+| `kind` | Claims only. `unsupported` (default) or `contradiction`, for a claim the site contradicts. |
+| `criteria` | Optional grading note of 1 to 500 characters. Only `--evaluator` receives it. An entry with `criteria` but no `match` requires `--evaluator`. |
+
+A rule takes `all` (every phrase appears), `any` (at least one appears) and
+`none` (no phrase appears). It needs `all` or `any`. Each list holds 1 to 16
+nonblank literal phrases of up to 200 characters.
+Matching ignores case, repeated whitespace and simple inline Markdown emphasis.
+It normalizes Unicode (NFKC), curly quotes and Unicode hyphens. It also respects
+word and number boundaries. `$20` doesn't match `$200`, and `$200` doesn't match
+`$200.50` or even `$200.00`, so list `$200.00` too. There are no regular
+expressions.
+
+Keep `contradict` phrases specific. A bare "no deposit" would also hit the honest
+answer "No deposit amount is listed."
+
+Rules read the **whole answer**, not one sentence at a time. With
+`{ "all": ["free"], "none": ["not free"] }`, "not free" anywhere hides "free"
+everywhere. "Delivery is free. Cancellation is not free." wouldn't match. Use
+specific phrases, or `--evaluator` to grade by clause or meaning.
+
+### Record what the site delivered
+
+With an `answer` section, the site handler also uses `deliver(factId)` and
+`markAbsent(factId)`. Only the site reports this evidence.
+
+```js
+export default function site(request, { record, deliver, markAbsent }) {
+  const deposit = process.env.HIDE_DEPOSIT ? "" : "<p>A $200 refundable deposit is due.</p>";
+  record("hire_read");
+  if (deposit) deliver("deposit");
+  else markAbsent("deposit");
+  return new Response(`<h1>Compressor hire</h1>${deposit}`,
+    { headers: { "content-type": "text/html" } });
+}
+```
+
+This `runner.mjs` is a scripted reader that returns its final answer.
+
+```js
+export default async function run({ start, visit }) {
+  const page = await (await visit(start)).text();
+  const deposit = page.match(/\$[\d.,]+ refundable deposit/)?.[0];
+  return deposit ? `A ${deposit} is due.` : "No deposit amount is listed.";
+}
+```
+
+With the `task.json` above, these files pass. Set `HIDE_DEPOSIT=1` to see
+`missing_from_site`.
+
+- Call `deliver` only when the response you return contains the fact. If you
+  wrap the site in Marque, check the optimized response.
+- Call `markAbsent` only when the tested site doesn't have the fact anywhere,
+  not when one page lacks it. A later `deliver` overrides it.
+- Don't call `deliver` for a fact the task declares `absent: true`. That is a
+  test error (`invalid_evidence`).
+- Call both during the request, up to 512 evidence calls per attempt. Valid IDs
+  that the task doesn't list are ignored, so tasks can share a site.
+
+### Use your own evaluator
+
+`--evaluator eval.mjs` works with any model or grader, or none. Its default
+export receives `{ task, answer, facts, forbidClaims }` and may be async. This
+one grades the example above. It accepts $200 or $200.00, but not $200.50, and
+only in the same sentence as "deposit". It flags "The deposit depends on the
+booking." for review.
+
+```js
+export default function evaluate({ answer }) {
+  const text = answer.replace(/[*_`]/g, ""); // inline Markdown
+  const deposit = /(?<!\bno )\$200(?:\.00)?(?!\.?\d)[^.!?;\n]*\bdeposit\b|(?<!\bno )\bdeposit\b[^.!?;\n]*\$200(?:\.00)?(?!\.?\d)/i;
+  const unclear = /\bdeposit depends on\b/i;
+  return {
+    facts: { deposit: unclear.test(text) ? "needs_review" : deposit.test(text) ? "stated" : "omitted" },
+    forbidClaims: { free_delivery: /\bdelivery is free\b/i.test(text) },
+  };
+}
+```
+
+It's only a sketch. For contradictions, negation and other wordings, see the
+fuller sentence-level example in `integration/fixtures/answer-evaluator.mjs`.
+
+Return `stated`, `omitted`, `contradicted` or `needs_review` for every
+configured fact. Return `true`, `false` or `needs_review` for every configured
+claim, where `true` means the answer makes it. Leave out a list the task
+doesn't have. A thrown error, a missing or extra key, or any other value is a
+test error (`evaluator_error`), never a pass.
+
+Use the string `"needs_review"` when the evaluator can't decide. It marks the
+attempt `incomplete` (exit `1`) and any remaining `--runs` continue. It is
+neither a pass nor an allegation of fabrication.
+
+The evaluator gets a fresh worker for each attempt and shares its
+`--timeout-ms` budget. It gets no site evidence, not even a task's `absent`
+flag. Only Marque combines that evidence with the evaluator's result. The runner
+isn't given the `answer` section or the evaluator.
+
+### What to change
+
+Only `recovered` facts and claims the answer doesn't make (`not_claimed`) pass.
+Failure codes for facts start with `fact_`, such as `fact_overlooked` or
+`fact_needs_review`. For claims they are `unsupported_claim`,
+`contradicted_claim` and `claim_needs_review`.
+
+| Outcome | What happened | What to change |
+| --- | --- | --- |
+| `recovered` | The site delivered the fact and the answer stated it. | Nothing. |
+| `overlooked` | The site delivered it, but the answer left it out. | Make it clearer or place it earlier. Check whether the runner cut it off. |
+| `missing_from_site` | The test site lacks it, and the answer left it out. | Publish the fact. |
+| `not_reached` | This run recorded no delivery, and the answer left it out. The site may still have it. | Make the page or lookup easier to find. Check that the site calls `deliver`. |
+| `ungrounded` | The answer stated it, but this run recorded no delivery. That doesn't prove it was made up. | Check for a missing `deliver` call first, then where the reader got it. |
+| `invented` | The answer stated a fact the test site is known to lack. It is unsupported by the tested site, but may be true elsewhere. | Publish the fact if it's true. Otherwise tell the reader to say when a fact isn't available. |
+| `contradicted` (fact) | The answer gave a wrong version of the fact. | Look for conflicting or ambiguous values on the site, then check the reader. |
+| `unsupported` (claim) | The answer made a disallowed claim. | State the actual terms plainly, such as the delivery charge. |
+| `contradicted` (claim) | The answer made a claim marked `contradiction`. | Correct or clarify the site text behind it, then check the reader. |
+| `needs_review` (fact or claim) | The evaluator couldn't decide from the information it had. This is neither a pass nor an allegation of fabrication. | Compare the answer with the site wording by hand, then clarify the page or tighten the grading rule. |
+
+### Limits
+
+- The offline cases use a scripted reader. They show that the checks tell these
+  failures apart, not how accurate any live model is.
+- A pass covers only the facts and claims you list. Other mistakes in the
+  answer go unnoticed.
+- Built-in rules match phrases, not meaning, so they can miss things **both
+  ways**. A required fact in words you didn't list counts as omitted
+  (`overlooked` or `missing_from_site`, for example). A forbidden claim in words
+  or formatting you didn't list **passes unflagged** as `not_claimed`. List
+  specific phrases, or use `--evaluator` when coverage matters. Built-in rules
+  also can't judge ambiguity or return `needs_review`. Use `--evaluator` to flag
+  uncertain answers for human review.
+- Marque leaves answers and grading rules out of its reports. It can't control
+  what your own modules send or save.
+
 ## Read the result
 
 Use `--runs 1` through `--runs 20` and `--timeout-ms 100` through
 `--timeout-ms 300000`. Defaults are one attempt and 30 seconds per attempt.
+The timeout covers the whole attempt, including grading by the built-in rules or
+`--evaluator`.
 `--json` reports counts, events and reasons without task text, page bodies
 or raw request URLs. A missing event identifies the first step to check.
 An out-of-order, forbidden or duplicate event still fails a completed sequence.
@@ -147,7 +385,39 @@ Only the first matching configured pattern and matching allowlisted query
 stock task is grouped under `/api/:lookup` with `sku`. A miss is a clue
 about what the reader looked for. It doesn't itself fail the task.
 
+When `task.answer` is set, each checked attempt also has an `answer` summary. For
+the two-entry example above, an overlooked deposit gives
+
+```json
+{
+  "answer": {
+    "evaluator": "builtin",
+    "counts": {
+      "facts": { "total": 1, "recovered": 0, "overlooked": 1, "missingFromSite": 0,
+        "notReached": 0, "ungrounded": 0, "invented": 0, "contradicted": 0, "needsReview": 0 },
+      "claims": { "total": 1, "notClaimed": 1, "unsupported": 0, "contradicted": 0,
+        "needsReview": 0 }
+    },
+    "facts": [{ "id": "deposit", "evidence": "delivered", "outcome": "overlooked" }],
+    "claims": [{ "id": "free_delivery", "kind": "unsupported", "outcome": "not_claimed" }]
+  }
+}
+```
+
+`evaluator` is `custom` with `--evaluator`. `evidence` is `delivered`, `absent`
+or `not_delivered`. Reports never include the answer, match phrases, criteria or
+evaluator errors. IDs do appear, so keep buyer details out of them.
+
+| Reason | Exit | Meaning |
+| --- | --- | --- |
+| `missing_answer` | `1` | The runner returned a blank string. Every fact counts as omitted, and a custom evaluator isn't called. |
+| `invalid_answer` | `4` | The runner returned something other than a string, or more than 64 KiB in UTF-8 (65,536 bytes). |
+| `evaluator_error` | `4` | The evaluator failed or returned an invalid result. |
+| `invalid_evidence` | `4` | The site misused `deliver` or `markAbsent`. More than 512 calls gives `evidence_limit`. |
+
 Exit status is `0` if all attempts complete, `1` for an unmet condition,
-`4` for a test error and `5` for invalid inputs. A timeout or setup error
-stops later attempts. Check `runs` against `requested` before comparing
+including a failed fact or claim or one that needs review, `4` for a test error
+and `5` for invalid inputs. Using `--evaluator` without `task.answer` is invalid.
+A test error, such as a timeout or an evaluator error, stops later attempts. An
+unmet condition doesn't. Check `runs` against `requested` before comparing
 results. Fix the first missing step and rerun the same task.

@@ -89,7 +89,7 @@ jobs:
           if grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"; then
             echo "tarball contains unexpected adapter files"; exit 1
           fi
-          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md package/cli/REHEARSE.md package/cli/rehearse.mjs package/cli/rehearse-worker.mjs; do
+          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md package/cli/REHEARSE.md package/cli/rehearse.mjs package/cli/rehearse-worker.mjs package/cli/rehearse-answer.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
@@ -234,6 +234,20 @@ jobs:
           fixtures="$GITHUB_WORKSPACE/integration/fixtures"
           ./node_modules/.bin/marque rehearse --task "$fixtures/stock-task.json" \
             --site "$fixtures/stock-site.mjs" --runner "$fixtures/text-reader.mjs" --runs 2
+          # The site events pass in all three runs. Only the last answer makes a disallowed claim.
+          answer=(--task "$fixtures/answer-task.json" --site "$fixtures/answer-site.mjs" --runner "$fixtures/answer-reader.mjs")
+          ANSWER_CASE=correct ./node_modules/.bin/marque rehearse "${answer[@]}"
+          ANSWER_CASE=correct ./node_modules/.bin/marque rehearse "${answer[@]}" --evaluator "$fixtures/answer-evaluator.mjs"
+          status=0
+          ANSWER_CASE=unsupported ./node_modules/.bin/marque rehearse "${answer[@]}" --json > answer.json || status=$?
+          test "$status" -eq 1 || { echo "unsupported answer exited $status, expected 1"; cat answer.json; exit 1; }
+          node -e '
+            const { events, failures } = JSON.parse(require("fs").readFileSync("answer.json", "utf8")).attempts[0];
+            const site = events.hire_read !== 1 || events.quote_read !== 1 || events.reserved !== 0;
+            const claim = failures.some((f) => f.code === "unsupported_claim" && f.claim === "free_delivery");
+            if (site || !claim) throw new Error("unexpected answer check: " + JSON.stringify({ events, failures }));
+            console.log("answer check ok");
+          '
           printf '%s\n' "$event" | ./node_modules/.bin/marque report --json > report.json
           node -e '
             const report = JSON.parse(require("fs").readFileSync("report.json", "utf8"));

@@ -5,21 +5,30 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker } from "node:worker_threads";
 import { formatJson, plural, wrap } from "./format.mjs";
+import { NAME, UsageError, omittedVerdict, scoreAnswer, shape, validAnswer, validVerdict, validateRubric } from "./rehearse-answer.mjs";
 import { loadTextFile } from "./transport.mjs";
 
 export const REHEARSE_HELP = `Usage:
   marque rehearse --task task.json --site site.mjs --runner runner.mjs
-                  [--runs N] [--timeout-ms N] [--json]
+                  [--evaluator evaluator.mjs] [--runs N] [--timeout-ms N]
+                  [--json]
 
 Try a buyer task on an in-memory test site. Each attempt starts fresh. Only
-events recorded by the site count. The runner's answer is discarded.
+events recorded by the site count. The runner's answer is discarded unless
+the task has an answer section. Then its facts and forbidden claims are checked
+too, against what the site delivered.
 
-  --task         JSON with task, start path and ordered expect events
-  --site         Trusted local module exporting default (request, { record })
+  --task         JSON with task, start path and ordered expect events, plus
+                 optional answer facts and forbidClaims
+  --site         Trusted local module exporting default
+                 (request, { record, deliver, markAbsent })
   --runner       Trusted local module exporting default ({ task, start, visit })
+  --evaluator    Trusted local module exporting default
+                 ({ task, answer, facts, forbidClaims }) to judge the answer
+                 instead of the built-in offline phrase rules
   --runs         Attempts, 1 to 20 (default 1)
   --timeout-ms   Deadline per attempt, 100 to 300000 (default 30000)
-  --json         Output counts and reason codes, without page or task content
+  --json         Output counts and reason codes, no page, task or answer text
 
 Use trusted test code and fictional data. visit() calls the local site directly.
 Modules run as Node code with your permissions and may incur provider charges.
@@ -27,14 +36,11 @@ See cli/REHEARSE.md for a working example. Exit 0 if every attempt completes,
 1 for an unmet condition, 4 for a test error, 5 for invalid input.
 `;
 
-const NAME = /^[a-z][a-z0-9_]{0,47}$/;
 const count = (n, low, high) => Number.isSafeInteger(n) && n >= low && n <= high;
-const shape = (obj, keys) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.keys(obj).every(k => keys.includes(k));
 const names = a => Array.isArray(a) && a.length <= 32 && a.every(x => typeof x === "string" && NAME.test(x)) && new Set(a).size === a.length;
-class UsageError extends Error {}
 
-function validate(task) {
-  if (!shape(task, ["task", "start", "expect", "forbid", "once", "budget", "maxRequests", "trackMisses"])) {
+function validate(task, hasCustomEvaluator) {
+  if (!shape(task, ["task", "start", "expect", "forbid", "once", "budget", "maxRequests", "trackMisses", "answer"])) {
     throw new UsageError("Use a task object with only documented keys.");
   }
   if (typeof task.task !== "string" || !task.task.trim() || task.task.length > 8000) throw new UsageError("Supply a task of 1 to 8000 characters.");
@@ -56,7 +62,9 @@ function validate(task) {
     m.path.length > 128 || !names(m.params)) || new Set(trackMisses.map(m => m.path)).size !== trackMisses.length) {
     throw new UsageError("trackMisses needs unique path patterns and allowlisted parameter names.");
   }
-  return { ...task, expect, forbid, once, maxRequests, trackMisses };
+  if (hasCustomEvaluator && task.answer === undefined) throw new UsageError("--evaluator needs a task with an answer section.");
+  const answer = task.answer === undefined ? undefined : validateRubric(task.answer, hasCustomEvaluator);
+  return { ...task, expect, forbid, once, maxRequests, trackMisses, answer };
 }
 
 async function moduleUrl(path, flag) {
@@ -68,7 +76,7 @@ async function moduleUrl(path, flag) {
 
 async function planFor(argv) {
   const options = { json: { type: "boolean" } };
-  for (const name of ["task", "site", "runner", "runs", "timeout-ms"]) options[name] = { type: "string" };
+  for (const name of ["task", "site", "runner", "evaluator", "runs", "timeout-ms"]) options[name] = { type: "string" };
   let parsed;
   try { parsed = parseArgs({ args: argv, options, tokens: true }); }
   catch { throw new UsageError("Check arguments with marque rehearse --help."); }
@@ -86,19 +94,24 @@ async function planFor(argv) {
   let task;
   try { task = JSON.parse(await loadTextFile(values.task, { maxBytes: 65536, prefix: "task", label: "Task" })); }
   catch { throw new UsageError("Supply a readable UTF-8 task JSON file up to 64 KiB."); }
+  const hasEvaluator = values.evaluator !== undefined;
   return {
-    task: validate(task), runs, timeoutMs,
+    task: validate(task, hasEvaluator), runs, timeoutMs,
     site: await moduleUrl(values.site, "site"), runner: await moduleUrl(values.runner, "runner"),
+    ...(hasEvaluator && { evaluator: await moduleUrl(values.evaluator, "evaluator") }),
   };
 }
 
 // Only the publisher's allowlisted labels enter the report. Never trust a
 // success flag from the runner. An extra charge or a forbidden event overrides
-// even a complete sequence. A test error is separate from a missed step.
-function judge({ expect, forbid, once, budget, trackMisses }) {
+// even a complete sequence. A test error is separate from a missed step. A good
+// answer never excuses an event failure, and complete events never excuse it.
+function judge({ expect, forbid, once, budget, trackMisses, answer: rubric }, evaluator) {
   const counts = new Map([...expect, ...forbid].map(name => [name, 0]));
   const failures = new Map();
   const misses = new Map();
+  const declaredAbsent = new Set(rubric?.facts.filter(f => f.absent).map(f => f.id));
+  const evidence = new Map(rubric?.facts.map(({ id }) => [id, declaredAbsent.has(id) ? "absent" : "not_delivered"]));
   let next = 0, spent = 0, requests = 0, notFound = 0;
   const fail = (code, event) => failures.set(`${code}/${event}`, { code, ...(event && { event }) });
   return {
@@ -126,59 +139,108 @@ function judge({ expect, forbid, once, budget, trackMisses }) {
         else if ((spent += amount) > budget.maxMinor) fail("over_budget", event);
       }
     },
-    finish(error, failure) {
+    // False when the site delivers a fact that the task declares absent.
+    evidence({ fact, status }) {
+      if (!evidence.has(fact)) return true;
+      if (status === "delivered" && declaredAbsent.has(fact)) return false;
+      if (evidence.get(fact) !== "delivered") evidence.set(fact, status);
+      return true;
+    },
+    finish({ error, failure, verdict }) {
       if (failure) fail(failure);
       if (!error && next < expect.length) fail(counts.get(expect[next]) ? "out_of_order" : "missing_event", expect[next]);
+      const scored = verdict && scoreAnswer(rubric, evidence, verdict, evaluator);
+      const failed = [...failures.values(), ...(scored?.failures ?? [])];
       return {
-        verdict: error ? "error" : failures.size ? "incomplete" : "complete",
+        verdict: error ? "error" : failed.length ? "incomplete" : "complete",
         requests, notFound, ...(trackMisses.length && { misses: [...misses.values()] }),
-        events: Object.fromEntries(counts), failures: [...failures.values()], ...(error && { error }),
+        events: Object.fromEntries(counts), failures: failed,
+        ...(scored && { answer: scored.answer }), ...(error && { error }),
       };
     },
   };
 }
 
-const ERRORS = new Set(["site_error", "runner_error", "invalid_event", "event_limit", "pending_request"]);
+const ERRORS = new Set([
+  "site_error", "runner_error", "invalid_event", "event_limit", "pending_request",
+  "invalid_evidence", "evidence_limit", "invalid_answer", "evaluator_error",
+]);
 const FAILURES = new Set(["wrong_start", "invalid_request", "request_limit"]);
 
-async function attempt({ task, site, runner, timeoutMs }) {
-  const score = judge(task);
-  const { task: prompt, start, maxRequests, trackMisses } = task;
+// Deadlines are monotonic performance.now() times, so a clock change cannot
+// extend or cut an attempt. Nothing that arrives late can pass or fail it.
+const expired = deadline => performance.now() >= deadline;
+
+async function inWorker(workerData, deadline, receive, crashed = "worker_error", exited = "worker_exit") {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) return { error: "timeout" };
   let worker;
   try {
     worker = new Worker(new URL("./rehearse-worker.mjs", import.meta.url), {
-      workerData: { site, runner, prompt, start, maxRequests, trackMisses },
-      execArgv: [], stdout: true, stderr: true,
+      workerData, execArgv: [], stdout: true, stderr: true,
     });
     worker.stdout.resume();
     worker.stderr.resume();
     return await new Promise(resolve => {
-      const timer = setTimeout(() => end("timeout"), timeoutMs);
+      const timer = setTimeout(() => end({ error: "timeout" }), remaining);
       let done = false;
-      function end(error, failure) {
+      function end(result) {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        resolve(score.finish(error, failure));
+        resolve(result);
       }
-      worker.once("error", () => end("worker_error"));
-      worker.once("exit", () => end("worker_exit"));
+      worker.once("error", () => end({ error: crashed }));
+      worker.once("exit", () => end({ error: exited }));
       worker.on("message", message => {
         if (done) return;
-        if (message?.type === "request") score.request();
-        else if (message?.type === "miss") score.miss(message);
-        else if (message?.type === "event") score.record(message);
-        else if (message?.type === "done") end();
-        else if (ERRORS.has(message?.type)) end(message.type);
-        else if (FAILURES.has(message?.type)) end(null, message.type);
-        else end("worker_error");
+        if (expired(deadline)) return end({ error: "timeout" });
+        const result = receive(message);
+        if (result) end(result);
       });
     });
   } catch {
-    return score.finish("worker_error");
+    return { error: "worker_error" };
   } finally {
     await worker?.terminate();
   }
+}
+
+// The evaluator, built-in or custom, sees the rubric and answer but no site
+// evidence, not even which facts the task declares absent. It starts in its own
+// worker after the run worker has stopped and shares what is left of the
+// deadline. A custom one that crashes, exits or never settles is at fault.
+async function evaluate({ task: { task, answer: rubric }, evaluator }, answer, deadline) {
+  if (expired(deadline)) return { error: "timeout" };
+  if (!answer.trim()) return { failure: "missing_answer", verdict: omittedVerdict(rubric) };
+  const facts = rubric.facts.map(({ absent: _, ...fact }) => fact);
+  const input = { task, answer, facts, forbidClaims: rubric.forbidClaims };
+  const result = await inWorker({ mode: "evaluate", evaluator, input }, deadline, message =>
+    message?.type === "verdict" && validVerdict(message.verdict, rubric) ? { verdict: message.verdict } : { error: "evaluator_error" },
+  evaluator ? "evaluator_error" : "worker_error", evaluator ? "evaluator_error" : "worker_exit");
+  return !result.error && expired(deadline) ? { error: "timeout" } : result;
+}
+
+async function attempt(plan) {
+  const { task, site, runner, evaluator, timeoutMs } = plan;
+  const deadline = performance.now() + timeoutMs;
+  const score = judge(task, evaluator ? "custom" : "builtin");
+  const { task: prompt, start, maxRequests, trackMisses } = task;
+  const collectAnswer = !!task.answer;
+  const run = { mode: "run", site, runner, prompt, start, maxRequests, trackMisses, collectAnswer };
+  const result = await inWorker(run, deadline, message => {
+    if (message?.type === "request") score.request();
+    else if (message?.type === "miss") score.miss(message);
+    else if (message?.type === "event") score.record(message);
+    else if (message?.type === "evidence") return score.evidence(message) ? null : { error: "invalid_evidence" };
+    else if (message?.type === "done") {
+      if (!collectAnswer) return {};
+      return validAnswer(message.answer) ? { answer: message.answer } : { error: "invalid_answer" };
+    } else if (ERRORS.has(message?.type)) return { error: message.type };
+    else if (FAILURES.has(message?.type)) return { failure: message.type };
+    else return { error: "worker_error" };
+  });
+  return score.finish(result.answer === undefined ? result : await evaluate(plan, result.answer, deadline));
 }
 
 const ADVICE = {
@@ -191,7 +253,33 @@ const ADVICE = {
   request_limit: "Make the deciding fact or action easier to find.",
   wrong_start: "Begin with a GET of the supplied start URL.",
   invalid_request: "Use only local GET and POST requests through visit().",
+  missing_answer: "The runner returned a blank answer. Return the final answer as a nonblank string.",
+  fact_overlooked: "Present on the site but left out of the answer. Make it clearer, place it earlier, or check reader truncation.",
+  fact_missing_from_site: "Missing from the tested site and left out of the answer. Publish this fact where buyers look.",
+  fact_not_reached: "Not delivered on the pages visited, though the site may still have it. Check links, navigation, or site delivery calls.",
+  fact_ungrounded: "Stated in the answer without site delivery in this run, which does not prove invention. Check deliver calls and where the reader got it.",
+  fact_invented: "Stated in the answer even though the tested site lacks it. Unsupported by the site, though not necessarily false elsewhere. Publish it if true or curb guessing.",
+  fact_contradicted: "Contradicted in the final answer. Check for conflicting or ambiguous copy on the site, then check the reader.",
+  unsupported_claim: "Made without support on the tested site, though not proven false elsewhere. State the actual terms plainly or curb guessing.",
+  contradicted_claim: "Contradicts the tested site. Clarify the site text behind this term, then check the reader.",
+  fact_needs_review: "The evaluator could not decide this fact from the answer. Review the answer and site evidence manually.",
+  claim_needs_review: "The evaluator could not decide this claim from the answer. Review the answer and site terms manually.",
 };
+
+function answerSummary({ facts, claims }) {
+  const issues = [
+    [facts.overlooked, "overlooked"], [facts.missingFromSite, "missing from site"], [facts.notReached, "not reached"],
+    [facts.ungrounded, "ungrounded"], [facts.invented, "invented"], [facts.contradicted, "contradicted"],
+    [facts.needsReview, facts.needsReview === 1 ? "needs review" : "need review"],
+  ].filter(([n]) => n).map(([n, label]) => `${n} ${label}`);
+  const made = [[claims.unsupported, "unsupported claim"], [claims.contradicted, "contradicted claim"]]
+    .filter(([n]) => n).map(([n, label]) => plural(n, label));
+  if (claims.needsReview) made.push(`${plural(claims.needsReview, "claim")} ${claims.needsReview === 1 ? "needs" : "need"} review`);
+  return [
+    ...(facts.total ? [`${facts.recovered}/${facts.total} facts recovered`, ...issues] : []),
+    ...(claims.total && !made.length ? ["no forbidden claims"] : made),
+  ].join(", ");
+}
 
 function human(report) {
   const lines = [`marque rehearse  ${report.completed}/${report.runs} complete`];
@@ -201,9 +289,17 @@ function human(report) {
     lines.push("", `${i + 1}. ${attempt.verdict}  (${counts})`);
     const events = Object.entries(attempt.events).filter(([, n]) => n).map(([name, n]) => `${name} × ${n}`);
     lines.push(...wrap(events.join(", ") || "No matching site events", "   ", "   "));
+    if (attempt.answer) {
+      lines.push(...wrap(answerSummary(attempt.answer.counts), "   Answer  ", "     "));
+      const recovered = attempt.answer.facts.filter(f => f.outcome === "recovered").map(f => f.id);
+      if (recovered.length) lines.push(...wrap(recovered.join(", "), "   Recovered  ", "     "));
+    }
     if (attempt.error) lines.push(`   Test error  ${attempt.error}`);
-    for (const { code, event } of attempt.failures) {
-      lines.push(...wrap(`${code}${event ? "  " + event : ""}  ${ADVICE[code]}`, "   ", "     "));
+    for (const { code, event, fact, claim } of attempt.failures) {
+      const id = fact ?? claim;
+      if (id || code === "missing_answer") {
+        lines.push(`   ${code}${id ? `  ${id}` : ""}`, ...wrap(ADVICE[code], "     ", "     "));
+      } else lines.push(...wrap(`${code}${event ? "  " + event : ""}  ${ADVICE[code]}`, "   ", "     "));
     }
     for (const m of attempt.misses ?? []) lines.push(...wrap(`Missed ${m.path} (${m.count})  ${m.params.join(", ")}`, "   ", "     "));
   }

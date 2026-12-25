@@ -25,7 +25,7 @@ npm pack                          # optional: marque-0.4.0.tgz in the current di
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`, `audit.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`,
-`rehearse.mjs`, `rehearse-worker.mjs`, `README.md`, `MEASURE.md`, `REHEARSE.md`),
+`rehearse.mjs`, `rehearse-worker.mjs`, `rehearse-answer.mjs`, `README.md`, `MEASURE.md`, `REHEARSE.md`),
 the Markdown converter (`core/markdown.mjs`), the form reader and configured actions (`core/actions.mjs`), the `Accept` negotiation module
 (`core/negotiation.mjs`), agent detection (`core/agents.mjs`) and
 their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `declared-actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`,
@@ -70,6 +70,8 @@ the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and P
 `integration/configured-actions.test.mjs`, the [buyer handoff](../integration/ACTION_HANDOFF.md)
 (`integration/action-handoff.test.mjs` and `integration/fixtures/action-handoff-site.mjs`),
 the [offline stock rehearsal](../cli/REHEARSE.md) and `integration/rehearse.test.mjs`,
+final answer checks (`integration/rehearse-answer.test.mjs`, `integration/answer-verification.test.mjs` and
+`integration/fixtures/answer-{task.json,site.mjs,reader.mjs,evaluator.mjs}`),
 action events in `marque report`,
 `integration/report-actions.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
@@ -378,7 +380,9 @@ committed yet are included and nothing else is:
   `analytics-vercel-posthog-direct.test.mjs`, `agent-observation.test.mjs`, `check-agents.test.mjs`,
   `check-configured-actions.test.mjs`, `check-action-availability.test.mjs`, `configured-actions.test.mjs`,
   `ACTION_HANDOFF.md`, `action-handoff.test.mjs`, `fixtures/action-handoff-site.mjs`, `rehearse.test.mjs`,
-  `fixtures/stock-site.mjs`, `fixtures/stock-task.json`, `fixtures/text-reader.mjs` and `report-actions.test.mjs`
+  `fixtures/stock-site.mjs`, `fixtures/stock-task.json`, `fixtures/text-reader.mjs`,
+  `rehearse-answer.test.mjs`, `answer-verification.test.mjs`,
+  `fixtures/answer-{task.json,site.mjs,reader.mjs,evaluator.mjs}` and `report-actions.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
 - `examples/agent-observation/`: only `README.md`, `schema.mjs`, `handler.mjs`, `server.mjs` and
   `observation.test.mjs`, by exact name. Trial outputs, manifests and logs never ship

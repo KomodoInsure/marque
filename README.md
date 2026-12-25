@@ -97,7 +97,7 @@ Some readers only see the start of a long page. Marque puts configured actions n
 
 If you want clients outside the reader list to receive actions when they explicitly prefer Markdown, enable [Markdown by request](#optional-support-for-other-agents) as well. Both settings are opt-in.
 
-If a lookup can lead to a booking or order, return a link to a page where the buyer reviews the total and confirms. [Check the handoff](integration/ACTION_HANDOFF.md) and [rehearse a buyer task](cli/REHEARSE.md) against a test site. The rehearsal checks the site's records, including whether anything was booked twice.
+If a lookup can lead to a booking or order, return a link to a page where the buyer reviews the total and confirms. [Check the handoff](integration/ACTION_HANDOFF.md) and [rehearse a buyer task](cli/REHEARSE.md) against a test site. The rehearsal checks the site's records, including whether anything was booked twice. It can also [check the final answer](cli/REHEARSE.md#verify-the-final-answer-optional) for required facts and disallowed claims, with built-in rules or your own evaluator.
 
 | Host | How to turn it on |
 | --- | --- |

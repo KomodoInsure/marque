@@ -76,6 +76,7 @@ npm run test:analytics:redis                                       # integration
 - `check.test.mjs` runs the offline end-to-end suite for `marque check` (see [`cli/README.md`](../cli/README.md)).
 - `check-action-availability.test.mjs` checks how much of a response a reader needs to see each complete action in HTML and Markdown.
 - `rehearse.test.mjs` checks [task completion](../cli/REHEARSE.md) against site events. The reader loses the lookup when it sees only a form and recovers it when the plain instructions are present. Other cases include lost replies, duplicate orders and spending limits.
+- `rehearse-answer.test.mjs` and `answer-verification.test.mjs` check [final answers](../cli/REHEARSE.md#verify-the-final-answer-optional) against site evidence. The offline `fixtures/answer-*` cases record the same site events, but only the correct answer passes.
 - `configured-actions.test.mjs` checks the same action across hosts, including its placement on long pages.
 - `action-handoff.test.mjs` follows a configured lookup through [buyer confirmation](ACTION_HANDOFF.md) with an in-memory publisher. It checks cancellation, failure and repeat submissions.
 - `buyer-journey.test.mjs` runs an offline end-to-end buyer-action test pairing `marque check`, the Cloudflare adapter, and a surviving native `GET` form on loopback `127.0.0.1`.

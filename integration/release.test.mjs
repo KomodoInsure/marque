@@ -102,7 +102,7 @@ const CONFIGURED_ACTIONS_EXAMPLE_FILES = ["examples/configured-actions/actions.j
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
 const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
-const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md", "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs"];
+const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md", "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs", "cli/rehearse-answer.mjs"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
@@ -183,7 +183,13 @@ const SHIPPED = [
   "integration/fixtures/stock-task.json",
   "integration/fixtures/stock-site.mjs",
   "integration/fixtures/text-reader.mjs",
+  "integration/fixtures/answer-task.json",
+  "integration/fixtures/answer-site.mjs",
+  "integration/fixtures/answer-reader.mjs",
+  "integration/fixtures/answer-evaluator.mjs",
   "integration/rehearse.test.mjs",
+  "integration/rehearse-answer.test.mjs",
+  "integration/answer-verification.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
@@ -1004,6 +1010,35 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual(report.attempts[0].events, { products_read: 1, stock_confirmed: 1, submitted: 0 });
   });
 
+  await t.test("marque bin verifies the final answer with built-in rules and an evaluator", () => {
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const fixture = (name) => path.join(ROOT, "integration", "fixtures", name);
+    const verify = (answerCase, status, ...extra) => {
+      const result = run(bin, ["rehearse", "--task", fixture("answer-task.json"),
+        "--site", fixture("answer-site.mjs"), "--runner", fixture("answer-reader.mjs"), "--json", ...extra],
+      { cwd: consumer, env: { ANSWER_CASE: answerCase } });
+      assert.equal(result.status, status, `${answerCase}: ${result.stdout}${result.stderr}`);
+      const [attempt] = JSON.parse(result.stdout).attempts;
+      // The site events pass in every case, so only the answer decides the verdict.
+      assert.deepEqual(attempt.events, { hire_read: 1, quote_read: 1, reserved: 0 }, answerCase);
+      return attempt;
+    };
+    const correct = verify("correct", 0);
+    assert.equal(correct.answer.evaluator, "builtin");
+    assert.equal(correct.answer.counts.facts.recovered, 3);
+    assert.equal(correct.answer.counts.claims.notClaimed, 2);
+
+    const unsupported = verify("unsupported", 1);
+    assert.equal(unsupported.answer.evaluator, "builtin");
+    assert.ok(unsupported.failures.some((f) => f.code === "unsupported_claim" && f.claim === "free_delivery"), JSON.stringify(unsupported.failures));
+
+    const evaluator = ["--evaluator", fixture("answer-evaluator.mjs")];
+    assert.equal(verify("correct", 0, ...evaluator).answer.evaluator, "custom");
+    const overlooked = verify("overlooked", 1, ...evaluator);
+    assert.equal(overlooked.answer.evaluator, "custom");
+    assert.ok(overlooked.failures.some((f) => f.code === "fact_overlooked" && f.fact === "deposit"), JSON.stringify(overlooked.failures));
+  });
+
   await t.test("marque bin runs report --help", () => {
     const installedReport = path.join(installed, "cli", "report.mjs");
     assert.ok(readFileSync(installedReport, "utf8").startsWith("#!/usr/bin/env node\n"), "installed cli/report.mjs starts with a node shebang");
@@ -1228,6 +1263,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "cli/check.mjs",
       "cli/audit.mjs",
       "cli/analyze.mjs",
+      "cli/rehearse-answer.mjs",
       ...CACHE_FILES,
       ...CACHE_DEV_FILES,
       "cache/redis.test.mjs",
@@ -1290,7 +1326,13 @@ test("source release fails closed on any missing shipped file and writes nothing
       "integration/fixtures/stock-task.json",
       "integration/fixtures/stock-site.mjs",
       "integration/fixtures/text-reader.mjs",
+      "integration/fixtures/answer-task.json",
+      "integration/fixtures/answer-site.mjs",
+      "integration/fixtures/answer-reader.mjs",
+      "integration/fixtures/answer-evaluator.mjs",
       "integration/rehearse.test.mjs",
+      "integration/rehearse-answer.test.mjs",
+      "integration/answer-verification.test.mjs",
       "integration/report-actions.test.mjs",
       "integration/analytics-collector.test.mjs",
       "integration/analytics-queue.test.mjs",
@@ -2493,6 +2535,22 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     "actions.totals.outcomes.success !== 1",
   ]) {
     assert.ok(pack.includes(step), `pack smoke test counts action events apart from reader totals: ${step}`);
+  }
+  // Final answers are verified by the installed CLI: two passing controls, then one that must exit exactly 1.
+  const answerRun = './node_modules/.bin/marque rehearse "${answer[@]}"';
+  let answerAt = pack.indexOf("stock-task.json");
+  for (const step of [
+    'answer=(--task "$fixtures/answer-task.json" --site "$fixtures/answer-site.mjs" --runner "$fixtures/answer-reader.mjs")',
+    `ANSWER_CASE=correct ${answerRun}\n`,
+    `ANSWER_CASE=correct ${answerRun} --evaluator "$fixtures/answer-evaluator.mjs"\n`,
+    `ANSWER_CASE=unsupported ${answerRun} --json > answer.json || status=$?\n`,
+    'test "$status" -eq 1 ||',
+    "events.hire_read !== 1 || events.quote_read !== 1 || events.reserved !== 0",
+    'f.code === "unsupported_claim" && f.claim === "free_delivery"',
+  ]) {
+    const next = pack.indexOf(step, answerAt + 1);
+    assert.ok(next > answerAt, `pack smoke test verifies final answers, in order: ${step}`);
+    answerAt = next;
   }
   const packCheck = "marque check --file actions-fixture.html --public --url https://site.example/products --actions actions.json";
   for (const step of [

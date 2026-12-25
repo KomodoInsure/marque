@@ -868,12 +868,20 @@ response headers, local file names and the URLs it skipped.
 
 Try a task against a local test site and check the events it records. A run
 can fail for a missing lookup, a repeated booking or a final charge above a
-limit. Only use trusted test modules. The site and runner execute as Node code
-with your permissions. The [guide](REHEARSE.md) includes a working offline
-example and how to connect an assistant.
+limit. Only use trusted test modules. The site, runner and any evaluator execute
+as Node code with your permissions. The [guide](REHEARSE.md) includes working
+offline examples and how to connect an assistant.
 
 ```sh
 marque rehearse --task task.json --site site.mjs --runner runner.mjs --runs 3
+```
+
+To also check the final answer for required facts and disallowed claims, add an
+[`answer` section](REHEARSE.md#verify-the-final-answer-optional) to `task.json`.
+Built-in phrase rules work offline, or use your own grader.
+
+```sh
+marque rehearse --task task.json --site site.mjs --runner runner.mjs --evaluator eval.mjs
 ```
 
 ## marque measure
