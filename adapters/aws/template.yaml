@@ -16,7 +16,8 @@ Description: >-
 # MarkdownByAccept and ObserveAgents are pinned the same way, because they change FunctionCode
 # too: `npm run build -- --markdown-by-accept --observe-agents`.
 # SiteActions gets its 'true' only from `npm run build -- --actions ./site-actions.json`, which
-# also puts the actions into the Lambda zip.
+# also puts the actions into the Lambda zip. `--preload ./marque.preload.json` puts pages there,
+# which ReaderCache=true and ReaderCachePreload=true use.
 # Deploy dist/template.yaml (CodeUri ./lambda = dist/lambda/, ./consumer = dist/consumer/).
 #
 # Enrolled behaviors use Managed-CachingDisabled + Managed-AllViewerExceptHostHeader + all
@@ -167,6 +168,51 @@ Parameters:
     Description: >-
       true = add the format served, the processing time and the Lambda's region to analytics events.
       Does nothing unless analytics is on. Off by default.
+  ReaderCache:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'false'
+      - 'true'
+    Description: >-
+      true = keep optimized pages in the memory of each running Lambda instance, for as long as your
+      site's own Cache-Control allows a shared cache to. After that a page is only used again once your
+      site confirms it with a 304. Adds no AWS resource. Off by default, and false turns it off again
+      without a rebuild, whatever the other ReaderCache parameters are.
+  ReaderCachePreload:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'false'
+      - 'true'
+    Description: >-
+      true = start each instance's cache with the pages bundled by the build (--preload), if there are any.
+      Your site confirms each one with a 304 before its first use. Does nothing unless ReaderCache=true.
+  ReaderCacheMaxTtlMs:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^0$|^[1-9][0-9]{0,6}$|^[1-7][0-9]{7}$|^8[0-5][0-9]{6}$|^86[0-3][0-9]{5}$|^86400000$'
+    ConstraintDescription: empty, or a whole number of milliseconds from 0 to 86400000 (24 hours)
+    Description: >-
+      Longest a cached page is used without asking your site (ms), even when its Cache-Control allows
+      more. 0 = ask every time. Empty = 300000 (5 minutes). Does nothing unless ReaderCache=true.
+  ReaderCacheMaxStaleRevalidateMs:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^0$|^[1-9][0-9]{0,8}$|^1[0-9]{9}$|^2[0-4][0-9]{8}$|^25[0-8][0-9]{7}$|^259[0-1][0-9]{6}$|^2592000000$'
+    ConstraintDescription: empty, or a whole number of milliseconds from 0 to 2592000000 (30 days)
+    Description: >-
+      How long an expired page is kept so that your site can confirm it with a 304 (ms). It is never used
+      without that. Empty = 604800000 (7 days) in an instance that loaded a page bundled by the build
+      (see ReaderCachePreload), and 3600000 (1 hour) otherwise. Does nothing unless ReaderCache=true.
+  TimingSampleRate:
+    Type: String
+    Default: '0'
+    AllowedPattern: '^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$'
+    ConstraintDescription: a decimal from 0 to 1 with at most 6 decimal places, such as 0.05
+    Description: >-
+      Share of page requests, 0 to 1, whose steps are timed: one marque.aws.timing.v1 JSON line each in the
+      Lambda's log group, with no URL, header, address or user agent. 0 = off.
   ObserveAgents:
     Type: String
     Default: '__MARQUE_OBSERVE_AGENTS__'
@@ -376,6 +422,11 @@ Resources:
           MARQUE_FETCH_HTML_FOR_ACTIONS: !Ref FetchHtmlForActions
           MARQUE_METRICS: !Ref Metrics
           MARQUE_OBSERVE_AGENTS: !Ref ObserveAgents
+          MARQUE_CACHE: !Ref ReaderCache
+          MARQUE_CACHE_PRELOAD: !Ref ReaderCachePreload
+          MARQUE_CACHE_MAX_TTL_MS: !Ref ReaderCacheMaxTtlMs
+          MARQUE_CACHE_MAX_STALE_REVALIDATE_MS: !Ref ReaderCacheMaxStaleRevalidateMs
+          MARQUE_TIMING_SAMPLE_RATE: !Ref TimingSampleRate
           MARQUE_ANALYTICS_JSON: !Ref AnalyticsJson
           MARQUE_ANALYTICS_ENV: !Ref AnalyticsEnv
           MARQUE_ANALYTICS_PAGE_ALIASES: !Ref AnalyticsPageAliases

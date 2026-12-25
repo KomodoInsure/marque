@@ -1,4 +1,4 @@
-// The opt-in `markdown`, `markdownByAccept` and `onProcessingStart` options of optimize().
+// The opt-in `markdown`, `markdownByAccept`, `onProcessingStart` and `onTimings` options of optimize().
 // Behaviour without them is covered by optimize.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -601,6 +601,396 @@ test("a throwing onProcessingStart getter reports runtime_error and leaves the r
   assert.equal(res.bodyUsed, false);
   assert.equal(await res.text(), PAGE);
   assert.deepEqual(decisions, [{ outcome: "fallback", reason: "runtime_error", bytesBefore: null, bytesAfter: null }]);
+});
+
+// --- onTimings ---------------------------------------------------------------
+
+const TIMING_KEYS = ["compactUs", "cssUs", "actionsUs", "markdownUs"];
+const UNTIMED = { compactUs: null, cssUs: null, actionsUs: null, markdownUs: null };
+const NON_FUNCTIONS = [undefined, null, 1, "fn", {}, true];
+
+/** Run work() while every access to globalThis.performance calls get(). */
+async function withPerformance(get, work) {
+  const own = Object.getOwnPropertyDescriptor(globalThis, "performance");
+  Object.defineProperty(globalThis, "performance", { configurable: true, get });
+  try {
+    return await work();
+  } finally {
+    Object.defineProperty(globalThis, "performance", own);
+  }
+}
+
+/** A clock whose nth reading is read(n). Like a browser's, its now() works only as a method. */
+function fakeClock(read) {
+  const clock = {
+    reads: 0,
+    now() {
+      if (this !== clock) throw new TypeError("Illegal invocation");
+      return read(++clock.reads);
+    },
+  };
+  return clock;
+}
+
+/** Exactly one snapshot, and what else optimize() did, against a clock. By default each reading is twice the last. */
+async function time(req, body, options = {}, read = n => 2 ** n) {
+  const clock = fakeClock(read);
+  const calls = [];
+  let applied;
+  const res = body instanceof Response ? body : page(body);
+  const { result, decision } = await withPerformance(() => clock, () => decide(req, res, { ...options, onActions: a => { ({ applied } = a); }, onTimings: (...args) => calls.push(args) }));
+  assert.equal(calls.length, 1, "onTimings is called exactly once");
+  assert.equal(calls[0].length, 1);
+  const [timings] = calls[0];
+  assert.equal(Object.getPrototypeOf(timings), Object.prototype);
+  assert.deepEqual(Object.keys(timings), TIMING_KEYS);
+  for (const [key, value] of Object.entries(timings)) assert.ok(value === null || (Number.isSafeInteger(value) && value >= 1), key + ": " + value);
+  return { timings, reads: clock.reads, result, res, decision, applied };
+}
+
+/**
+ * The stage each span between two readings of the doubling clock was counted for, in order, or null for none.
+ * Every span has its own power of two, so a stage's total says exactly which spans are in it.
+ */
+function spansOf({ timings, reads }) {
+  const spans = Array.from({ length: Math.max(0, reads - 1) }, (_, k) => {
+    const owners = TIMING_KEYS.filter(key => Math.floor(timings[key] / 1000 / 2 ** (k + 1)) % 2 === 1);
+    assert.ok(owners.length <= 1, "span " + k + " is counted for " + owners);
+    return owners[0]?.slice(0, -2) ?? null;
+  });
+  const counted = spans.reduce((sum, stage, k) => sum + (stage === null ? 0 : 1000 * 2 ** (k + 1)), 0);
+  assert.equal(TIMING_KEYS.reduce((sum, key) => sum + timings[key], 0), counted, "the four times add up to the spans");
+  return spans;
+}
+
+const CHECK = { path: "/pricing", title: "Check a plan", endpoint: "/api/check", fields: [{ name: "annual", label: "Annual", type: "checkbox" }] };
+const LONG_CHECK = {
+  ...CHECK, fields: [{ name: "plan", label: "Plan", type: "select", options: Array.from({ length: 50 }, (_, i) => ({ value: "plan-" + i, label: "A plan with a long name " + "x".repeat(60) })) }],
+};
+const DECLARED = { actions: [CHECK], url: URL_ };
+const FILLER = "<p>Every plan includes support, exports and a full audit log for your team.</p>".repeat(4);
+const SPACERS = "<div class='spacer-element-with-a-long-name'></div>".repeat(20);
+const BULK = ".card{margin:0;padding:24px}".repeat(30); // leaves room for a declared action in compact HTML
+const NATIVE_FORM = '<form action="/search"><input name="q"><button>Go</button></form>';
+const formPage = (css = ".hide{display:none}", form = NATIVE_FORM) => html(HEAVY + "<style>" + BULK + css + "</style>", "<main><h1>Plans</h1>" + FILLER + form + "</main>" + SPACERS);
+const FORM_PAGE = formPage();
+const PLAIN_PAGE = formPage(undefined, "");
+const byAccept = () => request({ agent: "curl/8.7.1" });
+const forHtml = () => request({ accept: "text/html" });
+
+test("onTimings splits the work into stages that never share time", async () => {
+  // After the compact stage come the declared actions, then the conversion, with nothing timed in between.
+  const start = ["compact", null];
+  const native = ["actions", "css", "actions"];
+  for (const [label, req, body, options, format, applied, spans] of [
+    ["HTML", forHtml(), PAGE, {}, "html", 0, ["compact"]],
+    ["HTML without the markdown option", request(), FORM_PAGE, { markdown: false }, undefined, 0, ["compact"]],
+    ["HTML with a form, no declared actions", forHtml(), FORM_PAGE, {}, "html", 0, ["compact"]],
+    ["unchanged HTML", forHtml(), CLEAN, {}, null, 0, ["compact"]],
+    ["declared actions beside a form", forHtml(), FORM_PAGE, DECLARED, "html", 1, [...start, ...native]],
+    ["declared actions without a form: reading the result back is no CSS stage", forHtml(), PLAIN_PAGE, DECLARED, "html", 1, [...start, "actions"]],
+    ["declared actions for another path", forHtml(), FORM_PAGE, { ...DECLARED, actions: [{ ...CHECK, path: "/other" }] }, "html", 0, [...start, "actions"]],
+    ["Markdown without forms or actions", request(), PLAIN_PAGE, {}, "markdown", 0, [...start, "markdown"]],
+    ["Markdown with a form", request(), FORM_PAGE, {}, "markdown", 0, [...start, "markdown", ...native, "markdown"]],
+    ["Markdown with a form for another client", byAccept(), FORM_PAGE, BY_ACCEPT, "markdown", 0, [...start, "markdown", ...native, "markdown"]],
+    ["Markdown with declared actions, no form", request(), PLAIN_PAGE, DECLARED, "markdown", 1, [...start, "actions", null, "markdown", "actions", "markdown", "actions", "markdown"]],
+    // For a reader the page's own forms are read for the compact HTML, and not again.
+    ["Markdown with declared actions and a form", request(), FORM_PAGE, DECLARED, "markdown", 1, [...start, ...native, null, "markdown", "actions", "markdown", "actions", "markdown"]],
+    ["the same for another client", byAccept(), FORM_PAGE, { ...BY_ACCEPT, ...DECLARED }, "markdown", 1,
+      [...start, "actions", null, "markdown", "actions", "markdown", ...native, "markdown"]],
+    ["a second conversion, as the actions did not fit", byAccept(), FORM_PAGE, { ...BY_ACCEPT, ...DECLARED, actions: [LONG_CHECK] }, "markdown", 0,
+      [...start, "actions", null, "markdown", "actions", "markdown", ...native, "markdown", "actions", "markdown"]],
+  ]) {
+    const run = await time(req, body, options);
+    assert.deepEqual([run.decision.format, run.applied], [format, applied], label);
+    assert.deepEqual(spansOf(run), spans, label);
+  }
+});
+
+test("onTimings: the exact total of every stage, each without the stages inside it", async () => {
+  // Readings: compact 1-2, Markdown 3-8, in it actions 4-7, and in those CSS 5-6.
+  const at = [0, 10, 11, 13, 16.5, 20.25, 27, 40];
+  const { timings, reads } = await time(request(), FORM_PAGE, {}, n => at[n - 1]);
+  assert.equal(reads, at.length);
+  assert.deepEqual(timings, { compactUs: 10_000, cssUs: 3_750, actionsUs: 3_500 + 6_750, markdownUs: 2_000 + 13_000 });
+  assert.equal(TIMING_KEYS.reduce((sum, key) => sum + timings[key], 0), (at[7] - 1) * 1000, "all but the millisecond between two stages");
+});
+
+test("onTimings records null, never 0, for a clock that did not advance or cannot be trusted", async () => {
+  // The same eight readings as above.
+  const all = { compactUs: 1_000, cssUs: 1_000, actionsUs: 2_000, markdownUs: 2_000 };
+  for (const [label, at, expected] of [
+    ["steady", [1, 2, 3, 4, 5, 6, 7, 8], all],
+    ["standing still", [5, 5, 5, 5, 5, 5, 5, 5], UNTIMED],
+    ["standing still during one stage", [1, 2, 3, 4, 5, 5, 6, 7], { ...all, cssUs: null }],
+    ["any time that passed is at least 1", [0, 0.0001, 1, 1, 1, 1.0001, 1.0001, 1.0001], { ...UNTIMED, compactUs: 1, cssUs: 1 }],
+    ["rounded once, after adding up", [0, 0, 0, 0, 0.0004, 0.0004, 0.0008, 0.0008], { ...UNTIMED, actionsUs: 1 }],
+    ["whole microseconds", [0, 0.0014, 1, 1, 1, 1.0016, 1.0016, 1.0016], { ...UNTIMED, compactUs: 1, cssUs: 2 }],
+    ["backwards during compact", [2, 1, 3, 4, 5, 6, 7, 8], { ...all, compactUs: null }],
+    ["backwards during CSS", [1, 2, 3, 4, 5, 4.5, 5.5, 6.5], { ...all, cssUs: null }],
+    ["backwards into CSS", [1, 2, 3, 4, 3, 4, 5, 6], { ...all, actionsUs: null }],
+    ["backwards after CSS, although it makes up for it", [1, 2, 3, 4, 5, 6, 5, 60], { ...all, actionsUs: null, markdownUs: 56_000 }],
+    ["backwards between two stages", [100, 101, 3, 4, 5, 6, 7, 8], all],
+    ["not a number while two stages meet", [1, 2, 3, 4, NaN, 6, 7, 8], { ...all, cssUs: null, actionsUs: null }],
+    ["infinite", [1, Infinity, 3, 4, 5, 6, 7, 8], { ...all, compactUs: null }],
+    ["infinite at the start", [-Infinity, 2, 3, 4, 5, 6, 7, 8], { ...all, compactUs: null }],
+    ["throwing at the end", [1, 2, 3, 4, 5, 6, 7, new Error("s3cr3t")], { ...all, markdownUs: null }],
+    ["no number at all", ["1", "2", 3n, null, {}, undefined, "7", 8], UNTIMED],
+    ["more than a safe integer", [0, 1e300, 1e300, 1e300, 1e300, 1e300, 1e300, 1e300], UNTIMED],
+  ]) {
+    const { timings, reads, decision } = await time(request(), FORM_PAGE, {}, n => {
+      if (at[n - 1] instanceof Error) throw at[n - 1];
+      return at[n - 1];
+    });
+    assert.equal(decision.format, "markdown", label);
+    assert.equal(reads, at.length, label);
+    assert.deepEqual(timings, expected, label);
+  }
+});
+
+test("without a usable clock, onTimings gets nulls and the same page is served", async () => {
+  const snapshot = async options => {
+    const { result, decision } = await decide(request(), page(FORM_PAGE), { ...DECLARED, ...options });
+    return { decision, headers: [...result.headers], body: await result.text() };
+  };
+  const want = await snapshot({});
+  assert.equal(want.decision.format, "markdown");
+  for (const [label, get] of [
+    ["no performance", () => undefined], ["null", () => null], ["no now()", () => ({})], ["now is no function", () => ({ now: 5 })],
+    ["performance throws", () => { throw new Error("s3cr3t"); }], ["reading now throws", () => ({ get now() { throw new Error("s3cr3t"); } })],
+    ["now() throws", () => ({ now() { throw new Error("s3cr3t"); } })], ["NaN", () => ({ now: () => NaN })], ["Infinity", () => ({ now: () => Infinity })],
+    ["now() returns nothing", () => ({ now() {} })],
+  ]) {
+    const seen = [];
+    assert.deepEqual(await withPerformance(get, () => snapshot({ onTimings: t => seen.push(t) })), want, label);
+    assert.deepEqual(seen, [UNTIMED], label);
+  }
+});
+
+test("onTimings measures with the real clock", async () => {
+  const seen = [];
+  await decide(request(), page(FORM_PAGE), { ...DECLARED, onTimings: t => seen.push(t) });
+  assert.equal(seen.length, 1);
+  for (const key of TIMING_KEYS) assert.ok(Number.isSafeInteger(seen[0][key]) && seen[0][key] >= 1, key + ": " + seen[0][key]);
+});
+
+test("without an onTimings function the clock is never touched", async () => {
+  let touched = 0;
+  const performance = globalThis.performance;
+  const get = () => {
+    touched++;
+    return performance;
+  };
+  const cases = [
+    [forHtml, PAGE, {}], [forHtml, FORM_PAGE, DECLARED], [request, FORM_PAGE, {}], [request, FORM_PAGE, DECLARED], [byAccept, FORM_PAGE, { ...BY_ACCEPT, ...DECLARED, actions: [LONG_CHECK] }],
+  ];
+  await withPerformance(get, async () => {
+    for (const [req, body, options] of cases) {
+      for (const extra of [{}, ...NON_FUNCTIONS.map(onTimings => ({ onTimings }))]) {
+        const { decision } = await decide(req(), page(body), { ...options, ...extra });
+        assert.equal(decision.outcome, "optimized");
+        assert.equal(touched, 0, String(extra.onTimings));
+      }
+    }
+    await decide(forHtml(), page(), { onTimings: () => {} });
+  });
+  assert.ok(touched > 0, "the spy works");
+});
+
+test("onTimings gets four nulls, without a look at the clock, when no stage was reached", async () => {
+  const encoder = new TextEncoder();
+  for (const [req, res, reason, options] of [
+    [request({ agent: "Mozilla/5.0" }), page(), "not_reader"],
+    [request({ path: "/pricing?a=1" }), page(), "query_string"],
+    [request(), page(PAGE, { "Set-Cookie": "a=1" }), "response_set_cookie"],
+    [request(), page(PAGE, {}, 404), "status_not_200"],
+    [request(), page(PAGE, { "Content-Length": "999" }), "too_large", { maxBytes: 50 }],
+    [request(), streamed(controller => controller.enqueue(encoder.encode("<p>words</p>"))), "too_large", { maxBytes: 50 }],
+    [request(), page(gzipSync(PAGE)), "binary_body"],
+    [request(), streamed(controller => controller.error(new Error("boom"))), "stream_error"],
+    [request(), page(""), "empty_body"],
+    [request(), page(new Uint8Array([0x3c, 0x70, 0x3e, 0xc3, 0x28])), "invalid_utf8"],
+    [request(), page(PAGE, { "Content-Type": "text/html; charset=us-ascii" }), "unsupported_charset"],
+    [request(), page(html('<meta charset="shift_jis">'), { "Content-Type": "text/html" }), "unsupported_charset"],
+  ]) {
+    for (const extra of [{}, DECLARED]) {
+      let touched = 0;
+      const seen = [];
+      const response = res.clone();
+      const { result, decision } = await withPerformance(() => { touched++; }, () => decide(req, response, { ...options, ...extra, onTimings: t => seen.push(t) }));
+      assert.equal(decision.reason, reason);
+      assert.equal(result, response, reason);
+      assert.deepEqual(seen, [UNTIMED], reason);
+      assert.equal(touched, 0, reason);
+    }
+  }
+});
+
+test("onTimings keeps the time of work that ended in a fallback, an error or a limit", async () => {
+  const suspense = html("", '<main><h1>Pricing</h1><p>Compare plans and pick the right one.</p><template id="B:0"></template><p>Loading…</p></main>' +
+    '<div hidden id="S:0"><p>Team: $49</p></div><script>$RC("B:0","S:0")</script>');
+  const compact = ["compact"];
+  for (const [body, reason] of [[PAGE + "<script>unclosed(", "malformed_html"], [SHELL, "html_shell"], [suspense, "streamed_suspense"]]) {
+    for (const [req, options] of [[forHtml(), {}], [request(), DECLARED], [byAccept(), { ...BY_ACCEPT, ...DECLARED }]]) {
+      const run = await time(req, body, options);
+      assert.deepEqual([run.decision.outcome, run.decision.reason, run.result === run.res], ["fallback", reason, true]);
+      assert.deepEqual(spansOf(run), compact, reason);
+    }
+  }
+
+  // Too little of the text would survive the conversion.
+  const lost = html(HEAVY, HIDDEN);
+  const converted = [...compact, null, "markdown"];
+  const refused = await time(byAccept(), lost, BY_ACCEPT);
+  assert.equal(refused.decision.reason, "markdown_unavailable");
+  assert.deepEqual(spansOf(refused), converted);
+  const compacted = await time(request(), lost, BY_ACCEPT);
+  assert.equal(compacted.decision.format, "html");
+  assert.deepEqual(spansOf(compacted), converted);
+
+  // Resolved links make the Markdown larger than maxBytes.
+  const links = html(HEAVY, LINKS);
+  const large = await time(request(), links, { maxBytes: utf8Bytes(links) });
+  assert.equal(large.decision.format, "html");
+  assert.deepEqual(spansOf(large), converted);
+
+  // Too many CSS rules: nothing is known about the form, and the page is served without it.
+  const styled = formPage(".z{display:none}".repeat(20_001));
+  const stages = ["compact", null, "markdown", "actions", "css", "actions", "markdown"];
+  const limited = await time(request(), styled);
+  assert.equal(limited.decision.format, "markdown");
+  assert.doesNotMatch(await limited.result.text(), /## Actions/);
+  assert.deepEqual(spansOf(limited), stages);
+  const declared = await time(forHtml(), styled, DECLARED);
+  assert.equal(declared.decision.format, "html");
+  assert.deepEqual(spansOf(declared), ["compact", null, "actions", "css", "actions"]);
+
+  // An error while the response is built, after every stage has ended.
+  const broken = page(FORM_PAGE);
+  Object.defineProperty(broken, "statusText", { get() { throw new Error("s3cr3t"); } });
+  const failed = await time(request(), broken);
+  assert.deepEqual([failed.decision.reason, failed.result === broken, broken.bodyUsed], ["runtime_error", true, false]);
+  assert.deepEqual(spansOf(failed), stages);
+
+  // An error inside a stage. The options are passed as they are, since copying them would run the getter.
+  const seen = [];
+  const options = { onTimings: t => seen.push(t), get minTextLength() { throw new Error("s3cr3t"); } };
+  const original = page();
+  const clock = fakeClock(n => n);
+  assert.equal(await withPerformance(() => clock, () => optimize(request(), original, PATHS, options)), original);
+  assert.deepEqual(seen, [{ ...UNTIMED, compactUs: 1_000 }]);
+});
+
+test("onTimings fires once, synchronously, after every other observer", async () => {
+  for (const [req, body, options, expected] of [
+    [forHtml(), FORM_PAGE, DECLARED, ["start", "original", "decision", "actions", "delivery", "timings"]],
+    [request(), FORM_PAGE, DECLARED, ["start", "decision", "actions", "delivery", "timings"]],
+    [request(), PAGE, {}, ["start", "decision", "actions", "timings"]],
+    [request({ accept: "text/html" }), CLEAN, {}, ["start", "decision", "actions", "timings"]],
+    [request({ agent: "GPTBot/1.0" }), PAGE, DECLARED, ["decision", "actions", "timings"]],
+    [request(), SHELL, {}, ["start", "decision", "actions", "timings"]],
+    [request(), "", {}, ["decision", "actions", "timings"]],
+  ]) {
+    const log = [];
+    const note = name => () => {
+      // Runs after everything that happens in this turn. A failed assertion in an observer would go unnoticed.
+      if (name === "decision") queueMicrotask(() => log.push("next turn"));
+      log.push(name);
+    };
+    await optimize(req, page(body), PATHS, {
+      markdown: true, ...options, onTimings: note("timings"), onActionDelivery: note("delivery"), onActions: note("actions"), onDecision: note("decision"),
+      onOriginalHtml: note("original"), onProcessingStart: note("start"),
+    }).then(() => log.push("returned"));
+    assert.deepEqual(log, [...expected, "next turn", "returned"]);
+  }
+});
+
+test("onTimings says nothing about the page, the request or an error", async () => {
+  const secret = "s3cr3t";
+  const body = formPage("." + secret + "{display:none}", '<form action="/' + secret + '"><input name="' + secret + '"><button>Go</button></form><p>' + secret + "</p>");
+  const options = { actions: [{ ...CHECK, title: secret, endpoint: "/api/" + secret }], url: URL_ };
+  for (const [req, res] of [
+    [request({ input: { "X-Note": secret } }), page(body, { "X-Note": secret })],
+    [request({ path: "/pricing?" + secret }), page(body)],
+    [request(), streamed(controller => controller.error(new Error(secret)))],
+  ]) {
+    const seen = [];
+    await decide(req, res, { ...options, onTimings: (...args) => seen.push(...args) });
+    assert.equal(seen.length, 1);
+    assert.match(JSON.stringify(seen[0]), /^\{"compactUs":(?:null|[1-9]\d*),"cssUs":(?:null|[1-9]\d*),"actionsUs":(?:null|[1-9]\d*),"markdownUs":(?:null|[1-9]\d*)\}$/);
+  }
+});
+
+test("each call of onTimings gets an object of its own", async () => {
+  const seen = [];
+  const given = new Set();
+  const onTimings = timings => {
+    seen.push({ ...timings });
+    given.add(timings);
+    for (const key of TIMING_KEYS) timings[key] = "changed";
+    timings.extra = true;
+  };
+  for (let run = 0; run < 2; run++) {
+    await decide(request({ agent: "GPTBot/1.0" }), page(), { onTimings });
+    const clock = fakeClock(n => n);
+    await withPerformance(() => clock, () => decide(forHtml(), page(), { onTimings }));
+  }
+  assert.deepEqual(seen, [UNTIMED, { ...UNTIMED, compactUs: 1_000 }, UNTIMED, { ...UNTIMED, compactUs: 1_000 }]);
+  assert.equal(given.size, 4);
+  for (const timings of given) assert.deepEqual([timings.compactUs, timings.extra], ["changed", true], "an ordinary object");
+});
+
+test("a failing or unusable onTimings changes nothing and leaves no unhandled rejection", async () => {
+  const unhandled = [];
+  const onUnhandled = error => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const run = async (make, options) => {
+      const observed = [];
+      const [req, res] = make();
+      const { result, decision } = await decide(req, res, { ...DECLARED, onActions: a => observed.push(a), onActionDelivery: d => observed.push(d), ...options });
+      return { decision, observed, untouched: result === res, status: result.status, statusText: result.statusText, headers: [...result.headers], body: await result.text() };
+    };
+    let calls = 0;
+    const failing = [
+      () => { calls++; throw new Error("sync"); },
+      async () => { calls++; throw new Error("async"); },
+      () => { calls++; return { then() { throw new Error("then"); } }; },
+      () => { calls++; return { get then() { throw new Error("getter"); } }; },
+      () => { calls++; return { then(_, reject) { reject(new Error("rejected")); } }; },
+    ];
+    const cases = [
+      () => [request(), page(FORM_PAGE)], () => [forHtml(), page(FORM_PAGE)], () => [forHtml(), page(CLEAN)], () => [request(), page(SHELL)], () => [request({ agent: "GPTBot/1.0" }), page()],
+    ];
+    for (const make of cases) {
+      const want = await run(make, {});
+      for (const onTimings of [...failing, () => {}, ...NON_FUNCTIONS]) assert.deepEqual(await run(make, { onTimings }), want, String(onTimings));
+    }
+    assert.equal(calls, failing.length * cases.length);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("a throwing onTimings getter reports runtime_error and leaves the response unread", async () => {
+  const decisions = [];
+  const options = { onDecision: d => decisions.push(d), get onTimings() { throw new Error("s3cr3t"); } };
+  const res = page();
+  assert.equal(await optimize(request(), res, PATHS, options), res);
+  assert.equal(res.bodyUsed, false);
+  assert.equal(await res.text(), PAGE);
+  assert.deepEqual(decisions, [{ outcome: "fallback", reason: "runtime_error", bytesBefore: null, bytesAfter: null }]);
+
+  // It is read before the options that may fail, so their errors are reported to it as well.
+  for (const name of ["actions", "onProcessingStart", "markdown", "maxBytes"]) {
+    const seen = [];
+    const original = page();
+    const hostile = Object.defineProperty({ onTimings: t => seen.push(t) }, name, { get() { throw new Error("s3cr3t"); } });
+    assert.equal(await optimize(request(), original, PATHS, hostile), original, name);
+    assert.deepEqual(seen, [UNTIMED], name);
+  }
 });
 
 test("a GET form reaches Markdown readers as an action, in fewer bytes than the compact HTML", async () => {

@@ -63,7 +63,7 @@ compact page.
 ### With Markdown
 
 If your `transform` calls `optimize()` with `markdown: true`, create the cache with
-`markdown: true` as well. It is off by default. **The cache only ever holds HTML:**
+`markdown: true` as well. It is off by default. **This cache only ever holds HTML:**
 
 - A request whose `Accept` prefers Markdown bypasses the cache. It reads, stores and purges
   nothing, and does not wait for or share another request's fetch.
@@ -72,6 +72,73 @@ If your `transform` calls `optimize()` with `markdown: true`, create the cache w
   that take HTML, now with `Accept` in `Vary`.
 
 `Accept` is read by core's `prefersMarkdown()` (`core/negotiation.mjs`).
+
+### One cache per format
+
+To keep Markdown as well, use two caches that each hold exactly one format:
+
+```js
+import { prefersMarkdown } from "marque";
+
+const version = process.env.DEPLOYMENT_ID;
+const htmlCache = createCompactHtmlCache({ representation: "html", namespace: "html", version });
+const markdownCache = createCompactHtmlCache({ representation: "markdown", namespace: "markdown", version });
+
+const cacheFor = request => (prefersMarkdown(request.headers.get("accept")) ? markdownCache : htmlCache);
+```
+
+- **You choose the cache.** No request bypasses it because of its `Accept`. Send it only
+  requests for which `transform` makes that format, or a reader gets the other one.
+- **The page must say what it is.** Only a page whose `Content-Type` is `text/html` or
+  `text/markdown`, in UTF-8, is stored. One in any other format is served, not stored.
+- **Give each format its own `namespace`.** Pages of the wrong format are never served, but
+  two caches that share a scope keep replacing each other's.
+- `representation` cannot be combined with `markdown: true`.
+- **It starts empty.** A cache with `representation` does not use pages stored without it.
+  It fetches them again.
+- Markdown is stored with the `Link` and `X-Robots-Tag` made for it. If a `304` carries either
+  header with a value other than the stored one (even the origin's unchanged one when core
+  added to it), the page is fetched again in full. For Markdown, have the origin omit them
+  from its `304`s.
+
+### What `resolve()` returns
+
+| Field | Meaning |
+|---|---|
+| `response` | The answer for the reader |
+| `rewritten` | Whether it is a page your `transform` made, now or earlier |
+| `cacheStatus` | `hit`, `revalidated` (a `304` confirmed the page), `miss` or `bypass` |
+| `decision` | What `transform` returned as `decision`, or `null` for a page from the cache |
+| `htmlBytesBefore`, `htmlBytesAfter` | Size of the original and of the page, or `null` when unknown |
+| `deliveredActions` | The [actions in the page](#pages-with-actions), `[]` for none |
+| `coalesced` | `true` for a hit that waited for another reader's fetch |
+| `preloaded` | `true` for the one answer that first confirmed a [preloaded page](#preload-a-new-instance) |
+
+### Pages with actions
+
+If your pages carry [declared actions](../core/README.md#declared-actions-actions), let
+`transform` report which ones. The cache then keeps that list with the page, and
+`resolve()` returns it for every reader who gets the page:
+
+```js
+transform: async original => {
+  const deliveredActions = [];
+  const response = await optimize(request, original, paths, {
+    actions,
+    url: "https://example.com/pricing",
+    onActionDelivery: action => deliveredActions.push(action),
+  });
+  return { response, rewritten: response !== original, deliveredActions };
+},
+```
+
+- **At most 8**, each exactly `{ endpoint, format }`. `endpoint` is a path of up to 255
+  characters without query, dot segments or duplicates. `format` is the page's own.
+- **A list that breaks these rules is dropped.** The page is then served with
+  `deliveredActions: []`, and not stored.
+- The list is frozen and never becomes a response header.
+- **Change `version` when the actions change**, and when you start to report them. Otherwise
+  a page stored earlier keeps its old actions, or reports none.
 
 ### In memory
 
@@ -90,6 +157,57 @@ instance that runs it**.
 With a shared store, the three purges return promises, which you must await. They reject
 when the store did not take the purge. `stats()` stays synchronous, and reports sizes the
 store does not know as `null`.
+
+### Preload a new instance
+
+A new instance starts empty. `exportPreload()` turns a stored page into plain JSON, and
+`importPreload()` puts it into another cache, for example from a file you deploy:
+
+```js
+const cache = createCompactHtmlCache({
+  version: process.env.DEPLOYMENT_ID,
+  maxStaleRevalidateMs: 7 * 24 * 60 * 60 * 1000, // usable for a week
+});
+
+// While building, after resolve() has stored the page:
+const artifact = await cache.exportPreload("https://example.com/pricing"); // null if there is nothing to export
+await writeFile("pricing.json", JSON.stringify(artifact));
+
+// In each new instance, before its first request:
+const { imported, skipped, reason } = await cache.importPreload(JSON.parse(await readFile("pricing.json", "utf8")));
+```
+
+- **A preloaded page is never served before the origin confirms it** with a `304`, whatever
+  its age. This saves the download and the `optimize()` run, not the trip to the origin. If
+  the page has changed, the reader gets the new one from the same request.
+- **Import only what you trust like your own code.** The checks show that an artifact is well
+  formed, not who made it.
+- **In memory only.** With any other store or a `frontCache`, both calls reject with a
+  `TypeError`.
+- **Create both caches with the same options.** `namespace`, `version` and format must match.
+  `maxStaleRevalidateMs` counts from the origin's answer, and the shorter one applies.
+- Only pages with an `ETag` and a `Content-Type` can be exported. Name the exact URL, without
+  query or fragment. Its variants come along, up to `maxVariantsPerUrl`.
+- **Readers who arrive together share the first `304`** if it makes the page fresh. Otherwise,
+  and with `maxTtlMs: 0` or `coalesce: false`, each of them asks the origin.
+- If the first answer from the origin is an error, the reader gets it, and the preloaded page
+  is dropped.
+- Imported pages count towards the memory limits, and can push out the least recently used.
+- Call `importPreload()` where the host has random numbers and a real clock. Some hosts have
+  neither at module scope.
+
+`importPreload()` never throws for a bad artifact. It imports nothing, and `reason` says why:
+
+| `reason` | Meaning |
+|---|---|
+| `invalid_artifact`, `invalid_entry` | Not what `exportPreload()` returns, or changed since |
+| `scope_mismatch` | Another `namespace` or `version` |
+| `representation_mismatch` | Another format |
+| `origin_not_allowed` | Not in `allowedOrigins` |
+| `too_many_variants`, `too_large` | Over the limits of this cache |
+| `expired` | Older than `maxStaleRevalidateMs` |
+| `invalidated` | This cache had a purge of the page, its path or everything. Import before you purge |
+| `outdated` | This cache already has the page, or a newer answer about it |
 
 ## Share pages through Redis or Valkey
 
@@ -257,6 +375,10 @@ nothing may ever be shared between two scopes.
 
 `token` is yours: it comes back to `put` unchanged. Use it to refuse a page that was purged
 since, with the reason `invalidated`. Entries read back are checked as strictly as a new page.
+
+**Give back every field of an entry**, also one you do not know. `formatVersion` is `1`, or `2`
+for a page with actions or from a cache with `representation`. Those have two more fields,
+`representation` and `deliveredActions`. Releases that only know `1` ignore them.
 
 `invalidateUrl` and `supersede` get a `token` when the reason is an answer from the origin: it is
 the one `beginFetch` gave that fetch. If the page was purged since, leave what was stored after

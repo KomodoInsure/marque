@@ -9,8 +9,17 @@
 import { prefersMarkdown } from "../core/negotiation.mjs";
 import { CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, parseDirectives, parseHtmlContentType } from "../core/policy.mjs";
 
-/** The shape of an entry record. A store drops, or never returns, entries of another version. */
+/** The shape of an entry record. A store drops, or never returns, entries of a version it does not know. */
 export const CACHE_FORMAT_VERSION = 1;
+/**
+ * An entry that also names its representation and delivered actions. Only written
+ * when a cache needs one of the two, so that plain HTML pages stay readable, both
+ * ways, for releases that know version 1 alone. Those reject this one.
+ */
+const CACHE_EXTENDED_FORMAT_VERSION = 2;
+
+/** The formats a page can be stored in. One cache holds one of them. */
+const REPRESENTATIONS = Object.freeze(["html", "markdown"]);
 
 /** Defaults for createCompactHtmlCache(). Sizes are bytes, times are milliseconds. */
 export const DEFAULT_CACHE_OPTIONS = Object.freeze({
@@ -85,7 +94,7 @@ const OPTION_RANGES = Object.freeze({
 const OPTION_NAMES = new Set([
   ...Object.keys(DEFAULT_CACHE_OPTIONS),
   "now", "allowedOrigins", "allowedVaryHeaders", "absentOnlyVaryHeaders", "extraReplayHeaders",
-  "namespace", "version", "store", "frontCache", "onStoreError", "markdown",
+  "namespace", "version", "store", "frontCache", "onStoreError", "markdown", "representation",
 ]);
 
 // Credentials and per-client values. Never a variant key, and never worth
@@ -137,7 +146,7 @@ const EDGE_CONTROL_LIFETIMES = ["cache-maxage", "max-age", "s-maxage", "downstre
 const EDGE_CONTROL_DIRECTIVES = new Set(["no-cache", ...EDGE_CONTROL_LIFETIMES]);
 const MAX_DELTA_SECONDS = 2_147_483_648; // RFC 9111 §1.2.2
 const MAX_ETAG_LENGTH = 256;
-const MAX_HEADER_PARSE_LENGTH = 2048; // longer Accept-Encoding, Host and forwarding values are not parsed
+const MAX_HEADER_PARSE_LENGTH = 2048; // longer Accept-Encoding, Host, forwarding and Markdown type values are not parsed
 
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/; // everything but tab
@@ -426,6 +435,37 @@ export function isCompactHtmlType(value) {
   return type !== null && type.charset !== "unsupported";
 }
 
+// One media type parameter, RFC 9110 §5.6.6. Nothing after a ";" is an empty one.
+const TYPE_PARAMETER =
+  /;[ \t]*(?:([!#$%&'*+\-.^_`|~0-9A-Za-z]+)=(?:([!#$%&'*+\-.^_`|~0-9A-Za-z]+)|"((?:[^"\\]|\\.)*)"))?[ \t]*/y;
+
+/**
+ * True when Content-Type is Markdown whose charset is absent, or one core accepts
+ * for HTML. Stricter than for HTML, whose type is the origin's: this one was
+ * written by the transform, so anything malformed or given twice fails closed.
+ */
+export function isCompactMarkdownType(value) {
+  if (typeof value !== "string" || value.length > MAX_HEADER_PARSE_LENGTH || value.includes(",") || CONTROL.test(value)) return false;
+  const essence = /^[ \t]*text\/markdown[ \t]*(?=;|$)/i.exec(value);
+  if (!essence) return false;
+  let charset = null;
+  let offset = essence[0].length;
+  while (offset < value.length) {
+    TYPE_PARAMETER.lastIndex = offset;
+    const match = TYPE_PARAMETER.exec(value);
+    if (!match) return false;
+    offset = TYPE_PARAMETER.lastIndex;
+    if (match[1]?.toLowerCase() !== "charset") continue;
+    if (charset !== null) return false;
+    charset = match[2] ?? match[3].replace(/\\(.)/g, "$1");
+  }
+  return charset === null || (TOKEN.test(charset) && isCompactHtmlType(`text/html;charset=${charset}`));
+}
+
+/** The format a Content-Type declares, or null when it is neither compact HTML nor Markdown. */
+export const representationOfType = value =>
+  (isCompactHtmlType(value) ? "html" : isCompactMarkdownType(value) ? "markdown" : null);
+
 /**
  * True when a policy or preload holds a nonce. It was made for one response, so
  * it cannot be repeated, and dropping it would weaken the page: do not store.
@@ -500,6 +540,30 @@ export async function readBody(response, maxBytes) {
 const isPlainObject = value =>
   value !== null && typeof value === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 
+// The next two read what somebody else made. Every property is read once, through
+// its descriptor, so no getter ever runs and nothing extra goes unnoticed.
+
+/** The value of a property that is the object's own, enumerable and no getter. Throws for any other. */
+function ownValue(object, name) {
+  const property = Object.getOwnPropertyDescriptor(object, name);
+  if (!property?.enumerable || !Object.hasOwn(property, "value")) throw new TypeError("not a plain property");
+  return property.value;
+}
+
+/** The fields of a plain object that has exactly these, as a new object. Throws for anything else. */
+function readFields(value, names) {
+  if (!isPlainObject(value) || Reflect.ownKeys(value).length !== names.length) throw new TypeError("not the expected fields");
+  return Object.fromEntries(names.map(name => [name, ownValue(value, name)]));
+}
+
+/** The items of an array that has no holes and no other property, as a new array. Throws for anything else. */
+function readItems(value, maxLength = Infinity) {
+  if (!Array.isArray(value)) throw new TypeError("not an array");
+  const { value: length } = Object.getOwnPropertyDescriptor(value, "length");
+  if (length > maxLength || Reflect.ownKeys(value).length !== length + 1) throw new TypeError("not a plain list");
+  return Array.from({ length }, (_, i) => ownValue(value, i));
+}
+
 function headerNames(option, value, isForbidden) {
   if (!Array.isArray(value)) throw new TypeError(`marque: cache ${option} must be an array of header names`);
   for (const name of value) {
@@ -559,10 +623,15 @@ export function normalizeCacheOptions(options, { validateStore = isCacheStore, v
     frontCache = false,
     onStoreError,
     markdown = false,
+    representation,
   } = options;
   if (typeof coalesce !== "boolean") throw new TypeError("marque: cache coalesce must be a boolean");
   if (typeof requestIdentityEncoding !== "boolean") throw new TypeError("marque: cache requestIdentityEncoding must be a boolean");
   if (typeof markdown !== "boolean") throw new TypeError("marque: cache markdown must be a boolean");
+  if (representation !== undefined) {
+    if (!REPRESENTATIONS.includes(representation)) throw new TypeError('marque: cache representation must be "html" or "markdown"');
+    if (markdown) throw new TypeError("marque: cache representation cannot be combined with markdown: true");
+  }
   if (typeof now !== "function") throw new TypeError("marque: cache now must be a function");
   if (allowedOrigins !== undefined && (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0)) {
     throw new TypeError("marque: cache allowedOrigins must be a non-empty array");
@@ -583,6 +652,7 @@ export function normalizeCacheOptions(options, { validateStore = isCacheStore, v
     coalesce,
     requestIdentityEncoding,
     markdown,
+    representation: representation ?? null, // null: HTML only, also without a declared type
     now,
     store,
     frontCache: frontCache ?? false,
@@ -601,6 +671,7 @@ export function normalizeCacheOptions(options, { validateStore = isCacheStore, v
 // --- Scopes, hashes and encodings ----------------------------------------------
 
 const SCOPE_PART = /^[A-Za-z0-9._:-]{1,64}$/;
+const isScopePart = value => typeof value === "string" && SCOPE_PART.test(value);
 
 /**
  * The part of a shared store that one cache may see. Two caches share pages
@@ -610,7 +681,7 @@ const SCOPE_PART = /^[A-Za-z0-9._:-]{1,64}$/;
  */
 export function normalizeScope({ namespace = "default", version = "1" } = {}) {
   for (const [name, value] of Object.entries({ namespace, version })) {
-    if (typeof value !== "string" || !SCOPE_PART.test(value)) {
+    if (!isScopePart(value)) {
       throw new TypeError(`marque: cache ${name} must be 1 to 64 letters, digits, ".", "_", ":" or "-"`);
     }
   }
@@ -659,6 +730,9 @@ export function decodeBase64(str) {
     return null;
   }
 }
+
+/** Length of the padded base64 text of this many bytes. */
+export const base64Length = byteLength => Math.ceil(byteLength / 3) * 4;
 
 /**
  * True when the object itself, not a copy or something inheriting from it, was
@@ -771,6 +845,24 @@ export function inspectRequest(request, canonicalUrl, config) {
 /** This reader's values of these headers, as one string. Only `varyValues` is read. */
 export const variantOf = (reader, names) => names.map(name => `${name}=${reader.varyValues.get(name)}`).join("\x1e");
 
+/**
+ * The header values in a variant that variantOf() made for these names, null for an
+ * absent header. Null instead of a list when it did not make it.
+ */
+function variantValues(variant, names) {
+  if (names.length === 0) return variant === "" ? [] : null;
+  const parts = variant.split("\x1e");
+  if (parts.length !== names.length) return null;
+  const values = [];
+  for (const [i, name] of names.entries()) {
+    const value = parts[i].startsWith(`${name}=`) ? parts[i].slice(name.length + 1) : "";
+    if (value !== "0" && !value.startsWith("1:")) return null;
+    if (CONTROL.test(value)) return null;
+    values.push(value === "0" ? null : value.slice(2));
+  }
+  return values;
+}
+
 const variantKeyOf = (varySignature, variant) => `${varySignature}\x1f${variant}`;
 const entryKeyOf = (canonicalUrl, variantKey) => `${canonicalUrl}\0${variantKey}`;
 
@@ -825,16 +917,57 @@ export function satisfiesRequest(entry, reader, nowMs) {
     (reader.minFreshMs === null || entry.freshUntilMs - nowMs >= reader.minFreshMs);
 }
 
+// --- Delivered actions -------------------------------------------------------------
+
+const MAX_DELIVERED_ACTIONS = 8;
+const MAX_ACTION_ENDPOINT_LENGTH = 255;
+const ACTION_ENDPOINT = /^\/(?:[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*\/?)?$/;
+const DOT_SEGMENT = /\/\.\.?(?:\/|$)/;
+
+/** What a page without actions delivers. One frozen list for all of them. */
+export const EMPTY_DELIVERED_ACTIONS = Object.freeze([]);
+
+const isActionEndpoint = value =>
+  typeof value === "string" && value.length <= MAX_ACTION_ENDPOINT_LENGTH && ACTION_ENDPOINT.test(value) && !DOT_SEGMENT.test(value);
+
+/**
+ * The actions a page describes to its reader, as a new, deeply frozen list, or
+ * null when anything about the given one is not exactly as expected. They say what
+ * to count, so they hold a path of the site and a format, and nothing about the
+ * reader: a longer list, another property or a getter is refused, not left out.
+ * @param {unknown} value
+ * @param {"html" | "markdown" | null} [expectedFormat] the format of the page: all actions must have it. Null when
+ *   that is unknown: then there can be none. Undefined does not compare.
+ * @returns {ReadonlyArray<Readonly<{ endpoint: string, format: "html" | "markdown" }>> | null}
+ */
+export function normalizeDeliveredActions(value, expectedFormat) {
+  try {
+    const actions = readItems(value, MAX_DELIVERED_ACTIONS).map(item => Object.freeze(readFields(item, ["endpoint", "format"])));
+    if (actions.length === 0) return EMPTY_DELIVERED_ACTIONS;
+    const valid =
+      actions.every(({ endpoint, format }) =>
+        isActionEndpoint(endpoint) && REPRESENTATIONS.includes(format) && (expectedFormat === undefined || format === expectedFormat)) &&
+      new Set(actions.map(({ endpoint }) => endpoint)).size === actions.length;
+    return valid ? Object.freeze(actions) : null;
+  } catch {
+    return null; // a proxy may throw anything
+  }
+}
+
 // --- Entries --------------------------------------------------------------------
 
 /** The allowlisted response headers present, as immutable [name, value] pairs. */
 export const captureReplayHeaders = (headers, { replayHeaders }) =>
   Object.freeze(replayHeaders.filter(name => headers.has(name)).map(name => Object.freeze([name, headers.get(name)])));
 
+/** True for an entry that names its representation and delivered actions. One that does not is HTML without any. */
+const isExtended = entry => entry.formatVersion === CACHE_EXTENDED_FORMAT_VERSION;
+
 /** What an entry counts for against maxEntryBytes and maxBytes: body, headers, key and a fixed overhead. */
 export function computeEntrySizeBytes(fields) {
   const strings = [fields.key, fields.canonicalUrl, fields.varySignature, fields.compactVary, fields.etag ?? "",
     ...fields.replayHeaders.flat(), ...fields.cdnHeaders.flat()];
+  if (isExtended(fields)) strings.push(fields.representation, ...fields.deliveredActions.flatMap(({ endpoint, format }) => [endpoint, format]));
   return strings.reduce((sum, s) => sum + utf8Length(s), fields.bodyBytes.byteLength + ENTRY_OVERHEAD_BYTES);
 }
 
@@ -843,16 +976,19 @@ const ENTRY_META_FIELDS = Object.freeze([
   "etag", "initialAgeMs", "responseTimeMs", "freshUntilMs", "staleUntilMs", "requiresRevalidation",
   "cdnHeaders", "replayHeaders", "compactVary", "order", "lineageId", "htmlBytesBefore", "htmlBytesAfter", "sizeBytes",
 ]);
+/** What an extended entry has besides. An entry of version 1 has no such property at all. */
+const EXTENDED_META_FIELDS = Object.freeze(["representation", "deliveredActions"]);
+const metaFieldsOf = entry => (isExtended(entry) ? [...ENTRY_META_FIELDS, ...EXTENDED_META_FIELDS] : ENTRY_META_FIELDS);
 
 const freezePairs = pairs => Object.freeze(pairs.map(([name, value]) => Object.freeze([name, value])));
 
 // Records made here, whose fields are consistent and whose size is right.
 const records = new WeakSet();
 
-/** Freeze the known fields as a record. Every other property is left out. */
+/** Freeze the known fields as a record. Every other property is left out. Delivered actions are already frozen. */
 function makeRecord(fields) {
   const record = Object.freeze({
-    ...Object.fromEntries(ENTRY_META_FIELDS.map(name => [name, fields[name]])),
+    ...Object.fromEntries(metaFieldsOf(fields).map(name => [name, fields[name]])),
     splitting: Object.freeze([...fields.splitting]),
     absent: Object.freeze([...fields.absent]),
     cdnHeaders: freezePairs(fields.cdnHeaders),
@@ -871,21 +1007,45 @@ function makeRecord(fields) {
  * `order` is the position of the upstream fetch among all fetches of the scope,
  * and `lineageId` names the stored 200 body: a renewal by 304 keeps it, and a page
  * fetched again gets another one, even with the same ETag.
+ *
+ * With a `representation`, or any `deliveredActions`, the entry is an extended one;
+ * without the former it holds HTML. Throws for delivered actions that are not valid.
  * @param {object} fields canonicalUrl, pathname, varySignature, variantKey, splitting, absent, variant, etag,
  *   initialAgeMs, responseTimeMs, freshUntilMs, requiresRevalidation, cdnHeaders, replayHeaders, compactVary,
- *   order, lineageId, bodyBytes and, optionally, htmlBytesBefore
+ *   order, lineageId, bodyBytes and, optionally, htmlBytesBefore, representation and deliveredActions
  * @param {{ maxStaleRevalidateMs?: number }} [config]
  */
 export function createEntryRecord(fields, { maxStaleRevalidateMs = DEFAULT_CACHE_OPTIONS.maxStaleRevalidateMs } = {}) {
+  const representation = fields.representation ?? "html";
+  const deliveredActions = normalizeDeliveredActions(fields.deliveredActions ?? EMPTY_DELIVERED_ACTIONS, representation);
+  if (deliveredActions === null) throw new TypeError("marque: invalid delivered actions");
+  const extended = Boolean(fields.representation) || deliveredActions.length > 0;
   return makeRecord({
     ...fields,
-    formatVersion: CACHE_FORMAT_VERSION,
+    ...(extended && { representation, deliveredActions }),
+    formatVersion: extended ? CACHE_EXTENDED_FORMAT_VERSION : CACHE_FORMAT_VERSION,
     key: entryKeyOf(fields.canonicalUrl, fields.variantKey),
     staleUntilMs: fields.etag !== null ? fields.freshUntilMs + maxStaleRevalidateMs : fields.freshUntilMs,
     htmlBytesBefore: fields.htmlBytesBefore ?? null,
     htmlBytesAfter: fields.bodyBytes.byteLength,
   });
 }
+
+const headerOf = (pairs, wanted) => pairs.find(([name]) => name === wanted)?.[1] ?? null;
+const isNosniff = value => value !== null && trimOws(value).toLowerCase() === "nosniff";
+
+// Of these the transform keeps what the origin sent and adds to it, for a page
+// whose format has no place of its own for the canonical URL or robots rules.
+const MERGED_MARKDOWN_HEADERS = Object.freeze(["link", "x-robots-tag"]);
+
+/**
+ * True when a 304 says something else about a Markdown page than was stored with
+ * it, in a header the transform has merged. What belongs to the origin cannot be
+ * told apart there, so only the transform can make the new value.
+ */
+const changesMergedHeaders = (entry, headers) =>
+  entry.representation === "markdown" &&
+  MERGED_MARKDOWN_HEADERS.some(name => headers.has(name) && headers.get(name) !== headerOf(entry.replayHeaders, name));
 
 /** The entry as a 304 renews it, or null when the 304 does not clearly confirm it or the result is too large. */
 export function renewEntryRecord(entry, { response, requestTimeMs, responseTimeMs, order }, reader, config) {
@@ -900,11 +1060,15 @@ export function renewEntryRecord(entry, { response, requestTimeMs, responseTimeM
     const vary = parseVary(headers, reader, config);
     if (!vary.ok || vary.varySignature !== entry.varySignature) return null;
     if (headers.has("content-type") && !isUtf8Html(headers.get("content-type"))) return null;
-    if (hasNonReplayablePolicy(headers)) return null;
+    if (hasNonReplayablePolicy(headers) || changesMergedHeaders(entry, headers)) return null;
     // Headers on a 304 replace the stored ones (RFC 9111 §3.2), except the type:
-    // the stored body was read with its own charset.
-    const kept = entry.replayHeaders.filter(([name]) => name === "content-type" || !headers.has(name));
-    const updated = captureReplayHeaders(headers, config).filter(([name]) => name !== "content-type");
+    // the stored body was read with its own charset, and may be of another format.
+    // For the same reason Markdown stays protected from being taken for HTML.
+    const keepsNosniff = entry.representation === "markdown" && isNosniff(headerOf(entry.replayHeaders, "x-content-type-options")) &&
+      !isNosniff(headers.get("x-content-type-options"));
+    const isKept = name => name === "content-type" || (keepsNosniff && name === "x-content-type-options");
+    const kept = entry.replayHeaders.filter(([name]) => isKept(name) || !headers.has(name));
+    const updated = captureReplayHeaders(headers, config).filter(([name]) => !isKept(name));
     const renewed = createEntryRecord({
       ...entry, ...freshness, replayHeaders: [...kept, ...updated], cdnHeaders: captureCdnHeaders(merged), order,
     }, config);
@@ -994,7 +1158,7 @@ const copyPair = pair => copyList(pair);
 
 /** Every field of an entry, read once: a getter that answers differently later cannot get past the checks. */
 function snapshotEntry(entry) {
-  const plain = Object.fromEntries([...ENTRY_META_FIELDS, "bodyBytes"].map(name => [name, entry[name]]));
+  const plain = Object.fromEntries([...ENTRY_META_FIELDS, ...EXTENDED_META_FIELDS, "bodyBytes"].map(name => [name, entry[name]]));
   return {
     ...plain,
     splitting: copyList(plain.splitting),
@@ -1012,6 +1176,25 @@ function isVaryConsistent({ varySignature, splitting, absent }) {
     known.every(name => names.includes(name)) && new Set(known).size === known.length;
 }
 
+/** The representation and delivered actions as the entry's version has them, or null when they are not. */
+function checkExtension({ formatVersion, representation, deliveredActions }) {
+  if (formatVersion === CACHE_FORMAT_VERSION) return representation === undefined && deliveredActions === undefined ? {} : null;
+  if (formatVersion !== CACHE_EXTENDED_FORMAT_VERSION || !REPRESENTATIONS.includes(representation)) return null;
+  const actions = normalizeDeliveredActions(deliveredActions, representation);
+  return actions && { representation, deliveredActions: actions };
+}
+
+/** The URL when the text is exactly the origin and path of an http(s) page, otherwise null. */
+function parseCanonicalUrl(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) && value === url.origin + url.pathname ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The value as an entry record with its true size, or null when any field is
  * missing, malformed or disagrees with another. It knows no policy: which
@@ -1023,13 +1206,13 @@ export function toEntryRecord(value) {
     if (records.has(value)) return value;
     const entry = snapshotEntry(value);
     const { canonicalUrl, pathname, varySignature, variantKey, splitting, absent, variant, etag, compactVary, lineageId, bodyBytes } = entry;
-    const url = new URL(canonicalUrl);
+    const extension = checkExtension(entry);
     const valid =
-      entry.formatVersion === CACHE_FORMAT_VERSION &&
-      /^https?:$/.test(url.protocol) && canonicalUrl === url.origin + url.pathname && pathname === url.pathname &&
+      extension !== null &&
+      pathname === parseCanonicalUrl(canonicalUrl)?.pathname && isText(pathname) &&
       [varySignature, variantKey, variant].every(isText) &&
       splitting.every(isText) && absent.every(isText) &&
-      isVaryConsistent(entry) &&
+      isVaryConsistent(entry) && variantValues(variant, splitting) !== null &&
       variantKey === variantKeyOf(varySignature, variant) && entry.key === entryKeyOf(canonicalUrl, variantKey) &&
       (etag === null || (isText(etag) && parseSingleEtag(etag) === etag)) &&
       [entry.initialAgeMs, entry.responseTimeMs, entry.freshUntilMs, entry.staleUntilMs].every(isTime) &&
@@ -1042,17 +1225,38 @@ export function toEntryRecord(value) {
     if (!valid) return null;
     // What a reply is made of must be usable as headers; the constructor throws otherwise.
     new Headers([...entry.replayHeaders, ...entry.cdnHeaders, ["vary", compactVary]]);
-    return makeRecord(entry);
+    return makeRecord({ ...entry, ...extension });
   } catch {
     return null;
   }
 }
 
+const hasUniqueNames = pairs => new Set(pairs.map(([name]) => name)).size === pairs.length;
+
+/** The one format this cache holds. */
+export const heldRepresentation = config => config.representation ?? "html";
+
+/** What the entry holds. One that does not say so is from a cache of HTML alone. */
+const representationOf = entry => entry.representation ?? "html";
+
+/** True when the page says in its own Content-Type what the entry says about it. */
+const declaresType = entry => representationOfType(headerOf(entry.replayHeaders, "content-type")) === representationOf(entry);
+
+/**
+ * True when this cache may answer with the entry's format. A cache of one
+ * representation asks for its name, also in the page's own type. Any other holds
+ * HTML, which older releases store without either.
+ */
+function holdsRepresentation(entry, { representation }) {
+  if (representation !== null) return entry.representation === representation && declaresType(entry);
+  return representationOf(entry) === "html" && (headerOf(entry.replayHeaders, "content-type") === null || declaresType(entry));
+}
+
 /**
  * An entry read from a store that others can write to, checked as strictly as a
  * new page: a clean record, or null when anything in it is invalid, belongs to
- * another page or is against this cache's own policy. Lifetimes are cut to this
- * cache's limits, whatever limits the writer had.
+ * another page or is against this cache's own policy, its format included.
+ * Lifetimes are cut to this cache's limits, whatever limits the writer had.
  * @param {unknown} entry
  * @param {object} config from normalizeCacheOptions()
  * @param {string} expectedCanonicalUrl the page that was asked for
@@ -1064,10 +1268,11 @@ export function validateStoredEntry(entry, config, expectedCanonicalUrl) {
     const allowed =
       record.splitting.every(name => config.allowedVaryHeaders.includes(name)) &&
       record.absent.every(name => config.absentOnlyVaryHeaders.includes(name)) &&
+      variantValues(record.variant, record.splitting).every(value => value === null || utf8Length(value) <= config.maxVaryHeaderBytes) &&
       record.compactVary.split(",").some(name => trimOws(name).toLowerCase() === "user-agent") &&
-      record.replayHeaders.every(([name, value]) =>
-        config.replayHeaders.includes(name) && (name !== "content-type" || isCompactHtmlType(value))) &&
-      record.cdnHeaders.every(([name]) => CDN_CACHE_HEADERS.includes(name)) &&
+      hasUniqueNames(record.replayHeaders) && record.replayHeaders.every(([name]) => config.replayHeaders.includes(name)) &&
+      holdsRepresentation(record, config) &&
+      hasUniqueNames(record.cdnHeaders) && record.cdnHeaders.every(([name]) => CDN_CACHE_HEADERS.includes(name)) &&
       inspectCdnHeaders(new Headers(record.cdnHeaders)).reason === null &&
       !hasNonReplayablePolicy(new Headers(record.replayHeaders));
     if (!allowed) return null;
@@ -1088,7 +1293,7 @@ export function validateStoredEntry(entry, config, expectedCanonicalUrl) {
  * @returns {string}
  */
 export const serializeEntryMeta = entry =>
-  JSON.stringify(Object.fromEntries(ENTRY_META_FIELDS.map(name => [name, entry[name]])));
+  JSON.stringify(Object.fromEntries(metaFieldsOf(entry).map(name => [name, entry[name]])));
 
 /**
  * An entry from serializeEntryMeta() and its body, or null when the JSON is not an
@@ -1101,8 +1306,185 @@ export function deserializeEntry(metaJson, bodyBytes) {
   try {
     const meta = JSON.parse(metaJson);
     if (!isPlainObject(meta)) return null;
-    return Object.freeze({ ...Object.fromEntries(ENTRY_META_FIELDS.map(name => [name, meta[name]])), bodyBytes });
+    // Those of an extended entry only when they are there: on any other they make it invalid.
+    const names = [...ENTRY_META_FIELDS, ...EXTENDED_META_FIELDS.filter(name => Object.hasOwn(meta, name))];
+    return Object.freeze({ ...Object.fromEntries(names.map(name => [name, meta[name]])), bodyBytes });
   } catch {
     return null;
+  }
+}
+
+// --- Preload artifacts --------------------------------------------------------------
+//
+// The stored variants of one page as plain JSON, to fill the memory of an instance
+// that has just started. What such a text says is checked like any stored entry,
+// and none of it counts as fresh: the origin confirms a page before its first use.
+
+const PRELOAD_SCHEMA = "marque.cache.preload.v1";
+const MAX_PRELOAD_VARIANTS = 32;
+const MAX_PRELOAD_FUTURE_SKEW_MS = 60_000; // how far the clock of the exporting instance may be ahead
+const PRELOAD_FIELDS = Object.freeze(["schema", "scope", "representation", "canonicalUrl", "entries"]);
+/** What an artifact says about each variant. Everything else in an entry follows from it, or is this instance's own. */
+const PRELOAD_ENTRY_FIELDS = Object.freeze([
+  "varySignature", "splitting", "absent", "variant", "etag", "initialAgeMs", "responseTimeMs", "staleUntilMs",
+  "cdnHeaders", "replayHeaders", "compactVary", "htmlBytesBefore", "deliveredActions", "bodyBase64",
+]);
+
+const maxPreloadVariants = config => Math.min(config.maxVariantsPerUrl, MAX_PRELOAD_VARIANTS);
+
+/** How long a page from an artifact can be revalidated. It is never fresh, so this counts from the origin's answer. */
+const preloadStaleUntil = ({ responseTimeMs, staleUntilMs }, { maxStaleRevalidateMs }) =>
+  Math.min(staleUntilMs, responseTimeMs + maxStaleRevalidateMs);
+
+/** An entry in the form it has once it is imported, so that its size is already the one that counts then. */
+const toExtended = entry => (isExtended(entry) ? entry : makeRecord({
+  ...entry, formatVersion: CACHE_EXTENDED_FORMAT_VERSION, representation: "html", deliveredActions: EMPTY_DELIVERED_ACTIONS,
+}));
+
+/** The canonical URL and origin of a page named exactly, without anything the cache would ignore. Throws for any other. */
+export function parsePreloadUrl(value) {
+  const url = typeof value === "string" || value instanceof URL ? parseCanonicalUrl(new URL(value).href) : null;
+  if (!url) throw new TypeError("not an exact page URL");
+  return { canonicalUrl: url.href, origin: url.origin };
+}
+
+/**
+ * The entries of a page as an artifact, or null when none of them can be used
+ * again: that takes an ETag to revalidate with and a declared type. When not all
+ * fit, the most recently used are kept.
+ * @param {string} canonicalUrl
+ * @param {object[]} entries as the store returned them, least recently used first
+ * @param {object} config from normalizeCacheOptions()
+ * @param {number} nowMs
+ */
+export function createPreloadArtifact(canonicalUrl, entries, config, nowMs) {
+  const chosen = [];
+  let totalBytes = 0;
+  for (const stored of [...entries].reverse()) {
+    if (chosen.length === maxPreloadVariants(config)) break;
+    const valid = validateStoredEntry(stored, config, canonicalUrl);
+    if (!valid || valid.etag === null || !declaresType(valid) || nowMs > preloadStaleUntil(valid, config)) continue;
+    const entry = toExtended(valid);
+    if (!fitsLimits(entry, config) || totalBytes + entry.sizeBytes > config.maxBytes) continue;
+    totalBytes += entry.sizeBytes;
+    chosen.unshift(entry);
+  }
+  if (chosen.length === 0) return null;
+  return Object.freeze({
+    schema: PRELOAD_SCHEMA,
+    scope: normalizeScope(config),
+    representation: heldRepresentation(config),
+    canonicalUrl,
+    entries: Object.freeze(chosen.map(entry => {
+      const fields = { ...entry, staleUntilMs: preloadStaleUntil(entry, config), bodyBase64: encodeBase64(entry.bodyBytes) };
+      return Object.freeze(Object.fromEntries(PRELOAD_ENTRY_FIELDS.map(name => [name, fields[name]])));
+    })),
+  });
+}
+
+/** Why an artifact is not used. Carries nothing of what it says. */
+class PreloadRefusal extends Error {
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+const refuseUnless = (condition, reason) => {
+  if (!condition) throw new PreloadRefusal(reason);
+};
+
+/** One variant of an artifact as an entry record that is due for revalidation. Throws a refusal for one that is not valid. */
+function readPreloadEntry(item, { canonicalUrl, pathname }, config, nowMs, lineageId) {
+  const { varySignature, variant, etag, initialAgeMs, responseTimeMs, staleUntilMs, compactVary, htmlBytesBefore, bodyBase64 } = item;
+  const representation = heldRepresentation(config);
+  refuseUnless(etag !== null && parseSingleEtag(etag) === etag, "invalid_entry");
+  refuseUnless(isTime(responseTimeMs) && responseTimeMs >= 0 && responseTimeMs <= nowMs + MAX_PRELOAD_FUTURE_SKEW_MS, "invalid_artifact");
+  refuseUnless(isTime(initialAgeMs) && initialAgeMs >= 0, "invalid_entry");
+  refuseUnless(isTime(staleUntilMs) && staleUntilMs >= responseTimeMs, "invalid_entry");
+  refuseUnless(isText(varySignature) && isText(variant) && isText(bodyBase64), "invalid_entry");
+  // Before decoding, which would take as much memory as the text asks for.
+  refuseUnless(bodyBase64.length <= base64Length(Math.min(config.maxEntryBytes, config.maxBytes)), "too_large");
+  const bodyBytes = decodeBase64(bodyBase64);
+  refuseUnless(bodyBytes !== null, "invalid_entry");
+  const readList = (list, readItem = value => value) => readItems(list, MAX_LIST_LENGTH).map(readItem);
+  const variantKey = variantKeyOf(varySignature, variant);
+  // A plain object, not a record: those are taken as they are.
+  const record = toEntryRecord({
+    formatVersion: CACHE_EXTENDED_FORMAT_VERSION,
+    key: entryKeyOf(canonicalUrl, variantKey),
+    canonicalUrl, pathname, varySignature, variantKey,
+    splitting: readList(item.splitting),
+    absent: readList(item.absent),
+    variant, etag, initialAgeMs, responseTimeMs,
+    freshUntilMs: responseTimeMs,
+    staleUntilMs: preloadStaleUntil(item, config),
+    requiresRevalidation: true,
+    cdnHeaders: readList(item.cdnHeaders, pair => readItems(pair, 2)),
+    replayHeaders: readList(item.replayHeaders, pair => readItems(pair, 2)),
+    compactVary,
+    order: 0, // older than anything fetched here
+    lineageId,
+    htmlBytesBefore,
+    htmlBytesAfter: bodyBytes.byteLength,
+    representation,
+    deliveredActions: item.deliveredActions,
+    bodyBytes,
+  });
+  refuseUnless(record !== null, "invalid_entry");
+  refuseUnless(fitsLimits(record, config), "too_large");
+  refuseUnless(declaresType(record), "invalid_entry");
+  const valid = validateStoredEntry(record, config, canonicalUrl);
+  refuseUnless(valid !== null, "invalid_entry");
+  return valid;
+}
+
+/**
+ * The entries in an artifact that can still be revalidated, all of them checked:
+ * one that is not valid refuses the whole artifact. Never throws; `reason` is a
+ * stable snake_case code, null when nothing is wrong. `expired` counts the entries
+ * left out because of their age.
+ * @param {unknown} artifact from createPreloadArtifact(), or its JSON parsed again
+ * @param {object} config from normalizeCacheOptions()
+ * @param {number} nowMs
+ * @param {() => string} newLineageId names each body in this instance
+ * @returns {{ reason: string | null, records: object[], expired: number }}
+ */
+export function readPreloadArtifact(artifact, config, nowMs, newLineageId) {
+  try {
+    refuseUnless(Number.isFinite(nowMs), "invalid_artifact");
+    const { schema, scope, representation, canonicalUrl, entries } = readFields(artifact, PRELOAD_FIELDS);
+    refuseUnless(schema === PRELOAD_SCHEMA, "invalid_artifact");
+    const { namespace, version } = readFields(scope, ["namespace", "version"]);
+    refuseUnless(isScopePart(namespace) && isScopePart(version), "invalid_artifact");
+    refuseUnless(namespace === config.namespace && version === config.version, "scope_mismatch");
+    refuseUnless(REPRESENTATIONS.includes(representation), "invalid_artifact");
+    refuseUnless(representation === heldRepresentation(config), "representation_mismatch");
+    const url = parseCanonicalUrl(canonicalUrl);
+    refuseUnless(url !== null, "invalid_artifact");
+    refuseUnless(!config.allowedOrigins || config.allowedOrigins.has(url.origin), "origin_not_allowed");
+    const listed = readItems(entries);
+    refuseUnless(listed.length > 0, "invalid_artifact");
+    refuseUnless(listed.length <= maxPreloadVariants(config), "too_many_variants");
+    const items = listed.map(item => readFields(item, PRELOAD_ENTRY_FIELDS));
+    refuseUnless(items.every(({ varySignature }) => varySignature === items[0].varySignature), "invalid_artifact");
+    refuseUnless(new Set(items.map(({ variant }) => variant)).size === items.length, "invalid_artifact");
+
+    const records = [];
+    let totalBytes = 0;
+    for (const item of items) {
+      let record;
+      try {
+        record = readPreloadEntry(item, { canonicalUrl, pathname: url.pathname }, config, nowMs, newLineageId());
+      } catch (error) {
+        throw error instanceof PreloadRefusal ? error : new PreloadRefusal("invalid_entry");
+      }
+      totalBytes += record.sizeBytes;
+      refuseUnless(totalBytes <= config.maxBytes, "too_large");
+      records.push(record);
+    }
+    const usable = records.filter(({ staleUntilMs }) => nowMs <= staleUntilMs);
+    return { reason: usable.length > 0 ? null : "expired", records: usable, expired: records.length - usable.length };
+  } catch (error) {
+    return { reason: error instanceof PreloadRefusal ? error.reason : "invalid_artifact", records: [], expired: 0 };
   }
 }

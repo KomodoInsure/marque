@@ -14,8 +14,8 @@
 // large one as 1e+15. Redis error text is never passed on: it can hold addresses,
 // credentials and data.
 import {
-  DEFAULT_CACHE_OPTIONS, PATH_EPOCH_BUCKETS, URL_EPOCH_BUCKETS, decodeBase64, deserializeEntry, encodeBase64, hasBrand, isCacheStore,
-  normalizeScope, randomHex, scopeKey, serializeEntryMeta, toEntryRecord, urlBucket,
+  DEFAULT_CACHE_OPTIONS, PATH_EPOCH_BUCKETS, URL_EPOCH_BUCKETS, base64Length, decodeBase64, deserializeEntry, encodeBase64, hasBrand,
+  isCacheStore, normalizeScope, randomHex, scopeKey, serializeEntryMeta, toEntryRecord, urlBucket,
 } from "./policy.mjs";
 
 /** Defaults for createRedisCacheStore(). Sizes are bytes, times are milliseconds. */
@@ -574,9 +574,6 @@ function toCount(value) {
   const count = text !== null && /^\d+$/.test(text) ? Number(text) : NaN;
   return Number.isSafeInteger(count) ? count : null;
 }
-
-/** Length of the padded base64 text of this many bytes. */
-const base64Length = byteLength => Math.ceil(byteLength / 3) * 4;
 
 const isCount = value => Number.isSafeInteger(value) && value >= 0;
 
