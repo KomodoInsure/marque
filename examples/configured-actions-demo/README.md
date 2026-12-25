@@ -25,9 +25,11 @@ It takes a few seconds and stops at the first step that fails:
 4. Looks up stock with the endpoint those pages describe: in stock, out of stock
    and a product that doesn't exist. The page's own script makes one lookup too.
 5. Records a conversion from the shop's own order system.
-6. Gives the recorded events to `marque report`.
+6. Shows two of the recorded events.
+7. Gives all of them to `marque report`.
 
-The report ends with the action events, apart from the reader totals:
+The report counts the action events in a section of their own, after the reader
+totals. It starts like this, shortened here:
 
 ```text
 Action events (marque.action.v1, separate from reader totals)
@@ -39,7 +41,7 @@ Action events (marque.action.v1, separate from reader totals)
 ### Try it by hand
 
 ```sh
-node examples/configured-actions-demo/server.mjs --port 8788 --events events.ndjson
+node examples/configured-actions-demo/server.mjs --port 8788 --events /tmp/events.ndjson
 ```
 
 Then, in another terminal:
@@ -48,12 +50,13 @@ Then, in another terminal:
 curl -A Claude-User/1.0 http://127.0.0.1:8788/products
 curl -A Claude-User/1.0 -H 'Accept: text/markdown' http://127.0.0.1:8788/products
 curl -A Claude-User/1.0 'http://127.0.0.1:8788/api/availability?sku=desk&store=south'
-node cli/check.mjs report events.ndjson --environment test
+node cli/check.mjs report /tmp/events.ndjson --environment test
 ```
 
 Open the same page in a browser to see the original. `--port 0` picks a free port,
 and `--fail-lookups` shows the `error` outcome. Without `--events`, events go to
-stdout.
+stdout. `Ctrl-C` lets requests in progress finish, for up to 5 seconds, and then
+finishes writing the events.
 
 Every event here has `environment: "test"`, so `marque report` leaves it out
 unless you ask for it.
@@ -64,7 +67,7 @@ unless you ask for it.
 | --- | --- | --- |
 | `exposure` | Marque, through `onActionDelivery` | It served a page with the action added |
 | `invocation` | The shop's endpoint | It got a `GET`, valid or not |
-| `outcome` | The shop's endpoint | It answered: `success` in stock, `unavailable` out of stock, `invalid` for bad parameters, `error` when the lookup failed |
+| `outcome` | The shop's endpoint | It answered: `success` in stock, `unavailable` out of stock, `invalid` for bad parameters, `error` when the lookup failed or took too long |
 | `conversion` | The shop's own systems | They confirmed a result that the shop chose to count |
 
 Marque only describes the endpoint. It never calls it, and doesn't know whether
@@ -86,6 +89,9 @@ one here:
   endpoint use one list, so they can't drift apart.
 - **Never repeats input.** A `400` lists the allowed values, not what was sent. A
   `503` doesn't say what failed.
+- **Doesn't wait forever.** A lookup that takes over 2 seconds is a `503`, counted as
+  `error`. `lookupStock` gets an `AbortSignal`, so pass it on to your database or
+  `fetch()` call to stop the work too.
 - **Is safe to cache.** The answer depends on the two parameters alone, so it is
   `public, max-age=60`. Errors are `private, no-store`.
 - **Logs no personal data.** There is no access log. Events hold the alias
@@ -111,14 +117,30 @@ it with another, so dividing one stage by another doesn't give a conversion rate
 
 ## Use it on your site
 
-- Replace `readStock()` with your own lookup, and `actions.json` with your own
-  action. The endpoint here takes `select` fields only, so add checks for any other
-  field type.
-- Set `siteOrigin` to your public origin, such as `https://example.com`. Never take
-  it from the request.
+- **Run `optimize()` in front of any shared cache or CDN.** The original page is
+  `public, max-age=300` and has no `Vary`. A cache in front of Marque would answer
+  assistants with the original, without the action and without an event. Adding
+  `Vary: User-Agent` to the original doesn't fix this, because CDNs such as
+  Cloudflare ignore it. [Routing by host](../../integration/ADAPTER_ROUTES.md) shows
+  where Marque goes on each host.
+- Pass your own lookup as `lookupStock`, and replace `actions.json` with your own
+  action. This code refuses to start unless the file has exactly one action, with the
+  required `select` fields `sku` and `store`. For anything else, change
+  `loadActions()`, `readQuery()` and the page's checker together, and check every
+  value of any other field type yourself.
+- Set `siteOrigin` to your public origin, such as `https://example.com`, with no path.
+  It must be `https`, except on a loopback address. Never take it from the request.
+  If a reader's page can't carry the action, the log says `action_skipped` and why.
 - Set `environment` to `production` on your live site only.
 - Send events [where you want them](../../analytics/README.md#where-action-events-go)
-  in place of the file. On a serverless host, pass `waitUntil` too.
+  in place of the file. On a serverless host, pass its `waitUntil` to
+  `handle(request, { waitUntil })` and `recordConversion({ waitUntil })`, or events
+  can be lost when the response is sent.
+- Don't count on the file or stdout for events you can't lose. A page never waits for
+  them. If writing falls 1 MiB behind, new events are dropped (`events_dropped`). After
+  a write error, such as a full disk or a closed pipe, all of them are until you restart
+  (`events_write_failed`). For durability, use a
+  [queue](../../analytics/README.md#using-a-durable-queue).
 - On [another host](../../README.md#optional-configured-actions), its adapter takes
   the place of the `optimize()` call. The endpoint stays yours.
 
@@ -128,4 +150,5 @@ it with another, so dividing one stage by another doesn't give a conversion rate
 node --test examples/configured-actions-demo/demo.test.mjs
 ```
 
-`npm test` doesn't include the examples, so run this yourself after a change.
+CI runs this too, but `npm test` doesn't include the examples, so run it yourself
+after a change.

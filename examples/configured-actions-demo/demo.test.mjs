@@ -8,12 +8,16 @@ import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { after, before, describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { ACTION_EVENT_KEYS, EVENT_KEYS, validateActionEvent, validateAnalyticsEvent, validateEvent } from "../../analytics/schema.mjs";
 import { extractActions } from "../../core/index.mjs";
 import { runDemo } from "./demo.mjs";
-import { ACTION_ID, ACTIONS_FILE, createSite, ENDPOINT, PAGE_PATH, renderProductsPage, startServer } from "./server.mjs";
+import {
+  ACTION_ID, ACTIONS_FILE, createLineWriter, createSite, ENDPOINT, loadActions, PAGE_PATH, renderProductsPage, startServer, toNodeHeaders,
+} from "./server.mjs";
 
 const ORIGIN = "https://shop.example";
 const SERVER = fileURLToPath(new URL("./server.mjs", import.meta.url));
@@ -55,6 +59,37 @@ describe("the products page", () => {
     assert.equal(others.length, 0);
     assert.deepEqual([action.path, action.endpoint], [PAGE_PATH, ENDPOINT]);
     assert.deepEqual([PAGE_PATH, ENDPOINT], ["/products", "/api/availability"]);
+  });
+
+  test("a configuration that the shop's code does not fit is refused at startup", () => {
+    const config = () => JSON.parse(readFileSync(ACTIONS_FILE, "utf8"));
+    assert.equal(loadActions(config()).actions.length, 1);
+    const change = edit => {
+      const actions = config();
+      edit(actions);
+      return actions;
+    };
+    for (const [name, actions] of Object.entries({
+      none: [],
+      "two actions": change(a => a.push({ ...a[0], endpoint: "/api/other" })),
+      "an optional field": change(a => { a[0].fields[1].required = false; }),
+      "another type": change(a => { a[0].fields[1] = { name: "store", label: "Store", type: "number", required: true }; }),
+      "another name": change(a => { a[0].fields[1].name = "shop"; }),
+      "a missing field": change(a => a[0].fields.pop()),
+    })) {
+      assert.throws(() => loadActions(actions), { name: "TypeError", message: /^This demo needs exactly one action/ }, name);
+    }
+  });
+
+  test("product text, labels and values are escaped", () => {
+    const attack = `"><script>alert('x')</script>&`;
+    const escaped = "&quot;&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;";
+    const html = renderProductsPage({
+      products: [{ name: attack, price: attack, facts: [attack] }],
+      fields: [{ label: attack, options: [{ value: attack, label: attack }] }],
+    });
+    assert.ok(!html.includes("alert('x')"));
+    assert.equal(html.split(escaped).length - 1, 6);
   });
 
   test("a browser gets the original, cacheable, and leaves no event", async () => {
@@ -115,6 +150,40 @@ describe("the products page", () => {
     assert.ok(markdown.includes(`GET ${ORIGIN}${ENDPOINT}?sku={sku}&store={store}`), markdown);
     assert.ok(!markdown.includes("attacker.example"));
     assert.deepEqual(actionsIn(site.events()), [actionEvent({ stage: "exposure", reader: "ChatGPT-User", format: "markdown" })]);
+  });
+
+  test("siteOrigin is an origin, or the site does not start", async () => {
+    for (const siteOrigin of [ORIGIN, `${ORIGIN}/`, "https://SHOP.example:443/"]) {
+      const markdown = await (await openSite({ siteOrigin }).get(PAGE_PATH, CHATGPT)).text();
+      assert.ok(markdown.startsWith(`Source: ${ORIGIN}${PAGE_PATH}\n`), siteOrigin);
+      assert.ok(markdown.includes(`GET ${ORIGIN}${ENDPOINT}?sku={sku}`), siteOrigin);
+    }
+    for (const siteOrigin of [
+      "shop.example", "localhost:8788", "//shop.example", "", undefined, null, new URL(ORIGIN), "ftp://shop.example",
+      `${ORIGIN}${PAGE_PATH}`, `${ORIGIN}?a=1`, `${ORIGIN}/?`, `${ORIGIN}#a`, "https://user@shop.example", "https://user:canary@shop.example",
+    ]) {
+      assert.throws(() => openSite({ siteOrigin }), error => {
+        assert.ok(error instanceof TypeError, String(siteOrigin));
+        assert.match(error.message, /^siteOrigin must be an origin/);
+        return !error.message.includes("canary");
+      });
+    }
+    await assert.rejects(startServer({ siteOrigin: "shop.example", eventsFile: join(work, "origin.ndjson") }), TypeError);
+  });
+
+  test("a reader that goes without the action is logged by a fixed code, and a browser is not", async () => {
+    const log = [];
+    const site = openSite({ siteOrigin: "http://shop.example", log: line => log.push(line) }); // actions need https here
+    await site.get(PAGE_PATH, { "user-agent": CHROME });
+    assert.deepEqual(log, []);
+    const html = await (await site.get(PAGE_PATH, CLAUDE)).text();
+    assert.ok(!html.includes("<form"));
+    assert.deepEqual(log, ["action_skipped invalid_public_url"]);
+    assert.deepEqual(actionsIn(site.events()), []);
+
+    const working = openSite({ log: line => log.push(line) });
+    await working.get(PAGE_PATH, CLAUDE);
+    assert.equal(log.length, 1);
   });
 
   test("a page served without the action records no exposure", async () => {
@@ -217,6 +286,31 @@ describe("the availability endpoint", () => {
     }
   });
 
+  test("a lookup that takes too long is aborted, answered with a 503 and counted as an error", async () => {
+    let signal;
+    const site = openSite({
+      lookupTimeoutMs: 20,
+      lookupStock: (query, options) => {
+        ({ signal } = options);
+        return new Promise(() => {}); // ignores the signal
+      },
+    });
+    const response = await site.get(IN_STOCK, CLAUDE);
+    assert.deepEqual([response.status, response.headers.get("cache-control")], [503, "private, no-store"]);
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(site.events().map(({ stage, outcome }) => [stage, outcome]), [["invocation", null], ["outcome", "error"]]);
+  });
+
+  test("a lookup that ends in time leaves no timer behind", async () => {
+    let signal;
+    for (const lookup of [async () => 1, async () => { throw new Error("failed"); }, () => { throw new Error("failed"); }]) {
+      const site = openSite({ lookupTimeoutMs: 20, lookupStock: (query, options) => { ({ signal } = options); return lookup(); } });
+      await site.get(IN_STOCK, CLAUDE);
+      await sleep(40);
+      assert.equal(signal.aborted, false);
+    }
+  });
+
   test("only GET is answered, and nothing else is counted", async () => {
     const site = openSite();
     for (const method of ["HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
@@ -260,6 +354,43 @@ describe("events", () => {
       assert.equal(event.format !== null, event.stage === "exposure");
       assert.equal(event.outcome !== null, event.stage === "outcome");
     }
+  });
+
+  test("waitUntil gets every event's delivery, and no response waits for one", async () => {
+    const stored = [];
+    let deliver;
+    const delivery = new Promise(done => { deliver = done; });
+    const site = openSite({ writeEvent: line => delivery.then(() => { stored.push(JSON.parse(line)); }) });
+    const pending = [];
+    const context = { waitUntil: promise => { pending.push(promise); } };
+    const visit = (path, headers) => site.handle(new Request(ORIGIN + path, { headers }), context);
+
+    assert.equal((await visit(PAGE_PATH, CLAUDE)).status, 200);
+    assert.equal(pending.length, 2, "the reader response and the exposure");
+    assert.equal((await visit(IN_STOCK, CLAUDE)).status, 200);
+    assert.equal(pending.length, 4, "the invocation and the outcome");
+    assert.notEqual(site.recordConversion(context), null);
+    assert.equal(pending.length, 5, "the conversion");
+    assert.deepEqual(stored, []);
+
+    deliver();
+    await Promise.all(pending);
+    assert.deepEqual(stored.map(({ stage }) => stage).filter(Boolean).sort(), ["conversion", "exposure", "invocation", "outcome"]);
+    assert.equal(stored.length, 5);
+  });
+
+  test("a stream that fails or falls behind loses events, says so once and never throws", () => {
+    const log = [];
+    const stuck = new Writable({ write() {} }); // never finishes a write
+    const write = createLineWriter(stuck, line => log.push(line));
+    const line = "x".repeat(256 * 1024);
+    for (let i = 0; i < 20; i++) write(line);
+    assert.ok(stuck.writableLength < 2 * 1024 * 1024, `${stuck.writableLength} bytes are waiting`);
+    assert.deepEqual(log, ["events_dropped"]);
+    stuck.emit("error", new Error("canary"));
+    stuck.emit("error", new Error("canary"));
+    write(line);
+    assert.deepEqual(log, ["events_dropped", "events_write_failed"]);
   });
 
   test("a destination that throws never changes a response", async () => {
@@ -319,6 +450,59 @@ describe("the server", () => {
     }
   });
 
+  test("a method that a Request cannot have is a 405 too", async () => {
+    for (const [path, allow] of [[PAGE_PATH, "GET, HEAD"], [IN_STOCK, "GET"]]) {
+      const { status, headers } = await send(server.url, path, CLAUDE, "TRACE");
+      assert.deepEqual([status, headers.allow], [405, allow]);
+    }
+    assert.equal((await send(server.url, "/other", CLAUDE, "TRACE")).status, 404);
+  });
+
+  test("every Set-Cookie header keeps its own line", () => {
+    const headers = new Headers({ "content-type": "text/html" });
+    assert.deepEqual(toNodeHeaders(headers), { "content-type": "text/html" });
+    headers.append("set-cookie", "a=1; Expires=Thu, 01 Jan 2032 00:00:00 GMT");
+    headers.append("set-cookie", "b=2");
+    assert.deepEqual(toNodeHeaders(headers)["set-cookie"], ["a=1; Expires=Thu, 01 Jan 2032 00:00:00 GMT", "b=2"]);
+  });
+
+  /** A server whose lookup waits, with one request already in it. */
+  async function openWaiting(name, options) {
+    const file = join(work, name);
+    let finish, entered;
+    const started = new Promise(done => { entered = done; });
+    const waiting = await startServer({
+      eventsFile: file,
+      lookupStock: () => new Promise(done => { finish = done; entered(); }),
+      ...options,
+    });
+    const response = send(waiting.url, IN_STOCK, CLAUDE).catch(error => error);
+    await started;
+    return { ...waiting, response, finish: count => finish(count), stages: () => readFileSync(file, "utf8").trimEnd().split("\n").map(line => JSON.parse(line).stage) };
+  }
+
+  test("close() lets a request in progress finish, with its outcome", async () => {
+    const waiting = await openWaiting("graceful.ndjson");
+    let closed = false;
+    const closing = waiting.close().then(() => { closed = true; });
+    await sleep(50);
+    assert.equal(closed, false);
+    await assert.rejects(send(waiting.url, PAGE_PATH), "no new connections");
+    waiting.finish(1);
+    const { status, body } = await waiting.response;
+    assert.deepEqual([status, JSON.parse(body).available], [200, true]);
+    await closing;
+    assert.deepEqual(waiting.stages(), ["invocation", "outcome"]);
+  });
+
+  test("close() stops waiting after shutdownMs", async () => {
+    const waiting = await openWaiting("deadline.ndjson", { shutdownMs: 50, lookupTimeoutMs: 60_000 });
+    await waiting.close();
+    assert.ok((await waiting.response) instanceof Error, "the connection was cut");
+    waiting.finish(1); // so that its timer is cleared
+    assert.deepEqual(waiting.stages(), ["invocation"]);
+  });
+
   test("events hold no endpoint, query, header or address", async () => {
     const reader = { ...CANARIES, "user-agent": "Mozilla/5.0 (compatible; Claude-User/1.0; +canary-agent)" };
     await send(server.url, PAGE_PATH, reader);
@@ -361,7 +545,7 @@ describe("the command line", () => {
         });
         exited.then(() => reject(new Error(`the server stopped: ${output.stderr}`)));
       });
-      await use(url);
+      await use(url, child);
     } finally {
       child.kill("SIGTERM");
     }
@@ -389,6 +573,29 @@ describe("the command line", () => {
       assert.equal((await send(url, IN_STOCK, CLAUDE)).status, 503);
     });
     assert.deepEqual(stdout.trimEnd().split("\n").map(line => JSON.parse(line).outcome), [null, "error"]);
+  });
+
+  test("a closed stdout loses events and nothing else", async () => {
+    const { stderr } = await withServer([], async (url, child) => {
+      child.stdout.destroy();
+      for (let i = 0; i < 5; i++) {
+        assert.equal((await send(url, IN_STOCK, CLAUDE)).status, 200, `request ${i}`);
+        await sleep(20); // a broken pipe is reported after the write
+      }
+    });
+    assert.equal(stderr.split("events_write_failed").length - 1, 1, stderr);
+    assert.equal(stderr.trimEnd().split("\n").length, 2, stderr);
+  });
+
+  test("a closed stderr doesn't stop the server either", async () => {
+    await withServer([], async (url, child) => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      for (let i = 0; i < 5; i++) {
+        assert.equal((await send(url, IN_STOCK, CLAUDE)).status, 200, `request ${i}`);
+        await sleep(20);
+      }
+    });
   });
 
   test("bad arguments are a usage error, and a file that cannot be opened stops the start", () => {
@@ -426,6 +633,15 @@ describe("the walkthrough", () => {
     const { ndjson } = await runDemo();
     const { input, totals } = JSON.parse(report(ndjson, "--json").stdout);
     assert.deepEqual([totals.compact, input.excludedByEnvironment], [0, ndjson.trimEnd().split("\n").length]);
+  });
+
+  test("a reader that closes the pipe early gets no crash", async () => {
+    const child = spawn(process.execPath, [DEMO], { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    child.stdout.once("data", () => child.stdout.destroy());
+    const [code] = await once(child, "close");
+    assert.deepEqual([code, stderr], [0, ""]);
   });
 
   test("one command prints every step and both summaries", () => {

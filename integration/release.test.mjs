@@ -2385,6 +2385,12 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   // The pilot rehearsal is its own step in the checkout, before the archive exists, and runs again in the extracted tree below.
   assert.match(code.slice(0, code.indexOf("tar -xzf")), /^\s*run: node adapters\/vercel\/verify-pilot\.mjs\s*$/m, "ci.yml runs verify-pilot.mjs in the checkout");
   assert.match(code.slice(0, code.indexOf("tar -xzf")), /^\s*run: node --test examples\/agent-observation\/observation\.test\.mjs\s*$/m, "ci.yml runs observation.test.mjs in the checkout");
+  // This example is not in the source archive, so its step must also pass without it.
+  assert.match(
+    code.slice(0, code.indexOf("tar -xzf")),
+    /^\s*if \[ -f (examples\/configured-actions-demo\/demo\.test\.mjs) \]; then\n\s*node --test \1\n\s*fi$/m,
+    "ci.yml runs the configured-actions demo's tests in the checkout, if it has them",
+  );
   // Inside the extracted source tree: offline install, then the full suite, demo, edge and pilot verification.
   const extracted = code.slice(code.indexOf("tar -xzf"));
   assert.ok(extracted.length > "tar -xzf".length, "ci.yml extracts the source archive");

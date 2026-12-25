@@ -140,6 +140,7 @@ function isMain() {
 }
 
 if (isMain()) {
+  process.stdout.on("error", () => {}); // a closed pipe, as in `demo.mjs | head`: finish and clean up
   try {
     await runDemo(line => process.stdout.write(`${line}\n`));
   } catch (error) {
