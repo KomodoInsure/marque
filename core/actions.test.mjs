@@ -962,3 +962,23 @@ test("long whitespace in an address and large style sheets take linear time", ()
   assert.ok(performance.now() - distinctStart < 500, "distinct large selector hits budget quickly");
   assert.equal(distinctRes.reason, "too_many_css_rules");
 });
+
+test("many rules that read one long attribute take linear time", () => {
+  const started = performance.now();
+  const long = "Ab".repeat(250_000);
+  const read = (css, attrs) => extract(`<style>${css}</style>${form("<input name=q>", `action="/go" ${attrs}`)}`).reason;
+  read("[data-x]{display:none}".repeat(19_000), `data-x="${"&amp;".repeat(100_000)}&foo;"`);
+  read(":is(#a){display:none}".repeat(19_000), `id="${long}"`);
+  // Reading the value costs steps, so that a limit stops it.
+  assert.equal(read("[data-x*=zz]{display:none}".repeat(19_000), `data-x="${long}"`), "too_many_css_rules");
+  assert.equal(read("[data-x~=zz]{display:none}".repeat(19_000), `data-x="${"b ".repeat(250_000)}"`), "too_many_css_rules");
+  assert.ok(performance.now() - started < 8_000);
+});
+
+test("selectors are limited for the whole page", () => {
+  const list = n => `${"b,".repeat(n - 1)}b{display:none}`;
+  const reason = css => extract(`<style>${css}</style>${form("<input name=q>")}`).reason;
+  assert.equal(reason(list(50_000)), "ok");
+  assert.equal(reason(list(50_001)), "too_many_css_rules");
+  assert.equal(reason(list(30_000) + list(30_000)), "too_many_css_rules");
+});

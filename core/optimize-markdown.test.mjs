@@ -484,7 +484,12 @@ test("mergeRobotsTag, hasCanonicalLinkHeader and formatCanonicalLink", () => {
     ['<https://a.example/>; rel="next"; title="rel=canonical"', false],
     ['<https://a.example/>; rel="noncanonical"', false],
     ["rel=canonical", false],
+    // Unclosed: no entry can be read, or added, after it.
+    ["<https://a.example/", true], ['<https://a.example/>; rel="next', true], ['<https://a.example/>; title="a\\"', true],
   ]) assert.equal(hasCanonicalLinkHeader(value), expected, String(value));
+  const started = performance.now();
+  for (const value of ["<".repeat(65_536), `"${'\\"'.repeat(32_768)}`]) assert.equal(hasCanonicalLinkHeader(value), true);
+  assert.ok(performance.now() - started < 200, "linear");
 
   for (const [value, expected] of [
     ["https://a.example/pricing", '<https://a.example/pricing>; rel="canonical"'],

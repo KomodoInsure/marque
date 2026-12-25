@@ -1295,3 +1295,53 @@ test("hostile inline styles are classified in linear time", () => {
   assert.equal(strip(many), many);
   assert.ok(performance.now() - started < 5000);
 });
+
+test("removing a node never turns the text around it into markup", () => {
+  for (const body of [
+    "<<!---->img src=x onerror=alert(1)>", "<<script></script>script>alert(1)</script>", "<<style></style>img src=x>", "<<link rel=stylesheet href=x>img src=x>",
+    "<<!----><!---->img src=x>", "<<!---->/p>", "<<!---->!doctype x>", "<<!---->?x>",
+    "&<!---->lt;b", "&<!---->#60;b", "&#6<!---->0;b", "&l<!----><!---->t;b",
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(body), body);
+  // Where nothing can join, the node still goes.
+  for (const [body, expected] of [
+    ["1 < <!---->2", "1 < 2"], ["1 <<!----> 2", "1 < 2"], ["a & <!---->b", "a & b"], ["&<!----> b", "& b"], ["&lt;<!---->b", "&lt;b"], ["a<!---->b", "ab"], ["<<!----><b>x</b>", "<<b>x</b>"],
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(expected), body);
+});
+
+test("raw text in and around <svg> and <math> ends where a browser ends it", () => {
+  for (const [body, expected = body] of [
+    // In doubt: the page stays as it is.
+    ['<svg><style><a title="</style><img src=x onerror=alert(1)>"></a></style></svg>'],
+    ['<svg><p><title><!--</title><img title="--></title><img src=x onerror=alert(1)>">'],
+    ["<svg><foreignObject><div></svg></div></foreignObject><style><!--</style><img src=x onerror=alert(1)>--></style></svg>"],
+    ["<select><svg><style><!--</style></svg></select><img src=x>--></style>"],
+    // HTML inside <foreignObject> and <mtext>: the first </style> ends it, comment or not.
+    ['<svg><foreignObject><style><!--</style><img title="--></style><img src=x>"></foreignObject></svg>', '<svg><foreignObject><img title="--></style><img src=x>"></foreignObject></svg>'],
+    ['<math><mtext><table><mglyph><style><!--</style><img title="--></style><img src=x>">', '<math><mtext><table><mglyph><img title="--></style><img src=x>">'],
+    // In an HTML element, <![CDATA[ is a bogus comment, and ends at the first ">".
+    ["<svg><foreignObject><p><![CDATA[><!-- x --></p></foreignObject></svg>", "<svg><foreignObject><p><![CDATA[></p></foreignObject></svg>"],
+    ["<svg><![CDATA[><!-- x -->]]></svg>"],
+    // Ordinary foreign content.
+    ["<svg><style>a>b{}</style><title>x</title><path/></svg>", "<svg><title>x</title><path/></svg>"],
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(expected), body);
+  const nested = n => wrap(`<svg>${"<g>".repeat(n)}${"</g>".repeat(n)}</svg><!-- x -->`);
+  assert.notEqual(optimizeHtml(nested(255)), nested(255));
+  assert.equal(optimizeHtml(nested(256)), nested(256));
+});
+
+test("nothing in <noscript> may reach past the end tag that a scripting browser sees", () => {
+  for (const body of [
+    '<noscript><!--</noscript><img title="--></noscript><img src=x onerror=alert(1)>">', '<noscript><a title="</noscript><!-- x -->"></a></noscript>',
+    "<noscript><style></noscript><!-- x --></style></noscript>",
+  ]) assert.equal(optimizeHtml(wrap(body)), wrap(body), body);
+  assert.equal(optimizeHtml(wrap("<noscript><style>a{}</style><p>x</p></noscript><!-- x -->")), wrap("<noscript><p>x</p></noscript>"));
+});
+
+test("unclosed and repeated tags near the size cap take linear time", () => {
+  const started = performance.now();
+  for (const unit of ["<main>", "<p hidden>", "<nav>", "<p hidden></b><i hidden>", "<noscript>", "<noscript></noscript>", "&a<!---->", "<svg>"]) {
+    optimizeHtml(`${BODY}${unit.repeat(1_000_000 / unit.length)}`);
+  }
+  optimizeHtml(`${BODY}<svg>${"<g>".repeat(250)}${"</x>".repeat(250_000)}`);
+  assert.ok(performance.now() - started < 8_000);
+});
