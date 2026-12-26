@@ -67,7 +67,7 @@ const CLEAN_PAGE = pageOf(""); // nothing to remove at all
  * Ample room for compact HTML with forms. Markdown alone has to escape all the brackets in the descriptions.
  */
 const HTML_ONLY_PAGE = pageOf(`<script>${"window.state = 1;".repeat(300)}</script>`);
-const LONG_PREFIX = `/api/${"product-availability-".repeat(10)}`;
+const LONG_PREFIX = "/api/find-";
 const HTML_ONLY_ACTIONS = ["desks", "chairs"].map((name) => (
   { path: PAGE, title: `Find ${name}`, description: "[]".repeat(145), endpoint: LONG_PREFIX + name, fields: [{ name: "quantity", label: "Quantity", type: "number", required: true }] }));
 /**

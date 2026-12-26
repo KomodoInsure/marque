@@ -705,7 +705,7 @@ describe("--actions: whole checks", () => {
   test("when only the Markdown has no room for the action, the fallback says so", async () => {
     // Short relative links make Markdown, which has full URLs, almost as large as the HTML.
     const links = n => `<p>${'<a href="/a">a</a> '.repeat(n)}</p>`;
-    const html = page(links(60)).replace("window.state=1;".repeat(80), "x".repeat(710));
+    const html = page(links(60)).replace("window.state=1;".repeat(80), "x".repeat(840));
     const args = ["--markdown", "--max-bytes", String(Buffer.byteLength(html)), "--actions", await actionsFile([ACTION])];
     const { code, report } = await runFile(html, ["--json", ...args]);
     assert.equal(code, EXIT_CODES.review);

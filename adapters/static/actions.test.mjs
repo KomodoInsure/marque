@@ -69,7 +69,7 @@ const SMALL = `<!doctype html><html><head><title>Products</title><!-- build 41 -
 const CLEAN = SMALL.replace("<!-- build 41 -->", "");
 /** The description needs extra escaping in Markdown, making it larger than the HTML with the form. */
 const HTML_ONLY = `<!doctype html><html><head><title>Products</title><script>${"window.state = 1;".repeat(400)}</script></head><body><h1>Products</h1>${PROSE}</body></html>`;
-const LONG_ENDPOINT = `/api/${"product-availability-".repeat(11)}lookup`;
+const LONG_ENDPOINT = "/api/lookup"; // short, because HTML names it once more than Markdown
 const LONG = [{ ...ACTION, description: "[]".repeat(150), endpoint: LONG_ENDPOINT, fields: [ACTION.fields[2]] }];
 function assertLongForm(html, label) {
   const expected = expectedAction(LONG_ENDPOINT);

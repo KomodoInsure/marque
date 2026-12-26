@@ -53,7 +53,7 @@ const SMALL_HTML = pageOf("<!-- build 41 -->", TEXT);
 /** Two descriptions with escaped brackets make Markdown larger than compact HTML with the same actions. */
 const HTML_ONLY = pageOf(LARGE_SCRIPT, TEXT);
 const LONG_ACTIONS = ["stock", "quotes"].map((name) => ({
-  path: PATH, title: `Find ${name}`, description: "[]".repeat(145), endpoint: `/api/${"product-availability-".repeat(10)}${name}`,
+  path: PATH, title: `Find ${name}`, description: "[]".repeat(145), endpoint: `/api/${name}`,
   fields: [{ name: "count", label: "Count", type: "number", required: true }],
 }));
 /** Compact HTML is no problem here, but core cannot tell whether the price has cents or a footnote, so there is no Markdown. */

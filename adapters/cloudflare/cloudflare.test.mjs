@@ -4518,6 +4518,7 @@ describe("cloudflare: site-configured actions", () => {
     });
 
     const MARKDOWN_CHECK = "readerMarkdown: private and equal to core.optimize(browser HTML) for a reader that prefers Markdown (--markdown)";
+    const HTML_CHECKS = ["reader1", "reader2"].map((label) => `${label}: compact private reader HTML equal to core.optimize(browser HTML)`);
     const failedIn = ({ stdout }) => JSON.parse(stdout).checks.filter((c) => !c.ok).map((c) => c.id);
 
     test("--markdown: both formats of a deployment with actions are exactly core's", async (t) => {
@@ -4533,7 +4534,7 @@ describe("cloudflare: site-configured actions", () => {
       assert.doesNotMatch(passed.stdout, new RegExp(`${SECRET}|staging\\.example|shop\\.example|/products|availability`));
       assert.match((await run([...REMOTE, ...flags], env)).stdout, /\nactions: present in the expected answer to a reader that prefers Markdown \(text\/markdown\)\n/);
 
-      assert.deepEqual(failedIn(await run([...REMOTE, ...flags, "--json"], { ...env, MARQUE_SITE_ORIGIN: "https://other.example" })), [MARKDOWN_CHECK], "the Markdown names another site");
+      assert.deepEqual(failedIn(await run([...REMOTE, ...flags, "--json"], { ...env, MARQUE_SITE_ORIGIN: "https://other.example" })), [...HTML_CHECKS, MARKDOWN_CHECK], "both formats name another site");
       const off = failedIn(await run([...REMOTE, ...flags, "--json"], { ...env, MARQUE_MARKDOWN: "false" }, async () => new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": PUBLIC["cache-control"] } })));
       assert.equal(off.length, 3, "no Markdown, and neither reader page varies on Accept");
       assert.ok(off.includes(MARKDOWN_CHECK));
