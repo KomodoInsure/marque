@@ -89,7 +89,7 @@ jobs:
           if grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"; then
             echo "tarball contains unexpected adapter files"; exit 1
           fi
-          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md package/cli/REHEARSE.md package/cli/rehearse.mjs package/cli/rehearse-worker.mjs package/cli/rehearse-answer.mjs; do
+          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md package/cli/REHEARSE.md package/cli/rehearse.mjs package/cli/rehearse-worker.mjs package/cli/rehearse-answer.mjs package/cli/rehearse-replay.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
@@ -247,6 +247,19 @@ jobs:
             const claim = failures.some((f) => f.code === "unsupported_claim" && f.claim === "free_delivery");
             if (site || !claim) throw new Error("unexpected answer check: " + JSON.stringify({ events, failures }));
             console.log("answer check ok");
+          '
+          # The installed CLI must find a late lookup and a filtered deadline.
+          status=0
+          ./node_modules/.bin/marque rehearse --task "$fixtures/handoff-task.json" \
+            --replay "$fixtures/handoff-sessions.json" --json > replay.json || status=$?
+          test "$status" -eq 1 || { echo "replay exited $status, expected 1"; cat replay.json; exit 1; }
+          node -e '
+            const report = require("./replay.json");
+            const [check] = report.summary.checkpoints;
+            const filtered = report.attempts[1].failures.some(f => f.code === "fact_filtered" && f.fact === "deadline");
+            const [view] = report.summary.views;
+            if (view.shown !== 2 || view.filtered !== 1) throw new Error("unexpected reader view counts");
+            if (report.completed !== 1 || check.onTime !== 2 || check.reached !== 3 || !filtered) throw new Error("unexpected replay result");
           '
           printf '%s\n' "$event" | ./node_modules/.bin/marque report --json > report.json
           node -e '

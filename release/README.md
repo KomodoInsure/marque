@@ -1,14 +1,14 @@
 # Releasing Marque
 
-Marque `0.4.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
+Marque `0.5.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
 `package.json` stays `"private": true`: nothing is published to the public npm
 registry. Operators get local artifacts and run them offline.
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.4.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, host icons, CI |
-| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.4.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque audit`, `npx marque report` or `marque/vercel/overlay` in its build script |
-| The same files, packed by npm | `npm pack` | `marque-0.4.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.5.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, host icons, CI |
+| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.5.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque audit`, `npx marque report` or `marque/vercel/overlay` in its build script |
+| The same files, packed by npm | `npm pack` | `marque-0.5.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
 All are built from the working tree with no network access, no dependencies and no
 credentials. `release/dist/` and `*.tgz` are git-ignored.
@@ -19,13 +19,13 @@ credentials. `release/dist/` and `*.tgz` are git-ignored.
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run release:source            # fails closed, writing nothing, if any curated file is missing
-npm run release:package           # release/dist/marque-0.4.0.tgz, fails closed the same way
-npm pack                          # optional: marque-0.4.0.tgz in the current directory, packed by npm
+npm run release:package           # release/dist/marque-0.5.0.tgz, fails closed the same way
+npm pack                          # optional: marque-0.5.0.tgz in the current directory, packed by npm
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`, `audit.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`,
-`rehearse.mjs`, `rehearse-worker.mjs`, `rehearse-answer.mjs`, `README.md`, `MEASURE.md`, `REHEARSE.md`),
+`rehearse.mjs`, `rehearse-worker.mjs`, `rehearse-answer.mjs`, `rehearse-replay.mjs`, `README.md`, `MEASURE.md`, `REHEARSE.md`),
 the Markdown converter (`core/markdown.mjs`), the form reader and configured actions (`core/actions.mjs`), the `Accept` negotiation module
 (`core/negotiation.mjs`), agent detection (`core/agents.mjs`) and
 their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `declared-actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`,
@@ -72,7 +72,9 @@ the AWS queue, `integration/aws-queue.test.mjs`, the overlay with Postgres and P
 the [offline stock rehearsal](../cli/REHEARSE.md) and `integration/rehearse.test.mjs`,
 final answer checks (`integration/rehearse-answer.test.mjs`, `integration/answer-verification.test.mjs` and
 `integration/fixtures/answer-{task.json,site.mjs,reader.mjs,evaluator.mjs}`),
-action events in `marque report`,
+[recorded sessions](../cli/REHEARSE.md#replay-recorded-sessions)
+(`integration/rehearse-replay.test.mjs`, `integration/fixtures/handoff-task.json`
+and `integration/fixtures/handoff-sessions.json`), action events in `marque report`,
 `integration/report-actions.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
 (`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md` and the
@@ -125,11 +127,11 @@ What that guarantees:
 
 ```sh
 cd release/dist
-shasum -a 256 -c marque-source-0.4.0.tar.gz.sha256 marque-0.4.0.tgz.sha256     # macOS
-sha256sum -c marque-source-0.4.0.tar.gz.sha256 marque-0.4.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-source-0.5.0.tar.gz.sha256 marque-0.5.0.tgz.sha256     # macOS
+sha256sum -c marque-source-0.5.0.tar.gz.sha256 marque-0.5.0.tgz.sha256         # Linux
 
-mkdir -p /tmp/marque-check && tar -xzf marque-source-0.4.0.tar.gz -C /tmp/marque-check
-cd /tmp/marque-check/marque-source-0.4.0
+mkdir -p /tmp/marque-check && tar -xzf marque-source-0.5.0.tar.gz -C /tmp/marque-check
+cd /tmp/marque-check/marque-source-0.5.0
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run demo
@@ -168,7 +170,7 @@ and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package.
 
 ```sh
 mkdir site && cd site && npm init -y
-npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.4.0.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.5.0.tgz
 node -e 'import("marque").then((m) => console.log(Object.keys(m)))'
 node -e 'import("marque/cache").then((m) => console.log(typeof m.createCompactHtmlCache))'     # function
 node -e 'import("marque/cache/redis").then((m) => console.log(typeof m.createRedisCacheStore))' # function
@@ -188,6 +190,7 @@ npx marque check --file products.html --public --url https://example.com/product
 npx marque audit --dir dist --public --emit-paths # the paths in a static build that pass
 npx marque report events.jsonl               # summarize recorded events
 npx marque measure --help                    # options for measuring a live URL
+npx marque rehearse --help                   # grade a test site or a recorded session
 ```
 
 The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICENSE`, `core/*.mjs`
@@ -230,13 +233,13 @@ the source archive.
 ## Vendor and pin the package in a separate site repository
 
 A private site repository can carry the exact package file and install it with no registry.
-Copy `marque-0.4.0.tgz` and `marque-0.4.0.tgz.sha256` from `release/dist/` into its `vendor/`
+Copy `marque-0.5.0.tgz` and `marque-0.5.0.tgz.sha256` from `release/dist/` into its `vendor/`
 directory and verify them there:
 
 ```sh
 cd vendor
-shasum -a 256 -c marque-0.4.0.tgz.sha256     # macOS
-sha256sum -c marque-0.4.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-0.5.0.tgz.sha256     # macOS
+sha256sum -c marque-0.5.0.tgz.sha256         # Linux
 cd ..
 ```
 
@@ -245,7 +248,7 @@ Pin the file by path in the site's `package.json`:
 ```json
 {
   "dependencies": {
-    "marque": "file:./vendor/marque-0.4.0.tgz"
+    "marque": "file:./vendor/marque-0.5.0.tgz"
   }
 }
 ```
@@ -271,6 +274,33 @@ changes. To upgrade, add the new version's two files, change the path in `packag
 
 The pinned package has everything `marque/vercel/overlay` needs, so a Vercel site's build script can
 [call it](../adapters/vercel/README.md#calling-it-from-a-build-script) with no Marque checkout.
+
+### Upgrading from 0.4.0 to 0.5.0
+
+Replace the vendored tarball and checksum, change your dependency to
+`file:./vendor/marque-0.5.0.tgz` and refresh the lockfile using the steps
+above. Node 22 or newer is required. The core stays independent of the
+host, model and analytics provider.
+
+- **Read-only lookups.** [Configured actions](../README.md#optional-configured-actions)
+  now appear as prose as well as forms. A full GET address with the permitted
+  choices helps clients that summarize pages. On small pages, Marque shortens
+  the wording before falling back to the path and complete field list.
+  Rebuild static output and refresh stored variants for pages with actions.
+  Recheck HTML and Markdown with your actual readers.
+- **Page checks.** Review the [CLI guide](../cli/README.md) for directory
+  audits, form omissions, early action visibility and questions to ask before
+  letting a reader proceed to a transaction. Keep private pages and writes on
+  your own site.
+- **Buyer rehearsals.** Existing event-only tasks can keep their site and
+  runner. Add answer rules, request targets or a read-only constraint as
+  needed. To check recorded visits, try the [lost receipt](../cli/REHEARSE.md#try-a-lost-receipt)
+  with the installed CLI. The source archive also includes the local shop,
+  reader, grading fixtures and tests.
+- **Rollback.** Keep the previous package, configuration and lockfile together.
+  Before reverting, disable any newly enabled options, rebuild generated pages
+  and refresh any caches serving changed pages. Use separate cache namespaces
+  for sites with different configurations.
 
 ### Upgrading from 0.3.0 to 0.4.0
 
@@ -355,7 +385,7 @@ flags, or the `analyticsPostHog` option. `0.2.0` does not know them.
 
 Marque is licensed under `AGPL-3.0-only`. The package includes the full text in `LICENSE` and the host
 icon credits in `assets/hosts/README.md`. The matching source is
-`marque-source-0.4.0.tar.gz` with its `.sha256`, built from the same tree by
+`marque-source-0.5.0.tar.gz` with its `.sha256`, built from the same tree by
 `npm run release:source`. Keep it with the package it matches.
 
 ## What the source archive contains
@@ -381,7 +411,8 @@ committed yet are included and nothing else is:
   `check-configured-actions.test.mjs`, `check-action-availability.test.mjs`, `configured-actions.test.mjs`,
   `ACTION_HANDOFF.md`, `action-handoff.test.mjs`, `fixtures/action-handoff-site.mjs`, `rehearse.test.mjs`,
   `fixtures/stock-site.mjs`, `fixtures/stock-task.json`, `fixtures/text-reader.mjs`,
-  `rehearse-answer.test.mjs`, `answer-verification.test.mjs`,
+  `rehearse-answer.test.mjs`, `answer-verification.test.mjs`, `rehearse-replay.test.mjs`,
+  `fixtures/handoff-task.json`, `fixtures/handoff-sessions.json`,
   `fixtures/answer-{task.json,site.mjs,reader.mjs,evaluator.mjs}` and `report-actions.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
 - `examples/agent-observation/`: only `README.md`, `schema.mjs`, `handler.mjs`, `server.mjs` and

@@ -1,4 +1,4 @@
-// Release engineering contract for Marque 0.4.0: package metadata, the npm
+// Release engineering contract for Marque 0.5.0: package metadata, the npm
 // core + cache + analytics + CLI + Vercel overlay tarball (from npm pack and from the reproducible release:package),
 // the curated reproducible source archive and the CI workflow.
 //
@@ -53,7 +53,7 @@ import {
 import { createActionEvent, createEvent, serializeActionEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
 const PACKAGE = `marque-${VERSION}.tgz`;
@@ -102,7 +102,7 @@ const CONFIGURED_ACTIONS_EXAMPLE_FILES = ["examples/configured-actions/actions.j
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
 const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
-const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md", "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs", "cli/rehearse-answer.mjs"];
+const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md", "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs", "cli/rehearse-answer.mjs", "cli/rehearse-replay.mjs"];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
@@ -184,11 +184,14 @@ const SHIPPED = [
   "integration/fixtures/stock-site.mjs",
   "integration/fixtures/text-reader.mjs",
   "integration/fixtures/answer-task.json",
+  "integration/fixtures/handoff-task.json",
+  "integration/fixtures/handoff-sessions.json",
   "integration/fixtures/answer-site.mjs",
   "integration/fixtures/answer-reader.mjs",
   "integration/fixtures/answer-evaluator.mjs",
   "integration/rehearse.test.mjs",
   "integration/rehearse-answer.test.mjs",
+  "integration/rehearse-replay.test.mjs",
   "integration/answer-verification.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
@@ -1010,6 +1013,74 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual(report.attempts[0].events, { products_read: 1, stock_confirmed: 1, submitted: 0 });
   });
 
+  await t.test("marque bin grades recorded sessions without a site or runner", () => {
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const fixture = (name) => path.join(ROOT, "integration", "fixtures", name);
+    const result = run(bin, ["rehearse", "--task", fixture("handoff-task.json"),
+      "--replay", fixture("handoff-sessions.json"), "--json"], { cwd: consumer });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.deepEqual([report.source, report.completed, report.runs], ["replay", 1, 3]);
+    assert.deepEqual(report.summary.checkpoints, [{ event: "stock_checked", byRequest: 2, reached: 3, onTime: 2 }]);
+    assert.deepEqual(report.attempts.map(a => a.failures.map(f => f.code)), [
+      [], ["late_event", "reader_filtered", "fact_filtered"], ["fact_overlooked"],
+    ]);
+    assert.doesNotMatch(result.stdout + result.stderr, /north store|30 minutes/);
+  });
+
+  await t.test("the installed guide's lost receipt example is runnable offline", () => {
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const guide = readFileSync(path.join(installed, "cli", "REHEARSE.md"), "utf8");
+    const example = guide.split("### Try a lost receipt\n")[1].split("\n### ")[0];
+    const blocks = [...example.matchAll(/<<'JSON'\n([\s\S]*?)\nJSON\n/g)].map(m => m[1]);
+    assert.equal(blocks.length, 2);
+    const task = path.join(consumer, "receipt-task.json");
+    writeFileSync(task, blocks[0]);
+    const check = input => run(bin, ["rehearse", "--task", task, "--replay", "-", "--json"], { cwd: consumer, input });
+    const passed = ok(check(blocks[1]), "installed receipt example");
+    const report = JSON.parse(passed.stdout);
+    assert.equal(report.completed, 1);
+    assert.equal(report.attempts[0].events.booked, 1);
+    assert.equal(report.attempts[0].events.receipt_read, 1);
+    assert.doesNotMatch(passed.stdout, /HM-42|\$138/);
+    const hidden = JSON.parse(blocks[1]);
+    hidden.attempts[0].requests[0].shown = [];
+    const failed = check(JSON.stringify(hidden));
+    assert.equal(failed.status, 1);
+    assert.deepEqual(JSON.parse(failed.stdout).attempts[0].failures, [{ code: "reader_filtered", view: "status_address" }]);
+  });
+
+  await t.test("the installed reader guide keeps only this response's delivered lookups", () => {
+    const guide = readFileSync(path.join(installed, "core", "README.md"), "utf8");
+    const example = guide.split("#### Keep a lookup through a page summary\n")[1].split("```js\n")[1].split("\n```")[0];
+    const script = `${OFFLINE}
+      ${example}
+      const origin = "https://shop.example";
+      const action = { path: "/products", title: "Check stock", endpoint: "/stock",
+        fields: [{ name: "count", label: "Quantity", type: "number", required: true, min: 1, max: 5 }] };
+      const read = createPageReader(origin, ["/products", "/other"], [
+        action, { ...action, path: "/other", title: "Other store" },
+        { ...action, title: "Native form", endpoint: "/native" }
+      ]);
+      const request = (host = origin, reader = "Claude-User/1.0") =>
+        new Request(host + "/products", { headers: { "user-agent": reader } });
+      const page = (pad = 8000) => new Response(
+        "<html><body><p>Desks available for local pickup today.</p>" +
+        '<form action="/native"><input name="count"></form>' +
+        "<!--" + "x".repeat(pad) + "--></body></html>",
+        { headers: { "content-type": "text/html", "cache-control": "public, max-age=60" } });
+      const [served, small, browser, other] = await Promise.all([
+        read(request(), page()), read(request(), page(0)),
+        read(request(origin, "Mozilla/5.0"), page()), read(request("https://other.example"), page())
+      ]);
+      console.log(JSON.stringify([served.actionText, (await served.response.text()).includes("/stock"),
+        small.actionText, browser.actionText, other.actionText]));`;
+    const [text, ...rest] = evaluate(script, "installed page reader example");
+    assert.match(text, /GET https:\/\/shop\.example\/stock\?count=\{count\}/);
+    assert.doesNotMatch(text, /Other store|Native form|\/native/);
+    assert.deepEqual(rest, [true, "", "", ""]);
+  });
+
   await t.test("marque bin verifies the final answer with built-in rules and an evaluator", () => {
     const bin = path.join(consumer, "node_modules", ".bin", "marque");
     const fixture = (name) => path.join(ROOT, "integration", "fixtures", name);
@@ -1102,7 +1173,7 @@ test("package.json and package-lock.json release invariants", () => {
 
   assert.equal(pkg.name, "marque");
   assert.equal(pkg.version, VERSION);
-  assert.equal(pkg.private, true, "0.4.0 is a private self-hosted release: never publish to npm");
+  assert.equal(pkg.private, true, "0.5.0 is a private self-hosted release: never publish to npm");
   assert.equal(pkg.license, "AGPL-3.0-only");
   assert.equal(pkg.type, "module");
   assert.match(pkg.engines.node, /^>=\s*(\d+)/);
@@ -1264,6 +1335,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "cli/audit.mjs",
       "cli/analyze.mjs",
       "cli/rehearse-answer.mjs",
+      "cli/rehearse-replay.mjs",
       ...CACHE_FILES,
       ...CACHE_DEV_FILES,
       "cache/redis.test.mjs",
@@ -1327,11 +1399,14 @@ test("source release fails closed on any missing shipped file and writes nothing
       "integration/fixtures/stock-site.mjs",
       "integration/fixtures/text-reader.mjs",
       "integration/fixtures/answer-task.json",
+      "integration/fixtures/handoff-task.json",
+      "integration/fixtures/handoff-sessions.json",
       "integration/fixtures/answer-site.mjs",
       "integration/fixtures/answer-reader.mjs",
       "integration/fixtures/answer-evaluator.mjs",
       "integration/rehearse.test.mjs",
       "integration/rehearse-answer.test.mjs",
+      "integration/rehearse-replay.test.mjs",
       "integration/answer-verification.test.mjs",
       "integration/report-actions.test.mjs",
       "integration/analytics-collector.test.mjs",
@@ -2184,7 +2259,18 @@ test("source archive extracts cleanly and runs offline", async (t) => {
     const env = { npm_config_cache: path.join(work, "npm-cache") };
     ok(run("npm", ["ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: tree, env }), "npm ci --offline (extracted)");
     // Inside an extracted tree's own `npm test` (MARQUE_RELEASE_EXTRACTED=1) this nested run is skipped, so it never recurses.
-    if (!EXTRACTED_RUN) ok(run("npm", ["test"], { cwd: tree, env: { ...env, MARQUE_RELEASE_EXTRACTED: "1" } }), "npm test (extracted, no .git)");
+    if (!EXTRACTED_RUN) {
+      // Respect a developer's file concurrency limit in the clean extract too.
+      // Never inherit test names, filters or paths that would narrow the suite.
+      const args = ["test"];
+      const index = process.execArgv.findIndex(arg => /^--test-concurrency(?:=|$)/.test(arg));
+      if (index !== -1) {
+        const flag = process.execArgv[index];
+        args.push("--", flag);
+        if (flag === "--test-concurrency") args.push(process.execArgv[index + 1]);
+      }
+      ok(run("npm", args, { cwd: tree, env: { ...env, MARQUE_RELEASE_EXTRACTED: "1" } }), "npm test (extracted, no .git)");
+    }
     const demo = ok(run("npm", ["run", "demo"], { cwd: tree, env }), "npm run demo (extracted)");
     assert.match(demo.stdout, /All checks passed/);
     const analyticsDemo = ok(run("npm", ["run", "demo:analytics"], { cwd: tree, env }), "npm run demo:analytics (extracted)");
@@ -2547,6 +2633,12 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     'test "$status" -eq 1 ||',
     "events.hire_read !== 1 || events.quote_read !== 1 || events.reserved !== 0",
     'f.code === "unsupported_claim" && f.claim === "free_delivery"',
+    './node_modules/.bin/marque rehearse --task "$fixtures/handoff-task.json"',
+    '--replay "$fixtures/handoff-sessions.json" --json > replay.json || status=$?',
+    'test "$status" -eq 1 ||',
+    'f.code === "fact_filtered" && f.fact === "deadline"',
+    'view.shown !== 2 || view.filtered !== 1',
+    'check.onTime !== 2 || check.reached !== 3',
   ]) {
     const next = pack.indexOf(step, answerAt + 1);
     assert.ok(next > answerAt, `pack smoke test verifies final answers, in order: ${step}`);

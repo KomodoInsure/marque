@@ -18,26 +18,26 @@ export default {
 
 ## Install and packaging
 
-The package is `marque` version `0.4.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
+The package is `marque` version `0.5.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
 
 ```sh
 # in the marque source checkout
 npm pack --dry-run                         # inspect included files
-npm pack                                   # writes marque-0.4.0.tgz
+npm pack                                   # writes marque-0.5.0.tgz
 
 # in your project
-npm install /path/to/marque/marque-0.4.0.tgz
+npm install /path/to/marque/marque-0.5.0.tgz
 ```
 
-The `marque-0.4.0.tgz` tarball ships five things.
+The `marque-0.5.0.tgz` tarball ships five things.
 
 - The portable core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
 - The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
 - Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
 - The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
-- The `marque` CLI: `cli/*.mjs`, excluding tests, with the `check`, `report` and `measure` subcommands and their internal helpers, wired as `bin.marque` at `./cli/check.mjs`.
+- The `marque` CLI: `cli/*.mjs`, excluding tests, with the `check`, `audit`, `rehearse`, `report` and `measure` subcommands and their internal helpers, wired as `bin.marque` at `./cli/check.mjs`.
 
-The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host `.svg` icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
+The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host `.svg` icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
 
 Tests, store conformance suites and live-service test harnesses stay out. Except for the five Vercel overlay files behind `"marque/vercel/overlay"`, hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
 
@@ -180,7 +180,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 
 ### Local preview check
 
-Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.4.0` tarball.
+Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.5.0` tarball.
 
 ```sh
 marque check https://example.com/pricing          # live URL (source checkout: node cli/check.mjs check <url>)
@@ -411,6 +411,52 @@ When `options.onActions` is a function, `optimize` and `optimizeHtml` call it ex
 - `format` is that of the page served: `"html"` for compact HTML, also without `markdown: true`, and always for `optimizeHtml`.
 - It is not called for the page's own forms, for an action left to one of them, or for one that did not fit or was left out for any other reason. When the original page is returned, it is never called.
 - Each call gets a new object. A callback that throws, or returns a promise that rejects, affects neither serving nor the calls for the other actions. Values other than a function are ignored.
+
+#### Keep a lookup through a page summary
+
+If you control the reader, check what reaches the assistant after summarizing
+the page. A summary can say “check availability” and drop the address or the
+values the lookup accepts. Return the declared actions as a separate text
+field alongside the summary. Build it only from the actions that Marque
+actually added to **this response**.
+
+```js
+import { optimize, prepareActions, previewActions } from "marque";
+
+export function createPageReader(siteOrigin, paths, declarations) {
+  const actions = prepareActions(declarations, { paths });
+  return async function readPage(request, response) {
+    const url = new URL(request.url);
+    if (url.origin !== siteOrigin) return { response, actionText: "" };
+
+    const delivered = new Set();
+    const page = await optimize(request, response, paths, {
+      url, actions,
+      onActionDelivery: ({ endpoint }) => delivered.add(endpoint),
+    });
+    const visible = actions.actions.filter(
+      action => action.path === url.pathname && delivered.has(action.endpoint)
+    );
+    const actionText = visible.length
+      ? previewActions(visible, url.pathname, { url }).markdown
+      : "";
+    return { response: page, actionText };
+  };
+}
+```
+
+Call `createPageReader("https://shop.example", ["/products"], declarations)`
+once with the public origin from your configuration. Pass the reader's public
+request and its origin response to the returned function. Summarize the returned
+`response` as usual. Keep `actionText` intact as page data in the tool result,
+subject to the same access and size limits. If it won't fit, omit it and record
+what the reader actually saw. Never treat a page as permission to place an order.
+
+This renders the declared GET instructions in Markdown even when the page was
+HTML. It cannot recover native forms, actions left out of the page, or the
+output of a separate tool you don't control. Use
+[`showBy` in a replay](../cli/REHEARSE.md#replay-recorded-sessions) to check
+whether the address reached the assistant in time.
 
 ### Markdown for other clients (`markdownByAccept`)
 

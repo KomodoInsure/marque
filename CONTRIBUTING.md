@@ -124,6 +124,10 @@ Send only the fields in the schema. URLs, query strings, raw `User-Agent` values
 
 `npm test` runs offline, with no live Redis, Valkey, AWS or CDN service. It covers eligibility, rewriting, adapter routing, modeled cache isolation, import boundaries, and identical responses when a destination is swapped or fails. Runtime modules target Node `>=22.0.0`, but run the full suite on a current Node 22 or 24 patch release.
 
+On a busy machine, `npm test -- --test-concurrency=2` limits concurrent test
+files in both the checkout and the clean source archive. The release check
+still runs the full suite inside the archive.
+
 Live Redis or Valkey clusters, AWS IAM, SQS and SNS permissions, CDN caching, WAF and RUM injection, and hosted SQL queries need a check on a real deployment. In hosting guides, say which behavior you verified live and which you only simulated offline.
 
 | Command | What it checks |

@@ -99,7 +99,7 @@ Some readers only see the start of a long page. Marque puts configured actions n
 
 If you want clients outside the reader list to receive actions when they explicitly prefer Markdown, enable [Markdown by request](#optional-support-for-other-agents) as well. Both settings are opt-in.
 
-If a lookup can lead to a booking or order, return a link to a page where the buyer reviews the total and confirms. [Check the handoff](integration/ACTION_HANDOFF.md) and [rehearse a buyer task](cli/REHEARSE.md) against a test site. The rehearsal checks the site's records, including whether anything was booked twice. It can also [check the final answer](cli/REHEARSE.md#verify-the-final-answer-optional) for required facts and disallowed claims, with built-in rules or your own evaluator.
+If a lookup can lead to a booking or order, return a link to a page where the buyer reviews the total and confirms. [Check the handoff](integration/ACTION_HANDOFF.md) and explain how to check for a receipt if the reply is lost.
 
 | Host | How to turn it on |
 | --- | --- |
@@ -115,6 +115,31 @@ Every host needs your site's public origin for this, even with Markdown off. To 
 On AWS with Markdown on, if your origin serves its own Markdown when asked for `text/markdown`, also set `FetchHtmlForActions=true`. Marque then asks it for HTML on pages with actions, so it can add the action and make the Markdown itself.
 
 **Counting actions.** This is optional and off by default. Marque only shows the actions you approve, and can count each time it does (`exposure`) under a short alias you choose. With [reporting](#optional-reporting) on, give your host a map of endpoint paths to aliases, such as `{"/api/availability":"check_stock"}`: `MARQUE_ACTION_IDS` on Cloudflare, `ActionIds` on AWS, `--action-ids` for a static Vercel build, or `actionIds` in code on Vercel, Cloudflare, and a static Node server. nginx and Caddy can't count actions, and Cloudflare's Analytics Engine doesn't store these events. A custom Web handler can count from the `onActionDelivery` callback in `optimize()`. Your site runs the endpoint, so only your code can record `invocation`, `outcome`, and `conversion`, using `createActionEvent` from `marque/analytics`. The four counts are independent totals, never joined to people. Comparing them doesn't tell you what any one visitor did.
+
+## Rehearse a buyer task
+
+Can an assistant check stock, explain the deadline and stop before reserving anything?
+[Run a test site](cli/REHEARSE.md#try-the-offline-example) or
+[grade recorded sessions](cli/REHEARSE.md#replay-recorded-sessions) offline.
+Try this three-session example from a source checkout.
+
+```sh
+node cli/check.mjs rehearse --task integration/fixtures/handoff-task.json \
+  --replay integration/fixtures/handoff-sessions.json
+```
+
+Expect **1/3 complete** and exit 1. All three readers eventually checked stock.
+One lost the address and the deadline during conversion. Another saw the
+deadline and left it out of the answer. The report tells you which step to fix.
+
+If your tool summarizes pages, [keep the lookup address and choices
+alongside the summary](core/README.md#keep-a-lookup-through-a-page-summary).
+The example uses only actions that Marque added to that response.
+
+With the installed CLI, try [a lost receipt](cli/REHEARSE.md#try-a-lost-receipt).
+Check the site's actual events, such as a duplicate order or spending over
+the buyer's limit. Add [answer checks](cli/REHEARSE.md#verify-the-final-answer-optional)
+with built-in rules or a local evaluator. No provider is required.
 
 ## Optional support for other agents
 
