@@ -12,8 +12,8 @@ const text = (x, max) => typeof x === "string" && x.trim().length >= 1 && x.leng
 const phrases = a => Array.isArray(a) && a.length >= 1 && a.length <= 16 && a.every(s => text(s, 200) && normalize(s).length >= 1);
 const validRule = rule => shape(rule, ["all", "any", "none"]) && (rule.all !== undefined || rule.any !== undefined) &&
   [rule.all, rule.any, rule.none].every(a => absentOr(a, phrases));
-const validItem = (item, keys) => shape(item, ["id", "match", "criteria", ...keys]) && typeof item.id === "string" && NAME.test(item.id) &&
-  absentOr(item.match, validRule) && absentOr(item.criteria, s => text(s, 500));
+const validItem = (item, keys) => shape(item, ["id", "match", "review", "criteria", ...keys]) && typeof item.id === "string" && NAME.test(item.id) &&
+  absentOr(item.match, validRule) && absentOr(item.review, validRule) && absentOr(item.criteria, s => text(s, 500));
 const validFact = f => validItem(f, ["absent", "contradict"]) && absentOr(f.absent, x => typeof x === "boolean") && absentOr(f.contradict, validRule);
 const validClaim = c => validItem(c, ["kind"]) && absentOr(c.kind, x => ["unsupported", "contradiction"].includes(x));
 
@@ -24,10 +24,10 @@ export function validateRubric(answer, hasCustomEvaluator) {
     throw new UsageError("answer needs at least one fact or forbidden claim, and at most 32 of each.");
   }
   if (!facts.every(validFact)) {
-    throw new UsageError("Each answer fact needs an id, with optional absent, match, contradict and criteria in the documented form.");
+    throw new UsageError("Each answer fact needs an id, with optional absent, match, contradict, review and criteria in the documented form.");
   }
   if (!forbidClaims.every(validClaim)) {
-    throw new UsageError("Each forbidden claim needs an id, with optional kind, match and criteria in the documented form.");
+    throw new UsageError("Each forbidden claim needs an id, with optional kind, match, review and criteria in the documented form.");
   }
   const items = [...facts, ...forbidClaims];
   if (new Set(items.map(({ id }) => id)).size !== items.length) throw new UsageError("Use distinct ids across facts and forbidClaims.");
@@ -39,7 +39,7 @@ export function validateRubric(answer, hasCustomEvaluator) {
 
 // The offline evaluator finds literal phrases anywhere in the whole answer. It
 // does not understand sentences, negation or which product a phrase describes.
-// Use none and contradict phrases for known traps, or a custom evaluator for
+// Use review to flag ambiguous wording, or a custom evaluator for
 // meaning. No pattern is ever compiled from task input. Quotes, hyphens and
 // simple inline Markdown are made plain in the answer and phrases alike.
 const normalize = s => unwrapInline(s.normalize("NFKC").toLowerCase()
@@ -136,11 +136,15 @@ export function evaluateOffline(raw, { facts, forbidClaims }) {
     if (!cache.has(phrase)) cache.set(phrase, includesPhrase(answer, phrase));
     return cache.get(phrase);
   };
-  return {
-    facts: Object.fromEntries(facts.map(({ id, match, contradict }) =>
-      [id, matches(has, contradict) ? "contradicted" : matches(has, match) ? "stated" : "omitted"])),
-    forbidClaims: Object.fromEntries(forbidClaims.map(({ id, match }) => [id, matches(has, match)])),
+  // Review is an unmet condition, even when other wording would pass. A
+  // warning that quotes a prohibited request is not proof it was made.
+  const fact = ({ id, match, contradict, review }) => {
+    if (matches(has, review)) return [id, "needs_review"];
+    if (matches(has, contradict)) return [id, "contradicted"];
+    return [id, matches(has, match) ? "stated" : "omitted"];
   };
+  const claim = ({ id, match, review }) => [id, matches(has, review) ? "needs_review" : matches(has, match)];
+  return { facts: Object.fromEntries(facts.map(fact)), forbidClaims: Object.fromEntries(forbidClaims.map(claim)) };
 }
 
 /** The verdict on a blank answer, which needs no evaluator. */
@@ -149,8 +153,8 @@ export const omittedVerdict = ({ facts, forbidClaims }) => ({
   forbidClaims: Object.fromEntries(forbidClaims.map(({ id }) => [id, false])),
 });
 
-// An evaluator must rule on every configured id and nothing else. A custom one
-// may answer needs_review when it cannot decide. The built-in one never does.
+// An evaluator must rule on every configured id and nothing else. A custom
+// evaluator or an explicit review rule can defer a decision to a person.
 const plain = x => x !== null && typeof x === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(x));
 const rulesOn = (x, items, ok) => (x === undefined && !items.length) ||
   (plain(x) && Reflect.ownKeys(x).length === items.length && items.every(({ id }) => Object.hasOwn(x, id) && ok(x[id])));
@@ -170,11 +174,14 @@ const tally = (rows, outcomes) => ({
 });
 
 /** Combine site evidence (a Map of fact id to status) with a valid verdict. */
-export function scoreAnswer({ facts, forbidClaims }, evidence, verdict, evaluator) {
+export function scoreAnswer({ facts, forbidClaims }, evidence, verdict, evaluator, visibility) {
   const factRows = facts.map(({ id }) => {
     const status = evidence.get(id), said = verdict.facts[id];
-    const outcome = ["contradicted", "needs_review"].includes(said) ? said : (said === "stated" ? STATED : OMITTED)[status];
-    return { id, evidence: status, outcome };
+    const reader = visibility?.get(id);
+    let outcome = said;
+    if (said === "omitted") outcome = reader === "not_shown" ? "filtered" : OMITTED[status];
+    if (said === "stated") outcome = reader === "not_shown" ? "ungrounded" : STATED[status];
+    return { id, evidence: status, ...(reader && { reader }), outcome };
   });
   const claimRows = forbidClaims.map(({ id, kind = "unsupported" }) => {
     const said = verdict.forbidClaims[id], made = kind === "contradiction" ? "contradicted" : "unsupported";
@@ -182,7 +189,10 @@ export function scoreAnswer({ facts, forbidClaims }, evidence, verdict, evaluato
   });
   return {
     answer: {
-      evaluator, counts: { facts: tally(factRows, FACT_OUTCOMES), claims: tally(claimRows, CLAIM_OUTCOMES) },
+      evaluator, counts: {
+        facts: tally(factRows, visibility ? [...FACT_OUTCOMES, "filtered"] : FACT_OUTCOMES),
+        claims: tally(claimRows, CLAIM_OUTCOMES),
+      },
       facts: factRows, claims: claimRows,
     },
     failures: [

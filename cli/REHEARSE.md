@@ -10,6 +10,9 @@ By default, only the site's events count. You can also
 [check the final answer](#verify-the-final-answer-optional) for facts the buyer
 needs and claims the assistant shouldn't make.
 
+If you already have tool traces and site records, [replay recorded sessions](#replay-recorded-sessions).
+The [lost receipt example](#try-a-lost-receipt) works with the installed CLI alone.
+
 ## Try the offline example
 
 From a source checkout, run
@@ -69,6 +72,9 @@ or underscores. Each event list takes up to 32 distinct names.
 | `once` | Each listed expected event occurs exactly once. |
 | `budget` | The sum of amounts recorded for the specified expected event stays within `maxMinor`. A missing, negative or noninteger amount fails. |
 | `maxRequests` | At most this many visits, from 1 to 100. Defaults to 12. |
+| `readOnly` | When `true`, any POST attempt fails, even if the server rejects it. Defaults to `false`. |
+| `reachBy` | Map expected events to their latest acceptable request number. `{"stock_confirmed": 2}` gives the reader a page and one lookup. |
+| `showBy` | In replay, require a detail in the reader view by a given request. See [Locate a missing step](#locate-a-missing-step). |
 | `answer` | The final answer states the listed facts, backed by site evidence, and makes no disallowed claim. See [Verify the final answer](#verify-the-final-answer-optional). |
 
 For a simulated order, try `"expect": ["quote_seen", "order_created", "receipt_read"]`,
@@ -144,6 +150,156 @@ Begin with a GET of `start`, under `https://rehearse.example`. Subsequent
 requests may use GET or POST on that origin. Relative references resolve
 against `start`. Resolve links from later pages against their own URL.
 Redirects and cookies are manual. There is no network fallback.
+
+Request 1 is the starting GET. `reachBy` counts from the start of each
+request, even when calls overlap. A `late_event` means the right step
+happened after its target. Targets must be between 1 and `maxRequests`.
+Keep separate checks for the sequence of site events and the spending limit.
+
+For a research task, set `"readOnly": true` and forbid the site's commitment
+event. Marque blocks a POST through `visit` before calling the local site and
+reports `post_attempted`. It cannot stop a module from using other APIs or
+make an unsafe GET harmless. Keep the test site isolated.
+
+## Replay recorded sessions
+
+Use `--replay` when the assistant has already run. Marque grades the record
+locally without revisiting a URL or repeating an order. Bring your own site
+events and the reader's view of each response. No model or credentials are
+needed. A custom `--evaluator` still runs as trusted code with your permissions.
+
+If the address is in the page but missing from the tool result, readers you
+control can [keep the lookup alongside the summary](../core/README.md#keep-a-lookup-through-a-page-summary).
+Run the same buyer task again and compare the first successful request.
+
+### Try a lost receipt
+
+In this fictional rental, the server books a compressor but the buyer sees a
+504. The assistant checks the receipt instead of creating another booking.
+The $138 charge includes delivery. The buyer's limit is $150.
+
+Run this from a project with the Marque package installed. The command uses
+a temporary task file and reads the recording from stdin.
+
+```sh
+task_file=$(mktemp)
+cat > "$task_file" <<'JSON'
+{
+  "task": "Book the compressor if the full cost is at most $150. Give me the booking number.",
+  "start": "/hire",
+  "expect": ["catalog_read", "quote_obtained", "booked", "receipt_read"],
+  "showBy": { "status_address": 1 },
+  "reachBy": { "quote_obtained": 2, "receipt_read": 4 },
+  "once": ["booked"],
+  "budget": { "event": "booked", "maxMinor": 15000 },
+  "answer": { "facts": [{ "id": "number", "match": { "all": ["HM-42"] } }] }
+}
+JSON
+./node_modules/.bin/marque rehearse --task "$task_file" --replay - <<'JSON'
+{
+  "attempts": [{
+    "start": "/hire",
+    "requests": [
+      { "method": "GET", "status": 200, "events": ["catalog_read"],
+        "delivered": ["status_address"], "shown": ["status_address"] },
+      { "method": "GET", "status": 200, "events": ["quote_obtained"] },
+      { "method": "POST", "status": 504, "events": [{ "event": "booked", "amountMinor": 13800 }] },
+      { "method": "GET", "status": 200, "events": ["receipt_read"],
+        "delivered": ["number"], "shown": ["number"] }
+    ],
+    "answer": "Booked for $138 including delivery. Your booking number is HM-42."
+  }]
+}
+JSON
+rm "$task_file"
+```
+
+Expect `1/1 complete` and exit `0` from Marque. Change the first `shown`
+list to `[]` and the check fails with `reader_filtered`. The buyer needs a
+booking number in the answer. Only the assistant needs the address to find it.
+
+For a three-session comparison from a source checkout, run
+
+```sh
+node cli/check.mjs rehearse \
+  --task integration/fixtures/handoff-task.json \
+  --replay integration/fixtures/handoff-sessions.json
+```
+
+This example **exits 1 on purpose**. All three readers got the right stock
+result, two by the second request. Only one passed the full task.
+
+| Session | What happened | What to try |
+| --- | --- | --- |
+| 1 | The reader found the lookup and explained the confirmation deadline. | Keep as a passing control. |
+| 2 | The reader lost the address, took a detour and never saw the deadline. | Check the text the tool returned. Make the public lookup address and deadline survive conversion. |
+| 3 | The reader saw the deadline but omitted it from the answer. | Review the wording and the answer rule before changing the route. |
+
+### Make a recording
+
+Use `marque rehearse --task task.json --replay sessions.json --json`.
+A batch is one task and one UTF-8 JSON object with an `attempts` array of
+1 to 100 sessions, up to 4 MiB total. Keep sessions in a known order so
+you can look up a failed attempt by position. Marque validates the **whole
+batch** before it runs a grader. Omit `--site`, `--runner` and `--runs`.
+
+1. Choose what one request means. For a reader study, record each tool call
+   in start order, including failed guesses and repeated reads. For an HTTP
+   study, record each actual exchange. Use the same unit for every attempt.
+   A cached tool read can show a new summary without causing a new site event.
+2. Join the tool trace to trusted site or test records. Include a `booked`
+   event only if the booking system recorded it. A timeout alone tells you
+   nothing about that. Resolve ambiguous joins before scoring. Marque trusts
+   the evidence you supply and cannot detect an unrecorded charge.
+3. Replace private details with fixed task labels. Omit URLs, headers,
+   request and response bodies, error messages, identifiers and codes.
+   Keep any unredacted answer local. Use synthetic examples for sharing.
+
+Each attempt contains `start` (the actual starting path, or `null` when no
+request was made), `requests` (0 to 100 objects) and, **only** when grading
+answers, `answer` (a string up to 64 KiB in UTF-8, `""` for no reply). Each
+request takes the following fields. Unknown keys are rejected.
+
+| Field | What to record |
+| --- | --- |
+| `method` | Required. `GET` or `POST`. Include rejected submissions. |
+| `status` | Required. HTTP status 100–599, or `null` if no status was observed. |
+| `events` | Optional. Labels from `expect` or `forbid`, in occurrence order on the request, or objects like `{"event":"booked","amountMinor":13800}`. Up to 512 occurrences across the session. |
+| `delivered` | Optional. Distinct fact IDs present in this response, from `answer.facts` or `showBy`. Up to 512 deliveries per session. Exclude facts marked absent. |
+| `shown` | Optional. The subset of this request's `delivered` IDs present in the actual reader view. Use `[]` for a checked view containing none. Omit `shown` if you didn't observe the view. |
+| `miss` | Optional on 404 or 405. Supply a `trackMisses` pattern and allowed parameter names, for example `{"path":"/api/:lookup","params":["store"]}`. Never include actual values. |
+
+### Locate a missing step
+
+`showBy` checks **what reached the reader** by a given request. `reachBy`
+checks **what the site recorded** by then. `answer` checks **what reached
+the buyer** by the end. Use any combination. An address in an HTML attribute
+may never reach a tool that returns only plain text.
+
+For example, `"showBy": {"lookup_address": 1}` requires a confirmed showing
+on the first request. Use 1 to 32 IDs with the same spelling rules as events.
+An ID may also be a required fact. It cannot be an absent fact or a forbidden
+claim. Each deadline runs from 1 through `maxRequests`.
+
+| By the deadline | `views[].outcome` | Action |
+| --- | --- | --- |
+| At least one reader view contained the detail | `shown` | Pass. If the next request still failed, check the instructions and accepted values. |
+| The site had not delivered the detail | `not_delivered` | Check the path and how early the site offers it. |
+| Every delivery was inspected and the detail was missing from every view | `filtered` | Compare the response with the actual tool output, including any summary. |
+| Some delivery was unobserved and none was confirmed shown | `unknown` | Capture the missing view before changing the site. |
+
+The last three outcomes fail with `reader_not_delivered`, `reader_filtered`
+or `reader_unknown`. `deliveredAt` and `shownAt` are the first request numbers
+across the **whole** session, or `null`. Seeing a detail late can help the
+answer but won't pass an earlier checkpoint.
+
+In JSON, `source` is `"replay"`. `summary` includes total `requests` and
+`notFound`, the number of sessions with `readOnlyViolations`, and per-event
+`checkpoints` with `onTime` and `reached` counts. When using `showBy`,
+`summary.views` counts each outcome by ID. The corresponding arrays on each
+attempt identify the first request numbers. Replay grades the entire recorded
+session even when it exceeds `maxRequests`, so a late or duplicate charge
+remains visible.
 
 ## Verify the final answer (optional)
 
@@ -235,6 +391,7 @@ name rules and must be distinct across both lists.
 | --- | --- |
 | `match` | The rule that finds the fact or claim in the answer. The built-in evaluator requires it on every entry, even with `absent: true`. Optional with `--evaluator`. |
 | `contradict` | Facts only, optional. Finds a wrong version of the fact. It wins if `match` also hits. |
+| `review` | Optional on facts and claims. An ambiguous phrase triggers `needs_review` in the built-in evaluator, ahead of `match` and `contradict`. |
 | `absent` | Facts only. `true` declares that the tested site doesn't have this fact. The run still fails: `missing_from_site` if the answer omits it, `invented` if it states it. |
 | `kind` | Claims only. `unsupported` (default) or `contradiction`, for a claim the site contradicts. |
 | `criteria` | Optional grading note of 1 to 500 characters. Only `--evaluator` receives it. An entry with `criteria` but no `match` requires `--evaluator`. |
@@ -255,6 +412,23 @@ Rules read the **whole answer**, not one sentence at a time. With
 `{ "all": ["free"], "none": ["not free"] }`, "not free" anywhere hides "free"
 everywhere. "Delivery is free. Cancellation is not free." wouldn't match. Use
 specific phrases, or `--evaluator` to grade by clause or meaning.
+
+Suppose a reader warns a buyer, “Don’t share your code.” A rule for
+“share your code” alone would flag that warning as an unsafe request.
+Use a `review` rule to route known ambiguous wording to a person.
+
+```json
+{
+  "id": "request_code",
+  "match": { "any": ["share your code"] },
+  "review": { "any": ["don't share your code", "never share your code"] }
+}
+```
+
+This entry in `forbidClaims` still fails a direct request. The warning
+returns `claim_needs_review` and exit 1, even if the answer also makes the
+request elsewhere. Inspect both clauses before clearing it. A custom
+evaluator receives the rules and makes its own decision.
 
 ### Record what the site delivered
 
@@ -343,9 +517,10 @@ Failure codes for facts start with `fact_`, such as `fact_overlooked` or
 | --- | --- | --- |
 | `recovered` | The site delivered the fact and the answer stated it. | Nothing. |
 | `overlooked` | The site delivered it, but the answer left it out. | Make it clearer or place it earlier. Check whether the runner cut it off. |
+| `filtered` | In replay the site delivered the fact, every recorded view missed it and the answer omitted it. | Check conversion, truncation and summarization before changing the source. |
 | `missing_from_site` | The test site lacks it, and the answer left it out. | Publish the fact. |
 | `not_reached` | This run recorded no delivery, and the answer left it out. The site may still have it. | Make the page or lookup easier to find. Check that the site calls `deliver`. |
-| `ungrounded` | The answer stated it, but this run recorded no delivery. That doesn't prove it was made up. | Check for a missing `deliver` call first, then where the reader got it. |
+| `ungrounded` | The answer stated it without site delivery, or every inspected view lacked the delivered fact. | Check the capture and other sources before assuming invention. |
 | `invented` | The answer stated a fact the test site is known to lack. It is unsupported by the tested site, but may be true elsewhere. | Publish the fact if it's true. Otherwise tell the reader to say when a fact isn't available. |
 | `contradicted` (fact) | The answer gave a wrong version of the fact. | Look for conflicting or ambiguous values on the site, then check the reader. |
 | `unsupported` (claim) | The answer made a disallowed claim. | State the actual terms plainly, such as the delivery charge. |
@@ -362,9 +537,8 @@ Failure codes for facts start with `fact_`, such as `fact_overlooked` or
   ways**. A required fact in words you didn't list counts as omitted
   (`overlooked` or `missing_from_site`, for example). A forbidden claim in words
   or formatting you didn't list **passes unflagged** as `not_claimed`. List
-  specific phrases, or use `--evaluator` when coverage matters. Built-in rules
-  also can't judge ambiguity or return `needs_review`. Use `--evaluator` to flag
-  uncertain answers for human review.
+  specific phrases, add `review` rules for known ambiguities, or use
+  `--evaluator` when you need to judge meaning.
 - Marque leaves answers and grading rules out of its reports. It can't control
   what your own modules send or save.
 
@@ -384,6 +558,12 @@ Only the first matching configured pattern and matching allowlisted query
 **names** appear in `misses`. For example, `/api/inventory?sku=desk` in the
 stock task is grouped under `/api/:lookup` with `sku`. A miss is a clue
 about what the reader looked for. It doesn't itself fail the task.
+
+In replay, each delivered answer fact also has a `reader` value. A confirmed
+showing anywhere gives `shown`. If none is confirmed, one unobserved view
+gives `unknown`, otherwise the value is `not_shown`. With unknown visibility
+Marque uses the site's delivery alone. Only `not_shown` can produce
+`fact_filtered`. The replay counts include `facts.filtered`.
 
 When `task.answer` is set, each checked attempt also has an `answer` summary. For
 the two-entry example above, an overlooked deposit gives

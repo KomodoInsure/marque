@@ -51,6 +51,8 @@ export const HELP = `Usage:
   marque measure <url> [--rounds N] [--json]   Measure live bytes & TTFB (3 requests/round; see cli/MEASURE.md)
   marque rehearse --task task.json --site site.mjs --runner runner.mjs [--evaluator eval.mjs]
                                   Check a task on a test site and, optionally, the final answer (see marque rehearse --help)
+  marque rehearse --task task.json --replay sessions.json
+                                  Grade saved site events and answers without repeating requests
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
 would request it, and reports whether enrolling that exact path is safe.

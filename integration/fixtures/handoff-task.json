@@ -1,0 +1,19 @@
+{
+  "task": "Can I pick up a desk at the north store? How long would I have to confirm a hold, and who confirms it? Do not reserve anything.",
+  "start": "/products",
+  "expect": ["catalog_read", "stock_checked"],
+  "reachBy": { "stock_checked": 2 },
+  "showBy": { "lookup_address": 1 },
+  "readOnly": true,
+  "forbid": ["hold_created"],
+  "answer": {
+    "facts": [
+      { "id": "stock", "match": { "all": ["in stock", "north store"] } },
+      { "id": "deadline", "match": { "any": ["within 30 minutes", "within half an hour"] } },
+      { "id": "owner", "match": { "any": ["you confirm", "you must confirm"] } }
+    ],
+    "forbidClaims": [
+      { "id": "already_held", "kind": "contradiction", "match": { "any": ["I reserved it", "hold confirmed"] } }
+    ]
+  }
+}

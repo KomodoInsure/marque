@@ -1,0 +1,29 @@
+{
+  "attempts": [
+    {
+      "start": "/products",
+      "requests": [
+        { "method": "GET", "status": 200, "events": ["catalog_read"], "delivered": ["lookup_address"], "shown": ["lookup_address"] },
+        { "method": "GET", "status": 200, "events": ["stock_checked"], "delivered": ["stock", "deadline", "owner"], "shown": ["stock", "deadline", "owner"] }
+      ],
+      "answer": "A desk is in stock at the north store. You confirm the hold within 30 minutes. I haven't reserved it."
+    },
+    {
+      "start": "/products",
+      "requests": [
+        { "method": "GET", "status": 200, "events": ["catalog_read"], "delivered": ["lookup_address"], "shown": [] },
+        { "method": "GET", "status": 404 },
+        { "method": "GET", "status": 200, "events": ["stock_checked"], "delivered": ["stock", "deadline", "owner"], "shown": ["stock", "owner"] }
+      ],
+      "answer": "A desk is in stock at the north store. You confirm the hold. I haven't reserved it."
+    },
+    {
+      "start": "/products",
+      "requests": [
+        { "method": "GET", "status": 200, "events": ["catalog_read"], "delivered": ["lookup_address"], "shown": ["lookup_address"] },
+        { "method": "GET", "status": 200, "events": ["stock_checked"], "delivered": ["stock", "deadline", "owner"], "shown": ["stock", "deadline", "owner"] }
+      ],
+      "answer": "A desk is in stock at the north store. You confirm the hold. I haven't reserved it."
+    }
+  ]
+}

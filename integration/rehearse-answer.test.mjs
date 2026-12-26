@@ -665,13 +665,24 @@ test("a long price list with 64 numeric rules is judged correctly while other ti
   }
 });
 
-test("built-in rules that take seconds are stopped at the deadline without blocking this thread", async () => {
-  // Non-ASCII digits next to every match make these 192 phrases slow to rule out.
-  const digits = i => "١".repeat(i + 1);
-  const facts = Array.from({ length: 12 }, (_, i) => ({ id: `slow_${i}`, match: { any: Array.from({ length: 16 }, (_, j) => digits(i * 16 + j)) } }));
-  const { result, gap } = await watch(() => simulate({ rubric: { facts }, runner: returns('"١".repeat(32768)'), args: ["--timeout-ms", "1000"] }));
-  assert.deepEqual([result.code, one(result).error, "answer" in one(result)], [4, "timeout", false]);
-  assert.ok(gap < 1000, `blocked for ${Math.round(gap)} ms`);
+test("the built-in judge runs off-thread and cannot return an answer after the deadline", async () => {
+  // A particular Unicode workload might take milliseconds or seconds. Advance
+  // the parent's monotonic clock when the evaluator starts, on any CPU.
+  const { now } = performance;
+  let workers = 0, evaluating = false;
+  function started(worker) {
+    if (++workers === 2) worker.once("online", () => { evaluating = true; });
+  }
+  process.on("worker", started);
+  try {
+    performance.now = () => now.call(performance) + (evaluating ? 60000 : 0);
+    const result = await simulate();
+    assert.deepEqual([workers, evaluating], [2, true]);
+    assert.deepEqual([result.code, one(result).error, "answer" in one(result)], [4, "timeout", false]);
+  } finally {
+    process.off("worker", started);
+    performance.now = now;
+  }
 });
 
 test("the runner and evaluator share one deadline, and a late result never counts", async () => {

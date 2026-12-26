@@ -18,7 +18,7 @@ function recordMiss(url, rules) {
   send("miss", { index, params });
 }
 
-async function run({ site, runner, prompt, start, maxRequests, trackMisses, collectAnswer }) {
+async function run({ site, runner, prompt, start, maxRequests, trackMisses, collectAnswer, readOnly }) {
   const first = new URL(start, ORIGIN).href;
   let handle, act;
   try {
@@ -36,7 +36,9 @@ async function run({ site, runner, prompt, start, maxRequests, trackMisses, coll
     throw new Error(reason);
   }
   async function visit(target, init = {}) {
-    if (requests >= maxRequests) return stop("request_limit");
+    // On a research task still identify a POST at the limit, even though the
+    // site won't receive it. Other tasks keep their usual limit precedence.
+    if (!readOnly && requests >= maxRequests) return stop("request_limit");
     let request;
     try {
       const url = new URL(target, first);
@@ -46,15 +48,17 @@ async function run({ site, runner, prompt, start, maxRequests, trackMisses, coll
       request = new Request(url, { method, headers, body, redirect: "manual" });
     } catch { return stop("invalid_request"); }
     if (!["GET", "POST"].includes(request.method)) return stop("invalid_request");
+    if (readOnly && request.method === "POST") return stop("post_attempted");
+    if (requests >= maxRequests) return stop("request_limit");
     if (requests === 0 && (request.url !== first || request.method !== "GET")) return stop("wrong_start");
-    requests++;
+    const ordinal = ++requests;
     pending++;
     send("request");
     let open = true;
     function record(event, amountMinor) {
       if (!open || typeof event !== "string" || !NAME.test(event)) return stop("invalid_event");
       if (++events > 512) return stop("event_limit");
-      send("event", { event, amount: Number.isSafeInteger(amountMinor) ? amountMinor : null });
+      send("event", { event, request: ordinal, amount: Number.isSafeInteger(amountMinor) ? amountMinor : null });
     }
     const report = status => fact => {
       if (!open || typeof fact !== "string" || !NAME.test(fact)) return stop("invalid_evidence");

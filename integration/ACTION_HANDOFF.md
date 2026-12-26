@@ -14,6 +14,22 @@ This guide helps you check that handoff on your own site. It uses the [example a
 
 Your site owns steps 2 to 5. [Rehearse the journey](../cli/REHEARSE.md) against a test version of your site and let the site's own records confirm what happened.
 
+## Test a lost reply
+
+Try the [offline receipt example](../cli/REHEARSE.md#try-a-lost-receipt).
+Then make your test site record the commitment and lose the response.
+Check for one commitment within the approved limit, a read-only receipt
+lookup and a final answer with the correct result. Count a repeated POST
+separately from a second booking. A server that prevents duplicates can
+still leave the buyer wondering whether the first request worked.
+
+Run the same task through the text your reader actually sees. Some readers
+discard link targets when extracting text. If the recovery route disappears,
+try Markdown or print the public help address beside the link. Keep personal
+receipts, private handoff links and confirmation codes out of public pages,
+shared caches and test reports. Use a separate research-only case with
+`readOnly: true` to catch a POST even if the test site refuses it.
+
 ## What your site must do
 
 - **Keep lookups read-only.** Return a link only when there is something to confirm. Build it from your site's configured address, never from a `Host` header.

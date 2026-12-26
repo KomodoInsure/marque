@@ -10,7 +10,7 @@ The same binary also has [`marque audit`](#marque-audit), which checks many page
 and lists the paths to enroll, [`marque report`](#marque-report), which summarizes
 the analytics events a deployed adapter records,
 [`marque measure`](#marque-measure), which measures what a live page serves,
-and [`marque rehearse`](#marque-rehearse), which tests a task against a local site.
+and [`marque rehearse`](#marque-rehearse), which tests a task against a local site or recorded sessions.
 
 ```sh
 marque check <http(s)-url> [options]
@@ -867,6 +867,19 @@ The [privacy rules](#privacy) of `marque check` apply. The report also leaves ou
 response headers, local file names and the URLs it skipped.
 
 ## marque rehearse
+
+With existing records, [replay a batch](REHEARSE.md#replay-recorded-sessions)
+without making new requests. The [lost receipt example](REHEARSE.md#try-a-lost-receipt)
+works from the installed package.
+
+```sh
+marque rehearse --task task.json --replay sessions.json --json
+```
+
+Use `showBy` for what the reader saw, `reachBy` for when it reached a step,
+and `readOnly` to flag any POST attempt. For example, check whether a
+reader got the lookup address on the first page and the quote on its second
+request.
 
 Try a task against a local test site and check the events it records. A run
 can fail for a missing lookup, a repeated booking or a final charge above a
