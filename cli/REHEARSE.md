@@ -182,7 +182,10 @@ Run this from a project with the Marque package installed. The command uses
 a temporary task file and reads the recording from stdin.
 
 ```sh
+(
+set -eu
 task_file=$(mktemp)
+trap 'rm -f "$task_file"' EXIT
 cat > "$task_file" <<'JSON'
 {
   "task": "Book the compressor if the full cost is at most $150. Give me the booking number.",
@@ -211,11 +214,11 @@ JSON
   }]
 }
 JSON
-rm "$task_file"
+)
 ```
 
-Expect `1/1 complete` and exit `0` from Marque. Change the first `shown`
-list to `[]` and the check fails with `reader_filtered`. The buyer needs a
+Expect `1/1 complete` and exit `0`. Change the first `shown` list to `[]`
+and the block exits `1` with `reader_filtered`. The buyer needs a
 booking number in the answer. Only the assistant needs the address to find it.
 
 For a three-session comparison from a source checkout, run

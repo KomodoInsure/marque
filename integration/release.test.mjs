@@ -1032,6 +1032,17 @@ async function checkInstalledPackage(t, consumer) {
     const bin = path.join(consumer, "node_modules", ".bin", "marque");
     const guide = readFileSync(path.join(installed, "cli", "REHEARSE.md"), "utf8");
     const example = guide.split("### Try a lost receipt\n")[1].split("\n### ")[0];
+    // Check the shell's status too. A successful cleanup command must never
+    // turn a failed check into a pass for someone copying the guide into CI.
+    const temp = mkdtempSync(path.join(consumer, "receipt temp "));
+    const shell = example.split("```sh\n")[1].split("\n```")[0];
+    const paste = block => run("sh", ["-c", block], { cwd: consumer, env: { TMPDIR: temp } });
+    assert.match(ok(paste(shell), "guide shell example").stdout, /1\/1 complete/);
+    assert.deepEqual(readdirSync(temp), []);
+    const filtered = paste(shell.replace('"shown": ["status_address"]', '"shown": []'));
+    assert.equal(filtered.status, 1, filtered.stdout + filtered.stderr);
+    assert.match(filtered.stdout, /reader_filtered  status_address/);
+    assert.deepEqual(readdirSync(temp), []);
     const blocks = [...example.matchAll(/<<'JSON'\n([\s\S]*?)\nJSON\n/g)].map(m => m[1]);
     assert.equal(blocks.length, 2);
     const task = path.join(consumer, "receipt-task.json");
