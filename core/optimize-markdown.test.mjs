@@ -1118,6 +1118,24 @@ test("markdownByAccept serves Markdown to unnamed clients and known fetchers tha
   }
 });
 
+test("a price or question lost in a footnote keeps HTML at the delivery boundary", async () => {
+  const fixture = label => html(HEAVY, `<main><p>${"Review the terms before booking. ".repeat(160)}</p>
+    <a role="doc-noteref" href="#terms"><button>${label}</button></a>
+    <p role="doc-footnote" id="terms">Rental conditions</p></main>`);
+  for (const label of ["$45", "9 kg", "Can I cancel?", "有効ですか？", "متاح؟"]) {
+    const body = fixture(label);
+    const { decision, result } = await decide(request(), page(body), BY_ACCEPT);
+    assert.equal(decision.format, "html", label);
+    assert.match(result.headers.get("content-type"), /^text\/html\b/);
+    const text = await result.text();
+    assert.ok(text.includes(`<button>${label}</button>`), label);
+    assert.ok(utf8Bytes(text) < utf8Bytes(body));
+    await assertOriginal(clientRequest(), page(body), body, kept("fallback", "markdown_unavailable", body), label);
+  }
+  const control = await decide(request(), page(fixture("Details")), BY_ACCEPT);
+  assert.equal(control.decision.format, "markdown");
+});
+
 test("a non-reader gets the original, never compact HTML, when a page has no Markdown", async () => {
   const body = html(HEAVY, HIDDEN);
   assert.ok(utf8Bytes(optimizeHtml(body)) < utf8Bytes(body), "compact HTML would be smaller");
