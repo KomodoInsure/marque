@@ -2,7 +2,7 @@
 
 A benchmark of how AI agents do when the same page is served in different formats. Each session gets one question, one local site and one format, and is told nothing else. It measures whether the answer is right, whether the agent used the site's read-only endpoint, and how much it downloaded and read.
 
-The findings are in [`results/2026-12-25`](results/2026-12-25/README.md). This folder is not part of a source release, and `npm test` does not run it.
+The findings are in [`results/2026-12-25`](results/2026-12-25/README.md). They describe Marque as of commit `93e348b`, before it moved actions to the start of the page. This folder is not part of a source release, and `npm test` does not run it.
 
 | Variant | What the agent gets |
 | --- | --- |
@@ -25,9 +25,17 @@ curl http://127.0.0.1:8790/pricing
 
 - `--site` is `pricing`, `inventory`, `compliance` or `hidden`.
 - `--clean` removes the retired prices from `hidden`.
-- `--wording` is `plain`, `described`, `top` or `example`. The last two move the action to the top of the Markdown, which Marque itself does not do.
+- `--wording` is `plain`, `described`, `top` or `example`. The last two move the action to the top of the Markdown. Marque now does that itself, so `top` serves the same page as `described`, and `example` only adds a filled-in URL.
 
 The log has one line per request, with known paths, sizes, statuses and checked parameters. Headers, addresses, raw queries and unknown paths are never written.
+
+To see the pages of the published run, serve them with the core of that time from a separate checkout:
+
+```sh
+git worktree add --detach /tmp/marque-measured 93e348b
+cp -R examples/agent-simulations /tmp/marque-measured/examples/
+node /tmp/marque-measured/examples/agent-simulations/server.mjs --site inventory --variant marque_actions_html --port 8790
+```
 
 ## Run sessions
 

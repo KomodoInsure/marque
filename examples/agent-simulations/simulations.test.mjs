@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { extractActions } from "../../core/index.mjs";
 import { citedPaths, gradeAnswer, gradeTrial, numbersIn } from "./grade.mjs";
 import { cells, plan, prompt } from "./protocol.mjs";
-import { VARIANTS, exampleQuery, startSite } from "./server.mjs";
+import { VARIANTS, WORDINGS, exampleQuery, rearrange, startSite } from "./server.mjs";
 import { endpointReached, parseSession } from "./session.mjs";
 import { SITES } from "./sites/index.mjs";
 import { findPlan } from "./sites/compliance.mjs";
@@ -109,15 +109,22 @@ test("wordings change only the action's section, and the example is never the ta
   }
   const { description } = SITES.compliance.action;
   assert.ok(!pages.plain.includes(description) && pages.described.includes(description));
-  for (const name of ["plain", "described"]) assert.ok(pages[name].indexOf("## Actions") > pages[name].indexOf("# Plans"));
-  for (const name of ["top", "example"]) assert.ok(pages[name].indexOf("## Actions") < pages[name].indexOf("# Plans"));
-  const words = text => text.split(/\s+/).filter(Boolean).sort().join(" ");
-  assert.equal(words(pages.top), words(pages.described));
+  // Marque puts the section first by itself, so nothing is left to move.
+  for (const [name, page] of Object.entries(pages)) assert.ok(page.indexOf("## Actions") < page.indexOf("# Plans"), name);
+  assert.equal(pages.top, pages.described);
+  assert.equal(pages.example.replace(/^- Example: .*\n/m, ""), pages.described);
   assert.match(pages.example, /- Example: `GET \/api\/compatibility\?/);
   for (const site of Object.values(SITES)) {
     const example = new URLSearchParams(exampleQuery(site));
     for (const [key, value] of Object.entries(site.task.expectedParams)) assert.notEqual(example.get(key), String(value));
   }
+});
+
+test("an Actions section at the end, as in the published run, is moved in front of the heading", () => {
+  const page = "Menu\n\n# Plans\n\nText\n\n## Actions\n\n### Finder\n\n- Query template: `GET /q?a={a}`\n";
+  assert.equal(rearrange(page, WORDINGS.described, "/q?a=1"), page);
+  assert.equal(rearrange(page, WORDINGS.top, "/q?a=1"), "Menu\n\n## Actions\n\n### Finder\n\n- Query template: `GET /q?a={a}`\n\n# Plans\n\nText\n");
+  assert.match(rearrange(page, WORDINGS.example, "/q?a=1"), /\{a\}`\n- Example: `GET \/q\?a=1`\n\n# Plans/);
 });
 
 test("prompts give nothing away and the plan is balanced and repeatable", () => {

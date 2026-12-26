@@ -2,6 +2,8 @@
 
 We ran 145 blind research sessions on 25 December 2026 (UTC) to see what happens when a coding agent gets a page as heavy HTML, as Marque's compact HTML, as Marque's Markdown, or with a configured action added. Two models took part, Claude Sonnet 5.6 (87 sessions) and Claude Haiku 5.5 (58), both in headless Claude Code. The four sites are fictional and were served locally. Prompts, grading rules, run order and the nine comparisons were [committed](protocol.json) before the first counted session.
 
+> **These results describe Marque as of commit `93e348b`.** The next commit, `9e6baab`, moved the action to the start of the page in both formats and added a visible line with the endpoint to compact HTML. It also changed some Markdown without an action, such as keeping menu button labels. No session has been run against the new output, so do not quote these numbers for it. The sessions ran on a development commit that is not in `main`, but every page it served is byte-identical at `93e348b`.
+
 ## What we found
 
 - **A configured action made an unanswerable question answerable.** Live store stock was in no page. With the action, 10 of 10 sessions on Marque pages gave the exact number. Without it, 0 of 10 did, and all 10 said they could not find it. None made up a number.
@@ -83,12 +85,12 @@ Markdown only, five sessions per cell, exact-input calls.
 
 | Version | `inventory` | `compliance` |
 | --- | --- | --- |
-| Title only, at the end (Marque's default) | 5/5 | 5/5 |
+| Title only, at the end (Marque's default at the time) | 5/5 | 5/5 |
 | With a `description`, at the end | 5/5 | 5/5 |
 | With a `description`, above the page's heading | 5/5 | 3/5 |
 | The same, with an example URL for other inputs | 5/5 | 4/5 |
 
-The 3 misses are the filtered sessions above. The default left no room to improve, so this cannot rank the versions. Marque does not produce the last two today; the test server moved the section. No one copied the example's inputs.
+The 3 misses are the filtered sessions above. The default left no room to improve, so this cannot rank the versions. In this run the test server moved the section for the last two, because Marque put it at the end. Marque now puts it first. No one copied the example's inputs.
 
 ## What the agents downloaded and read
 
@@ -150,10 +152,8 @@ Only the first stands after correction. The hidden-price result is a perfect 5 t
 
 ## What to try next
 
-Neither idea has been tested.
-
-- Put the endpoint in visible text inside the compact HTML form, so that it survives tag stripping.
-- Take the endpoint out of the bulleted list in the `## Actions` section.
+- **Run the same sessions on the current output.** Compact HTML with an action has the most room to improve: 8 of 20 sessions never saw the endpoint, and it is now also in visible text, which should survive tag stripping. That is a prediction, not a result.
+- **Take the endpoint out of the bulleted list in the `## Actions` section.** It is still in one, and this has not been tested.
 
 ## Replay
 
@@ -162,4 +162,4 @@ node examples/agent-simulations/summarize.mjs            # check the records and
 node --test examples/agent-simulations/simulations.test.mjs
 ```
 
-[`trials.ndjson`](trials.ndjson) has one record per session: the answer, commands, token counts and the site's log, with local paths, ports and ids removed. Raw streams are not published. [The benchmark's README](../../README.md) explains how to run new sessions.
+[`trials.ndjson`](trials.ndjson) has one record per session: the answer, commands, token counts and the site's log, with local paths, ports and ids removed. Raw streams are not published. [The benchmark's README](../../README.md) explains how to run new sessions, and how to serve the pages of this run.

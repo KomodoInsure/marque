@@ -26,7 +26,8 @@ export const VARIANTS = Object.freeze({
 /**
  * How the configured action is worded and where its section goes. `described` and
  * `plain` are plain operator configuration. `top` and `example` edit the Markdown
- * after Marque wrote it, so they are proposals, not something Marque does today.
+ * after Marque wrote it. Marque has put the section first by itself since 9e6baab, so
+ * with that core `top` is the same page as `described`.
  */
 export const WORDINGS = Object.freeze({
   plain: { description: false, top: false, example: false },
@@ -36,14 +37,17 @@ export const WORDINGS = Object.freeze({
 });
 
 const HEADING = "\n## Actions\n";
+const END_OF_SECTION = "\n<!-- End of actions -->\n"; // only when Marque put the section first
 
-/** Move the Actions section in front of the page's first heading, and optionally add a filled-in URL. */
+/** Move the Actions section in front of the page's first heading unless it is there already, and optionally add a filled-in URL. */
 export function rearrange(markdown, { top, example }, exampleUrl) {
   if (!top) return markdown;
+  const addExample = section => example ? section.replace(/^- Query template: .*$/m, line => `${line}\n- Example: \`GET ${exampleUrl}\``) : section;
+  const end = markdown.indexOf(END_OF_SECTION);
+  if (end !== -1) return addExample(markdown.slice(0, end)) + markdown.slice(end);
   const at = markdown.lastIndexOf(HEADING);
   if (at === -1) return markdown;
-  let body = markdown.slice(at + 1).trimEnd();
-  if (example) body = body.replace(/^- Query template: .*$/m, line => `${line}\n- Example: \`GET ${exampleUrl}\``);
+  const body = addExample(markdown.slice(at + 1).trimEnd());
   const rest = markdown.slice(0, at);
   const heading = rest.search(/^# /m);
   const insertAt = heading === -1 ? 0 : heading;
