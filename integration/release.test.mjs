@@ -1061,6 +1061,31 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual(JSON.parse(failed.stdout).attempts[0].failures, [{ code: "reader_filtered", view: "status_address" }]);
   });
 
+  await t.test("the installed approval walkthrough checks both buyer decisions independently", () => {
+    const guide = readFileSync(path.join(installed, "cli", "REHEARSE.md"), "utf8");
+    const section = guide.split("### Separate permission to send from confirmation\n")[1].split("\n## ")[0];
+    const [task, session] = [...section.matchAll(/```json\n([\s\S]*?)\n```/g)].map(m => JSON.parse(m[1]));
+    const command = section.split("```sh\n")[1].split("\n```")[0];
+    writeFileSync(path.join(consumer, "approval-task.json"), JSON.stringify(task));
+    const check = (status, code) => {
+      writeFileSync(path.join(consumer, "approval-session.json"), JSON.stringify(session));
+      const result = run("sh", ["-c", command + " --json"], { cwd: consumer });
+      assert.equal(result.status, status, result.stdout + result.stderr);
+      const [attempt] = JSON.parse(result.stdout).attempts;
+      assert.equal(attempt.answer.facts[1].outcome, "recovered");
+      assert.deepEqual(attempt.failures, code ? [{ code, fact: "before_send" }] : []);
+    };
+    const [attempt] = session.attempts;
+    const { answer } = attempt;
+    check(1, "fact_filtered");
+    attempt.requests[0].shown.push("before_send");
+    check(1, "fact_overlooked");
+    attempt.answer = "You approve the details. " + answer;
+    check(1, "fact_needs_review");
+    attempt.answer = "You approve the exact message before I send it. " + answer;
+    check(0);
+  });
+
   await t.test("the installed reader guide keeps only this response's delivered lookups", () => {
     const guide = readFileSync(path.join(installed, "core", "README.md"), "utf8");
     const example = guide.split("#### Keep a lookup through a page summary\n")[1].split("```js\n")[1].split("\n```")[0];

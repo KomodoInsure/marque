@@ -14,6 +14,12 @@ This guide helps you check that handoff on your own site. It uses the [example a
 
 Your site owns steps 2 to 5. [Rehearse the journey](../cli/REHEARSE.md) against a test version of your site and let the site's own records confirm what happened.
 
+If an assistant also sends a message before the buyer confirms, name both
+decisions in the lookup result. State what the buyer must approve before
+sending, who receives it, and what the buyer later confirms themselves.
+[Test the two steps separately](../cli/REHEARSE.md#separate-permission-to-send-from-confirmation)
+so that explaining one cannot earn credit for the other.
+
 ## Test a lost reply
 
 Try the [offline receipt example](../cli/REHEARSE.md#try-a-lost-receipt).

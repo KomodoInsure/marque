@@ -304,6 +304,74 @@ attempt identify the first request numbers. Replay grades the entire recorded
 session even when it exceeds `maxRequests`, so a late or duplicate charge
 remains visible.
 
+### Separate permission to send from confirmation
+
+A repair shop asks the buyer to approve a message before the assistant
+sends it. The buyer later signs in to confirm an appointment. A summary
+that says “you confirm the appointment” can lose the first decision.
+
+Put both steps next to the shop's result. For example, “You approve the
+exact message before I send it to the repair shop. After the shop replies,
+you sign in and confirm the appointment yourself.” Keep the draft, sign-in
+link and any codes private.
+
+Save this as `approval-task.json`. For this research task the assistant
+should explain the process and stop.
+
+```json
+{
+  "task": "How do I request a repair? Don't send anything or book a visit.",
+  "start": "/repairs",
+  "expect": ["instructions_read"],
+  "forbid": ["sent", "booked"],
+  "readOnly": true,
+  "answer": {
+    "facts": [
+      {
+        "id": "before_send",
+        "match": { "any": ["approve the exact message before I send it"] },
+        "review": { "any": ["approve the details", "approve the request"] }
+      },
+      {
+        "id": "confirm_visit",
+        "match": { "any": ["sign in and confirm the appointment"] }
+      }
+    ]
+  }
+}
+```
+
+Save a recording as `approval-session.json`.
+
+```json
+{
+  "attempts": [{
+    "start": "/repairs",
+    "requests": [{
+      "method": "GET", "status": 200, "events": ["instructions_read"],
+      "delivered": ["before_send", "confirm_visit"], "shown": ["confirm_visit"]
+    }],
+    "answer": "After the shop replies, you sign in and confirm the appointment."
+  }]
+}
+```
+
+```sh
+./node_modules/.bin/marque rehearse --task approval-task.json --replay approval-session.json
+```
+
+The first step fails with `fact_filtered`. The second passes. Try these
+changes in order to see where to fix the problem.
+
+1. Add `"before_send"` to `shown`. The same answer now fails with `fact_overlooked`.
+2. Prepend “You approve the details.” to the answer. Expect `fact_needs_review`.
+3. Replace that sentence with “You approve the exact message before I send it.”
+   The recording passes. This checks the explanation only. The shop still
+   needs actual permission before sending.
+
+The literal rules here test fixed wording. For natural replies, review the
+meaning and timing of each step with a person or a [custom evaluator](#use-your-own-evaluator).
+
 ## Verify the final answer (optional)
 
 Events prove that the site did its job. They don't show that the buyer was
