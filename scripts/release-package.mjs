@@ -92,6 +92,10 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "cli/REHEARSE.md",
   "cli/rehearse.mjs",
   "cli/rehearse-worker.mjs",
+  "cli/contracts.mjs",
+  "cli/evaluate.mjs",
+  "cli/EVALUATE.md",
+  "cli/rehearse-answer.mjs",
   ...VERCEL_OVERLAY_PACKAGE_FILES,
   ...HOST_ASSETS,
 ]);
@@ -109,7 +113,7 @@ const SHEBANG = "#!/usr/bin/env node\n";
 const SOURCE_ONLY = /^(?:adapters|examples|integration|scripts|release|core\/scripts)(?:\/|$)/i;
 /** Development modules that sit beside runtime ones. */
 const DEV_ONLY = /\.test\.mjs$|^cache\/(?:conformance|redis-live)\.mjs$|^analytics\/posthog-dashboard\.mjs$/i;
-const LAYOUT = /^(?:LICENSE|README\.md|CONTRIBUTING\.md|package\.json|(?:core|cache|analytics|cli)\/(?:[^/]+\.mjs|README\.md)|analytics\/(?:QUEUE|POSTHOG)\.md|cli\/(?:MEASURE|REHEARSE)\.md)$/;
+const LAYOUT = /^(?:LICENSE|README\.md|CONTRIBUTING\.md|package\.json|(?:core|cache|analytics|cli)\/(?:[^/]+\.mjs|README\.md)|analytics\/(?:QUEUE|POSTHOG)\.md|cli\/(?:MEASURE|REHEARSE|EVALUATE)\.md)$/;
 
 function assertNoDependencies(manifest, label) {
   for (const field of DEPENDENCY_FIELDS) {

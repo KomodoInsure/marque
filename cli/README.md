@@ -10,7 +10,9 @@ The same binary also has [`marque audit`](#marque-audit), which checks many page
 and lists the paths to enroll, [`marque report`](#marque-report), which summarizes
 the analytics events a deployed adapter records,
 [`marque measure`](#marque-measure), which measures what a live page serves,
-and [`marque rehearse`](#marque-rehearse), which tests a task against a local site.
+[`marque rehearse`](#marque-rehearse), which tests a task against a local site,
+and [`marque evaluate`](#marque-evaluate), which compares answers and site events
+across page formats.
 
 ```sh
 marque check <http(s)-url> [options]
@@ -74,6 +76,7 @@ every assertion holds and nothing needs review.
 | `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
 | `--accept <value>` | File mode only. Simulates the client's `Accept` header, in place of the one `--markdown` implies. Never sent anywhere, and never echoed in the report (see [Other agents](#other-agents)) |
 | `--actions <file>` | JSON array of your site's configured actions. Adds those for this path, checks that they arrive and says [how early](#how-early-an-action-is-complete) (see [Configured actions](#configured-actions)) |
+| `--contracts <file>` | Require [facts in context](#content-contracts) and forbid specific claims on this exact path. File mode also needs `--url` |
 | `--markdown-by-accept` | Turns on core's `markdownByAccept`. Needs `--markdown` to serve Markdown to a client that is not a named reader (see [Other agents](#other-agents)) |
 | `--expect-text <text>` | Text that must survive the rewrite. Matches any substring of the visible text after the rewrite, with whitespace normalized |
 | `--forbid-text <text>` | Text that must not appear after the rewrite. Matches any substring of the visible text, with whitespace normalized. Best for unambiguous retired copy, because a short value can match inside another number or phrase |
@@ -107,6 +110,59 @@ marque check --file ./pricing.html --public \
 
 A passing simulation means the fixture is fine. Run the same check against the
 live URL before you enroll the path.
+
+## Content contracts
+
+Keep the claims readers need in a UTF-8 JSON file such as `contracts.json`.
+For a page that says "Team costs $49/month" and "Prices exclude tax", use
+
+```json
+[
+  {
+    "path": "/pricing",
+    "facts": [
+      { "context": "Team costs", "text": "$49/month" },
+      { "text": "Prices exclude tax" }
+    ],
+    "forbidden": ["No tax applies"]
+  }
+]
+```
+
+```sh
+marque check https://example.com/pricing --contracts contracts.json --markdown
+marque check --file ./pricing.html --public --url https://example.com/pricing --contracts contracts.json
+marque audit --dir ./dist --public --contracts contracts.json --markdown --json
+```
+
+Each fact requires a literal, case-sensitive phrase in visible text. Markup
+between words is fine. Whitespace collapses, and matches stop at word and
+numeric boundaries, so `$49` cannot pass for `$499` or `$49.95`. Optional
+`context` must immediately precede the fact in the same HTML block or Markdown
+line. Use a space, colon, en dash or em dash between them. Include intervening
+words such as "costs" in the rule. Separate paragraphs, list items and table
+cells never supply each other's context. Required facts treat text crossed
+out with `<del>`, `<s>`, `<strike>` or Markdown strikethrough as a space.
+A forbidden phrase blocks the page anywhere in visible text, even across
+blocks. The check looks for it both with and without crossed-out text.
+Use complete claims, including negations, units and conditions. These tests
+cannot infer a claim's meaning, check the truth of the source, or recover
+facts loaded by JavaScript.
+
+The check covers the HTML a reader receives and, with `--markdown`, the
+Markdown when served. It uses the same single fetch. A failed rule blocks
+enrollment (exit 1). `--json` and the summary identify the format and the
+zero-based positions in the file, e.g. `markdown [0].facts[1]`. They omit
+the contract text. An HTML fallback still needs review. A bypass evaluates
+no rules. Use [action assertions](#actions) alongside the contract to test
+that a reader can still use a form. The checks run in the CLI and do not
+change what a deployed adapter serves.
+
+The file can contain 1–200 unique exact URL paths (up to 1,024 characters
+each, no wildcards, query or fragment), with 1–32 rules per path across
+`facts` and `forbidden`. Each phrase is 1–256 characters without controls.
+The file must fit in 64 KiB. Invalid files and a missing path in `check`
+stop the command before fetching anything (exit 4).
 
 ## Markdown
 
@@ -763,8 +819,9 @@ grep pricing pages.txt | marque audit --urls - --emit-paths > paths.json
 marque audit --dir ./dist --public --url-origin https://www.example.com
 ```
 
-Each page gets the same policy, rewrite and analysis as in `marque check`, without
-assertions. The audit is read-only. It sends one `GET` per page, plus one for a
+Each page gets the same policy, rewrite and analysis as in `marque check`, with
+optional [content contracts](#content-contracts). The audit is read-only.
+It sends one `GET` per page, plus one for a
 sitemap URL, each with only a `User-Agent`, and never follows a redirect.
 
 ### Input
@@ -797,6 +854,7 @@ enroll the one that answers `200`.
 | `--markdown`, `--markdown-by-accept`, `--user-agent <ua>`, `--timeout-ms <ms>`, `--max-bytes <n>` | As in [`marque check`](#options), for every page. The timeout also covers fetching the sitemap |
 | `--actions <file>` | The site's [configured actions](#configured-actions), read once. A refused file stops the audit before any request. A page that is itself an action's endpoint is an `error` (`page_is_action_endpoint`), and so is a live page that has an action but is on plain `http:` (`actions_need_https`). The report counts the entries that match no audited page and gives their positions, from 0 |
 | `--concurrency <n>` | Pages checked at once, `1..8`, default `4` |
+| `--contracts <file>` | Load [content contracts](#content-contracts) once before any request. Each contracted path must be audited and pass on every listed origin that has it. Other paths get the ordinary checks |
 | `--max-urls <n>` | Pages checked in total, `1..200`, default `50` |
 | `--json` | Machine-readable report on stdout |
 | `--emit-paths` | Prints only the JSON array of recommended paths on stdout, and a one-line summary on stderr. With `--json` you get the full report, which always has `recommendedPaths` |
@@ -805,8 +863,8 @@ enroll the one that answers `200`.
 
 | Code | Meaning |
 |-----:|---------|
-| 0 | At least one page passed, and no page had an error. Others may still need review, be blocked or be bypassed |
-| 1 | No page passed, and at least one is `blocked` |
+| 0 | At least one page passed, no page had an error and all contracted paths passed. Other pages may still need review, be blocked or be bypassed |
+| 1 | No page passed and at least one is `blocked`, or a contracted path was missing, over the limit or failed to pass. Errors still take precedence |
 | 2 | No page passed or is blocked, and at least one needs `review` |
 | 3 | Every page was a `bypass` |
 | 4 | At least one page had an `error`, or the input could not be read or has no page to audit. After a page error the report and the passing paths are still printed |
@@ -859,14 +917,18 @@ positions of the `unmatched` entries. Each page has `path`, `verdict`, `status`,
 (only with `--markdown`), `configuredActions` (counts, only with `--actions`) and
 `findings` as codes. When there's more than one response blocker, `blockers`
 lists them and each contributes once to `topFindings`. Run `marque check`
-on one page for the full messages.
+on one page for the full messages. With `--contracts`, the report includes
+`contracts.total` and `contracts.unmet`, the zero-based positions of paths
+that were missing or did not pass. Check the exit code before using
+`--emit-paths` in CI, since it still lists other passing paths.
 
 The [privacy rules](#privacy) of `marque check` apply. The report also leaves out origins,
 response headers, local file names and the URLs it skipped.
 
 ## marque rehearse
 
-Try a task against a local test site and check the events it records. A run
+Try a task against a local test site and check the events it records. Include
+an `answer` key in the task to grade the reader's structured reply as well. A run
 can fail for a missing lookup, a repeated booking or a final charge above a
 limit. Only use trusted test modules. The site and runner execute as Node code
 with your permissions. The [guide](REHEARSE.md) includes a working offline
@@ -874,6 +936,18 @@ example and how to connect an assistant.
 
 ```sh
 marque rehearse --task task.json --site site.mjs --runner runner.mjs --runs 3
+```
+
+## marque evaluate
+
+Compare one task against the original page, compact HTML and Markdown. Supply
+`--actions` for two extra attempts per round with configured actions enabled.
+Each attempt needs the requested variant, an exact structured answer, the
+required site events and no forbidden actions. See the [evaluation guide](EVALUATE.md)
+for the offline demo, an optional model CLI runner and the report fields.
+
+```sh
+marque evaluate --task task.json --site origin.mjs --runner reader.mjs --runs 2 --json
 ```
 
 ## marque measure

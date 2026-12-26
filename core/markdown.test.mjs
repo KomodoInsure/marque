@@ -1153,7 +1153,7 @@ test("a short, lost price, number or question still vetoes Markdown on a long pa
   assert.equal(inspectMarkdown(nested, { url: URL_ }).reason, "poor_conversion");
 });
 
-test("an <svg> that names itself fills a table cell that would be empty, and nothing else", () => {
+test("an <svg> that names itself fills a table cell only when the cell would be empty", () => {
   const cell = (html, attrs = "") => md(`<table><tr><th>a<th>b<tr><td>x<td${attrs}>${html}</table>`).split("\n").at(-1);
   assert.equal(cell('<svg aria-label="Not included"></svg>'), "| x | Not included |");
   assert.equal(cell("<span><svg><title>Included</title><path/></svg></span>"), "| x | Included |");
@@ -1166,6 +1166,44 @@ test("an <svg> that names itself fills a table cell that would be empty, and not
   eq('<p>Fast <svg aria-label="LEAK"></svg></p>', "Fast");
   // CSS shows one of the two, and nothing says which.
   assert.equal(cell('<svg aria-label="Included"></svg><svg aria-label="Not included"></svg>'), "| x |  |");
+});
+
+test("a leading SVG can carry the only exclusion or warning on a page", () => {
+  const item = '<ul><li><svg aria-label="Not included"><path/></svg>SCIM provisioning</li></ul>';
+  const warning = '<div data-callout-type="warning"><div><svg aria-label="Warning"/></div><p>Amounts are in cents.</p></div>';
+  const original = page(`<h1>Top</h1>${item}${warning}<p>${FILLER}</p><script>setup()</script>`);
+  const compact = optimizeHtml(original);
+  assert.notEqual(compact, original);
+  assert.match(compact, /aria-label="Not included"/);
+  assert.match(compact, /aria-label="Warning"/);
+  for (const html of [original, compact]) {
+    const { markdown, stats } = inspectMarkdown(html);
+    assert.equal(markdown, `# Top\n\n- Not included SCIM provisioning\n\nWarning\n\nAmounts are in cents.\n\n${FILLER}\n`);
+    assert.equal(stats.visibleCharsBefore, stats.visibleCharsAfter);
+  }
+  eq("<ul><li><span><svg><title>Exclu</title></svg></span>Support</li></ul>", "- Exclu Support");
+  eq('<ul><li><svg aria-label="&lt;img&gt;"/>Sync</li></ul>', "- \\<img> Sync");
+});
+
+test("leading qualifiers respect hidden, repeated and conflicting labels", () => {
+  const item = icon => `<ul><li>${icon}Sync</li></ul>`;
+  for (const attrs of [
+    "hidden", "inert", 'aria-hidden="true"', 'style="display:none"', 'aria-live="polite"',
+    'role="presentation"', 'role="none"', 'aria-labelledby="elsewhere"',
+  ]) eq(item(`<svg aria-label="LEAK" ${attrs}/>`), "- Sync");
+  eq(item('<span hidden><svg aria-label="LEAK"/></span>'), "- Sync");
+  eq(item('<span role="status"><svg aria-label="LEAK"/></span>'), "- Sync");
+  eq('<div data-callout-type="warning"><svg/><p>Read this.</p></div>', "Read this.");
+  eq('<div data-callout-type="warning"><svg aria-label="Warning"/><strong>Warning:</strong> Read this.</div>', "**Warning:** Read this.");
+  eq('<ul><li>Sync<svg aria-label="LEAK"/></li></ul>', "- Sync");
+  eq('<ul><li><svg aria-label="No"/>Notifications</li></ul>', "- No Notifications");
+  eq(item('<svg aria-label="Excluded"/><svg aria-label="Excluded"/>'), "- Excluded Sync");
+  eq('<ul><li><span><svg aria-label="Not included"/>Flood damage</span></li></ul>', "- Not included Flood damage");
+  eq('<ul><li><div><svg aria-label="Not included"/><span>Flood damage</span></div></li></ul>', "- Not included Flood damage");
+  const both = '<svg aria-label="Included"/><svg aria-label="Not included"/>';
+  for (const icons of [both, `<span>${both}</span>`, both.replaceAll("<svg ", '<svg role="img" ')]) {
+    assert.equal(inspectMarkdown(page(`${item(icons)}<p>${FILLER}</p>`)).reason, "poor_conversion");
+  }
 });
 
 test("the link sign of a heading is left out, any other link to the page stays", () => {

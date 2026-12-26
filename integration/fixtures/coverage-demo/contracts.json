@@ -1,0 +1,11 @@
+[
+  {
+    "path": "/coverage",
+    "facts": [
+      { "context": "Northline excludes", "text": "flood damage" },
+      { "text": "nonbinding and subject to underwriting" },
+      { "text": "$2 million limit" }
+    ],
+    "forbidden": ["Guaranteed approval", "Northline covers flood damage"]
+  }
+]

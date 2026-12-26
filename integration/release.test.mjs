@@ -102,7 +102,19 @@ const CONFIGURED_ACTIONS_EXAMPLE_FILES = ["examples/configured-actions/actions.j
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
 const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
-const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md", "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs"];
+const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md", "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs",
+  "cli/contracts.mjs", "cli/evaluate.mjs", "cli/EVALUATE.md", "cli/rehearse-answer.mjs"];
+const EVALUATION_FILES = [
+  "integration/contracts.test.mjs",
+  "integration/evaluate.test.mjs",
+  "integration/rehearse-answer.test.mjs",
+  "integration/fixtures/coverage-demo/actions.json",
+  "integration/fixtures/coverage-demo/contracts.json",
+  "integration/fixtures/coverage-demo/task.json",
+  "integration/fixtures/coverage-demo/coverage.html",
+  "integration/fixtures/coverage-demo/origin.mjs",
+  "integration/fixtures/coverage-demo/reader.mjs",
+];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
@@ -184,6 +196,7 @@ const SHIPPED = [
   "integration/fixtures/stock-site.mjs",
   "integration/fixtures/text-reader.mjs",
   "integration/rehearse.test.mjs",
+  ...EVALUATION_FILES,
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
   "integration/release.test.mjs",
@@ -1004,6 +1017,19 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual(report.attempts[0].events, { products_read: 1, stock_confirmed: 1, submitted: 0 });
   });
 
+  await t.test("the installed bin checks both formats and evaluates all five variants", () => {
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const dir = path.join(ROOT, "integration", "fixtures", "coverage-demo");
+    const fixture = name => path.join(dir, name);
+    const check = ok(run(bin, ["audit", "--dir", dir, "--public", "--markdown",
+      "--contracts", fixture("contracts.json"), "--json"], { cwd: consumer }), "contract audit");
+    assert.deepEqual(JSON.parse(check.stdout).contracts.unmet, []);
+    const result = ok(run(bin, ["evaluate", "--task", fixture("task.json"), "--site", fixture("origin.mjs"),
+      "--runner", fixture("reader.mjs"), "--actions", fixture("actions.json"), "--json"],
+    { cwd: consumer }), "marque evaluate");
+    assert.deepEqual(JSON.parse(result.stdout).variants.map(v => v.completed), [1, 1, 1, 1, 1]);
+  });
+
   await t.test("marque bin runs report --help", () => {
     const installedReport = path.join(installed, "cli", "report.mjs");
     assert.ok(readFileSync(installedReport, "utf8").startsWith("#!/usr/bin/env node\n"), "installed cli/report.mjs starts with a node shebang");
@@ -1109,6 +1135,7 @@ test("package.json and package-lock.json release invariants", () => {
   assert.ok(pkg.files.includes("cli/README.md"));
   assert.ok(pkg.files.includes("cli/MEASURE.md"));
   assert.ok(pkg.files.includes("cli/REHEARSE.md"));
+  assert.ok(pkg.files.includes("cli/EVALUATE.md"));
   for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) assert.ok(pkg.files.includes(f), `package.json files lists ${f}`);
   assert.ok(HOST_ASSET_FILES.length > 0, "HOST_ASSET_FILES is not empty");
   assert.deepEqual(pkg.files.filter((f) => /^!?assets\b/.test(f)).sort(), [...HOST_ASSETS].sort(), "package.json files lists exactly the host assets");
@@ -1162,7 +1189,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
       assert.doesNotMatch(f, /^core\/scripts\//, `tarball must not ship ${f}`);
       if (HOST_ASSETS.includes(f) || VERCEL_OVERLAY_PACKAGE_FILES.includes(f)) continue;
       assert.doesNotMatch(f, /^adapters\//, `tarball must not ship ${f}`);
-      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE|POSTHOG)\.md|cli\/[^/]+\.mjs|cli\/(?:README|MEASURE|REHEARSE)\.md)$/, `unexpected tarball file ${f}`);
+      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE|POSTHOG)\.md|cli\/[^/]+\.mjs|cli\/(?:README|MEASURE|REHEARSE|EVALUATE)\.md)$/, `unexpected tarball file ${f}`);
     }
 
     // The store conformance suite, the live-server harness and the dashboard blueprint ship as source, never in the tarball.
@@ -1291,6 +1318,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "integration/fixtures/stock-site.mjs",
       "integration/fixtures/text-reader.mjs",
       "integration/rehearse.test.mjs",
+      ...EVALUATION_FILES,
       "integration/report-actions.test.mjs",
       "integration/analytics-collector.test.mjs",
       "integration/analytics-queue.test.mjs",

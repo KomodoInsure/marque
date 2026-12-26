@@ -1,0 +1,16 @@
+[
+  {
+    "path": "/coverage",
+    "title": "Check annual estimate",
+    "endpoint": "/public/find-coverage",
+    "fields": [
+      {
+        "name": "limit", "label": "Liability limit", "type": "select", "required": true,
+        "options": [
+          { "value": "1000000", "label": "$1 million" },
+          { "value": "2000000", "label": "$2 million" }
+        ]
+      }
+    ]
+  }
+]

@@ -40,6 +40,7 @@ const VOID = new Set([
 ]);
 const HEAD_OK = new Set(["meta", "link", "title", "style", "script", "noscript", "base", "template"]);
 const CHROME = new Set(["header", "nav", "footer"]);
+const STRUCK = new Set(["del", "s", "strike"]);
 const BLOCK = new Set([
   "address", "article", "aside", "blockquote", "br", "button", "caption", "dd", "details",
   "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1",
@@ -690,9 +691,10 @@ function zeroLabel(text) {
   return ZERO_PLAIN.test(text) ? "0" : null;
 }
 
-function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsiveShow }) {
+function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsiveShow, preserveBlocks }) {
   const doc = {
     visible: [],
+    current: preserveBlocks ? [] : null, // contract text without withdrawn claims
     hidden: [],
     revealed: [], // { selector, text, chars }: visible here, hidden by `ext` rules
     visibleChars: 0,
@@ -735,6 +737,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
   const responsive = responsiveHide.size > 0 || responsiveShow.size > 0;
   let lastBlockFrom = -1;
   let retired = 0; // open elements hidden by `ext` that no removed @media rule shows
+  let struck = 0;
   let notCopy = 0;
   let notCounter = 0;
   let lastLiteralFrom = -1; // start of the last <code>, <pre>... that held text
@@ -758,6 +761,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
     el.from = runs.length;
     el.charsFrom = runChars;
     if (el.retired) retired++;
+    if (el.struck) struck++;
     if (NOT_COPY.has(el.name)) notCopy++;
     if (NOT_COUNTER.has(el.name)) notCounter++;
     if (el.hide) hide++;
@@ -788,6 +792,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
     }
     stack.pop();
     if (el.retired) retired--;
+    if (el.struck) struck--;
     if (NOT_COPY.has(el.name)) notCopy--;
     if (NOT_COUNTER.has(el.name)) notCounter--;
     if (el.hide) hide--;
@@ -824,6 +829,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
   function boundary() {
     if (inert || quiet || inHead) return;
     (hide ? doc.hidden : doc.visible).push(" ");
+    if (!hide) doc.current?.push("\n");
     logRun(" ");
   }
   function logRun(text) {
@@ -876,7 +882,11 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
       doc.hiddenChars += n;
       return;
     }
+    // For contracts only, reserve newlines for block boundaries. Newlines in
+    // the source markup are ordinary whitespace, even between inline spans.
     doc.visible.push(text);
+    // Leave a space for removed text so the amounts on either side cannot merge.
+    doc.current?.push(struck ? " " : text.replaceAll("\n", " "));
     logRun(text);
     doc.visibleChars += n;
     // header/nav/footer win over <main>: chrome nested in main is still chrome.
@@ -1018,6 +1028,7 @@ function walk(tokens, { own, ext, documentUrl, baseUrl, responsiveHide, responsi
       attrs,
       variants: [...matchConditions(responsiveHide, name, attrs, "H:"), ...shows],
       retired: Boolean(extKey) && !shows.length,
+      struck: preserveBlocks && STRUCK.has(name),
       hide: selfHide || Boolean(ownKey),
       ext: extKey ? displayLabel(extKey) : "",
       chrome: CHROME.has(name),
@@ -1186,7 +1197,7 @@ export function extractDocument(html, options) {
 }
 
 /** extractDocument() with the token stream it read, to read the page's forms from. */
-function readDocument(html, { hiddenClasses, hidingRules, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map() } = {}) {
+function readDocument(html, { hiddenClasses, hidingRules, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map(), onTextBlocks } = {}) {
   if (typeof html !== "string") throw new TypeError("html must be a string");
   const base = validBase(baseUrl);
   const { tokens, reason } = tokenizeWithCore(html);
@@ -1198,11 +1209,14 @@ function readDocument(html, { hiddenClasses, hidingRules, baseUrl = DEFAULT_BASE
     baseUrl: documentBase(tokens, base),
     responsiveHide: removedConditions(responsiveHide, mediaHide),
     responsiveShow: removedConditions(responsiveShow, mediaShow),
+    preserveBlocks: Boolean(onTextBlocks),
   });
   if (reason === "streamed_suspense") doc.suspenseMarkers.push("core: unresolved streamed boundary");
+  const visible = doc.visible.join("");
+  onTextBlocks?.("html", doc.current.join(""), visible);
   const summary = {
     coreReason: reason,
-    text: normalizeText(doc.visible.join("")),
+    text: normalizeText(visible),
     hiddenText: normalizeText(doc.hidden.join("")),
     visibleChars: doc.visibleChars,
     hiddenChars: doc.hiddenChars,
@@ -1546,9 +1560,9 @@ export const STRUCTURAL_CHECK_ONLY = Object.freeze({
  * markup claims about itself, such as a data-* attribute, counts for nothing. The
  * result then has `configuredActions`: for each one null, or what is wrong.
  * `coreAppliedHtml` is whether core reports that it added any, if that is known.
- * @param {{ originalHtml: string, transformedHtml: string, assertions?: object, baseUrl?: string, configuredActions?: object[], coreAppliedHtml?: boolean }} input
+ * @param {{ originalHtml: string, transformedHtml: string, assertions?: object, baseUrl?: string, configuredActions?: object[], coreAppliedHtml?: boolean, onTextBlocks?: (format: string, current: string, visible: string) => void }} input
  */
-export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, baseUrl = DEFAULT_BASE, configuredActions = [], coreAppliedHtml } = {}) {
+export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, baseUrl = DEFAULT_BASE, configuredActions = [], coreAppliedHtml, onTextBlocks } = {}) {
   const base = validBase(baseUrl);
   const findings = [];
   const results = [];
@@ -1596,6 +1610,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   try {
     compact = readDocument(transformedHtml, {
       baseUrl: base,
+      onTextBlocks,
       hidingRules: orig.cssHidingRules,
       responsiveHide: orig.mediaHidingSelectors,
       responsiveShow: orig.mediaShowingSelectors,
@@ -2249,9 +2264,10 @@ function matchAt(re, s, at) {
 }
 
 /** Visible text of one line of inline Markdown. Link destinations are added to `links`. */
-function inlineMarkdownText(s, links) {
+function inlineMarkdownText(s, links, preserveBlocks) {
   const row = s[0] === "|"; // literal pipes at a line start are escaped
   const out = [];
+  const strikes = [];
   const open = []; // unclosed "[" or "![": { at: index in out, image }
   const edge = (c) => c === undefined || /\s/.test(c);
   let i = 0;
@@ -2312,18 +2328,26 @@ function inlineMarkdownText(s, links) {
       continue;
     }
     if (c === "~" && next === "~") {
+      // Core writes non-nested, single-line pairs. Escaped tildes, code
+      // spans and link destinations have already been consumed above.
+      if (preserveBlocks) strikes.push(out.length);
       i += 2;
       continue;
     }
-    const url = c === "h" || c === "H" ? matchAt(MD_URL, s, i) : null;
-    out.push(url ? url[0] : row && c === "|" ? " " : c);
-    i += url ? url[0].length : 1;
+    let url = c === "h" || c === "H" ? matchAt(MD_URL, s, i)?.[0] : null;
+    // A struck bare URL can swallow its closing delimiter and invert the
+    // meaning of every subsequent strike on this line.
+    if (url && strikes.length % 2 && url.includes("~~")) url = url.slice(0, url.lastIndexOf("~~"));
+    out.push(url ?? (row && c === "|" ? "\n" : c));
+    i += url?.length ?? 1;
   }
-  return out.join("");
+  const visible = out.join("");
+  for (let i = 0; i + 1 < strikes.length; i += 2) out.fill(" ", strikes[i], strikes[i + 1]);
+  return { visible, current: strikes.length ? out.join("") : visible };
 }
 
 /** What a reader of core's Markdown sees: its text, its link destinations and its Canonical line. */
-function readMarkdown(markdown) {
+function readMarkdown(markdown, onTextBlocks) {
   const lines = markdown.split("\n");
   // The Source/Canonical lines are the first block, or follow a title taken from <title>.
   const provenance = /^(?:Source|Canonical): \S+$/;
@@ -2344,7 +2368,7 @@ function readMarkdown(markdown) {
       let code = line;
       for (let n = 0; n < fence.quotes; n++) code = code.replace(/^\s*> ?/, "");
       if (code.trim() === fence.mark) fence = null;
-      else text.push(code);
+      else text.push({ visible: code, current: code });
       continue;
     }
     if (line === MARKDOWN_ACTION_MARKERS.native) continue;
@@ -2357,9 +2381,12 @@ function readMarkdown(markdown) {
     const rest = line.slice(prefix.length);
     const mark = MD_FENCE.exec(rest)?.[1];
     if (mark) fence = { mark, quotes: prefix.split(">").length - 1 };
-    else if (!MD_RULE.test(rest)) text.push(inlineMarkdownText(rest.replace(/^#{1,6} /, ""), links));
+    else if (!MD_RULE.test(rest)) text.push(inlineMarkdownText(rest.replace(/^#{1,6} /, ""), links, Boolean(onTextBlocks)));
   }
-  return { text: normalizeText([...text, ...actions].join("\n")), links, canonical };
+  const blocks = [...text, ...actions];
+  const visible = blocks.map(line => line.visible).join("\n");
+  onTextBlocks?.("markdown", blocks.map(line => line.current).join("\n"), visible);
+  return { text: normalizeText(visible), links, canonical };
 }
 
 /** resolveKey() that ignores whether a character core encodes in link destinations is encoded. */
@@ -2372,11 +2399,11 @@ function destinationKey(raw, base) {
  * Evaluate the text, link and canonical assertions against the Markdown core
  * serves. Forms and tools are checked in the HTML by analyzeHtml(), and actions
  * by compareMarkdownActions(). Results have the same shape as analyzeHtml()'s `assertions`.
- * @param {{ markdown: string, assertions?: object, baseUrl?: string }} input
+ * @param {{ markdown: string, assertions?: object, baseUrl?: string, onTextBlocks?: (format: string, current: string, visible: string) => void }} input
  */
-export function analyzeMarkdownAssertions({ markdown, assertions = {}, baseUrl = DEFAULT_BASE } = {}) {
+export function analyzeMarkdownAssertions({ markdown, assertions = {}, baseUrl = DEFAULT_BASE, onTextBlocks } = {}) {
   const base = validBase(baseUrl);
-  const { text, links, canonical } = readMarkdown(String(markdown ?? ""));
+  const { text, links, canonical } = readMarkdown(String(markdown ?? ""), onTextBlocks);
   const has = (t) => {
     const needle = normalizeText(t);
     return needle.length > 0 && text.includes(needle);

@@ -5,16 +5,17 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker } from "node:worker_threads";
 import { formatJson, plural, wrap } from "./format.mjs";
+import { gradeAnswer, validAnswer } from "./rehearse-answer.mjs";
 import { loadTextFile } from "./transport.mjs";
 
 export const REHEARSE_HELP = `Usage:
   marque rehearse --task task.json --site site.mjs --runner runner.mjs
                   [--runs N] [--timeout-ms N] [--json]
 
-Try a buyer task on an in-memory test site. Each attempt starts fresh. Only
-events recorded by the site count. The runner's answer is discarded.
+Try a buyer task on an in-memory test site. Each attempt starts fresh.
+Check site events and optionally grade a structured final answer.
 
-  --task         JSON with task, start path and ordered expect events
+  --task         JSON with task, start path, ordered expect events and optional answer
   --site         Trusted local module exporting default (request, { record })
   --runner       Trusted local module exporting default ({ task, start, visit })
   --runs         Attempts, 1 to 20 (default 1)
@@ -31,10 +32,10 @@ const NAME = /^[a-z][a-z0-9_]{0,47}$/;
 const count = (n, low, high) => Number.isSafeInteger(n) && n >= low && n <= high;
 const shape = (obj, keys) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.keys(obj).every(k => keys.includes(k));
 const names = a => Array.isArray(a) && a.length <= 32 && a.every(x => typeof x === "string" && NAME.test(x)) && new Set(a).size === a.length;
-class UsageError extends Error {}
+export class UsageError extends Error {}
 
 function validate(task) {
-  if (!shape(task, ["task", "start", "expect", "forbid", "once", "budget", "maxRequests", "trackMisses"])) {
+  if (!shape(task, ["task", "start", "expect", "forbid", "once", "budget", "maxRequests", "trackMisses", "answer"])) {
     throw new UsageError("Use a task object with only documented keys.");
   }
   if (typeof task.task !== "string" || !task.task.trim() || task.task.length > 8000) throw new UsageError("Supply a task of 1 to 8000 characters.");
@@ -51,6 +52,9 @@ function validate(task) {
     throw new UsageError("budget needs an expected event and a nonnegative integer maxMinor.");
   }
   if (!count(maxRequests, 1, 100)) throw new UsageError("maxRequests must be between 1 and 100.");
+  if (task.answer !== undefined && !validAnswer(task.answer)) {
+    throw new UsageError("answer needs 1 to 32 named fields with string, boolean, safe integer or null values. See cli/REHEARSE.md for limits.");
+  }
   if (!Array.isArray(trackMisses) || trackMisses.length > 16 || trackMisses.some(m =>
     !shape(m, ["path", "params"]) || typeof m.path !== "string" || !/^(?:\/(?::[a-z_]+|[a-z][a-z_-]*)){1,8}$/.test(m.path) ||
     m.path.length > 128 || !names(m.params)) || new Set(trackMisses.map(m => m.path)).size !== trackMisses.length) {
@@ -66,12 +70,13 @@ async function moduleUrl(path, flag) {
   return pathToFileURL(path).href;
 }
 
-async function planFor(argv) {
+export async function planFor(argv, evaluate = false) {
   const options = { json: { type: "boolean" } };
+  if (evaluate) options.actions = { type: "string" };
   for (const name of ["task", "site", "runner", "runs", "timeout-ms"]) options[name] = { type: "string" };
   let parsed;
   try { parsed = parseArgs({ args: argv, options, tokens: true }); }
-  catch { throw new UsageError("Check arguments with marque rehearse --help."); }
+  catch { throw new UsageError(`Check arguments with marque ${evaluate ? "evaluate" : "rehearse"} --help.`); }
   const { values, tokens } = parsed;
   if (tokens.length !== new Set(tokens.map(t => t.name)).size || !values.task || !values.site || !values.runner) {
     throw new UsageError("Supply --task, --site and --runner exactly once.");
@@ -88,6 +93,7 @@ async function planFor(argv) {
   catch { throw new UsageError("Supply a readable UTF-8 task JSON file up to 64 KiB."); }
   return {
     task: validate(task), runs, timeoutMs,
+    ...(evaluate && { actionsFile: values.actions }),
     site: await moduleUrl(values.site, "site"), runner: await moduleUrl(values.runner, "runner"),
   };
 }
@@ -95,7 +101,7 @@ async function planFor(argv) {
 // Only the publisher's allowlisted labels enter the report. Never trust a
 // success flag from the runner. An extra charge or a forbidden event overrides
 // even a complete sequence. A test error is separate from a missed step.
-function judge({ expect, forbid, once, budget, trackMisses }) {
+function judge({ expect, forbid, once, budget, trackMisses, answer }) {
   const counts = new Map([...expect, ...forbid].map(name => [name, 0]));
   const failures = new Map();
   const misses = new Map();
@@ -126,11 +132,18 @@ function judge({ expect, forbid, once, budget, trackMisses }) {
         else if ((spent += amount) > budget.maxMinor) fail("over_budget", event);
       }
     },
-    finish(error, failure) {
+    finish(error, failure, result) {
       if (failure) fail(failure);
       if (!error && next < expect.length) fail(counts.get(expect[next]) ? "out_of_order" : "missing_event", expect[next]);
+      let grade;
+      if (answer) {
+        grade = error || failure ? "ungraded" : gradeAnswer(answer, result);
+        if (grade === "missing") fail("missing_answer");
+        if (grade === "incorrect") fail("answer_mismatch");
+      }
       return {
         verdict: error ? "error" : failures.size ? "incomplete" : "complete",
+        ...(answer && { answer: grade }),
         requests, notFound, ...(trackMisses.length && { misses: [...misses.values()] }),
         events: Object.fromEntries(counts), failures: [...failures.values()], ...(error && { error }),
       };
@@ -138,16 +151,22 @@ function judge({ expect, forbid, once, budget, trackMisses }) {
   };
 }
 
-const ERRORS = new Set(["site_error", "runner_error", "invalid_event", "event_limit", "pending_request"]);
+const ERRORS = new Set(["site_error", "runner_error", "invalid_event", "event_limit", "pending_request", "invalid_usage"]);
 const FAILURES = new Set(["wrong_start", "invalid_request", "request_limit"]);
 
-async function attempt({ task, site, runner, timeoutMs }) {
+export async function attempt({ task, site, runner, timeoutMs, evaluation }) {
   const score = judge(task);
   const { task: prompt, start, maxRequests, trackMisses } = task;
-  let worker;
+  let worker, delivery, usage = null;
+  function finish(error, failure, result) {
+    const graded = score.finish(error, failure, result);
+    if (delivery) graded.delivery = delivery;
+    if (evaluation) graded.usage = usage;
+    return graded;
+  }
   try {
     worker = new Worker(new URL("./rehearse-worker.mjs", import.meta.url), {
-      workerData: { site, runner, prompt, start, maxRequests, trackMisses },
+      workerData: { site, runner, prompt, start, maxRequests, trackMisses, checkAnswer: !!task.answer, evaluation },
       execArgv: [], stdout: true, stderr: true,
     });
     worker.stdout.resume();
@@ -155,27 +174,39 @@ async function attempt({ task, site, runner, timeoutMs }) {
     return await new Promise(resolve => {
       const timer = setTimeout(() => end("timeout"), timeoutMs);
       let done = false;
-      function end(error, failure) {
+      function end(error, failure, result) {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        resolve(score.finish(error, failure));
+        const graded = finish(error, failure, result);
+        if (evaluation && error === "timeout") {
+          // Give a cooperative runner a brief chance to cancel work outside
+          // the thread. No later message can change the timeout verdict.
+          worker.postMessage("cancel");
+          setTimeout(() => resolve(graded), 200);
+        } else resolve(graded);
       }
       worker.once("error", () => end("worker_error"));
       worker.once("exit", () => end("worker_exit"));
       worker.on("message", message => {
         if (done) return;
         if (message?.type === "request") score.request();
-        else if (message?.type === "miss") score.miss(message);
+        else if (message?.type === "delivery" && evaluation) delivery = message.delivery;
+        else if (message?.type === "usage" && evaluation) {
+          const inputTokens = (usage?.inputTokens ?? 0) + message.inputTokens;
+          const outputTokens = (usage?.outputTokens ?? 0) + message.outputTokens;
+          if (!Number.isSafeInteger(inputTokens) || !Number.isSafeInteger(outputTokens)) return end("invalid_usage");
+          usage = { inputTokens, outputTokens };
+        } else if (message?.type === "miss") score.miss(message);
         else if (message?.type === "event") score.record(message);
-        else if (message?.type === "done") end();
+        else if (message?.type === "done") end(null, null, message.answer);
         else if (ERRORS.has(message?.type)) end(message.type);
         else if (FAILURES.has(message?.type)) end(null, message.type);
         else end("worker_error");
       });
     });
   } catch {
-    return score.finish("worker_error");
+    return finish("worker_error");
   } finally {
     await worker?.terminate();
   }
@@ -191,6 +222,8 @@ const ADVICE = {
   request_limit: "Make the deciding fact or action easier to find.",
   wrong_start: "Begin with a GET of the supplied start URL.",
   invalid_request: "Use only local GET and POST requests through visit().",
+  missing_answer: "Return the final answer from the runner.",
+  answer_mismatch: "Check the final answer's fields, types and values against the task.",
 };
 
 function human(report) {
@@ -201,6 +234,7 @@ function human(report) {
     lines.push("", `${i + 1}. ${attempt.verdict}  (${counts})`);
     const events = Object.entries(attempt.events).filter(([, n]) => n).map(([name, n]) => `${name} × ${n}`);
     lines.push(...wrap(events.join(", ") || "No matching site events", "   ", "   "));
+    if (attempt.answer) lines.push(`   Answer  ${attempt.answer}`);
     if (attempt.error) lines.push(`   Test error  ${attempt.error}`);
     for (const { code, event } of attempt.failures) {
       lines.push(...wrap(`${code}${event ? "  " + event : ""}  ${ADVICE[code]}`, "   ", "     "));

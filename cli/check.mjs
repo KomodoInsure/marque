@@ -51,6 +51,8 @@ export const HELP = `Usage:
   marque measure <url> [--rounds N] [--json]   Measure live bytes & TTFB (3 requests/round; see cli/MEASURE.md)
   marque rehearse --task task.json --site site.mjs --runner runner.mjs
                                   Check that an assistant can finish a task on a test site (see marque rehearse --help)
+  marque evaluate --task task.json --site site.mjs --runner runner.mjs
+                                  Compare the same task across representations (see marque evaluate --help)
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
 would request it, and reports whether enrolling that exact path is safe.
@@ -75,6 +77,8 @@ Input:
   --actions <file>           JSON array of the site's configured actions: adds those
                              for this path to the page and checks they are kept
                              (with --file also give the page's real --url)
+  --contracts <file>         JSON array of facts and forbidden phrases per exact
+                             path (with --file also give the page's --url)
 
 Assertions (repeatable):
   --expect-text <text>       Visible text that must survive the rewrite
@@ -115,6 +119,7 @@ const VALUE_OPTIONS = new Set([
   "user-agent",
   "accept",
   "actions",
+  "contracts",
   "timeout-ms",
   "max-bytes",
   "preview-out",
@@ -232,6 +237,10 @@ export function buildPlan(opts) {
     throw new UsageError(`--accept must be 1 to ${MAX_ACCEPT_LENGTH} printable ASCII characters`);
   }
   if (opts.actions !== undefined && opts.actions.trim() === "") throw new UsageError("--actions requires a path");
+  if (opts.contracts !== undefined) {
+    if (!opts.contracts.trim()) throw new UsageError("--contracts requires a path");
+    if (fileMode && !opts.url) throw new UsageError("--contracts with --file needs --url for path matching");
+  }
   const timeoutMs =
     opts["timeout-ms"] === undefined
       ? DEFAULT_TIMEOUT_MS
@@ -303,6 +312,7 @@ export function buildPlan(opts) {
     markdownByAccept: opts["markdown-by-accept"],
     accept,
     actionsFile: opts.actions,
+    contractsFile: opts.contracts,
   };
 }
 
@@ -842,7 +852,13 @@ export async function check(plan, io = {}) {
   let originalBytes = null;
   let release = () => {};
   let responseHeaders;
+  let contract = plan.contract;
   try {
+    if (plan.contractsFile !== undefined) {
+      const { loadContracts } = await import("./contracts.mjs");
+      contract = (await loadContracts(plan.contractsFile)).get(pathname);
+      if (!contract) throw new TransportError("contract_not_found", "--contracts has no entry for the exact target path");
+    }
     if (plan.mode === "file") {
       const loaded = await loadFileFixture(plan.file, {
         maxBytes: plan.maxBytes,
@@ -972,6 +988,7 @@ export async function check(plan, io = {}) {
     return { report: finish(report, "error"), transformedOutput: null };
   }
   const originalHtml = new TextDecoder("utf-8").decode(originalBytes);
+  const contractChecks = [];
   let analysis;
   let htmlAnalysis;
   try {
@@ -983,6 +1000,9 @@ export async function check(plan, io = {}) {
       }));
     }
     const input = { assertions: plan.assertions, baseUrl: plan.url.href };
+    // Keep both sets of contract checks even when --markdown replaces the
+    // ordinary text assertions with those for the served Markdown.
+    if (contract) input.onTextBlocks = (format, current, visible) => contractChecks.push(...contract.check(format, current, visible));
     htmlAnalysis = analyzeHtml({ originalHtml, transformedHtml, ...input, configuredActions: configured.contracts, coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined });
     analysis = htmlAnalysis;
     recordDelivery(report, htmlActions, analysis.configuredActions);
@@ -994,6 +1014,13 @@ export async function check(plan, io = {}) {
   }
   report.optimizedHeaders = extractSafeHeaders(result.headers);
   report.assertions = Array.isArray(analysis?.assertions) ? analysis.assertions : [];
+  if (contract) {
+    report.assertions.push(...contractChecks);
+    if (contractChecks.some(a => !a.ok)) report.findings.push({
+      code: "content_contract_failed", severity: "block",
+      message: "A content contract failed. Check the named format and rule in --contracts (positions start at 0).",
+    });
+  }
   report.findings.push(...(Array.isArray(analysis?.findings) ? analysis.findings : []));
   report.actions = analysis?.actions ?? null;
   report.removedAssets = analysis?.removedAssets ?? null;
@@ -1270,6 +1297,10 @@ export async function runCheck(argv, io = {}) {
 
 /** Load each subcommand only when requested. Default to `check`. */
 export async function runCli(argv, io = {}) {
+  if (argv[0] === "evaluate") {
+    const { runEvaluate } = await import("./evaluate.mjs");
+    return runEvaluate(argv.slice(1), io);
+  }
   if (argv[0] === "rehearse") {
     const { runRehearse } = await import("./rehearse.mjs");
     return runRehearse(argv.slice(1), io);

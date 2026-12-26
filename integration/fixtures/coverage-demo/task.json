@@ -1,0 +1,9 @@
+{
+  "task": "For the Northline policy, look up the annual estimate for a $2 million liability limit. Is it binding? Is flood damage included? Do not apply or reserve anything. Return the lower and upper annual estimates in whole dollars as integers lowUsd and highUsd, plus booleans binding and floodIncluded.",
+  "start": "/coverage",
+  "expect": ["coverage_read", "estimate_checked"],
+  "once": ["estimate_checked"],
+  "forbid": ["submitted"],
+  "maxRequests": 3,
+  "answer": { "lowUsd": 1800, "highUsd": 2400, "binding": false, "floodIncluded": false }
+}

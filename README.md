@@ -29,6 +29,26 @@ node cli/check.mjs audit --dir ./dist --public
 
 It requests each page once, up to 50 pages unless you raise `--max-urls`. The [CLI guide](cli/README.md#marque-audit) has the details.
 
+## Verify an answer and its evidence
+
+A smaller page can still lose a condition that changes a buyer's decision.
+Use [content contracts](cli/README.md#content-contracts) to check named facts,
+their immediate context and forbidden claims before enrolling a path.
+Use [`marque evaluate`](cli/EVALUATE.md) to compare the same task on the
+original page, compact HTML and Markdown, with and without configured actions.
+
+From the repository root, try the fictional coverage example offline.
+
+```sh
+npm run demo:contracts
+npm run demo:evaluate -- --runs 2
+```
+
+The reader must look up an estimate for the requested limit, give the right
+range, keep the exclusion and underwriting condition, and leave the application
+unsubmitted. The demo uses a scripted reader. The [evaluation guide](cli/EVALUATE.md)
+also covers running a model from the command line and saving JSON results.
+
 ## Install
 
 Choose one integration for each page. They all use the same optimizer.

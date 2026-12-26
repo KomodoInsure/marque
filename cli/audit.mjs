@@ -18,6 +18,7 @@ import { isActionSite, readConfiguredActions, redactUrlPath } from "./analyze.mj
 import {
   DEFAULT_TIMEOUT_MS, DEFAULT_USER_AGENT, EXIT_CODES, UsageError, buildPlan, check, loadActionsConfig, parseArgs, parseIntStrict, withSavings,
 } from "./check.mjs";
+import { loadContracts } from "./contracts.mjs";
 import { change, clean, fmtInt, formatJson, plural, reviewsOf, sanitize, section, table, wrap } from "./format.mjs";
 import { DEFAULT_FILE_URL, TransportError, fetchText, loadTextFile, parseTargetUrl, readTextStream } from "./transport.mjs";
 
@@ -60,6 +61,7 @@ Options:
   --markdown           Also check the Markdown a reader can ask for
   --markdown-by-accept With --markdown, also for clients that are not named readers
   --actions <file>     JSON array of the site's configured actions
+  --contracts <file>   Require every path in this JSON file to pass its checks
   --user-agent <ua>    Reader User-Agent (default "${DEFAULT_USER_AGENT}")
   --concurrency <n>    Pages checked at once, 1..${MAX_CONCURRENCY} (default ${DEFAULT_CONCURRENCY})
   --max-urls <n>       Pages checked in total, 1..${MAX_MAX_URLS} (default ${DEFAULT_MAX_URLS})
@@ -71,7 +73,8 @@ Options:
   -h, --help           Show this help
 
 Exit codes:
-  0  at least one page passed and none failed with an error
+  0  at least one page passed, none errored and every contracted path passed
+  1  also when a contracted path is missing or did not pass (unless an error)
   1, 2, 3  no page passed: some were blocked (1), else some need review (2),
            else all were bypassed (3)
   4  a page or the input failed with an error (passing paths are still listed)
@@ -86,7 +89,7 @@ Examples:
 // Arguments
 
 const VALUE_OPTIONS = new Set([
-  "urls", "sitemap", "dir", "url-origin", "actions", "user-agent", "concurrency", "max-urls", "timeout-ms", "max-bytes",
+  "urls", "sitemap", "dir", "url-origin", "actions", "contracts", "user-agent", "concurrency", "max-urls", "timeout-ms", "max-bytes",
 ]);
 const FLAG_OPTIONS = new Set(["public", "markdown", "markdown-by-accept", "json", "emit-paths", "help"]);
 
@@ -160,6 +163,7 @@ function buildAuditPlan({ values, flags }) {
     base,
     page: buildPlan(parseArgs(args)),
     actionsFile: values.get("actions"),
+    contractsFile: values.get("contracts"),
     concurrency: integer("concurrency", DEFAULT_CONCURRENCY, MAX_CONCURRENCY),
     maxUrls: integer("max-urls", DEFAULT_MAX_URLS, MAX_MAX_URLS),
     json: flags.has("json"),
@@ -461,7 +465,8 @@ function summarizePage(path, report, { markdown }) {
 
 async function auditPage(plan, { url, file }, actions, io) {
   const path = redactUrlPath(url.href);
-  const pagePlan = { ...plan.page, url, file, urlGiven: true, ...(actions !== undefined && { actions }) };
+  const contract = plan.contracts?.get(url.pathname);
+  const pagePlan = { ...plan.page, url, file, urlGiven: true, contract, ...(actions !== undefined && { actions }) };
   try {
     const { report } = await check(pagePlan, { fetch: io.fetch });
     if (report.error?.code === "invalid_actions_config") report.error.code = refusedActionsCode(url, actions);
@@ -517,13 +522,21 @@ const isUsablePath = path => redactUrlPath(path) === path && !/\/\/|\*|%(?![0-9a
  * passed are counted: `withheldPaths` can't be enrolled or shown in full, and
  * `uncheckedPaths` are also listed on an origin that --max-urls left out.
  */
-function recommend(results, unchecked) {
+function recommend(results, unchecked, contracts) {
   const passed = new Map();
   for (const { url, summary } of results) passed.set(url.pathname, (passed.get(url.pathname) ?? true) && summary.verdict === "pass");
   const paths = [...passed].filter(([, ok]) => ok).map(([path]) => path).sort(byCodeUnit);
   const usable = paths.filter(isUsablePath);
   const recommendedPaths = usable.filter(path => !unchecked.has(path));
-  return { recommendedPaths, withheldPaths: paths.length - usable.length, uncheckedPaths: usable.length - recommendedPaths.length };
+  const recommendations = { recommendedPaths, withheldPaths: paths.length - usable.length, uncheckedPaths: usable.length - recommendedPaths.length };
+  if (contracts) {
+    // Even if some page passed, the operator cannot rely on this audit when
+    // a contracted route was omitted, truncated or failed on another origin.
+    const unmet = [];
+    for (const [path, { index }] of contracts) if (!passed.get(path) || unchecked.has(path)) unmet.push(index);
+    recommendations.contracts = { total: contracts.size, unmet };
+  }
+  return recommendations;
 }
 
 /** An error anywhere decides, then any pass, then the closest any page came to one. */
@@ -531,8 +544,9 @@ function overallVerdict(counts) {
   return ["error", "pass", "blocked", "review"].find(verdict => counts[verdict] > 0) ?? "bypass";
 }
 
-function nextActionFor({ counts, simulated, recommendedPaths, uncheckedPaths }) {
+function nextActionFor({ counts, simulated, recommendedPaths, uncheckedPaths, contracts }) {
   const errors = counts.error > 0 ? "Some pages could not be checked: fix those errors and re-run. " : "";
+  if (contracts?.unmet.length) return `${errors}Include every path from --contracts and run marque check --contracts on each that did not pass.`;
   if (recommendedPaths.length === 0 && uncheckedPaths > 0) return `${errors}Nothing to enroll yet: raise --max-urls or audit one origin at a time, so that every page with a path is checked.`;
   if (recommendedPaths.length === 0) return `${errors}Nothing to enroll yet: run marque check on a page to see what holds it back.`;
   const confirm = simulated
@@ -548,6 +562,7 @@ async function runPlan(plan, io) {
   let unchecked;
   try {
     actions = await loadActions(plan.actionsFile); // a refused configuration never causes a request
+    if (plan.contractsFile !== undefined) plan.contracts = await loadContracts(plan.contractsFile);
     ({ pages, input: report.input, unchecked } = await READERS[plan.mode](plan, io));
     if (pages.length === 0) throw new TransportError("no_pages", "the input has no page to audit");
   } catch (err) {
@@ -558,7 +573,8 @@ async function runPlan(plan, io) {
   const results = await mapLimit(pages, plan.concurrency, page => auditPage(plan, page, actions, io));
   const summaries = results.map(({ summary }) => summary).sort(rankPages);
   const counts = Object.fromEntries(VERDICTS.map(verdict => [verdict, summaries.filter(page => page.verdict === verdict).length]));
-  const verdict = overallVerdict(counts);
+  const recommendations = recommend(results, unchecked, plan.contracts);
+  const verdict = counts.error === 0 && recommendations.contracts?.unmet.length ? "blocked" : overallVerdict(counts);
   Object.assign(report, {
     verdict,
     exitCode: EXIT_CODES[verdict],
@@ -571,7 +587,7 @@ async function runPlan(plan, io) {
     topFindings: countFindings(summaries),
     ...(actions !== undefined && { configuredActions: matchActions(actions, pages) }),
     pages: summaries,
-    ...recommend(results, unchecked),
+    ...recommendations,
   });
   report.nextAction = nextActionFor(report);
   return report;
@@ -602,10 +618,17 @@ function inputSection(r) {
     ["Not audited", input.overLimit > 0 ? `${fmtInt(input.overLimit)} over the --max-urls limit (at most ${MAX_MAX_URLS})` : ""],
     ["Origins", input.origins > 1 ? `${fmtInt(input.origins)}; a path is recommended only if it passed on each one listed` : ""],
     ["Actions", actionsText(r.configuredActions)],
+    ["Contracts", r.contracts ? contractsText(r.contracts) : ""],
   ]);
 }
 
 const MAX_HUMAN_POSITIONS = 10;
+
+function contractsText({ total, unmet }) {
+  if (!unmet.length) return `${total} of ${total} passed`;
+  const indexes = unmet.slice(0, MAX_HUMAN_POSITIONS).join(", ") + (unmet.length > MAX_HUMAN_POSITIONS ? ", ..." : "");
+  return `${unmet.length} of ${total} paths missing or did not pass (counting from 0: ${indexes})`;
+}
 
 /** Only positions: the configured paths themselves are never repeated. */
 function actionsText(configured) {
@@ -698,6 +721,7 @@ function writeReport(report, plan, { stdout, stderr }) {
       withheldPaths > 0 && `${withheldPaths} withheld`,
       uncheckedPaths > 0 && `${uncheckedPaths} left out (not checked on every origin)`,
       configuredActions?.unmatched.length > 0 && unmatchedText(configuredActions),
+      report.contracts?.unmet.length > 0 && contractsText(report.contracts),
       simulated && "simulated public responses",
     ].filter(Boolean);
     stderr.write(`${headline(report)}: ${notes.join(", ")}\n`);

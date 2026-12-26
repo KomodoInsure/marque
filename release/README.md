@@ -25,7 +25,8 @@ npm pack                          # optional: marque-0.4.0.tgz in the current di
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`, `audit.mjs`,
 `report.mjs`, `analyze.mjs`, `format.mjs`, `headers.mjs`, `measure.mjs`, `transport.mjs`,
-`rehearse.mjs`, `rehearse-worker.mjs`, `README.md`, `MEASURE.md`, `REHEARSE.md`),
+`rehearse.mjs`, `rehearse-worker.mjs`, `rehearse-answer.mjs`, `contracts.mjs`, `evaluate.mjs`,
+`README.md`, `MEASURE.md`, `REHEARSE.md`, `EVALUATE.md`),
 the Markdown converter (`core/markdown.mjs`), the form reader and configured actions (`core/actions.mjs`), the `Accept` negotiation module
 (`core/negotiation.mjs`), agent detection (`core/agents.mjs`) and
 their tests (`core/markdown.test.mjs`, `actions.test.mjs`, `declared-actions.test.mjs`, `negotiation.test.mjs`, `optimize-markdown.test.mjs`,
@@ -194,7 +195,7 @@ The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICEN
 `analytics/*.mjs` (`index`, `schema`, `sinks`, `http`, `queue`, `redis`, `aws`, `postgres`, `ingress`,
 `posthog`), `analytics/README.md`,
 `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/*.mjs`,
-`cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, the five Vercel overlay modules (`adapters/vercel/overlay.mjs`,
+`cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, `cli/EVALUATE.md`, the five Vercel overlay modules (`adapters/vercel/overlay.mjs`,
 `adapters/vercel/prebuilt-bundle.mjs`, `adapters/vercel/prebuilt-runtime.mjs`, `adapters/vercel/rewrites.mjs`,
 `adapters/vercel/contracts.mjs`) and their guide `adapters/vercel/PREBUILT-ACTIONS.md`, and the host icons and their credits, listed by exact name in
 `package.json` (`assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
@@ -378,6 +379,7 @@ committed yet are included and nothing else is:
   `analytics-vercel-posthog-direct.test.mjs`, `agent-observation.test.mjs`, `check-agents.test.mjs`,
   `check-configured-actions.test.mjs`, `check-action-availability.test.mjs`, `configured-actions.test.mjs`,
   `ACTION_HANDOFF.md`, `action-handoff.test.mjs`, `fixtures/action-handoff-site.mjs`, `rehearse.test.mjs`,
+  `fixtures/coverage-demo/`, `contracts.test.mjs`, `evaluate.test.mjs`, `rehearse-answer.test.mjs`,
   `fixtures/stock-site.mjs`, `fixtures/stock-task.json`, `fixtures/text-reader.mjs` and `report-actions.test.mjs`
 - `examples/agent-discovery/` and `examples/agent-discovery/browser/`
 - `examples/agent-observation/`: only `README.md`, `schema.mjs`, `handler.mjs`, `server.mjs` and

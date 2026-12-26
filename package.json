@@ -53,6 +53,7 @@
     "cli/README.md",
     "cli/MEASURE.md",
     "cli/REHEARSE.md",
+    "cli/EVALUATE.md",
     "CONTRIBUTING.md",
     "assets/hosts/README.md",
     "assets/hosts/aws.svg",
@@ -65,6 +66,8 @@
   ],
   "scripts": {
     "demo": "node integration/demo.mjs",
+    "demo:evaluate": "node cli/check.mjs evaluate --task integration/fixtures/coverage-demo/task.json --site integration/fixtures/coverage-demo/origin.mjs --runner integration/fixtures/coverage-demo/reader.mjs --actions integration/fixtures/coverage-demo/actions.json",
+    "demo:contracts": "node cli/check.mjs audit --dir integration/fixtures/coverage-demo --public --contracts integration/fixtures/coverage-demo/contracts.json --url-origin https://rehearse.example --markdown --actions integration/fixtures/coverage-demo/actions.json",
     "demo:analytics": "node integration/analytics-demo.mjs",
     "release:package": "node scripts/release-package.mjs",
     "release:source": "node scripts/release-source.mjs",

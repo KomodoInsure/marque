@@ -30,6 +30,7 @@ const appPricing = {
   html: `<!DOCTYPE html><html lang="en"><head><meta charSet="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>${nextHead()}<title>Pricing | Quillon</title><meta name="description" content="Plans for teams of every size."/><link rel="canonical" href="https://quillon.example/pricing"/><script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Quillon Team","offers":{"@type":"Offer","price":"49","priceCurrency":"USD"}}</script></head><body class="font-sans antialiased"><div hidden=""><!--$--><!--/$--></div>${nav}<main class="mx-auto"><h1 class="text-5xl">Pricing that scales with your team</h1><p>Billed annually. Prices exclude tax.</p><section class="grid grid-cols-3">${plan("Starter", 19, "For small teams.", ["Up to <!-- -->5<!-- --> editors", "10 GB storage", "!SCIM provisioning"])}${plan("Team", 49, "For growing teams.", ["Unlimited editors", "SAML SSO", "250 GB storage"])}<div class="rounded-3xl p-8"><h3>Enterprise</h3><p class="mt-6">Custom</p><a href="/contact-sales">Talk to sales</a></div></section><section><h2>Compare plans</h2><table class="w-full"><caption class="sr-only">Pricing plan comparison</caption><thead><tr><th scope="col"><span class="sr-only">Feature</span></th><th scope="col">Starter</th><th scope="col">Team</th><th scope="col">Enterprise</th></tr></thead><tbody><tr><th scope="colgroup" colSpan="4">Security</th></tr>${row("SAML SSO", "role", false, true, true)}${row("Audit log", "label", false, true, true)}${row("Data residency", "title", false, false, true)}${row("Priority support", "sr", false, true, true)}${row("Storage", "", "10 GB", "250 GB", "Unlimited")}</tbody></table></section><section><h2>Frequently asked questions</h2>${accordion("Can I switch plans later?", "Yes. Changes are prorated to the day.", 1)}${accordion("Do you offer refunds?", "Annual plans can be refunded within 30 days.", 2)}</section></main><footer><p>© <!-- -->2026<!-- --> Quillon, Inc.</p><a href="/legal/terms">Terms</a></footer>${nextChunks()}${rscPayload(["Pricing that scales with your team", "Starter", "Team", "Enterprise", "$19", "$49"])}</body></html>`,
   facts: ["$19/seat/mo", "$49/seat/mo", "Billed annually. Prices exclude tax.", "Up to 5 editors", "Can I switch plans later?", "Do you offer refunds?", "Annual plans can be refunded within 30 days."],
   lines: [
+    "- Not included SCIM provisioning",
     "| **SAML SSO** | Not included | Included | Included |",
     "| **Audit log** | Not included | Included | Included |",
     "| **Data residency** | Not included | Not included | Included |",
@@ -38,7 +39,6 @@ const appPricing = {
     "### Can I switch plans later?",
   ],
   links: ["/signup?plan=team", "/contact-sales", "/legal/terms"],
-  gaps: [{ text: "Not included SCIM provisioning", why: "The label of an <svg> without role=\"img\" is read only in table cells that would be empty. In a list, a crossed-out feature reads like an included one." }],
 };
 
 const DESKTOP_CSS = "@media (min-width:768px){.md\\:hidden{display:none}.md\\:block{display:block}}.hidden{display:none}";

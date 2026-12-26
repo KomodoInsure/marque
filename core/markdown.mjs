@@ -42,6 +42,9 @@ const TABLE = words("table");
 
 // Skipped elements that role="img" can turn into a labelled picture.
 const GRAPHICS = words("svg math canvas object");
+const canHaveQualifier = node => node.name === "li" || Boolean(node.attrs["data-callout-type"]);
+const iconWrapper = node => (node.name === "div" || node.name === "span") && node.attrs.role === undefined;
+const inQualifier = parent => canHaveQualifier(parent) || (iconWrapper(parent) && canHaveQualifier(parent.parent));
 // Form controls take up space on the page, so the text around them is not glued together.
 const CONTROLS = words("input textarea select button");
 const LIVE_ROLES = words("alert log marquee status timer");
@@ -324,7 +327,9 @@ function buildTree(tokens, stats) {
     }
     // Only its accessible name can be rendered, see nameLabelled().
     if (!hidden && GRAPHICS.has(name) && token(node, "role") === "img") attach(parent, node);
-    else if (!hidden && name === "svg" && !parentIsForeign && attrs.role === undefined && open.findOpen(CELLS, TABLE) !== -1) attach(parent, node);
+    else if (!hidden && name === "svg" && !parentIsForeign && attrs.role === undefined && (inQualifier(parent) || open.findOpen(CELLS, TABLE) !== -1)) {
+      attach(parent, node);
+    }
     if (name === "svg" || name === "math") {
       node.foreign = true;
       node.ambiguousBase = false;
@@ -440,9 +445,8 @@ function keptButtons(body, labels, notes) {
  * Give elements that show only a picture their explicit accessible name as text:
  * links (an icon in a call to action) and role="img" (a check mark in a table).
  * Visible content always wins, and the label of a live region is never used.
- * An <svg> without role="img" is taken for decoration, except when it names itself
- * and is all a table cell shows: left out, "Included" and "Not included" would both
- * be an empty cell.
+ * A self-named <svg> without a role can also fill an empty cell or qualify
+ * the text of a list item or a callout.
  * Returns whether the node has any content.
  */
 function nameLabelled(node, base, stats) {
@@ -451,12 +455,22 @@ function nameLabelled(node, base, stats) {
     node.drop = true;
     return false;
   }
+  const icon = canHaveQualifier(node) ? leadingIcon(node) : null;
   let visible = node.ref !== null || (node.name === "img" && !isBlank(cleanText(node.attrs.alt ?? "")));
   for (const child of node.children) {
     if (isText(child)) visible ||= !isBlank(child.replace(ZERO_WIDTH, ""));
     else if (!child.drop && nameLabelled(child, base, stats)) visible = true;
   }
-  if (visible) return true;
+  if (visible) {
+    if (icon) {
+      const prose = collapse(textOf(node).replace(ZERO_WIDTH, "")).trim().toLowerCase();
+      const label = labelOf(icon).toLowerCase();
+      // A leading "No" icon is meaningful even on a feature called "Notifications".
+      const repeated = prose.startsWith(label) && !/^[\p{L}\p{N}\p{M}_]/u.test(prose.slice(label.length));
+      if (prose && !repeated && showLabel(icon, stats)) icon.drop = false;
+    }
+    return true;
+  }
   const isImage = token(node, "role") === "img";
   if ((isImage || (node.name === "a" && resolveUrl(node.attrs.href, base, false) !== null)) && showLabel(node, stats)) return true;
   if (CELLS.has(node.name) && showUnmarkedGraphics(node, stats)) return true;
@@ -476,6 +490,29 @@ function showLabel(node, stats) {
   node.labelled = true;
   stats.visibleCharsBefore += countVisible(label);
   return true;
+}
+
+/**
+ * A leading check or cross can be the only distinction between included and
+ * excluded features. Read the publisher's own name, never the drawing or the
+ * callout type. Accept a single plain wrapper around the icon. When competing
+ * icons disagree (often CSS selects one), leave the whole page in HTML.
+ */
+function leadingIcon(node) {
+  let icon = null;
+  const names = new Set();
+  prefix: for (const child of contentOf(node)) {
+    const group = iconWrapper(child) ? contentOf(child) : [child];
+    for (const part of group) {
+      if (part.name !== "svg") break prefix;
+      const label = labelOf(part);
+      if (!label || part.attrs["aria-labelledby"] !== undefined) continue;
+      names.add(label.toLowerCase());
+      if (part.attrs.role === undefined) icon ??= part;
+    }
+  }
+  if (names.size > 1) throw new Bail("poor_conversion");
+  return icon;
 }
 
 /**
