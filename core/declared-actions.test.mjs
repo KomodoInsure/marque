@@ -39,7 +39,8 @@ const LINDEN = {
 };
 const URL_ = "https://site.example/products";
 const PATH = "/products";
-const ENDPOINT = "https://site.example/api/availability";
+const ORIGIN = "https://site.example";
+const ENDPOINT = `${ORIGIN}/api/availability`;
 const MARK = "<section data-marque-actions>";
 
 const bytes = s => new TextEncoder().encode(s).byteLength;
@@ -52,7 +53,7 @@ const ORIGINAL = page(MAIN, BLOAT);
 
 const project = (html, options = {}) => projectHtmlActions(html, { actions: [AVAILABILITY], url: URL_, ...options });
 const contracts = (actions, url = URL_) => toDeclaredActionContracts(prepareActions(actions), new URL(url).pathname, url);
-const SECTION = renderDeclaredActionsHtml(prepareActions([AVAILABILITY]).actions);
+const SECTION = renderDeclaredActionsHtml(prepareActions([AVAILABILITY]).actions, { origin: ORIGIN });
 
 /** Forms right before `before` and one instruction, with nothing else changed. */
 function assertProjected(html, before, options) {
@@ -90,8 +91,8 @@ test("form-stripping readers get the address, exact choices and limits in the ma
     // A text-only client may discard tags without supplying any spaces.
     const bare = reader.replace(/<[^>]+>/g, "");
     assert.match(bare, /Plan details\s+Check plan fit via GET /);
-    assert.match(bare, /\.\s+Check availability via GET /);
-    assert.match(bare, /north or south\.\s+Every buyer needs/);
+    assert.match(bare, /\]\s+Check availability via GET /);
+    assert.match(bare, /store=\{north\|south\}\s+Every buyer needs/);
     assert.equal(lead.match(/<p data-marque-action>/g).length, 2);
     assert.ok(lead.startsWith("<div><h1>Plan details</h1>"));
     assert.match(lead, /Check plan fit via GET \/plan-fit\/result with required employees = 1 to 100000 in steps of 1/);
@@ -131,6 +132,39 @@ test("the instruction is inert text, keeps exact option codes, and has to fit al
   assert.equal(project(CLEAN, { ...options, maxBytes: bytes(html) }).html, html);
 });
 
+test("the instruction ends with the full address and the values each field takes", () => {
+  const address = (fields, url = URL_) => {
+    const { html, changed } = project(CLEAN, { actions: [{ ...AVAILABILITY, fields }], url });
+    assert.ok(changed);
+    const [, text] = html.match(/<p data-marque-action>(.*?)<\/p>/);
+    return text.replaceAll("&amp;", "&").replaceAll("&#39;", "'").split(" Full address, with one value for each field")[1];
+  };
+  const seats = rest => ({ name: "seats", label: "Seats", type: "number", required: true, ...rest });
+  const gift = rest => ({ name: "gift", label: "Gift", type: "checkbox", value: "a b", ...rest });
+  const optional = " and optional parts in [ ]";
+  for (const [fields, expected] of [
+    [AVAILABILITY.fields, `: ${ENDPOINT}?sku={desk|chair}&store={north|south}`],
+    [[select("by", ["price"], { required: true }), seats({ min: 1, max: 30 })], `: ${ENDPOINT}?by=price&seats={1..30}`],
+    [[seats({ min: 1.5 })], `: ${ENDPOINT}?seats={1.5..}`],
+    [[seats({ max: -2 })], `: ${ENDPOINT}?seats={..-2}`],
+    [[seats({ step: 5 })], `: ${ENDPOINT}?seats={number}`],
+    // Required fields come first, so that leaving out every bracket gives a valid address.
+    [[gift(), ...AVAILABILITY.fields], `${optional}: ${ENDPOINT}?sku={desk|chair}&store={north|south}[&gift=a%20b]`],
+    [[select("by", ["price", "date"]), gift({ required: true })], `${optional}: ${ENDPOINT}?gift=a%20b[&by={price|date}]`],
+    [[select("by", ["price", "date"]), gift()], `${optional}: ${ENDPOINT}?[by={price|date}][&gift=a%20b]`],
+    // A value never passes for the notation, for a second parameter or for the end of the address.
+    [[select("by", ["a|b", "{c}", "[&d=1]", "e f", "R&D", "é#?"], { required: true })], `: ${ENDPOINT}?by={a%7Cb|%7Bc%7D|%5B%26d%3D1%5D|e%20f|R%26D|%C3%A9%23%3F}`],
+    // Fifty short codes fit. A longer list is only in the sentence, and its field's name stands for it.
+    [[select("state", Array.from({ length: 50 }, (_, i) => `s${i + 10}`), { required: true })], `: ${ENDPOINT}?state={${Array.from({ length: 50 }, (_, i) => `s${i + 10}`).join("|")}}`],
+    [[select("state", ["x".repeat(100), "y".repeat(99)], { required: true })], `: ${ENDPOINT}?state={${"x".repeat(100)}|${"y".repeat(99)}}`],
+    [[select("state", ["x".repeat(100), "y".repeat(100)], { required: true })], `: ${ENDPOINT}?state={state}`],
+  ]) assert.equal(address(fields), expected);
+  // It is the page's stated address, not one the request or the page itself names.
+  assert.equal(address(AVAILABILITY.fields, "http://localhost:8080/products"), ": http://localhost:8080/api/availability?sku={desk|chair}&store={north|south}");
+  // Contracts carry their origin. An action as configured does not, and never gets a made-up one.
+  assert.throws(() => renderDeclaredActionsHtml(prepareActions([AVAILABILITY]).actions), TypeError);
+});
+
 test("builders verify the plain instructions against the finished controls, including their bounds", () => {
   const actions = [{ ...AVAILABILITY, fields: [{ name: "seats", label: "Seats", type: "number", min: 1, max: 30, default: 5 }] }];
   const { html, diagnostic: snapshot } = project(CLEAN, { actions });
@@ -140,6 +174,9 @@ test("builders verify the plain instructions against the finished controls, incl
   assert.equal(check(html), null);
   for (const edited of [
     html.replace("via GET", "via POST"),
+    html.replace("https://site.example/api/availability?", "https://other.example/api/availability?"),
+    html.replace("seats={1..30}", "seats={1..70}"),
+    html.replace(/ Full address[^<]*/, ""),
     html.replace('max="30"', 'max="70"'),
     html.replace('value="5"', 'value="9"'),
     html.replace("<p data-marque-action>", "<p hidden data-marque-action>"),
@@ -417,7 +454,7 @@ test("both formats are read back as exactly the declared contract", () => {
     const { actions } = prepareActions([action]);
     const [expected] = contracts([action], url);
     for (const asciiOnly of [false, true]) {
-      const html = renderDeclaredActionsHtml(actions, { asciiOnly });
+      const html = renderDeclaredActionsHtml(actions, { asciiOnly, origin: ORIGIN });
       if (asciiOnly) assert.doesNotMatch(html, /[^\u0000-\u007f]/);
       assert.doesNotMatch(html, /\s(?:id|for|style|class)=/, "nothing that could clash with the page");
       const extracted = extractActions(html, { url });
@@ -428,7 +465,7 @@ test("both formats are read back as exactly the declared contract", () => {
     const [fromMarkdown] = parseMarkdownActions(renderActions([expected]));
     assert.equal(compareActionContracts(expected, fromMarkdown), null);
     assert.deepEqual(fromMarkdown, JSON.parse(JSON.stringify(expected)));
-    assert.equal(renderDeclaredActionsHtml([expected]), renderDeclaredActionsHtml(actions.map(({ submit, ...rest }) => rest)), "contracts render like their actions");
+    assert.equal(renderDeclaredActionsHtml([expected]), renderDeclaredActionsHtml(actions.map(({ submit, ...rest }) => rest), { origin: ORIGIN }), "contracts render like their actions");
   }
   assert.equal(renderDeclaredActionsHtml([]), "");
 });
@@ -444,14 +481,15 @@ test("a declared action has the contract of the form a site would write", () => 
 
 test("the HTML is small, relative and exact", () => {
   assert.equal(
-    renderDeclaredActionsHtml(prepareActions([{ ...AVAILABILITY, description: "Compare", fields: [select("sku", ["desk"], { required: true }), select("by", ["a", "b"], { default: "b" }), numeric({ min: 0, default: 2 })[0].fields[0], { name: "c", label: "C", type: "checkbox", checked: true }] }]).actions),
+    renderDeclaredActionsHtml(prepareActions([{ ...AVAILABILITY, description: "Compare", fields: [select("sku", ["desk"], { required: true }), select("by", ["a", "b"], { default: "b" }), numeric({ min: 0, default: 2 })[0].fields[0], { name: "c", label: "C", type: "checkbox", checked: true }] }]).actions, { origin: ORIGIN }),
     '<section data-marque-actions><h2>Actions</h2><form method="get" action="/api/availability"><h3>Check availability</h3><p>Compare</p>' +
       '<p><label>sku <select name="sku" required><option value="" disabled selected>Select</option><option value="desk">desk</option></select></label></p>' +
       '<p><label>by <select name="by"><option value="a">a</option><option value="b" selected>b</option></select></label></p>' +
       '<p><label>N <input type="number" name="n" min="0" value="2"></label></p>' +
       '<p><label><input type="checkbox" name="c" value="true" checked> C</label></p>' +
       '<p><button type="submit">Submit</button></p></form></section>' +
-      '\n<p data-marque-action>Check availability via GET /api/availability with required sku = desk, optional by = a or b (default b), optional n = at least 0 in steps of 1 (default 2), optional c = true when checked, omitted otherwise (checked by default).</p>\n',
+      '\n<p data-marque-action>Check availability via GET /api/availability with required sku = desk, optional by = a or b (default b), optional n = at least 0 in steps of 1 (default 2), optional c = true when checked, omitted otherwise (checked by default). ' +
+      'Full address, with one value for each field and optional parts in [ ]: https://site.example/api/availability?sku=desk[&amp;by={a|b}][&amp;n={0..}][&amp;c=true]</p>\n',
   );
 });
 
@@ -883,7 +921,7 @@ test("the line that ends the section never costs a client its actions", async ()
 
   // Elsewhere it is the HTML with the same actions, whether or not that is what is converted.
   const long = sizes(LONG);
-  const form = bytes(renderDeclaredActionsHtml(prepareActions(LONG).actions));
+  const form = bytes(renderDeclaredActionsHtml(prepareActions(LONG).actions, { origin: ORIGIN }));
   for (let size = long.trailing + 1; size <= long.leading + 2; size++) {
     const pad = size - bytes(CLEAN) - form - ' title=""'.length;
     const html = page(MAIN.replace("<main>", `<main title="${"x".repeat(pad)}">`));
@@ -1160,15 +1198,15 @@ test("a reader's Markdown never lacks actions that the HTML has", async () => {
   assert.deepEqual(facts(await serve(noPlace, MD)), ["applied", "applied", "markdown"]);
 });
 
-// Markdown must escape every bracket in the description. HTML names the endpoint twice too.
-const LONG = [{ ...numeric({})[0], description: "[]".repeat(144), endpoint: `/api/${"product-options-".repeat(10)}x` }];
+// Markdown must escape every bracket in the description. HTML names the endpoint once more than Markdown, so it is short.
+const LONG = [{ ...numeric({})[0], description: "[]".repeat(144), endpoint: "/api/x" }];
 const plainMarkdown = html => htmlToMarkdown(compact(html), { url: URL_, originalHtml: html });
 const fullMarkdown = (html, actions) => inspectMarkdown(compact(html), { url: URL_, originalHtml: html, actions }).markdown;
 
 test("Markdown with the actions wins over smaller compact HTML that cannot carry them", async () => {
   // A long list of options is much smaller as Markdown than as a form.
   const many = withField({ options: values(50).map(v => option(v)) });
-  const form = bytes(renderDeclaredActionsHtml(prepareActions(many).actions));
+  const form = bytes(renderDeclaredActionsHtml(prepareActions(many).actions, { origin: ORIGIN }));
   const tight = page(MAIN, `<!--${"x".repeat(form - 7)}-->`);
   const noPlace = body => page(`<body>${PROSE}${body}`, BLOAT);
   for (const [html, actions, reason] of [
@@ -1461,7 +1499,7 @@ test("onActionDelivery names only the format that was served", async () => {
 
   // Only Markdown has room, or a place, for the action.
   const options50 = withField({ options: values(50).map(v => option(v)) });
-  const form = bytes(renderDeclaredActionsHtml(prepareActions(options50).actions));
+  const form = bytes(renderDeclaredActionsHtml(prepareActions(options50).actions, { origin: ORIGIN }));
   for (const [html, actions, reason] of [
     [page(MAIN, `<!--${"x".repeat(form - 7)}-->`), options50, "over_budget"],
     [page(`<body>${PROSE}<details>`, BLOAT), [AVAILABILITY], "unsafe_document_structure"],

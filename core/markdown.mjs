@@ -1761,7 +1761,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
       const limits = [maxBytes + 1];
       if (original !== null) limits.push(utf8Bytes(original));
       const pageBytes = utf8Bytes(page);
-      for (const asciiOnly of [false, true]) limits.push(pageBytes + utf8Bytes(renderDeclaredActionsHtml(declared, { asciiOnly })));
+      for (const asciiOnly of [false, true]) limits.push(pageBytes + utf8Bytes(renderDeclaredActionsHtml(declared, { asciiOnly, origin: selection.url.origin })));
       return limits.some(limit => trailingBytes < limit && leadingBytes >= limit) ? trailing : leading;
     };
 

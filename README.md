@@ -64,7 +64,9 @@ If your site has a public, read-only `GET` endpoint on the same origin, you can 
 
 Some assistants discard forms before reading a page. Marque also puts the instructions in the page text so those readers can still check stock, for example.
 
-> Check availability via GET /api/availability with required sku (Product) = desk or chair, required store = north or south.
+> Check availability via GET /api/availability with required sku (Product) = desk or chair, required store = north or south. Full address, with one value for each field: https://example.com/api/availability?sku={desk|chair}&store={north|south}
+
+The full address repeats every accepted value on purpose. Some assistants see only a summary of the page, which keeps addresses and often drops the list beside them.
 
 Save this as `actions.json`, or copy [`examples/configured-actions/actions.json`](examples/configured-actions/actions.json) from the source tree, and change it to match your endpoint:
 

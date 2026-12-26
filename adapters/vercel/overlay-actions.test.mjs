@@ -53,7 +53,7 @@ const plainPage = (head) => `<!doctype html><html lang="en"><head><meta charset=
 const SMALL_PAGE = plainPage("<!-- build 41 -->");
 /** Escaping a punctuation-heavy description makes the Markdown larger than the HTML with the same action. */
 const HTML_ONLY_PAGE = plainPage(`<script>${"window.state = 1;".repeat(300)}</script>`);
-const HTML_ONLY_ACTIONS = [{ ...ACTION, description: "[]".repeat(150), fields: ACTION.fields.slice(0, 1), endpoint: `/api/${"product-availability-".repeat(11)}lookup` }];
+const HTML_ONLY_ACTIONS = [{ ...ACTION, description: "[]".repeat(150), fields: [{ name: "count", label: "Count", type: "number", required: true }], endpoint: "/api/lookup" }];
 
 const SELECTS = '<label>Product <select name="sku" required><option value="desk">Desk</option><option value="chair">Chair</option></select></label><label>Store <select name="store" required><option value="north">North</option><option value="south">South</option></select></label>';
 /** The same lookup as a person would write it on the page, for either action below. */

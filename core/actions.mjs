@@ -1971,13 +1971,37 @@ function describeChoice(field) {
   return `${key} = ${range} in steps of ${step}${base}${fallback}`;
 }
 
-function instructionText(action) {
-  return `${action.title} via GET ${endpointPath(action)} with ${action.fields.map(describeChoice).join(", ")}.`;
+const MAX_ADDRESS_CHOICES = 200; // characters of one field's values in the full address
+
+/** One field as `name={a|b}`, ready for a URL: an encoded value cannot contain a brace or a bar. */
+function addressPart({ name, type, options, value, min, max }) {
+  if (type === "checkbox") return `${name}=${encodeURIComponent(value)}`;
+  if (type === "number") return `${name}={${min == null && max == null ? "number" : `${min ?? ""}..${max ?? ""}`}}`;
+  const choices = options.map(option => encodeURIComponent(option.value)).join("|");
+  if (options.length === 1) return `${name}=${choices}`;
+  return `${name}={${choices.length > MAX_ADDRESS_CHOICES ? name : choices}}`;
 }
 
-function renderInstruction(action, asciiOnly) {
+/**
+ * The full address with the accepted values in place. Some clients give their
+ * model a summary of the page. It keeps an address but often drops the list of
+ * values beside it, so a single example makes the model guess the other values.
+ */
+function addressText(action, origin) {
+  const required = action.fields.filter(field => field.required).map(addressPart).join("&");
+  const optional = action.fields.filter(field => !field.required).map((field, i) => `[${required || i > 0 ? "&" : ""}${addressPart(field)}]`).join("");
+  const how = `one value for each field${optional ? " and optional parts in [ ]" : ""}`;
+  return `Full address, with ${how}: ${origin}${endpointPath(action)}?${required}${optional}`;
+}
+
+/** `origin` is needed only for an action as configured, whose endpoint is a path. */
+function instructionText(action, origin = new URL(action.endpoint).origin) {
+  return `${action.title} via GET ${endpointPath(action)} with ${action.fields.map(describeChoice).join(", ")}. ${addressText(action, origin)}`;
+}
+
+function renderInstruction(action, { asciiOnly, origin }) {
   // Some text extractors concatenate adjacent nodes, even across block tags.
-  return `\n<p data-marque-action>${escapeHtml(instructionText(action), asciiOnly)}</p>\n`;
+  return `\n<p data-marque-action>${escapeHtml(instructionText(action, origin), asciiOnly)}</p>\n`;
 }
 
 /**
@@ -2050,17 +2074,20 @@ export function htmlActionProblem({ html, originalHtml, expected, options, snaps
   return inconsistentInstructions(tokens, injected, found).length ? "instruction_mismatch" : null;
 }
 
-function renderParts(actions, asciiOnly) {
+function renderParts(actions, { asciiOnly, origin }) {
   return {
     forms: SECTION_START + actions.map(action => renderForm(action, asciiOnly)).join("") + SECTION_END,
-    instructions: actions.map(action => renderInstruction(action, asciiOnly)).join(""),
+    instructions: actions.map(action => renderInstruction(action, { asciiOnly, origin })).join(""),
   };
 }
 
-/** Preview both pieces together. On a page the instructions go in the main text. */
+/**
+ * Preview both pieces together. On a page the instructions go in the main text.
+ * `options.origin` is that of the page's public URL. Contracts have it already.
+ */
 export function renderDeclaredActionsHtml(actions, options) {
   if (actions.length === 0) return "";
-  const { forms, instructions } = renderParts(actions, options?.asciiOnly === true);
+  const { forms, instructions } = renderParts(actions, { asciiOnly: options?.asciiOnly === true, origin: options?.origin });
   return forms + instructions;
 }
 
@@ -2136,7 +2163,7 @@ export function previewActions(actions, path, options) {
   }
   const selection = selectDeclaredActions({ actions, path: path ?? null, url });
   const contracts = selection.reason === null ? selection.declared.map(action => toContract(action, selection.url)) : [];
-  const html = contracts.length > 0 ? renderDeclaredActionsHtml(selection.declared) : "";
+  const html = contracts.length > 0 ? renderDeclaredActionsHtml(selection.declared, { origin: selection.url.origin }) : "";
   const markdown = contracts.length > 0 ? renderActions(contracts) : "";
   return Object.freeze({
     ok: selection.reason === null || selection.reason === "no_actions_for_path",
@@ -2357,7 +2384,7 @@ export function projectHtmlActions(compactHtml, options, readNative) {
     if (page.places.length === 0) return unchanged("unsafe_document_structure");
 
     const asciiOnly = (charset ?? declaredMetaCharset(source)) === "us-ascii";
-    const parts = renderParts(declared, asciiOnly);
+    const parts = renderParts(declared, { asciiOnly, origin: selection.url.origin });
     const bytesAdded = utf8Bytes(parts.forms) + utf8Bytes(parts.instructions);
     if (utf8Bytes(compactHtml) + bytesAdded > maxBytes) return unchanged("over_budget");
     const addAt = place => insertParts(compactHtml, place, page.lead, parts);
@@ -2415,12 +2442,12 @@ function readSection(html, at, renderings) {
  * of actions, and check both insertion points against the remaining page.
  * With an original, require that we recover it (or its compact copy) exactly.
  */
-export function projectedParts(html, { declared }, originalHtml, maxBytes) {
-  if (typeof html !== "string" || !html.includes(SECTION_START)) return null;
+export function projectedParts(html, { declared, url }, originalHtml, maxBytes) {
+  if (url === null || typeof html !== "string" || !html.includes(SECTION_START)) return null;
   const original = typeof originalHtml === "string" ? (inspectHtml(originalHtml, { maxBytes, minTextLength: 1 }).html ?? originalHtml) : null;
   if (html === original || html === originalHtml) return null;
   const renderings = [false, true].map(asciiOnly => declared.map(action => ({
-    form: renderForm(action, asciiOnly), instruction: renderInstruction(action, asciiOnly),
+    form: renderForm(action, asciiOnly), instruction: renderInstruction(action, { asciiOnly, origin: url.origin }),
   })));
   for (const at of sectionPlaces(html)) {
     for (const rendering of renderings) {

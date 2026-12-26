@@ -2679,7 +2679,7 @@ describe("5c. site actions from the extracted zip", () => {
 
   test("viewer to Lambda: readers get the action, people the site's own bytes, and the endpoint is the site's alone", async () => {
     // Kestrel's page has little to remove, so only a small action fits.
-    const actions = [siteAction({ path: "/pricing", fields: [{ name: "in_stock", label: "In stock", type: "checkbox" }] })];
+    const actions = [siteAction({ path: "/pricing", fields: [{ name: "all", label: "All", type: "checkbox" }] })];
     for (const enrolledPolicy of [undefined, PARTITIONED_CACHE_BEHAVIOR_POLICY]) {
       const dist = createDistribution({ enrolledPolicy, lambdaOptions: { actions, siteOrigin: ORIGIN_URL } });
       const direct = await kestrelDirect("/pricing");
@@ -2690,7 +2690,7 @@ describe("5c. site actions from the extracted zip", () => {
           assert.equal(entry.stored, false);
           assert.equal(entry.response.headers["cache-control"], "private, no-store");
           const found = extractActions(entry.response.body, { url: `${ORIGIN_URL}/pricing` }).actions;
-          assert.deepEqual(found.map(({ title, method, endpoint, fields }) => [title, method, endpoint, fields.map((f) => f.name)]), [["Check availability", "GET", ORIGIN_URL + ACTION_ENDPOINT, ["in_stock"]]]);
+          assert.deepEqual(found.map(({ title, method, endpoint, fields }) => [title, method, endpoint, fields.map((f) => f.name)]), [["Check availability", "GET", ORIGIN_URL + ACTION_ENDPOINT, ["all"]]]);
         } else {
           assert.equal(entry.response.body, direct.body);
           assert.equal(entry.response.headers["cache-control"], direct.headers["cache-control"]);
