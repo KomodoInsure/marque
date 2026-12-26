@@ -1069,7 +1069,7 @@ test("never throws", () => {
 });
 
 test("hostile input near the size cap converts in linear time", () => {
-  const started = performance.now();
+  const started = process.cpuUsage();
   const fill = (s, n = 300_000) => s.repeat(Math.floor(n / s.length));
   for (const body of [
     fill("*a "), fill("_ "), fill("`` "), fill("]("), fill("&#"), fill("[a]: <br>"), `<b>x${fill("<br>")}</b>`, fill("<b>x</b>.<i>y</i>"), `<p>${"-".repeat(300_000)}x`,
@@ -1078,7 +1078,8 @@ test("hostile input near the size cap converts in linear time", () => {
   ]) {
     assert.notEqual(inspectMarkdown(page(`<p>${FILLER}</p>${body}`), { url: URL_ }).reason, "conversion_error", body.slice(0, 40));
   }
-  assert.ok(performance.now() - started < 10_000);
+  const { user, system } = process.cpuUsage(started);
+  assert.ok((user + system) / 1000 < 10_000, `CPU time: ${(user + system) / 1000} ms`);
 });
 
 test("gaps, rules, footnote boxes and nested inline elements take linear time, or stop at a limit", () => {

@@ -1114,7 +1114,10 @@ test("random operations have the outcome they have in a memory store, or a stric
 
 // --- Invariants --------------------------------------------------------------------------
 
-test("metadata stays bounded and everything expires, however many pages are purged", async () => {
+test("metadata stays bounded and everything expires, however many pages are purged", async t => {
+  // The fake server replies immediately. Drive its TTLs with clock.advance
+  // without spending the store's latency budget on host scheduling pauses.
+  t.mock.method(globalThis.performance, "now", () => 0);
   const { store, clock, redis } = setup();
   const instance = createInstance(store, clock, createOrigin());
   const urls = Array.from({ length: 500 }, (_, i) => `https://example.com/page-${i}`);

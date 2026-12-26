@@ -1814,6 +1814,9 @@ describe("a store that fails, hangs or lies", () => {
 
   test("a store that hangs holds one request up once, however many operations it needs", async t => {
     keepAlive(t);
+    // Only the hanging operation takes time. Leave the real timeout in place
+    // and don't charge the in-memory calls for pauses in the test process.
+    t.mock.method(globalThis.performance, "now", () => 0);
     const STORE_TIMEOUT = 60;
     const waited = [];
     const { setTimeout: set } = globalThis;

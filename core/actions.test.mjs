@@ -367,13 +367,20 @@ test("limits of one form reject that form only", () => {
   assert.deepEqual([many.actions.length, many.rejected.length, many.rejected[0].reason], [32, 8, "too_many_actions"]);
 });
 
+// Measure synchronous parser work without charging it for other processes
+// running while this test was descheduled. Include GC and system CPU time.
+function cpuMsSince(started) {
+  const { user, system } = process.cpuUsage(started);
+  return (user + system) / 1000;
+}
+
 test("hostile input is read in linear time", () => {
-  const started = performance.now();
+  const started = process.cpuUsage();
   const fill = s => s.repeat(Math.floor(400_000 / s.length));
   for (const body of [fill("<label>x"), fill("<label>x</label>"), "<label>".repeat(100) + fill("x<br>"), fill("<option>"), fill("</form>"), fill("<fieldset><legend>x</legend></fieldset>")]) {
     extract(form(`<input name=q>${body}`));
   }
-  assert.ok(performance.now() - started < 10_000);
+  assert.ok(cpuMsSince(started) < 10_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -992,9 +999,9 @@ test("a query template that is missing, or says something else, is a different c
 
 test("long whitespace in an address and large style sheets take linear time", () => {
   const fastest = run => Math.min(...Array.from({ length: 5 }, () => {
-    const started = performance.now();
+    const started = process.cpuUsage();
     run();
-    return performance.now() - started;
+    return cpuMsSince(started);
   }));
   const spaces = " ".repeat(25_000);
   const interior = form("<input name=q>", `action="/a${spaces}b"`);
@@ -1003,25 +1010,25 @@ test("long whitespace in an address and large style sheets take linear time", ()
   assert.equal(only(form("<input name=q>", `action="${spaces}/go${spaces}"`)).endpoint, "https://aster.example/go");
 
   const fill = s => s.repeat(Math.floor(400_000 / s.length));
-  const started = performance.now();
+  const started = process.cpuUsage();
   for (const css of [fill("/*"), fill('"a'), fill("\\"), fill("{"), fill("a{"), fill("&,&{"), fill(":is("), fill(".a "), fill(";"), fill("url("), fill("[class*=x]{display:none}")]) {
     extract(`<style>${css}</style><div class="${"y ".repeat(50_000)}">${form("<input name=q>")}`);
     extract(`<div style="${css.replaceAll('"', "'")}">${form("<input name=q>")}`);
   }
-  assert.ok(performance.now() - started < 10_000);
+  assert.ok(cpuMsSince(started) < 10_000);
   assert.equal(extract(`${styled("[class*=x]{display:none}".repeat(20_001))}`).reason, "too_many_css_rules");
 
   // Repeated class conditions on many matching elements stay linear (deduplicated) and distinct huge lists trip the step budget quickly.
-  const dupStart = performance.now();
+  const dupStart = process.cpuUsage();
   const dupRes = extract(`<style>${".a".repeat(8_000)}{display:none}</style>${'<div class="a"></div>'.repeat(8_000)}${form("<input name=q>")}`);
-  assert.ok(performance.now() - dupStart < 500, "repeated .a selector stays fast");
+  assert.ok(cpuMsSince(dupStart) < 500, "repeated .a selector stays fast");
   assert.equal(dupRes.actions.length, 1);
 
   const distinctClasses = Array.from({ length: 1_500 }, (_, k) => `.c${k}`).join("");
   const distinctHtml = `<style>${distinctClasses}{display:none}</style>${'<div class="c0"></div>'.repeat(1_000)}${form("<input name=q>")}`;
-  const distinctStart = performance.now();
+  const distinctStart = process.cpuUsage();
   const distinctRes = extract(distinctHtml);
-  assert.ok(performance.now() - distinctStart < 500, "distinct large selector hits budget quickly");
+  assert.ok(cpuMsSince(distinctStart) < 500, "distinct large selector hits budget quickly");
   assert.equal(distinctRes.reason, "too_many_css_rules");
 });
 

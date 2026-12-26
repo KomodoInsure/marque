@@ -1281,7 +1281,7 @@ test("observers see input style attributes; stats and parseTag keep their shapes
 
 test("hostile inline styles are classified in linear time", () => {
   const n = 200_000;
-  const started = performance.now();
+  const started = process.cpuUsage();
   for (const css of [
     `color:${" ".repeat(n)}x`, `color:${"!".repeat(n)}`, `width:${"0".repeat(n)}!`, `width:${"1".repeat(n)}_`, `transform:${"scale(".repeat(n / 10)}`,
     `transform:${"scale(1 ".repeat(n / 10)}${")".repeat(n / 10)}`, `transform:${"a".repeat(n)}`, `color:${"(".repeat(n / 2)}${")".repeat(n / 2)}`,
@@ -1293,7 +1293,8 @@ test("hostile inline styles are classified in linear time", () => {
   strip(`<p a${" ".repeat(n)}b>x</p>`);
   const many = '<p style="--state:none">x</p>'.repeat(n / 20) + '<p style="display:var(--state)">x</p>'.repeat(n / 20);
   assert.equal(strip(many), many);
-  assert.ok(performance.now() - started < 5000);
+  const { user, system } = process.cpuUsage(started);
+  assert.ok((user + system) / 1000 < 5000, `CPU time: ${(user + system) / 1000} ms`);
 });
 
 test("removing a node never turns the text around it into markup", () => {
