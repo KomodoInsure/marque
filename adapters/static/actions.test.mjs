@@ -459,15 +459,24 @@ describe("static actions: a page that cannot have its action", () => {
   });
 
   test("the size limit counts the file's real bytes, with the action and in UTF-8", async () => {
-    // The compact page is the same whatever the comment, so its length moves only the original.
+    // Only the original retains this comment. Give each instruction layout
+    // exactly one byte of savings, then take that byte away.
     const pageWith = (length) => `<!doctype html><html><head><title>Produits</title><!--${"x".repeat(length)}--></head><body><h1>Produits</h1><p>Comparez nos bureaux et chaises — €20 par livraison, sans frais cachés.</p></body></html>`;
     const compact = (await buildVariants(options({ paths: [PAGE], read: async () => pageWith(9000) }))).variants.get(PAGE);
-    const equal = bytes(compact) - bytes(pageWith(0));
+    const short = compact.replace("<p data-marque-action>", "<p data-marque-url>")
+      .replace("Full address, with one value for each field and optional parts in [ ]:", "Optional parts in [ ]:");
+    const pathOnly = compact.replace("<p data-marque-action>", "<p data-marque-path>").replace(/ Full address[^<]*/, "");
+    assert.ok(bytes(pathOnly) < bytes(short) && bytes(short) < bytes(compact));
     for (const read of [(html) => html, respond]) {
       const build = (length) => buildVariants(options({ paths: [PAGE], read: async () => read(pageWith(length)) }));
-      assert.equal(bytes(pageWith(equal)), bytes(compact), "fixture sanity");
-      assert.equal((await build(equal)).errors.length, 1, "equal is not smaller");
-      assert.equal((await build(equal + 1)).variants.get(PAGE), compact, "one byte smaller is");
+      for (const [wanted, fallback] of [[compact, short], [short, pathOnly], [pathOnly, undefined]]) {
+        const equal = bytes(wanted) - bytes(pageWith(0));
+        assert.equal(bytes(pageWith(equal)), bytes(wanted), "fixture sanity");
+        const tight = await build(equal);
+        assert.equal(tight.variants.get(PAGE), fallback, "equal is not smaller");
+        assert.equal(tight.errors.length, fallback ? 0 : 1);
+        assert.equal((await build(equal + 1)).variants.get(PAGE), wanted, "one byte smaller is");
+      }
     }
   });
 
