@@ -2032,7 +2032,9 @@ describe("4b. response analytics from the extracted zip", () => {
     [event({ rawQueryString: "email=CANARY%40x.example" }), page()],
     [event(), page({ status: 503, body: "CANARY" })],
     [event(), null],
-    [event(), page({ body: '"'.repeat(3_500_000) })],
+    // Generate the same oversized body at the mock origin. Serializing all
+    // the quotes would push 7 MB through spawnSync's stdin pipe.
+    [event(), page({ body: '"', copies: 3_500_000 })],
     // Never counted.
     [event({ method: "HEAD" }), page()],
     [event({ userAgent: BROWSER_UA }), page()],
@@ -2053,7 +2055,8 @@ describe("4b. response analytics from the extracted zip", () => {
       for (const [event, origin] of JSON.parse(readFileSync(0, "utf8"))) {
         globalThis.fetch = async () => {
           if (!origin) throw new TypeError("connect CANARY-host");
-          return new Response(origin.body, { status: origin.status, headers: origin.headers });
+          const body = origin.copies ? origin.body.repeat(origin.copies) : origin.body;
+          return new Response(body, { status: origin.status, headers: origin.headers });
         };
         statuses.push((await handler(event)).statusCode);
       }
@@ -2062,6 +2065,7 @@ describe("4b. response analytics from the extracted zip", () => {
       cwd: extractDir,
       encoding: "utf8",
       input: JSON.stringify(INVOCATIONS),
+      timeout: 60_000,
       env: {
         PATH: process.env.PATH,
         MARQUE_EXTRACTED_HANDLER_URL: pathToFileURL(path.join(extractDir, "handler.mjs")).href,
@@ -2071,6 +2075,7 @@ describe("4b. response analytics from the extracted zip", () => {
         ...env,
       },
     });
+    assert.ifError(run.error);
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual(JSON.parse(run.stderr), [200, 200, 200, 200, 503, 502, 502, 200, 200, 404, 403]);
     return run.stdout;
