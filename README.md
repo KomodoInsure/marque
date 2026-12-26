@@ -10,6 +10,43 @@ You make three choices, and changing one leaves the others alone:
 - **Compact-page cache.** Off by default. Turn it on if assistants often revisit the same dynamic pages.
 - **Reporting.** Off by default. Turn it on to see which pages assistants read, and add a queue if events must survive an outage.
 
+## Try a lookup offline
+
+What would an assistant need to check stock? Run this with Node.js 22+ from
+the source root or a project where you installed Marque. It makes no requests.
+
+```sh
+node --input-type=module <<'JS'
+import { previewActions } from "marque";
+
+const stock = {
+  path: "/desks", title: "Check stock", endpoint: "/stock",
+  fields: [{
+    name: "store", label: "Store", type: "select", required: true,
+    options: [{ value: "north", label: "North" }, { value: "south", label: "South" }]
+  }]
+};
+console.log(previewActions([stock], "/desks", { url: "https://shop.example/desks" }).markdown);
+JS
+```
+
+The preview shows `GET https://shop.example/stock?store={store}` and the two
+choices. Your site supplies the endpoint. To check the actual reader experience,
+[keep the lookup alongside a summary](core/README.md#keep-a-lookup-through-a-page-summary)
+or [replay a lost receipt](cli/REHEARSE.md#try-a-lost-receipt).
+
+## Package and source guides
+
+With the local npm package, run `./node_modules/.bin/marque` in place of
+`node cli/check.mjs`. The [CLI](cli/README.md), [buyer rehearsals](cli/REHEARSE.md),
+[core API](core/README.md), [cache](cache/README.md), [analytics](analytics/README.md)
+and [Vercel overlay actions](adapters/vercel/PREBUILT-ACTIONS.md) guides are included.
+
+For the full host adapters, examples, integration fixtures and release tools,
+open this README in the matching `marque-source-<version>.tar.gz` after extracting it.
+Links to those files work from the source tree. You can check the installed
+version with `node -p 'require("marque/package.json").version'`.
+
 ## Check a page
 
 With Node.js 22+, run this from the repository root. Replace the example URL with a public page on your own site. There's nothing to install.

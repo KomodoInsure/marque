@@ -12,6 +12,10 @@ the analytics events a deployed adapter records,
 [`marque measure`](#marque-measure), which measures what a live page serves,
 and [`marque rehearse`](#marque-rehearse), which tests a task against a local site or recorded sessions.
 
+With the installed CLI, you can [try a lost receipt](REHEARSE.md#try-a-lost-receipt)
+offline. For the linked adapter tables and checkout fixtures, use the
+[matching source archive](../README.md#package-and-source-guides).
+
 ```sh
 marque check <http(s)-url> [options]
 marque check --file <path> [--public] [options]

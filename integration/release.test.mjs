@@ -497,6 +497,36 @@ async function checkInstalledPackage(t, consumer) {
   const evaluate = (script, what, { cwd = consumer, env } = {}) =>
     JSON.parse(ok(run(process.execPath, ["--input-type=module", "-e", script], { cwd, env }), what).stdout);
 
+  await t.test("the README lookup and first steps work offline without a source checkout", () => {
+    const readme = readFileSync(path.join(installed, "README.md"), "utf8");
+    const firstSteps = readme.split("\n## Check a page\n")[0];
+    const command = firstSteps.split("```sh\n")[1].split("\n```")[0];
+    const preview = (cwd) => ok(run("sh", ["-c", command], { cwd }), "offline lookup preview").stdout;
+    const output = preview(consumer);
+    assert.equal(output, preview(ROOT));
+    assert.ok(output.includes("GET https://shop.example/stock?store={store}"));
+    assert.match(output, /`north`: North.*`south`: South/);
+    const version = firstSteps.match(/`(node -p '[^`]+')`/)[1];
+    assert.equal(ok(run("sh", ["-c", version], { cwd: consumer }), "installed version").stdout.trim(), VERSION);
+
+    // The same guides serve both layouts. The opening links must work in
+    // node_modules. Any source-only reference must exist in the source release.
+    const links = text => [...text.matchAll(/\]\(([^#)\s]+)(?:#[^)\s]*)?\)/g)]
+      .map(m => m[1]).filter(href => !/^[a-z]+:/i.test(href));
+    for (const href of links(firstSteps)) assert.ok(existsSync(path.join(installed, href)), href);
+    const source = new Set(collectReleaseFiles(ROOT).files.map(f => f.path));
+    for (const file of PACKAGE_REQUIRED_FILES.filter(f => f.endsWith(".md"))) {
+      const text = readFileSync(path.join(installed, file), "utf8");
+      for (const href of links(text)) {
+        const target = path.posix.join(path.posix.dirname(file), href);
+        if (existsSync(path.join(installed, target))) continue;
+        assert.ok(source.has(target) || source.has(path.posix.join(target, "README.md")), file + " links to " + href);
+        if (file !== "README.md") assert.match(text, /README\.md#package-and-source-guides\)/, file);
+      }
+    }
+    assert.ok(firstSteps.includes("## Package and source guides\n"));
+  });
+
   await t.test("marque and marque/core load the Web-API core without cli/, cache/, analytics/ or adapters/", () => {
     const script = `${OFFLINE}
       const out = {};

@@ -1,5 +1,9 @@
 # Contributing to Marque
 
+Work from a checkout or the full source archive. If you're reading this in
+`node_modules`, see [package and source guides](README.md#package-and-source-guides)
+to find the adapters and tests for your version.
+
 ## The founding principle
 
 Operators own the whole serving path. Marque has to serve public pages on infrastructure they control, with no Marque account, control plane, database, required CDN or WAF, or telemetry.

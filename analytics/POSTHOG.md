@@ -9,6 +9,9 @@ destination among [several](./README.md#record-events), and nothing loads it unt
 Import it from its own package path, `marque/analytics/posthog`. In a source checkout that is
 `./analytics/posthog.mjs` from the repository root.
 
+The linked host guides and dashboard examples are in the
+[source archive](../README.md#package-and-source-guides).
+
 Use it when you already have a PostHog project. To own the raw events, or to send them
 somewhere else too, run [your own collector](./README.md#run-your-own-collector) instead.
 

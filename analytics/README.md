@@ -36,7 +36,8 @@ answers from its cache, are not counted.
 
 ## Record events
 
-Each adapter has its own switch and setup steps:
+The [source archive](../README.md#package-and-source-guides) includes the example
+collectors and setup steps for each host.
 
 - [Cloudflare Workers](../adapters/cloudflare/README.md#opt-in-response-analytics)
 - [Vercel and Next.js](../adapters/vercel/README.md#opt-in-response-analytics)

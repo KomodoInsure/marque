@@ -18,8 +18,9 @@ original page nor another `optimize()` run.
 | `marque/cache/redis` | A store for Redis 6.2+ and Valkey. You pass in the client |
 
 `marque/cache` never imports the Redis store. On Vercel and Next.js, turn the cache on with
-the [`cache` option](../adapters/vercel/CACHE.md) of `createHandler`. That guide also covers
-the caching rules and every option of `createCompactHtmlCache()`.
+the `cache` option of `createHandler`. The [Vercel cache guide](../adapters/vercel/CACHE.md)
+in the [source archive](../README.md#package-and-source-guides) covers the caching rules
+and every option of `createCompactHtmlCache()`.
 
 ## Use it in your own handler
 

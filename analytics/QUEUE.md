@@ -24,7 +24,9 @@ The worker delivers through a sink: `createHttpSink` for your own collector, or 
 `createPostHogSink` from `marque/analytics/posthog` ([`POSTHOG.md`](./POSTHOG.md)).
 
 To run it without writing code, use the ingress and worker in
-[`examples/analytics-queue/`](../examples/analytics-queue/) in the source checkout.
+[`examples/analytics-queue/`](../examples/analytics-queue/). The
+[source archive](../README.md#package-and-source-guides) includes these examples
+and the adapter templates linked below.
 
 ## How delivery works
 
