@@ -10,6 +10,10 @@ By default, only the site's events count. You can also
 [check the final answer](#verify-the-final-answer-optional) for facts the buyer
 needs and claims the assistant shouldn't make.
 
+To compare the same task across page versions and readers, put this task
+in a [`marque experiment` plan](EXPERIMENT.md). Keep the prompt and rules
+fixed and compare each pair of attempts.
+
 If you already have tool traces and site records, [replay recorded sessions](#replay-recorded-sessions).
 The [lost receipt example](#try-a-lost-receipt) works with the installed CLI alone.
 

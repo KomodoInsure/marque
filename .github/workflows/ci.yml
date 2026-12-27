@@ -89,7 +89,7 @@ jobs:
           if grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"; then
             echo "tarball contains unexpected adapter files"; exit 1
           fi
-          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md package/cli/REHEARSE.md package/cli/rehearse.mjs package/cli/rehearse-worker.mjs package/cli/rehearse-answer.mjs package/cli/rehearse-replay.mjs; do
+          for f in package/LICENSE package/README.md package/package.json package/core/index.mjs package/core/actions.mjs package/core/agents.mjs package/core/markdown.mjs package/core/negotiation.mjs package/core/README.md package/cli/check.mjs package/cli/README.md package/cli/MEASURE.md package/cli/REHEARSE.md package/cli/rehearse.mjs package/cli/rehearse-worker.mjs package/cli/rehearse-answer.mjs package/cli/rehearse-replay.mjs package/cli/EXPERIMENT.md package/cli/example-plan.json package/cli/example-pairs.json package/cli/experiment.mjs package/cli/experiment-score.mjs; do
             grep -qx "$f" "$pack/files.txt" || { echo "missing from tarball: $f"; exit 1; }
           done
           for f in package/cache/index.mjs package/cache/policy.mjs package/cache/memory.mjs package/cache/front.mjs package/cache/redis.mjs package/cache/README.md; do
@@ -234,6 +234,20 @@ jobs:
           fixtures="$GITHUB_WORKSPACE/integration/fixtures"
           ./node_modules/.bin/marque rehearse --task "$fixtures/stock-task.json" \
             --site "$fixtures/stock-site.mjs" --runner "$fixtures/text-reader.mjs" --runs 2
+          ./node_modules/.bin/marque experiment --demo --json > demo.json
+          ./node_modules/.bin/marque experiment --plan "$fixtures/experiment-plan.json" \
+            --control "$fixtures/experiment-control.mjs" --candidate "$fixtures/experiment-candidate.mjs" \
+            --runner "$fixtures/experiment-runner.mjs" --json > live.json
+          node -e '
+            for (const [name, source, pairs] of [["demo", "replay", 4], ["live", "live", 3]]) {
+              const result = JSON.parse(require("fs").readFileSync(name + ".json", "utf8"));
+              if (result.source !== source || result.decision !== "prefer_candidate" ||
+                  result.summary.pairs !== pairs || result.summary.netWins !== 2 ||
+                  result.summary.lost !== 0 || result.summary.candidate !== pairs) {
+                throw new Error("unexpected result for " + name);
+              }
+            }
+          '
           # The site events pass in all three runs. Only the last answer makes a disallowed claim.
           answer=(--task "$fixtures/answer-task.json" --site "$fixtures/answer-site.mjs" --runner "$fixtures/answer-reader.mjs")
           ANSWER_CASE=correct ./node_modules/.bin/marque rehearse "${answer[@]}"

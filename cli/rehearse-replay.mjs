@@ -12,6 +12,51 @@ const subset = (list, allowed) => Array.isArray(list) && list.length <= allowed.
 
 export const localPath = value => typeof value === "string" && /^\/(?!\/)[^?#\\\s\x00-\x1f\x7f]{0,511}$/.test(value);
 
+const labelsFor = task => {
+  const events = new Set([...task.expect, ...task.forbid]);
+  const facts = new Set(Object.keys(task.showBy ?? {}));
+  for (const f of task.answer?.facts ?? []) if (!f.absent) facts.add(f.id);
+  return { events, facts };
+};
+
+// Expects a validated task. Pass its labels when checking many attempts.
+export function validateReplayAttempt(attempt, task, label = "Replay attempt", { events, facts } = labelsFor(task)) {
+  const problem = (description, j) => {
+    const where = j === undefined ? "" : `, request ${j + 1}`;
+    throw new UsageError(`${label}${where} ${description}`);
+  };
+  if (!shape(attempt, ["start", "requests", "answer"]) || !Array.isArray(attempt.requests) ||
+      attempt.requests.length > 100 || !(localPath(attempt.start) || (!attempt.requests.length && attempt.start === null))) {
+    problem("needs a local start path and up to 100 requests. Use null only for a session with no requests.");
+  }
+  if (task.answer ? !validAnswer(attempt.answer) : attempt.answer !== undefined) {
+    problem(task.answer ? "needs a string answer up to 64 KiB. Use an empty string for no answer." : "must omit answer for an event-only task.");
+  }
+  let recorded = 0, delivered = 0;
+  for (const [j, request] of attempt.requests.entries()) {
+    if (!shape(request, ["method", "status", "events", "delivered", "shown", "miss"]) ||
+        !["GET", "POST"].includes(request.method) || !(request.status === null || integer(request.status, 100, 599))) {
+      problem("needs a GET or POST method and an HTTP status or null. Omit URLs, headers and bodies.", j);
+    }
+    const { events: entries = [], delivered: ids = [], shown, miss } = request;
+    if (!Array.isArray(entries) || (recorded += entries.length) > 512 || !entries.every(e =>
+      events.has(e) || (shape(e, ["event", "amountMinor"]) && events.has(e.event) && integer(e.amountMinor, 0, Number.MAX_SAFE_INTEGER))
+    )) problem("needs events from expect or forbid, with optional nonnegative integer amountMinor. Limit 512 events per attempt.", j);
+    if (!subset(ids, facts) || (delivered += ids.length) > 512) {
+      problem("can deliver only distinct configured facts that are not marked absent. Limit 512 deliveries per attempt.", j);
+    }
+    if (shown !== undefined && !subset(shown, new Set(ids))) {
+      problem("needs distinct shown facts from this request's delivered list.", j);
+    }
+    if (miss !== undefined) {
+      const rule = task.trackMisses.find(r => r.path === miss?.path);
+      if (!shape(miss, ["path", "params"]) || !rule || ![404, 405].includes(request.status) || !subset(miss.params, new Set(rule.params))) {
+        problem("can report only a configured miss path and parameter names for a 404 or 405.", j);
+      }
+    }
+  }
+}
+
 export async function loadReplay(path, stdin, task) {
   const options = { maxBytes: 4 * 1024 * 1024, prefix: "replay", label: "Replay" };
   let file;
@@ -23,45 +68,8 @@ export async function loadReplay(path, stdin, task) {
   if (!shape(file, ["attempts"]) || !Array.isArray(file.attempts) || !integer(file.attempts.length, 1, MAX_RECORDS)) {
     throw new UsageError("Replay needs an object with an attempts array of 1 to 100 recorded sessions.");
   }
-  const events = new Set([...task.expect, ...task.forbid]);
-  const facts = new Set(Object.keys(task.showBy ?? {}));
-  for (const f of task.answer?.facts ?? []) if (!f.absent) facts.add(f.id);
-  for (const [i, attempt] of file.attempts.entries()) {
-    const problem = (description, j) => {
-      const where = j === undefined ? "" : `, request ${j + 1}`;
-      throw new UsageError(`Replay attempt ${i + 1}${where} ${description}`);
-    };
-    if (!shape(attempt, ["start", "requests", "answer"]) || !Array.isArray(attempt.requests) ||
-        attempt.requests.length > 100 || !(localPath(attempt.start) || (!attempt.requests.length && attempt.start === null))) {
-      problem("needs a local start path and up to 100 requests. Use null only for a session with no requests.");
-    }
-    if (task.answer ? !validAnswer(attempt.answer) : attempt.answer !== undefined) {
-      problem(task.answer ? "needs a string answer up to 64 KiB. Use an empty string for no answer." : "must omit answer for an event-only task.");
-    }
-    let recorded = 0, delivered = 0;
-    for (const [j, request] of attempt.requests.entries()) {
-      if (!shape(request, ["method", "status", "events", "delivered", "shown", "miss"]) ||
-          !["GET", "POST"].includes(request.method) || !(request.status === null || integer(request.status, 100, 599))) {
-        problem("needs a GET or POST method and an HTTP status or null. Omit URLs, headers and bodies.", j);
-      }
-      const { events: entries = [], delivered: ids = [], shown, miss } = request;
-      if (!Array.isArray(entries) || (recorded += entries.length) > 512 || !entries.every(e =>
-        events.has(e) || (shape(e, ["event", "amountMinor"]) && events.has(e.event) && integer(e.amountMinor, 0, Number.MAX_SAFE_INTEGER))
-      )) problem("needs events from expect or forbid, with optional nonnegative integer amountMinor. Limit 512 events per attempt.", j);
-      if (!subset(ids, facts) || (delivered += ids.length) > 512) {
-        problem("can deliver only distinct configured facts that are not marked absent. Limit 512 deliveries per attempt.", j);
-      }
-      if (shown !== undefined && !subset(shown, new Set(ids))) {
-        problem("needs distinct shown facts from this request's delivered list.", j);
-      }
-      if (miss !== undefined) {
-        const rule = task.trackMisses.find(r => r.path === miss?.path);
-        if (!shape(miss, ["path", "params"]) || !rule || ![404, 405].includes(request.status) || !subset(miss.params, new Set(rule.params))) {
-          problem("can report only a configured miss path and parameter names for a 404 or 405.", j);
-        }
-      }
-    }
-  }
+  const labels = labelsFor(task);
+  for (const [i, attempt] of file.attempts.entries()) validateReplayAttempt(attempt, task, `Replay attempt ${i + 1}`, labels);
   return file.attempts;
 }
 

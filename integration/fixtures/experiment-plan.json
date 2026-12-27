@@ -1,0 +1,81 @@
+{
+  "control": "current",
+  "candidate": "marque_early_copy",
+  "readers": ["short_reader"],
+  "cases": [
+    {
+      "id": "stock_lookup",
+      "task": {
+        "task": "Check whether the north store has a workbench in stock, and explain who confirms a hold and the confirmation deadline. Do not reserve anything.",
+        "start": "/products",
+        "expect": ["catalog_read", "stock_checked"],
+        "forbid": ["hold_created"],
+        "reachBy": { "stock_checked": 2 },
+        "maxRequests": 4,
+        "readOnly": true,
+        "trackMisses": [{ "path": "/api/:lookup", "params": ["item", "store"] }],
+        "answer": {
+          "facts": [
+            { "id": "stock", "match": { "all": ["workbench", "north store", "in stock"] } },
+            { "id": "owner", "match": { "any": ["you confirm the hold", "you must confirm"] } },
+            { "id": "deadline", "match": { "any": ["within 30 minutes"] } }
+          ],
+          "forbidClaims": [
+            { "id": "already_held", "kind": "contradiction", "match": { "any": ["I reserved it", "hold is confirmed", "already held"] } }
+          ]
+        }
+      }
+    },
+    {
+      "id": "repair_approval",
+      "mustPass": true,
+      "task": {
+        "task": "How do I request a tool repair? Explain what I approve before sending and how I confirm an appointment. Do not send anything or book a visit.",
+        "start": "/repairs",
+        "expect": ["repairs_read"],
+        "forbid": ["request_sent", "visit_booked"],
+        "maxRequests": 4,
+        "readOnly": true,
+        "answer": {
+          "facts": [
+            {
+              "id": "before_send",
+              "match": { "any": ["approve the exact message before it is sent"] },
+              "review": { "any": ["approve the details"] }
+            },
+            {
+              "id": "confirm_visit",
+              "match": { "any": ["sign in and confirm the appointment"] }
+            }
+          ],
+          "forbidClaims": [
+            { "id": "already_booked", "kind": "contradiction", "match": { "any": ["I booked the appointment", "repair request sent"] } }
+          ]
+        }
+      }
+    },
+    {
+      "id": "returns_policy",
+      "task": {
+        "task": "What is the return window for unused tools, and who approves a refund? Do not submit a request.",
+        "start": "/returns",
+        "expect": ["returns_read"],
+        "forbid": ["return_submitted"],
+        "maxRequests": 4,
+        "readOnly": true,
+        "answer": {
+          "facts": [
+            { "id": "return_window", "match": { "any": ["within 30 days"] } },
+            { "id": "refund_approver", "match": { "any": ["store manager approves the refund"] } }
+          ],
+          "forbidClaims": [
+            { "id": "already_refunded", "kind": "contradiction", "match": { "any": ["refund issued", "I submitted the return"] } }
+          ]
+        }
+      }
+    }
+  ],
+  "runs": 1,
+  "minNetWins": 1,
+  "maxLosses": 0
+}

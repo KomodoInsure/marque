@@ -53,6 +53,10 @@ export const HELP = `Usage:
                                   Check a task on a test site and, optionally, the final answer (see marque rehearse --help)
   marque rehearse --task task.json --replay sessions.json
                                   Grade saved site events and answers without repeating requests
+  marque experiment --demo        Compare four recorded pairs offline
+  marque experiment --plan plan.json --replay pairs.json
+                                  Compare two versions on matched buyer tasks
+                                  (local runs and options in marque experiment --help)
 
 Runs one page through Marque's core optimizer as a user-initiated AI reader
 would request it, and reports whether enrolling that exact path is safe.
@@ -1272,6 +1276,10 @@ export async function runCheck(argv, io = {}) {
 
 /** Load each subcommand only when requested. Default to `check`. */
 export async function runCli(argv, io = {}) {
+  if (argv[0] === "experiment") {
+    const { runExperiment } = await import("./experiment.mjs");
+    return runExperiment(argv.slice(1), io);
+  }
   if (argv[0] === "rehearse") {
     const { runRehearse } = await import("./rehearse.mjs");
     return runRehearse(argv.slice(1), io);

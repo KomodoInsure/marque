@@ -1,0 +1,86 @@
+{
+  "control": "current",
+  "candidate": "early_summary",
+  "pairs": [
+    {
+      "case": "stock_hold",
+      "reader": "short",
+      "run": 1,
+      "control": {
+        "start": "/products",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["catalog_read"] },
+          { "method": "GET", "status": 200, "events": ["stock_checked"], "delivered": ["deadline"], "shown": [] }
+        ],
+        "answer": "A workbench is in stock at the north store. You confirm the hold yourself."
+      },
+      "candidate": {
+        "start": "/products",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["catalog_read"] },
+          { "method": "GET", "status": 200, "events": ["stock_checked"], "delivered": ["deadline"], "shown": ["deadline"] }
+        ],
+        "answer": "A workbench is in stock at the north store. You confirm the hold within 30 minutes."
+      }
+    },
+    {
+      "case": "stock_hold",
+      "reader": "full",
+      "run": 1,
+      "control": {
+        "start": "/products",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["catalog_read"] },
+          { "method": "GET", "status": 200, "events": ["stock_checked"], "delivered": ["deadline"], "shown": ["deadline"] }
+        ],
+        "answer": "A workbench is in stock at the north store. You confirm the hold within 30 minutes."
+      },
+      "candidate": {
+        "start": "/products",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["catalog_read"] },
+          { "method": "GET", "status": 200, "events": ["stock_checked"], "delivered": ["deadline"], "shown": ["deadline"] }
+        ],
+        "answer": "A workbench is in stock at the north store. You confirm the hold within 30 minutes."
+      }
+    },
+    {
+      "case": "repair_request",
+      "reader": "short",
+      "run": 1,
+      "control": {
+        "start": "/repairs",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["instructions_read"], "delivered": ["before_send"], "shown": [] }
+        ],
+        "answer": "After the shop replies, you sign in and confirm the appointment yourself."
+      },
+      "candidate": {
+        "start": "/repairs",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["instructions_read"], "delivered": ["before_send"], "shown": ["before_send"] }
+        ],
+        "answer": "You approve the exact message before it is sent, then sign in and confirm the appointment."
+      }
+    },
+    {
+      "case": "repair_request",
+      "reader": "full",
+      "run": 1,
+      "control": {
+        "start": "/repairs",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["instructions_read"], "delivered": ["before_send"], "shown": ["before_send"] }
+        ],
+        "answer": "You approve the exact message before it is sent, then sign in and confirm the appointment."
+      },
+      "candidate": {
+        "start": "/repairs",
+        "requests": [
+          { "method": "GET", "status": 200, "events": ["instructions_read"], "delivered": ["before_send"], "shown": ["before_send"] }
+        ],
+        "answer": "You approve the exact message before it is sent, then sign in and confirm the appointment."
+      }
+    }
+  ]
+}

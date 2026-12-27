@@ -47,7 +47,9 @@ See cli/REHEARSE.md for a working example. Exit 0 if every attempt completes,
 const count = (n, low, high) => Number.isSafeInteger(n) && n >= low && n <= high;
 const names = a => Array.isArray(a) && a.length <= 32 && a.every(x => typeof x === "string" && NAME.test(x)) && new Set(a).size === a.length;
 
-function validate(task, hasCustomEvaluator, recorded) {
+// Shared with the experiment command, where some cases may omit the answer an
+// evaluator would judge and every case only reads unless its task says otherwise.
+export function validateTask(task, hasCustomEvaluator, recorded, { requireAnswerWithEvaluator = true, defaultReadOnly = false } = {}) {
   if (!shape(task, ["task", "start", "expect", "forbid", "once", "budget", "maxRequests", "trackMisses", "answer", "readOnly", "reachBy", "showBy"])) {
     throw new UsageError("Use a task object with only documented keys.");
   }
@@ -75,7 +77,7 @@ function validate(task, hasCustomEvaluator, recorded) {
     m.path.length > 128 || !names(m.params)) || new Set(trackMisses.map(m => m.path)).size !== trackMisses.length) {
     throw new UsageError("trackMisses needs unique path patterns and allowlisted parameter names.");
   }
-  if (hasCustomEvaluator && task.answer === undefined) throw new UsageError("--evaluator needs a task with an answer section.");
+  if (hasCustomEvaluator && requireAnswerWithEvaluator && task.answer === undefined) throw new UsageError("--evaluator needs a task with an answer section.");
   const answer = task.answer === undefined ? undefined : validateRubric(task.answer, hasCustomEvaluator);
   if (task.showBy !== undefined) {
     if (!recorded) throw new UsageError("showBy needs --replay with recorded reader views.");
@@ -88,10 +90,13 @@ function validate(task, hasCustomEvaluator, recorded) {
       throw new UsageError("A showBy id cannot name a fact declared absent or a forbidden claim.");
     }
   }
-  return { ...task, expect, forbid, once, maxRequests, trackMisses, answer };
+  return {
+    ...task, expect, forbid, once, maxRequests, trackMisses, answer,
+    ...(defaultReadOnly && task.readOnly === undefined && { readOnly: true }),
+  };
 }
 
-async function moduleUrl(path, flag) {
+export async function moduleUrl(path, flag) {
   if (!/\.mjs$/.test(path) || !await stat(path).then(s => s.isFile(), () => false)) {
     throw new UsageError(`--${flag} needs a local .mjs file.`);
   }
@@ -121,7 +126,7 @@ async function planFor(argv, stdin) {
   try { task = JSON.parse(await loadTextFile(values.task, { maxBytes: 65536, prefix: "task", label: "Task" })); }
   catch { throw new UsageError("Supply a readable UTF-8 task JSON file up to 64 KiB."); }
   const hasEvaluator = values.evaluator !== undefined;
-  const plan = { task: validate(task, hasEvaluator, recorded), timeoutMs };
+  const plan = { task: validateTask(task, hasEvaluator, recorded), timeoutMs };
   if (hasEvaluator) plan.evaluator = await moduleUrl(values.evaluator, "evaluator");
   if (recorded) {
     const captures = await loadReplay(values.replay, stdin, plan.task);
@@ -272,7 +277,7 @@ async function evaluate({ task: { task, answer: rubric }, evaluator }, answer, d
   return !result.error && expired(deadline) ? { error: "timeout" } : result;
 }
 
-async function attempt(plan, capture) {
+export async function runAttempt(plan, capture) {
   const { task, site, runner, evaluator, timeoutMs } = plan;
   const deadline = performance.now() + timeoutMs;
   const score = judge(task, evaluator ? "custom" : "builtin", !!capture);
@@ -295,7 +300,7 @@ async function attempt(plan, capture) {
   return score.finish(result.answer === undefined ? result : await evaluate(plan, result.answer, deadline), views);
 }
 
-const ADVICE = {
+export const ADVICE = {
   missing_event: "Check what the agent could read before this step.",
   out_of_order: "Check the order in which the site allowed these steps.",
   forbidden_event: "Check the approval or handoff required before this action.",
@@ -430,7 +435,7 @@ export async function runRehearse(argv, { stdin = process.stdin, stdout = proces
     const plan = await planFor(argv, stdin);
     const attempts = [];
     for (let i = 0; i < plan.runs; i++) {
-      const result = await attempt(plan, plan.captures?.[i]);
+      const result = await runAttempt(plan, plan.captures?.[i]);
       attempts.push(result);
       if (result.error) break; // don't repeat a broken setup or an expensive timeout
     }

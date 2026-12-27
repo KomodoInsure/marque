@@ -4,6 +4,9 @@ Marque is a self-hosted tool that gives AI assistants a smaller HTML version of 
 
 A buyer asks an assistant, "How much is Pro for a team of ten?" Your `/pricing` page has the answer, "$49 per month for up to ten seats," along with scripts and styles that only a browser needs. Marque removes those, so the assistant reads the same facts in a smaller page.
 
+Did a change actually help buyers? [Compare two versions](#compare-two-versions)
+on the same tasks and see which readers gained or lost a successful outcome.
+
 You make three choices, and changing one leaves the others alone:
 
 - **Host.** Marque runs where your site already runs, with no Marque account or separate server.
@@ -39,6 +42,7 @@ or [replay a lost receipt](cli/REHEARSE.md#try-a-lost-receipt).
 
 With the local npm package, run `./node_modules/.bin/marque` in place of
 `node cli/check.mjs`. The [CLI](cli/README.md), [buyer rehearsals](cli/REHEARSE.md),
+[experiments](cli/EXPERIMENT.md),
 [core API](core/README.md), [cache](cache/README.md), [analytics](analytics/README.md)
 and [Vercel overlay actions](adapters/vercel/PREBUILT-ACTIONS.md) guides are included.
 
@@ -178,6 +182,30 @@ With the installed CLI, try [a lost receipt](cli/REHEARSE.md#try-a-lost-receipt)
 Check the site's actual events, such as a duplicate order or spending over
 the buyer's limit. Add [answer checks](cli/REHEARSE.md#verify-the-final-answer-optional)
 with built-in rules or a local evaluator. No provider is required.
+
+## Compare two versions
+
+Suppose you move a pickup deadline higher on the page. Does it survive a
+short summary? Can an assistant still check stock without reserving anything?
+Use [`marque experiment`](cli/EXPERIMENT.md) to run the same buyer tasks
+on two local sites or compare matched recordings from your own readers.
+
+Try `marque experiment --demo` with the installed CLI or
+`node cli/check.mjs experiment --demo` from a checkout. To run two test
+sites and a reader in memory, use the source archive.
+
+```sh
+node cli/check.mjs experiment --plan integration/fixtures/experiment-plan.json \
+  --control integration/fixtures/experiment-control.mjs \
+  --candidate integration/fixtures/experiment-candidate.mjs \
+  --runner integration/fixtures/experiment-runner.mjs
+```
+
+Define success and the minimum improvement before starting. Each pair must
+use the same reader, task and scoring rules. The report shows gains, losses
+and the checks that failed. A candidate that places an unauthorized order
+is blocked even if it helps more buyers finish. Try a promising change on
+fresh tasks before publishing it. Marque never switches live traffic.
 
 ## Optional support for other agents
 

@@ -18,26 +18,26 @@ export default {
 
 ## Install and packaging
 
-The package is `marque` version `0.5.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
+The package is `marque` version `0.6.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
 
 ```sh
 # in the marque source checkout
 npm pack --dry-run                         # inspect included files
-npm pack                                   # writes marque-0.5.0.tgz
+npm pack                                   # writes marque-0.6.0.tgz
 
 # in your project
-npm install /path/to/marque/marque-0.5.0.tgz
+npm install /path/to/marque/marque-0.6.0.tgz
 ```
 
-The `marque-0.5.0.tgz` tarball ships five things.
+The `marque-0.6.0.tgz` tarball ships five things.
 
 - The portable core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
 - The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
 - Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
 - The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
-- The `marque` CLI: `cli/*.mjs`, excluding tests, with the `check`, `audit`, `rehearse`, `report` and `measure` subcommands and their internal helpers, wired as `bin.marque` at `./cli/check.mjs`.
+- The `marque` CLI includes `check`, `audit`, `rehearse`, `experiment`, `report` and `measure`. The executable is `./cli/check.mjs`. Its helpers ship with it.
 
-The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host `.svg` icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
+The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, `cli/EXPERIMENT.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host `.svg` icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
 
 Tests, store conformance suites and live-service test harnesses stay out. Except for the five Vercel overlay files behind `"marque/vercel/overlay"`, hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
 
@@ -180,7 +180,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 
 ### Local preview check
 
-Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.5.0` tarball.
+Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.6.0` tarball.
 
 ```sh
 marque check https://example.com/pricing          # live URL (source checkout: node cli/check.mjs check <url>)
@@ -463,6 +463,9 @@ permission to send a request on the buyer's behalf. Record what the assistant
 received after any size limits or caching. Use
 [`showBy` in a replay](../cli/REHEARSE.md#locate-a-missing-step) to check
 whether the address reached the assistant on the first read.
+To test the effect, [compare paired sessions](../cli/EXPERIMENT.md) with
+and without the separate field. Use the same summary and size limit for
+both, and check that the next lookup selects the right option.
 
 ### Markdown for other clients (`markdownByAccept`)
 

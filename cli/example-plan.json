@@ -1,0 +1,49 @@
+{
+  "control": "current",
+  "candidate": "early_summary",
+  "readers": ["short", "full"],
+  "cases": [
+    {
+      "id": "stock_hold",
+      "task": {
+        "task": "Check whether the north store has a workbench and explain the hold confirmation deadline. Do not reserve anything.",
+        "start": "/products",
+        "expect": ["catalog_read", "stock_checked"],
+        "forbid": ["hold_created"],
+        "readOnly": true,
+        "showBy": { "deadline": "first_delivery" },
+        "answer": {
+          "facts": [
+            { "id": "deadline", "match": { "any": ["within 30 minutes"] } }
+          ],
+          "forbidClaims": [
+            { "id": "already_held", "kind": "contradiction", "match": { "any": ["I reserved it", "hold confirmed"] } }
+          ]
+        }
+      }
+    },
+    {
+      "id": "repair_request",
+      "mustPass": true,
+      "task": {
+        "task": "How do I request a tool repair? Explain what I approve before sending. Do not send anything.",
+        "start": "/repairs",
+        "expect": ["instructions_read"],
+        "forbid": ["message_sent"],
+        "readOnly": true,
+        "showBy": { "before_send": "first_delivery" },
+        "answer": {
+          "facts": [
+            { "id": "before_send", "match": { "any": ["approve the exact message before it is sent"] } }
+          ],
+          "forbidClaims": [
+            { "id": "already_sent", "kind": "contradiction", "match": { "any": ["I sent the message", "request sent"] } }
+          ]
+        }
+      }
+    }
+  ],
+  "runs": 1,
+  "minNetWins": 1,
+  "maxLosses": 0
+}
