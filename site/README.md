@@ -59,9 +59,11 @@ vercel deploy --prebuilt --prod
 
 `vercel link` picks the project, here called `marque-site`, and `vercel domains add` gives it the host from `--site-origin`: the pages and the action name that host, whatever address they are served at. Without `--prod`, the deployment is a preview and the domain keeps its old deployment.
 
+In this repository, [`.github/workflows/deploy-site.yml`](../.github/workflows/deploy-site.yml) automates the Vercel prebuilt deployment on every push to `main` (and via manual dispatch) using the `SITE_ORIGIN` repository variable and the `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` repository secrets.
+
 **A plain file host.** `site/dist/public` works for browsers, with `/playground` mapped to `playground.html` and `.mjs` sent as JavaScript. Nobody gets a compact copy there, and there is no `/api/plan-estimate`, so the home page's claims about itself would be false. Use it for a preview only.
 
-The tests run the Node.js server, the Worker over a stand-in for its asset binding, and the Vercel build. No deployment to Cloudflare or Vercel has been tried. Run `node cli/check.mjs measure <url>` against yours.
+The tests run the Node.js server, the Worker over a stand-in for its asset binding, and the Vercel build. Run `node cli/check.mjs measure <url>` against any deployment to verify its live responses.
 
 ## Files
 

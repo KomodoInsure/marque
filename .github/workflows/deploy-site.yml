@@ -1,0 +1,66 @@
+name: deploy-site
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-site
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'KomodoInsure/marque'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run site tests
+        run: node --test site/site.test.mjs
+
+      - name: Build Vercel prebuilt output
+        env:
+          SITE_ORIGIN: ${{ vars.SITE_ORIGIN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SITE_ORIGIN" ]; then
+            echo "SITE_ORIGIN repository variable is required (e.g. https://marque-site-seven.vercel.app)" >&2
+            exit 1
+          fi
+          node site/build.mjs \
+            --site-origin "$SITE_ORIGIN" \
+            --vercel \
+            --out-dir "$RUNNER_TEMP/marque-site"
+
+      - name: Deploy prebuilt output to Vercel
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID repository secrets are required" >&2
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/marque-site/vercel"
+          url="$(npx --yes vercel@latest deploy --prebuilt --prod --yes --token "$VERCEL_TOKEN")"
+          echo "Deployed: $url"
+
+      - name: Verify live Marque responses
+        env:
+          SITE_ORIGIN: ${{ vars.SITE_ORIGIN }}
+        run: |
+          set -euo pipefail
+          node cli/check.mjs measure "$SITE_ORIGIN/"
+          node cli/check.mjs measure "$SITE_ORIGIN/pricing-demo"
