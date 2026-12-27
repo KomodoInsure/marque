@@ -92,6 +92,7 @@ export function renderPage(path, site) {
     ...values,
     ...sizeSlots("demo", demo.bytes),
     "demo.text": escapeHtml(demo.markdown.trimEnd()),
+    "action.config": escapeHtml(JSON.stringify(site.actions.filter(action => action.path === "/pricing-demo"), null, 2)),
     "action.markdown": escapeHtml(preview.markdown.trim()),
     hosts: hostList(),
   };

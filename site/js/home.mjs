@@ -4,6 +4,10 @@ import { startMotion } from "./motion.mjs";
 
 startMotion();
 
+const copyPrompt = copyButton("Copy prompt", () => $("prompt").textContent);
+copyPrompt.className = "button";
+$("prompt-tools").prepend(copyPrompt);
+
 // The folder at the top: this page's own source, put through Marque's core right here.
 document.querySelector(".proof a").addEventListener("click", () => {
   document.querySelector("#verify details").open = true;
@@ -84,6 +88,6 @@ preview("cloudflare");
 document.querySelector(".preview").hidden = false;
 
 for (const code of document.querySelectorAll("pre > code")) {
-  const label = code.textContent.startsWith("curl") ? "Copy curl" : "Copy command";
+  const label = code.id === "action-config" ? "Copy JSON" : code.textContent.startsWith("curl") ? "Copy curl" : "Copy command";
   code.parentElement.prepend(copyButton(label, () => code.textContent));
 }

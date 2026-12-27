@@ -9,7 +9,7 @@
   --body:clamp(1.0625rem,1rem + .25vw,1.1875rem);
   --lead:clamp(1.25rem,1.1rem + .7vw,1.625rem);
   --head:clamp(2rem,1.3rem + 3.2vw,4rem);
-  --hero:clamp(2.65rem,8.4vw,8rem);
+  --hero:clamp(2.55rem,6.45vw,6.6rem);
   --margin:clamp(1.25rem,2.2vw,2rem);
   --section:clamp(4.75rem,9vw,9rem);
   --ease:cubic-bezier(.2,.7,.2,1);
@@ -66,10 +66,19 @@ dialog{width:min(32rem,90vw);background:var(--bg);color:var(--ink);border:1px so
 dialog textarea{width:100%;font-family:monospace}
 dialog::backdrop{background:#0008}
 .hero-text{text-align:center;padding-block:clamp(2.5rem,5vw,4.5rem) clamp(2.5rem,4.4vw,4rem)}
-.hero h1{max-width:12em;margin:auto;font-size:var(--hero);line-height:.94;letter-spacing:-.055em}
-.hero .lead{max-width:30em;margin:1.5rem auto 0;color:#d3d3d3}
+.hero h1{max-width:16em;margin:auto;font-size:var(--hero);line-height:.94;letter-spacing:-.055em}
+.hero .lead{max-width:34em;margin:1.5rem auto 0;color:#d3d3d3}
 .hero-actions{display:flex;flex-wrap:wrap;gap:.75rem 1.75rem;align-items:center;justify-content:center;margin-top:1.75rem}
 .hero-actions a:not(.button){color:inherit;padding-block:.5rem}
+.trial{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);align-items:center;gap:1.25rem var(--margin);padding-bottom:clamp(2.5rem,5vw,5rem)}
+.trial>div:first-child{max-width:31em}
+.trial h2{font-size:clamp(2rem,3.5vw,3.75rem);margin-bottom:1rem}
+.trial a:not(.button){color:inherit}
+.trial>div:first-child p,.support{color:#d3d3d3}
+.prompt{background:var(--surface);color:var(--ink);border-left:.375rem solid var(--accent);padding:clamp(1rem,2.2vw,2.25rem)}
+#prompt{font-size:clamp(1.125rem,1rem + .5vw,1.5rem);line-height:1.35;letter-spacing:-.015em;overflow-wrap:anywhere}
+#prompt-tools{display:flex;gap:.75rem 1.5rem;align-items:center;flex-wrap:wrap;margin-top:1.25rem}
+.support{grid-column:1/-1;font-size:.9375rem;max-width:78em}
 .folder{width:100%}
 .tabs{display:flex;gap:.25rem}
 .tab{flex:0 1 auto;text-align:left;border:0;border-radius:0;background:var(--field-step);color:var(--field-ink);padding:.8rem 1.35rem;cursor:pointer;min-height:3rem;transition:background-color .2s}
@@ -119,6 +128,31 @@ section.block{padding-block:var(--section) 0}
 .viewport{overflow:hidden;background:var(--step);height:41rem;padding:1rem 1rem 0}
 .viewport iframe{width:100%;height:100%;border:0;background:#fff}
 .read pre{background:var(--accent);color:var(--accent-ink);padding:1.5rem;font-size:.8125rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;height:41rem;overflow:auto}
+
+/* Quotes are public. A commitment belongs to the buyer and the site. */
+.quote{display:grid;grid-template-columns:5fr 5fr auto;gap:var(--margin);align-items:center;background:var(--field);color:var(--field-ink);padding:var(--margin);margin-bottom:.5rem}
+.quote .eyebrow{color:var(--field-muted)}
+.quote h3{font-size:clamp(2rem,3vw,3rem)}
+#actions .panel pre{max-height:29rem;overflow:auto;margin-top:0}
+.journey{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--margin);counter-reset:step}
+.journey li{border-top:2px solid var(--link);padding-top:.8rem;counter-increment:step}
+.journey li::before{content:counter(step,decimal-leading-zero);color:var(--link);font:500 1rem ui-monospace,monospace}
+.journey h3{margin:1.75rem 0 .75rem}
+.handoff-note{padding:1.25rem var(--margin);margin-top:2rem;background:var(--surface)}
+@media(max-width:1050px){
+  .journey{grid-template-columns:minmax(0,1fr);gap:1rem}
+  .journey li{display:grid;grid-template-columns:auto 8rem minmax(0,1fr);gap:1rem;align-items:baseline}
+  .journey h3{margin:0}
+}
+@media(max-width:900px){
+  .trial,.quote{grid-template-columns:minmax(0,1fr)}
+  .quote .button{justify-self:start}
+}
+@media(max-width:620px){
+  .journey li{grid-template-columns:auto minmax(0,1fr);row-gap:.45rem}
+  .journey p{grid-column:2}
+  #prompt-tools{font-size:1rem}
+}
 
 /* The same request, four times. */
 .fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}

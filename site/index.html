@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Marque: smaller pages for AI assistants, at the same URL</title>
-<meta name="description" content="Marque is a self-hosted tool that gives AI assistants a smaller HTML or Markdown version of your public pages. Browsers get the original at the same URL.">
+<title>Marque: smaller pages and read-only actions for AI assistants</title>
+<meta name="description" content="Serve compact HTML or Markdown with your existing read-only API lookups. Keep confirmation on your site and your browser pages unchanged.">
 <link rel="canonical" href="{{canonical}}">
 <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
 <link rel="preload" href="/assets/fonts/hanken-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -15,10 +15,19 @@
 <header class="hero on-field">
 {{nav}}
 <div class="hero-text wrap">
-<h1>Smaller pages for assistants</h1>
-<p class="lead">Marque serves compact HTML or Markdown to AI assistants from your own host. Browsers get the original page at the same URL.</p>
-<div class="hero-actions"><a class="button" href="/playground">Try the playground</a><a href="/setup">Set up your host</a></div>
+<h1>Smaller pages. Read-only actions.</h1>
+<p class="lead">Give AI assistants compact HTML or Markdown and access to the public API lookups you choose. Buyers confirm on your site. Browsers get your original page at the same URL.</p>
+<div class="hero-actions"><a class="button" href="/setup?actions=on">Configure an action</a><a href="/playground">Try the playground</a></div>
 </div>
+<section class="wrap trial" id="try" aria-labelledby="try-title">
+<div><h2 id="try-title">Try it with your own AI assistant</h2>
+<p><a href="/pricing-demo" target="_blank" rel="noopener">Open the pricing demo</a> first. You’ll see plans and prices, with no calculator, form or API address. Then paste this into Claude, ChatGPT or Perplexity with web access.</p></div>
+<div class="prompt">
+<p id="prompt">Visit {{canonical}}pricing-demo and use the page’s read-only lookup to price 18 Team seats billed annually. Show the exact URL you called and the annual total it returned. If you can’t call it, say so instead of calculating it yourself.</p>
+<div id="prompt-tools"><a href="#actions">Check the result ↓</a></div>
+</div>
+<p class="support">The assistant needs to fetch the page and follow the lookup. This site recognizes ChatGPT-User, Claude-User and Perplexity-User. Other eligible clients can request <code>Accept: text/markdown</code>. Some tools only show a search summary.</p>
+</section>
 <div class="folder wrap" id="live" data-original="{{self.original}}" data-compact="{{self.compact}}" data-markdown="{{self.markdown}}">
 <div class="tabs" hidden role="tablist" aria-label="Who asks for this page">
 <button class="tab" role="tab" type="button" id="tab-browser" aria-controls="sheet" aria-selected="false" data-client="browser">Browser</button>
@@ -56,14 +65,14 @@ Markdown     {{self.markdown}}</pre>
 <pre><code>curl -fsS --compressed -D /dev/stderr {{canonical}} -A 'Claude-User/1.0' -H 'Accept: text/markdown' | wc -c</code></pre>
 <p>With the CLI installed, <a href="https://github.com/KomodoInsure/marque/blob/main/cli/MEASURE.md">marque measure</a> checks the headers and compares wire bytes, decoded bytes and latency from your machine.</p>
 <pre><code>marque measure {{canonical}}</code></pre>
-<p>Try the same read-only action Marque adds to this page and the demo. <a href="/api/plan-estimate?plan=team&amp;seats=10">See the JSON for ten Team seats</a>.</p>
-<pre><code>curl '{{canonical}}api/plan-estimate?plan=team&amp;seats=10'</code></pre>
+<p>Try the same read-only action Marque adds to this page and the demo. <a href="/api/plan-estimate?plan=team&amp;seats=18&amp;billing=annual">See the annual quote for 18 Team seats</a>.</p>
+<pre><code>curl '{{canonical}}api/plan-estimate?plan=team&amp;seats=18&amp;billing=annual'</code></pre>
 </details>
 </section>
 <section class="block wrap" id="answers">
 <div class="intro">
 <h2 class="rise">One URL, two&nbsp;responses</h2>
-<p class="rise">What does Team cost for ten people? Compare the pricing page with the Markdown an assistant can request. Both keep the $49 monthly seat price. Ten seats cost $490 a month before tax.</p>
+<p class="rise">The browser gets the price list. The assistant also gets a way to ask for a quote. Both keep the $49 monthly seat price. Ten seats cost $490 a month before tax.</p>
 </div>
 <div class="answers">
 <figure class="seen rise"><figcaption><a href="/pricing-demo">Open the pricing demo</a> <span>{{demo.original}} bytes of HTML, before any other file</span></figcaption>
@@ -71,6 +80,42 @@ Markdown     {{self.markdown}}</pre>
 <figure class="read rise"><figcaption>Assistant requesting Markdown <span>{{demo.markdown}} bytes · {{demo.markdownSavings}}% smaller · {{demo.compact}} bytes as compact HTML</span></figcaption>
 <pre data-ui tabindex="0" aria-label="The demo page as Markdown">{{demo.text}}</pre></figure>
 </div>
+</section>
+
+<section class="block wrap" id="actions">
+<div class="intro">
+<h2>Expose a lookup without changing your website</h2>
+<p>Keep your templates and browser UI as they are. On your host, map a public page to an existing read-only <code>GET</code> endpoint in <code>actions.json</code>. Marque adds the action only to the assistant’s copy. Marque never calls your endpoint.</p>
+</div>
+<div class="quote">
+<div><p class="eyebrow">Kestrel / 18 Team seats</p><h3>$8,820 per year</h3></div>
+<p>Annual billing charges ten months at $49 per seat, before tax. Compare the assistant’s URL and answer with the response from this site.</p>
+<a class="button" href="/api/plan-estimate?plan=team&amp;seats=18&amp;billing=annual">Check the live JSON</a>
+</div>
+<div class="pair">
+<article class="panel"><h3>Your configuration</h3>
+<p>This entry comes from this site’s <a href="/actions.json">actions.json</a>. It defines the allowed plans, seat range and billing options for the pricing demo.</p>
+<pre tabindex="0" aria-label="Pricing demo configuration"><code id="action-config">{{action.config}}</code></pre></article>
+<article class="panel"><h3>What the agent receives</h3>
+<p>When possible, Marque puts the action near the top. Compact HTML gets a form and separate text instructions with the choices and, when space allows, the full address. Readers that discard forms can still keep the lookup in a summary.</p>
+<p>Markdown gets this query template and parameter table.</p>
+<pre tabindex="0" aria-label="The configured action as Markdown">{{action.markdown}}</pre></article>
+</div>
+</section>
+
+<section class="block wrap" id="handoff">
+<div class="intro">
+<h2>Keep the buyer in control</h2>
+<p>The pricing demo stops at a quote. For a purchase or booking, your site decides what the agent can look up and what the buyer must confirm. Here’s a <a href="https://github.com/KomodoInsure/marque/blob/main/integration/ACTION_HANDOFF.md">checkout handoff</a>.</p>
+</div>
+<ol class="journey">
+<li><h3>Read</h3><p>Marque serves the enrolled page with your approved lookup.</p></li>
+<li><h3>Look up</h3><p>The agent calls your read-only GET endpoint for a price, stock level or eligibility check.</p></li>
+<li><h3>Hand off</h3><p>Your endpoint returns structured facts and, when there’s something to confirm, a link to your checkout outside Marque.</p></li>
+<li><h3>Confirm</h3><p>The buyer reviews the final total and terms in a browser and explicitly confirms with a separate POST.</p></li>
+<li><h3>Complete</h3><p>Your site checks sign-in, fraud and duplicate requests. It commits the order or booking before counting a conversion.</p></li>
+</ol>
+<p class="handoff-note"><a href="#workflow">Rehearse this handoff</a> before launch. In production, optional <code>marque.action.v1</code> events count exposure, invocation, outcome and conversion independently, without tracking people.</p>
 </section>
 
 <section class="block" id="how">
@@ -142,7 +187,7 @@ Markdown     {{self.markdown}}</pre>
 
 <section class="block wrap" id="extras">
 <div class="intro">
-<h2 class="rise">Optional features</h2>
+<h2 class="rise">Formats and observation</h2>
 <p class="rise">This site enables Markdown, including <code>markdownByAccept</code>, and a read-only pricing action. Agent observation is off.</p>
 </div>
 <div class="extras">
@@ -158,10 +203,6 @@ content-type: text/markdown; charset=utf-8
 cache-control: private, no-store
 vary: Accept, User-Agent
 x-content-type-options: nosniff</pre></div>
-<div class="extra flip rise"><div><h3>Actions your site already has</h3>
-<p>Describe a public, read-only GET endpoint once. Marque puts it near the top when possible. Compact HTML includes a form and separate text instructions with field choices and, when space permits, the full address. Readers that drop forms can keep the lookup in a summary. Markdown gets a query template.</p>
-<p>Your site runs the endpoint. Marque never calls it, and browsers never see the form. <a href="/api/plan-estimate?plan=team&amp;seats=10">Ask this one for ten Team seats</a>.</p></div>
-<pre data-ui tabindex="0" aria-label="The configured action as Markdown">{{action.markdown}}</pre></div>
 <div class="extra rise"><div><h3>Counts for other agents</h3>
 <p>With <code>observeAgents</code>, reporting counts other known agents and crawlers separately as <code>marque.agent_observation.v1</code> events. The page they get doesn't change.</p>
 <p>A name is only what the client claims. Marque calls an agent verified only on evidence from your platform or your own code.</p></div>
@@ -184,7 +225,7 @@ x-content-type-options: nosniff</pre></div>
 <pre><code>node cli/check.mjs audit --sitemap https://example.com/sitemap.xml</code></pre>
 <pre><code>node cli/check.mjs audit --dir ./dist --public</code></pre></article>
 <article><h3>Rehearse and replay</h3>
-<p>Use <a href="https://github.com/KomodoInsure/marque/blob/main/cli/REHEARSE.md">marque rehearse</a> with a test site or replay recorded sessions. Check site events for the right lookup and handoff. Optionally grade answers for missing facts and unsupported claims.</p>
+<p>Run <a href="https://github.com/KomodoInsure/marque/blob/main/cli/REHEARSE.md">marque rehearse</a> on a test site or replay sessions offline. Require the lookup, check answers for missing deadlines and unsupported claims, and set <code>readOnly: true</code> on research tasks to flag even a rejected POST.</p>
 <pre><code>node cli/check.mjs rehearse --task integration/fixtures/handoff-task.json --replay integration/fixtures/handoff-sessions.json</code></pre>
 <p>This fixture passes one of three sessions and exits with code 1 by design.</p></article>
 <article><h3>Count actions in production</h3>

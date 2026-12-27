@@ -164,6 +164,44 @@ describe("what each client gets", () => {
     }
   });
 
+  test("the assistant prompt, action and buyer handoff survive every reading", async () => {
+    const { body: html } = await get("/", BROWSER);
+    const prompt = html.match(/<p id="prompt">([^<]+)<\/p>/)[1];
+    assert.ok(html.indexOf(prompt) < html.indexOf("<details"));
+    assert.ok(prompt.includes(`${site.url}/pricing-demo`));
+    assert.match(prompt, /18 Team seats billed annually/);
+    assert.doesNotMatch(prompt, /plan-estimate|8,?820/);
+    const config = html.match(/<code id="action-config">([^<]+)<\/code>/)[1].replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+    const actions = JSON.parse((await get("/actions.json")).body);
+    assert.deepEqual(JSON.parse(config), actions.filter(action => action.path === "/pricing-demo"));
+    for (const headers of [BROWSER, READER, READER_MARKDOWN]) {
+      const { body } = await get("/", headers);
+      assert.ok(body.includes(prompt));
+      assert.ok(body.includes("Marque never calls your endpoint."));
+      assert.ok(body.includes("Markdown gets this query template and parameter table."));
+      assert.ok(body.includes("$8,820 per year"));
+      assert.ok(body.replaceAll("&amp;", "&").includes(`${ESTIMATE}?plan=team&seats=18&billing=annual`));
+      assert.match(body, /Marque serves the enrolled page.*The agent calls your read-only GET.*checkout outside Marque.*explicitly confirms with a separate POST.*before counting a conversion/s);
+      assert.ok(body.includes("exposure, invocation, outcome and conversion independently"));
+      assert.ok(body.includes("marque rehearse"));
+    }
+  });
+
+  test("only the assistant demo describes the lookup, and its annual quote matches the prompt", async () => {
+    const browser = await get("/pricing-demo", BROWSER);
+    assert.doesNotMatch(browser.body, /<form|<input|<select|plan-estimate|calculator|estimator/i);
+    assert.doesNotMatch((await get("/js/demo.mjs")).body, /plan-estimate|fetch\(|<form|<input|<select/);
+    const compact = await get("/pricing-demo", READER);
+    assert.ok(compact.body.includes(`${site.url}${ESTIMATE}?plan={free|starter|team}`));
+    const markdown = await get("/pricing-demo", READER_MARKDOWN);
+    const [action] = parseMarkdownActions(markdown.body);
+    assert.equal(action.endpoint, `${site.url}${ESTIMATE}`);
+    const quote = await get(`${ESTIMATE}?plan=team&seats=18&billing=annual`);
+    assert.equal(quote.status, 200);
+    const { currency, dueEachPeriod, totalPerYear } = JSON.parse(quote.body);
+    assert.deepEqual([currency, dueEachPeriod, totalPerYear], ["USD", 8820, 8820]);
+  });
+
   test("the home page states the sizes it is really served at", async () => {
     const original = await get("/", BROWSER);
     const stated = name => Number(original.body.match(new RegExp(`data-${name}="([\\d,]+)"`))[1].replaceAll(",", ""));
