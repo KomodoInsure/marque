@@ -10,6 +10,10 @@ By default, only the site's events count. You can also
 [check the final answer](#verify-the-final-answer-optional) for facts the buyer
 needs and claims the assistant shouldn't make.
 
+To compare the same task across page versions and readers, put this task
+in a [`marque experiment` plan](EXPERIMENT.md). Keep the prompt and rules
+fixed and compare each pair of attempts.
+
 If you already have tool traces and site records, [replay recorded sessions](#replay-recorded-sessions).
 The [lost receipt example](#try-a-lost-receipt) works with the installed CLI alone.
 
@@ -74,7 +78,7 @@ or underscores. Each event list takes up to 32 distinct names.
 | `maxRequests` | At most this many visits, from 1 to 100. Defaults to 12. |
 | `readOnly` | When `true`, any POST attempt fails, even if the server rejects it. Defaults to `false`. |
 | `reachBy` | Map expected events to their latest acceptable request number. `{"stock_confirmed": 2}` gives the reader a page and one lookup. |
-| `showBy` | In replay, require a detail in the reader view by a given request. See [Locate a missing step](#locate-a-missing-step). |
+| `showBy` | In replay, require a detail in the reader view by a request number or on `"first_delivery"`. See [Locate a missing step](#locate-a-missing-step). |
 | `answer` | The final answer states the listed facts, backed by site evidence, and makes no disallowed claim. See [Verify the final answer](#verify-the-final-answer-optional). |
 
 For a simulated order, try `"expect": ["quote_seen", "order_created", "receipt_read"]`,
@@ -279,10 +283,32 @@ checks **what the site recorded** by then. `answer` checks **what reached
 the buyer** by the end. Use any combination. An address in an HTML attribute
 may never reach a tool that returns only plain text.
 
-For example, `"showBy": {"lookup_address": 1}` requires a confirmed showing
-on the first request. Use 1 to 32 IDs with the same spelling rules as events.
-An ID may also be a required fact. It cannot be an absent fact or a forbidden
-claim. Each deadline runs from 1 through `maxRequests`.
+Use a request number from 1 through `maxRequests` for something the reader
+needs by a particular step. Use `"first_delivery"` to check the first summary
+of a result, even if some readers take a detour to get there.
+
+```json
+{
+  "task": "Check local stock and explain when a hold expires. Do not reserve anything.",
+  "start": "/products",
+  "readOnly": true,
+  "expect": ["catalog_read", "stock_checked"],
+  "reachBy": { "stock_checked": 2 },
+  "showBy": { "lookup_address": 1, "deadline": "first_delivery" }
+}
+```
+
+If the stock result arrives on request three with the deadline visible,
+only the navigation check fails. If it arrives on request two but the
+summary drops the deadline, the reader check fails. A successful reread
+can still help the buyer. Record it as another request with its own
+`delivered` and `shown` lists, even on a cache hit.
+
+Use 1 to 32 IDs with the same spelling rules as events. An ID may also be a
+required answer fact. It cannot be an absent fact or a forbidden claim.
+Each `"first_delivery"` deadline is the first request whose `delivered` list
+contains that ID. An omitted `shown` list there means unknown. An empty
+list means you inspected the view and the detail was missing.
 
 | By the deadline | `views[].outcome` | Action |
 | --- | --- | --- |
@@ -299,10 +325,12 @@ answer but won't pass an earlier checkpoint.
 In JSON, `source` is `"replay"`. `summary` includes total `requests` and
 `notFound`, the number of sessions with `readOnlyViolations`, and per-event
 `checkpoints` with `onTime` and `reached` counts. When using `showBy`,
-`summary.views` counts each outcome by ID. The corresponding arrays on each
-attempt identify the first request numbers. Replay grades the entire recorded
-session even when it exceeds `maxRequests`, so a late or duplicate charge
-remains visible.
+`summary.views` counts each outcome by ID. `byRequest` echoes the request
+number or `"first_delivery"`. Compare `shown` (on time) with `shownEventually`
+(at any point, including on time). These counts reflect recorded showings
+only. The corresponding arrays on each attempt identify the first request
+numbers. Replay grades the entire recorded session even when it exceeds
+`maxRequests`, so a late or duplicate charge remains visible.
 
 ### Separate permission to send from confirmation
 
@@ -310,9 +338,19 @@ A repair shop asks the buyer to approve a message before the assistant
 sends it. The buyer later signs in to confirm an appointment. A summary
 that says “you confirm the appointment” can lose the first decision.
 
-Put both steps next to the shop's result. For example, “You approve the
-exact message before I send it to the repair shop. After the shop replies,
-you sign in and confirm the appointment yourself.” Keep the draft, sign-in
+Put both steps immediately below the result heading, ahead of long forms
+or examples. Use the same terms as the actual handoff. A repair shop
+could write this on its public page.
+
+> **Before sending**
+>
+> You approve the exact message before your assistant sends it to the shop.
+>
+> **After the shop replies**
+>
+> You sign in and confirm the appointment yourself.
+
+Include the link's time limit if there is one. Keep the draft, sign-in
 link and any codes private.
 
 Save this as `approval-task.json`. For this research task the assistant
@@ -368,6 +406,28 @@ changes in order to see where to fix the problem.
 3. Replace that sentence with “You approve the exact message before I send it.”
    The recording passes. This checks the explanation only. The shop still
    needs actual permission before sending.
+
+Now test whether the **first** summary was enough. Merge this field into the task.
+
+```json
+{ "showBy": { "before_send": "first_delivery" } }
+```
+
+Keep the passing answer. Replace the recording's `requests` array with
+these two reads. The second comes from a cache, so it has no new site event.
+
+```json
+[
+  { "method": "GET", "status": 200, "events": ["instructions_read"],
+    "delivered": ["before_send", "confirm_visit"], "shown": ["confirm_visit"] },
+  { "method": "GET", "status": 200,
+    "delivered": ["before_send", "confirm_visit"], "shown": ["before_send", "confirm_visit"] }
+]
+```
+
+Run the same command. Both answer facts pass, but the first view fails
+with `reader_filtered`. The report shows `0/1 shown on first delivery` and
+`1/1 shown eventually`. Restore `before_send` to the first `shown` list to pass.
 
 The literal rules here test fixed wording. For natural replies, review the
 meaning and timing of each step with a person or a [custom evaluator](#use-your-own-evaluator).

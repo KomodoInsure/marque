@@ -77,6 +77,7 @@ npm run test:analytics:redis                                       # integration
 - `check-action-availability.test.mjs` checks how much of a response a reader needs to see each complete action in HTML and Markdown.
 - `rehearse.test.mjs` checks [task completion](../cli/REHEARSE.md) against site events. The reader loses the lookup when it sees only a form and recovers it when the plain instructions are present. Other cases include lost replies, duplicate orders and spending limits.
 - `rehearse-answer.test.mjs` and `answer-verification.test.mjs` check [final answers](../cli/REHEARSE.md#verify-the-final-answer-optional) against site evidence. The offline `fixtures/answer-*` cases record the same site events, but only the correct answer passes.
+- `experiment.test.mjs` compares [paired tasks](../cli/EXPERIMENT.md) across readers and candidate sites. The offline workshop in `fixtures/experiment-*` checks stock, approval before sending and a returns policy.
 - `rehearse-replay.test.mjs` grades the [three recorded stock checks](../cli/REHEARSE.md#replay-recorded-sessions) in `fixtures/handoff-*.json`. It checks missing reader details, late steps, rejected submissions, ambiguous phrases and duplicate charges after a lost receipt.
 - `configured-actions.test.mjs` checks the same action across hosts, including its placement on long pages.
 - `action-handoff.test.mjs` follows a configured lookup through [buyer confirmation](ACTION_HANDOFF.md) with an in-memory publisher. It checks cancellation, failure and repeat submissions.

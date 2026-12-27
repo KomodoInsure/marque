@@ -1628,14 +1628,14 @@ function provenance(sourceUrl, canonical) {
  * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string, actions?: object[] | object | null, path?: string }} [options]
  */
 export function inspectMarkdown(compactHtml, options) {
-  const { appliedEndpoints, ...report } = convertPage(compactHtml, options);
+  const { appliedEndpoints, appliedActions, ...report } = convertPage(compactHtml, options);
   return report;
 }
 
 /**
  * inspectMarkdown() for optimize() alone, which may read the original's forms itself:
- * see projectHtmlActions(). The result also has `appliedEndpoints`, the endpoints of
- * the declared actions in the Markdown, as configured. `timer` is optimize()'s stage
+ * see projectHtmlActions(). The internal `appliedEndpoints` and `appliedActions`
+ * cover only declarations added to the Markdown. `timer` is optimize()'s stage
  * timer, and measures the work on actions apart from the conversion.
  */
 export function convertPage(compactHtml, options, readNative, timer = null) {
@@ -1645,6 +1645,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
   let ambiguousCanonical = false;
   let declaredActions = null;
   let appliedEndpoints = [];
+  let appliedActions = [];
   const result = (markdown, reason) => ({
     markdown,
     reason,
@@ -1655,6 +1656,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     stats,
     ...(declaredActions && { declaredActions }),
     appliedEndpoints,
+    appliedActions,
   });
   try {
     const maxBytes = positiveInt(options?.maxBytes, DEFAULT_MAX_BYTES);
@@ -1794,6 +1796,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
           const bytesAdded = utf8Bytes(extended) - utf8Bytes(complete);
           declaredActions = declaredStatus(skippedDuplicate > 0 ? "applied_partial" : "applied", { ...counts, applied: contracts.length, bytesAdded });
           appliedEndpoints = declared.map(action => action.endpoint);
+          appliedActions = contracts;
           actions = [...contracts, ...actions];
           complete = extended;
         }

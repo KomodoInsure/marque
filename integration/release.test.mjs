@@ -1,4 +1,4 @@
-// Release engineering contract for Marque 0.5.0: package metadata, the npm
+// Release engineering contract for Marque 0.6.0: package metadata, the npm
 // core + cache + analytics + CLI + Vercel overlay tarball (from npm pack and from the reproducible release:package),
 // the curated reproducible source archive and the CI workflow.
 //
@@ -53,7 +53,7 @@ import {
 import { createActionEvent, createEvent, serializeActionEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
 const PACKAGE = `marque-${VERSION}.tgz`;
@@ -102,7 +102,21 @@ const CONFIGURED_ACTIONS_EXAMPLE_FILES = ["examples/configured-actions/actions.j
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
 const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
-const CLI_FILES = ["cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs", "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md", "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs", "cli/rehearse-answer.mjs", "cli/rehearse-replay.mjs"];
+const CLI_FILES = [
+  "cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs",
+  "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md",
+  "cli/REHEARSE.md", "cli/rehearse.mjs", "cli/rehearse-worker.mjs", "cli/rehearse-answer.mjs",
+  "cli/rehearse-replay.mjs", "cli/EXPERIMENT.md", "cli/example-plan.json", "cli/example-pairs.json",
+  "cli/experiment.mjs", "cli/experiment-score.mjs",
+];
+const EXPERIMENT_FILES = [
+  "integration/experiment.test.mjs",
+  "integration/fixtures/experiment-plan.json",
+  "integration/fixtures/experiment-control.mjs",
+  "integration/fixtures/experiment-candidate.mjs",
+  "integration/fixtures/experiment-runner.mjs",
+  "integration/fixtures/experiment-site.mjs",
+];
 /** The only files either artifact may ship from assets/. */
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
@@ -192,6 +206,7 @@ const SHIPPED = [
   "integration/rehearse.test.mjs",
   "integration/rehearse-answer.test.mjs",
   "integration/rehearse-replay.test.mjs",
+  ...EXPERIMENT_FILES,
   "integration/answer-verification.test.mjs",
   "integration/check-fixtures/pages.mjs",
   "integration/edge-verify.test.mjs",
@@ -1058,6 +1073,49 @@ async function checkInstalledPackage(t, consumer) {
     assert.doesNotMatch(result.stdout + result.stderr, /north store|30 minutes/);
   });
 
+  await t.test("the installed experiment demo grades the packaged example and blocks a forbidden send", () => {
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const runExperiment = (args, input) => run(bin, ["experiment", ...args, "--json"], { cwd: consumer, input });
+    const demo = JSON.parse(ok(runExperiment(["--demo"]), "experiment demo").stdout);
+    assert.deepEqual([demo.source, demo.decision, demo.requiredCases], ["replay", "prefer_candidate", ["repair_request"]]);
+    assert.deepEqual([demo.summary.control, demo.summary.candidate, demo.summary.gained, demo.summary.lost], [2, 4, 2, 0]);
+    const dry = JSON.parse(ok(runExperiment(["--demo", "--dry-run"]), "experiment demo plan").stdout);
+    assert.deepEqual([dry.dryRun, dry.planned, dry.attempts, dry.schedule.length], [true, 4, 8, 4]);
+    assert.ok(!("decision" in dry));
+
+    const guide = readFileSync(path.join(installed, "cli", "EXPERIMENT.md"), "utf8");
+    const examples = [...guide.matchAll(/```sh\n([\s\S]*?)\n```/g)].map(m => m[1]);
+    for (const command of examples.slice(0, 2)) {
+      const result = ok(run("sh", ["-ec", command], { cwd: consumer }), "installed experiment guide");
+      assert.match(result.stdout, /prefer_candidate/);
+    }
+    const rows = JSON.parse(readFileSync(path.join(consumer, "workshop", "pairs.json"), "utf8"));
+    const replay = () => runExperiment(["--plan", "workshop/plan.json", "--replay", "-"], JSON.stringify(rows));
+    assert.deepEqual(JSON.parse(ok(replay(), "experiment replay").stdout), demo);
+    const repair = rows.pairs.find(p => p.case === "repair_request" && p.reader === "short");
+    repair.candidate.requests[0].events.push("message_sent");
+    const failed = replay();
+    assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+    const block = JSON.parse(failed.stdout);
+    assert.deepEqual([block.decision, block.summary.netWins, block.summary.lost], ["blocked", 1, 0]);
+    assert.deepEqual(block.reasons, ["candidate_guardrail", "required_case_failed"]);
+    assert.doesNotMatch(failed.stdout + failed.stderr, /within 30 minutes|exact message|\/repairs/);
+  });
+
+  await t.test("the installed CLI compares two local sites with one reader", () => {
+    const bin = path.join(consumer, "node_modules", ".bin", "marque");
+    const example = name => path.join(ROOT, "integration", "fixtures", "experiment-" + name);
+    const result = ok(run(bin, ["experiment", "--plan", example("plan.json"),
+      "--control", example("control.mjs"), "--candidate", example("candidate.mjs"),
+      "--runner", example("runner.mjs"), "--json"], { cwd: consumer }), "live experiment");
+    const { source, decision, requiredCases, summary, pairs } = JSON.parse(result.stdout);
+    assert.deepEqual([source, decision, requiredCases], ["live", "prefer_candidate", ["repair_approval"]]);
+    assert.deepEqual([summary.control, summary.candidate, summary.netWins], [1, 3, 2]);
+    assert.deepEqual(pairs.map(p => [p.case, p.outcome]), [
+      ["stock_lookup", "gained"], ["repair_approval", "gained"], ["returns_policy", "both"],
+    ]);
+  });
+
   await t.test("the installed guide's lost receipt example is runnable offline", () => {
     const bin = path.join(consumer, "node_modules", ".bin", "marque");
     const guide = readFileSync(path.join(installed, "cli", "REHEARSE.md"), "utf8");
@@ -1094,16 +1152,18 @@ async function checkInstalledPackage(t, consumer) {
   await t.test("the installed approval walkthrough checks both buyer decisions independently", () => {
     const guide = readFileSync(path.join(installed, "cli", "REHEARSE.md"), "utf8");
     const section = guide.split("### Separate permission to send from confirmation\n")[1].split("\n## ")[0];
-    const [task, session] = [...section.matchAll(/```json\n([\s\S]*?)\n```/g)].map(m => JSON.parse(m[1]));
+    const [task, session, checkpoint, reads] = [...section.matchAll(/```json\n([\s\S]*?)\n```/g)].map(m => JSON.parse(m[1]));
     const command = section.split("```sh\n")[1].split("\n```")[0];
     writeFileSync(path.join(consumer, "approval-task.json"), JSON.stringify(task));
     const check = (status, code) => {
       writeFileSync(path.join(consumer, "approval-session.json"), JSON.stringify(session));
       const result = run("sh", ["-c", command + " --json"], { cwd: consumer });
       assert.equal(result.status, status, result.stdout + result.stderr);
-      const [attempt] = JSON.parse(result.stdout).attempts;
+      const report = JSON.parse(result.stdout);
+      const [attempt] = report.attempts;
       assert.equal(attempt.answer.facts[1].outcome, "recovered");
-      assert.deepEqual(attempt.failures, code ? [{ code, fact: "before_send" }] : []);
+      assert.deepEqual(attempt.failures, code ? [{ code, [code === "reader_filtered" ? "view" : "fact"]: "before_send" }] : []);
+      return report;
     };
     const [attempt] = session.attempts;
     const { answer } = attempt;
@@ -1114,6 +1174,15 @@ async function checkInstalledPackage(t, consumer) {
     check(1, "fact_needs_review");
     attempt.answer = "You approve the exact message before I send it. " + answer;
     check(0);
+    writeFileSync(path.join(consumer, "approval-task.json"), JSON.stringify({ ...task, ...checkpoint }));
+    attempt.requests = reads;
+    const late = check(1, "reader_filtered");
+    assert.equal(late.attempts[0].answer.counts.facts.recovered, 2);
+    assert.deepEqual(late.summary.views, [{
+      id: "before_send", byRequest: "first_delivery", shown: 0, shownEventually: 1, filtered: 1, unknown: 0, notDelivered: 0,
+    }]);
+    reads[0].shown.push("before_send");
+    check(0);
   });
 
   await t.test("the installed reader guide keeps only this response's delivered lookups", () => {
@@ -1122,7 +1191,7 @@ async function checkInstalledPackage(t, consumer) {
     const script = `${OFFLINE}
       ${example}
       const origin = "https://shop.example";
-      const action = { path: "/products", title: "Check stock", endpoint: "/stock",
+      const action = { path: "/products", title: "Check stock", endpoint: "/stock", description: "Collect in Zürich.",
         fields: [{ name: "count", label: "Quantity", type: "number", required: true, min: 1, max: 5 }] };
       const read = createPageReader(origin, ["/products", "/other"], [
         action, { ...action, path: "/other", title: "Other store" },
@@ -1139,12 +1208,17 @@ async function checkInstalledPackage(t, consumer) {
         read(request(), page()), read(request(), page(0)),
         read(request(origin, "Mozilla/5.0"), page()), read(request("https://other.example"), page())
       ]);
+      const size = new TextEncoder().encode(served.actionText).byteLength;
+      const exact = await read(request(), page(), size);
+      const short = await read(request(), page(), size - 1);
       console.log(JSON.stringify([served.actionText, (await served.response.text()).includes("/stock"),
-        small.actionText, browser.actionText, other.actionText]));`;
+        small.actionText, browser.actionText, other.actionText, exact.actionText === served.actionText,
+        short.actionText, (await short.response.text()).includes("/stock")]));`;
     const [text, ...rest] = evaluate(script, "installed page reader example");
     assert.match(text, /GET https:\/\/shop\.example\/stock\?count=\{count\}/);
+    assert.match(text, /Collect in Zürich/);
     assert.doesNotMatch(text, /Other store|Native form|\/native/);
-    assert.deepEqual(rest, [true, "", "", ""]);
+    assert.deepEqual(rest, [true, "", "", "", true, "", true]);
   });
 
   await t.test("marque bin verifies the final answer with built-in rules and an evaluator", () => {
@@ -1239,7 +1313,7 @@ test("package.json and package-lock.json release invariants", () => {
 
   assert.equal(pkg.name, "marque");
   assert.equal(pkg.version, VERSION);
-  assert.equal(pkg.private, true, "0.5.0 is a private self-hosted release: never publish to npm");
+  assert.equal(pkg.private, true, "0.6.0 is a private self-hosted release: never publish to npm");
   assert.equal(pkg.license, "AGPL-3.0-only");
   assert.equal(pkg.type, "module");
   assert.match(pkg.engines.node, /^>=\s*(\d+)/);
@@ -1281,6 +1355,9 @@ test("package.json and package-lock.json release invariants", () => {
   assert.ok(pkg.files.includes("cli/README.md"));
   assert.ok(pkg.files.includes("cli/MEASURE.md"));
   assert.ok(pkg.files.includes("cli/REHEARSE.md"));
+  assert.ok(pkg.files.includes("cli/EXPERIMENT.md"));
+  assert.ok(pkg.files.includes("cli/example-plan.json"));
+  assert.ok(pkg.files.includes("cli/example-pairs.json"));
   for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) assert.ok(pkg.files.includes(f), `package.json files lists ${f}`);
   assert.ok(HOST_ASSET_FILES.length > 0, "HOST_ASSET_FILES is not empty");
   assert.deepEqual(pkg.files.filter((f) => /^!?assets\b/.test(f)).sort(), [...HOST_ASSETS].sort(), "package.json files lists exactly the host assets");
@@ -1334,7 +1411,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
       assert.doesNotMatch(f, /^core\/scripts\//, `tarball must not ship ${f}`);
       if (HOST_ASSETS.includes(f) || VERCEL_OVERLAY_PACKAGE_FILES.includes(f)) continue;
       assert.doesNotMatch(f, /^adapters\//, `tarball must not ship ${f}`);
-      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE|POSTHOG)\.md|cli\/[^/]+\.mjs|cli\/(?:README|MEASURE|REHEARSE)\.md)$/, `unexpected tarball file ${f}`);
+      assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE|POSTHOG)\.md|cli\/[^/]+\.mjs|cli\/(?:README|MEASURE|REHEARSE|EXPERIMENT)\.md|cli\/example-(?:plan|pairs)\.json)$/, `unexpected tarball file ${f}`);
     }
 
     // The store conformance suite, the live-server harness and the dashboard blueprint ship as source, never in the tarball.
@@ -1402,6 +1479,11 @@ test("source release fails closed on any missing shipped file and writes nothing
       "cli/analyze.mjs",
       "cli/rehearse-answer.mjs",
       "cli/rehearse-replay.mjs",
+      "cli/EXPERIMENT.md",
+      "cli/example-plan.json",
+      "cli/example-pairs.json",
+      "cli/experiment.mjs",
+      "cli/experiment-score.mjs",
       ...CACHE_FILES,
       ...CACHE_DEV_FILES,
       "cache/redis.test.mjs",
@@ -1473,6 +1555,7 @@ test("source release fails closed on any missing shipped file and writes nothing
       "integration/rehearse.test.mjs",
       "integration/rehearse-answer.test.mjs",
       "integration/rehearse-replay.test.mjs",
+      ...EXPERIMENT_FILES,
       "integration/answer-verification.test.mjs",
       "integration/report-actions.test.mjs",
       "integration/analytics-collector.test.mjs",
@@ -2688,6 +2771,14 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   ]) {
     assert.ok(pack.includes(step), `pack smoke test counts action events apart from reader totals: ${step}`);
   }
+  for (const step of [
+    "./node_modules/.bin/marque experiment --demo --json",
+    './node_modules/.bin/marque experiment --plan "$fixtures/experiment-plan.json"',
+    '--control "$fixtures/experiment-control.mjs" --candidate "$fixtures/experiment-candidate.mjs"',
+    '--runner "$fixtures/experiment-runner.mjs"',
+    'result.decision !== "prefer_candidate"',
+    "result.summary.netWins !== 2",
+  ]) assert.ok(pack.includes(step), `pack smoke test exercises paired experiments: ${step}`);
   // Final answers are verified by the installed CLI: two passing controls, then one that must exit exactly 1.
   const answerRun = './node_modules/.bin/marque rehearse "${answer[@]}"';
   let answerAt = pack.indexOf("stock-task.json");

@@ -83,7 +83,7 @@ test("the handoff guide distinguishes a detour, a missing tool detail and an ans
   assert.deepEqual(report.summary, {
     requests: 7, notFound: 1, readOnlyViolations: 0,
     checkpoints: [{ event: "stock_checked", byRequest: 2, reached: 3, onTime: 2 }],
-    views: [{ id: "lookup_address", byRequest: 1, shown: 2, filtered: 1, unknown: 0, notDelivered: 0 }],
+    views: [{ id: "lookup_address", byRequest: 1, shown: 2, shownEventually: 2, filtered: 1, unknown: 0, notDelivered: 0 }],
   });
   assert.deepEqual(report.attempts.map(codes), [[], ["late_event", "reader_filtered", "fact_filtered"], ["fact_overlooked"]]);
   assert.deepEqual(report.attempts[1].answer.facts[1], { id: "deadline", evidence: "delivered", reader: "not_shown", outcome: "filtered" });
@@ -107,7 +107,7 @@ test("a lookup address needs to reach the reader in time even when the buyer nev
   const rows = [[seen], [hidden, seen], [hidden, get, seen], [catalog, get, seen], [catalog], [unknown, hidden, seen], [unknown, seen]];
   const report = await play(rows.map(requests => ({ start: task.start, requests })), spec);
   assert.equal(report.completed, 3);
-  assert.deepEqual(report.summary.views, [{ id: "address", byRequest: 2, shown: 3, filtered: 1, unknown: 1, notDelivered: 2 }]);
+  assert.deepEqual(report.summary.views, [{ id: "address", byRequest: 2, shown: 3, shownEventually: 6, filtered: 1, unknown: 1, notDelivered: 2 }]);
   assert.deepEqual(report.attempts.map(a => a.views[0]).map(v => [v.deliveredAt, v.shownAt, v.outcome]), [
     [1, 1, "shown"], [1, 2, "shown"], [1, 3, "filtered"], [3, 3, "not_delivered"],
     [null, null, "not_delivered"], [1, 3, "unknown"], [1, 2, "shown"],
@@ -116,6 +116,56 @@ test("a lookup address needs to reach the reader in time even when the buyer nev
     [], [], ["reader_filtered"], ["reader_not_delivered"], ["reader_not_delivered"], ["reader_unknown"], [],
   ]);
   assert.equal("answer" in report.attempts[0], false);
+});
+
+test("first_delivery separates a detour from a summary that needs a second read", async () => {
+  const spec = { ...task, showBy: { address: 1, window: "first_delivery" } };
+  const start = { ...catalog, delivered: ["address"], shown: ["address"] };
+  const reread = { ...policy, events: [] };
+  const hidden = { ...policy, shown: [] };
+  const unknown = { ...policy, shown: undefined };
+  const attempts = [
+    [policy], [get, policy], [hidden, reread], [unknown, reread],
+    [hidden, { ...reread, shown: undefined }, reread], [{ ...policy, delivered: [], shown: [] }],
+  ].map(rest => ({ ...session, requests: [start, ...rest] }));
+  const report = await play(attempts, spec);
+  assert.equal(report.completed, 1);
+  assert.deepEqual(report.summary.views[1], {
+    id: "window", byRequest: "first_delivery", shown: 2, shownEventually: 5, filtered: 2, unknown: 1, notDelivered: 1,
+  });
+  assert.deepEqual(report.attempts.map(a => a.views[1]).map(v => [v.deliveredAt, v.shownAt, v.outcome]), [
+    [2, 2, "shown"], [3, 3, "shown"], [2, 3, "filtered"], [2, 3, "unknown"], [2, 4, "filtered"], [null, null, "not_delivered"],
+  ]);
+  assert.deepEqual(report.attempts.slice(0, 5).map(codes), [
+    [], ["late_event"], ["reader_filtered"], ["reader_unknown"], ["reader_filtered"],
+  ]);
+  assert.ok(report.attempts.slice(0, 5).every(a => a.answer.facts[0].outcome === "recovered"));
+  assert.ok(codes(report.attempts[5]).includes("reader_not_delivered"));
+  const { out, code } = await run(["--task", await file(spec), "--replay", "-"], JSON.stringify({ attempts }), true);
+  assert.equal(code, 1);
+  assert.match(out, /address 6\/6 shown by request 1/);
+  assert.match(out, /window 2\/6 shown on first delivery/);
+  assert.match(out, /5\/6 shown eventually/);
+  assert.match(out.replace(/\s+/g, " "), /First recorded in the reader view on request 4\. Compare that view with request 2/);
+  assert.match(out, /The site never reported this detail/);
+  assert.ok(out.split("\n").every(line => line.length <= 80));
+});
+
+test("each first delivery is independent, even beyond the request budget", async () => {
+  const spec = { ...task, maxRequests: 2, answer: undefined, showBy: { size: "first_delivery", window: "first_delivery" } };
+  const start = { ...catalog, delivered: ["size"], shown: [] };
+  const later = { ...get, delivered: ["window", "size"], shown: ["window", "size"] };
+  const attempt = { start: task.start, requests: [start, { ...get, events: ["policy"] }, later, later] };
+  const report = await play([attempt], spec);
+  assert.deepEqual(codes(report.attempts[0]), ["request_limit", "reader_filtered"]);
+  assert.deepEqual(report.attempts[0].views.map(v => [v.id, v.deliveredAt, v.shownAt, v.outcome]), [
+    ["size", 1, 3, "filtered"], ["window", 3, 3, "shown"],
+  ]);
+  assert.deepEqual(report.summary.views.map(v => v.shownEventually), [1, 1]);
+  assert.equal((await play([attempt], { ...spec, reachBy: { policy: "first_delivery" } })).exitCode, 5);
+  for (const value of ["first", "first_delivery ", "FIRST_DELIVERY", ["first_delivery"], true, null]) {
+    assert.equal((await play([attempt], { ...spec, showBy: { size: value } })).exitCode, 5);
+  }
 });
 
 test("showBy and answer facts have independent cutoffs, even on an evaluator failure", async () => {

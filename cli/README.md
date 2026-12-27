@@ -10,7 +10,8 @@ The same binary also has [`marque audit`](#marque-audit), which checks many page
 and lists the paths to enroll, [`marque report`](#marque-report), which summarizes
 the analytics events a deployed adapter records,
 [`marque measure`](#marque-measure), which measures what a live page serves,
-and [`marque rehearse`](#marque-rehearse), which tests a task against a local site or recorded sessions.
+[`marque rehearse`](#marque-rehearse), which checks one buyer task, and
+[`marque experiment`](#marque-experiment), which compares two versions on matched tasks.
 
 With the installed CLI, you can [try a lost receipt](REHEARSE.md#try-a-lost-receipt)
 offline. For the linked adapter tables and checkout fixtures, use the
@@ -883,7 +884,8 @@ marque rehearse --task task.json --replay sessions.json --json
 Use `showBy` for what the reader saw, `reachBy` for when it reached a step,
 and `readOnly` to flag any POST attempt. For example, check whether a
 reader got the lookup address on the first page and the quote on its second
-request.
+request. To check the first summary of the quote whenever it arrives, use
+[`"showBy": {"total": "first_delivery"}`](REHEARSE.md#locate-a-missing-step).
 
 Try a task against a local test site and check the events it records. A run
 can fail for a missing lookup, a repeated booking or a final charge above a
@@ -902,6 +904,26 @@ Built-in phrase rules work offline, or use your own grader.
 ```sh
 marque rehearse --task task.json --site site.mjs --runner runner.mjs --evaluator eval.mjs
 ```
+
+## marque experiment
+
+Would putting a deadline next to the lookup help an assistant explain it?
+Choose buyer tasks and readers, then set the fewest net gains worth a change
+and the most losses you can accept. Each task uses the same checks as
+[`marque rehearse`](#marque-rehearse).
+
+```sh
+marque experiment --demo
+marque experiment --plan plan.json --dry-run
+marque experiment --plan plan.json --replay pairs.json --json
+marque experiment --plan plan.json --control current.mjs --candidate next.mjs --runner reader.mjs
+```
+
+Use `--dry-run` to check the plan and count attempts before running any
+trusted modules. They run with your permissions and can incur charges.
+Only the full experiment can recommend a candidate. The [experiment
+guide](EXPERIMENT.md) includes a replay you can run from the installed
+package, a local site example and the decision rules.
 
 ## marque measure
 
