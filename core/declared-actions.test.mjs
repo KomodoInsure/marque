@@ -1379,21 +1379,43 @@ const PARTIAL = page(`<body><main>${PROSE}${FORM()}</main>${"<p class='some-long
 const TWO = [AVAILABILITY, SECOND];
 const delivery = (format, ...endpoints) => endpoints.map(endpoint => ({ endpoint, format }));
 
+// Exercise the reader's copy of the actions on the same eligibility, budget
+// and format cases as the delivery notifications.
+function observeActions() {
+  const delivered = [], sections = [];
+  return {
+    options: {
+      onActionDelivery: (...args) => { assert.equal(args.length, 1); delivered.push(args[0]); },
+      onActionText: section => sections.push(section),
+    },
+    check() {
+      assert.equal(sections.length, delivered.length ? 1 : 0);
+      if (sections.length) {
+        const [{ text, bytes: length, format }] = sections;
+        assert.equal(length, bytes(text));
+        assert.deepEqual(parseMarkdownActions(text).map(a => ({ endpoint: new URL(a.endpoint).pathname, format })), delivered);
+      }
+      return delivered;
+    },
+  };
+}
+
 /** serve(), with what onActionDelivery was given. */
 async function deliver(html, options = {}) {
-  const delivered = [];
-  const result = await serve(html, { ...options, onActionDelivery: (...args) => { assert.equal(args.length, 1); delivered.push(args[0]); } });
+  const observed = observeActions();
+  const result = await serve(html, { ...options, ...observed.options });
+  const delivered = observed.check();
   assert.equal(delivered.length, result.report.applied, "one call for each applied action");
   return { ...result, delivered };
 }
 /** The same for optimizeHtml(). */
 function deliverHtml(html, options = {}) {
-  const delivered = [];
+  const observed = observeActions();
   const reports = [];
-  const out = optimizeHtml(html, { actions: [AVAILABILITY], url: URL_, ...options, onActions: r => reports.push(r), onActionDelivery: d => delivered.push(d) });
+  const out = optimizeHtml(html, { actions: [AVAILABILITY], url: URL_, ...options, ...observed.options, onActions: r => reports.push(r) });
   assert.equal(out, optimizeHtml(html, { actions: [AVAILABILITY], url: URL_, ...options }), "observing changes nothing");
   assert.equal(reports.length, 1);
-  return { out, delivered, reason: reports[0].reason };
+  return { out, delivered: observed.check(), reason: reports[0].reason };
 }
 /** optimize() with only the options given. */
 const bare = (html, options, accept = "text/html") => optimize(
@@ -1401,6 +1423,56 @@ const bare = (html, options, accept = "text/html") => optimize(
   new Response(html, { headers: { "content-type": "text/html", "cache-control": "public" } }),
   [PATH], { actions: TWO, url: URL_, ...options },
 );
+
+test("onActionText gives a summarizing tool the complete delivered section in either format", async () => {
+  const actions = prepareActions([
+    { ...SECOND, description: "Collect in Zürich. Confirm the exact message before sending." },
+    { ...LINDEN, path: PATH },
+    { ...AVAILABILITY, path: "/another-page" },
+  ]);
+  const expected = previewActions(actions, PATH, { url: URL_ });
+  const captured = [];
+  const options = { actions, url: URL_ + "?preview=private#fragment", onActionText: v => captured.push(v) };
+  const html = page(MAIN, `<!--${"x".repeat(12000)}-->`);
+  const served = await bare(html, options);
+  const without = await bare(html, { actions });
+  assert.equal(await served.text(), await without.text());
+  assert.equal(optimizeHtml(html, options), optimizeHtml(html, { actions, url: URL_ }));
+  const md = await bare(html, { ...options, markdown: true }, "text/markdown");
+  assert.ok((await md.text()).includes(expected.markdown));
+  assert.deepEqual(captured, ["html", "html", "markdown"].map(format => ({
+    text: expected.markdown, bytes: expected.markdownBytes, format,
+  })));
+  assert.ok(captured[0].bytes > captured[0].text.length);
+  assert.deepEqual(parseMarkdownActions(captured[0].text), expected.actions);
+});
+
+test("onActionText uses the delivered contracts even if callbacks change the configuration", async () => {
+  const calls = [], url = new URL(URL_);
+  const actions = structuredClone(TWO);
+  const options = {
+    actions, url,
+    onDecision() { calls.push("decision"); url.hostname = "other.example"; },
+    onActions() { calls.push("actions"); actions[1].fields[0].options[0].value = "changed"; },
+    onActionDelivery(d) { calls.push(d.endpoint); d.endpoint = "/changed"; throw new Error("ignored"); },
+    onActionText({ text }) { calls.push(text); },
+    onTimings() { calls.push("timings"); },
+  };
+  await bare(PARTIAL, options);
+  assert.deepEqual(calls, ["decision", "actions", SECOND.endpoint,
+    previewActions([SECOND], PATH, { url: URL_ }).markdown, "timings"]);
+});
+
+test("a broken action text observer cannot change the response or block timing reports", async () => {
+  for (const onActionText of [false, "text", () => { throw new Error("ignored"); }, async () => { throw new Error("ignored"); }]) {
+    const reports = [];
+    const options = { actions: TWO, url: URL_, onActionText, onTimings: t => reports.push(t) };
+    const same = optimizeHtml(ORIGINAL, { actions: TWO, url: URL_ });
+    assert.equal(optimizeHtml(ORIGINAL, options), same);
+    assert.equal(await (await bare(ORIGINAL, options)).text(), same);
+    assert.equal(reports.length, 1);
+  }
+});
 
 test("onActionDelivery names each added action once, in configured order", async () => {
   for (const actions of [TWO, prepareActions(TWO), [...TWO].reverse()]) {
@@ -1614,7 +1686,8 @@ test("options that cannot be read keep the original page, without a delivery", a
   assert.deepEqual(decisions.map(d => [d.outcome, d.reason]), [["fallback", "runtime_error"]]);
 
   // An error after the actions were added to the HTML, before the result exists.
-  const late = { actions: TWO, url: URL_, onDecision: d => decisions.push(d), onActionDelivery: d => delivered.push(d), get onOriginalHtml() { throw new Error("x"); } };
+  const late = { actions: TWO, url: URL_, onDecision: d => decisions.push(d), onActionDelivery: d => delivered.push(d),
+    onActionText: d => delivered.push(d), get onOriginalHtml() { throw new Error("x"); } };
   assert.equal(await optimize(request, response, [PATH], late), response);
   assert.equal(decisions[1].reason, "runtime_error");
   assert.deepEqual(delivered, []);

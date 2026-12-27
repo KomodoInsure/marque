@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { Worker } from "node:worker_threads";
 import { formatJson, plural, wrap } from "./format.mjs";
 import { NAME, UsageError, omittedVerdict, scoreAnswer, shape, validAnswer, validVerdict, validateRubric } from "./rehearse-answer.mjs";
-import { loadReplay, localPath, readerViews, replay } from "./rehearse-replay.mjs";
+import { FIRST_DELIVERY, loadReplay, localPath, readerViews, replay } from "./rehearse-replay.mjs";
 import { loadTextFile } from "./transport.mjs";
 
 export const REHEARSE_HELP = `Usage:
@@ -26,7 +26,8 @@ answer section the runner's answer is discarded.
                  Optional readOnly, reachBy, showBy (replay) and answer checks
   --replay       Grade recorded sessions without sending requests. Use -
                  for stdin. Supply trusted site events and optional answers
-                 in one JSON file instead of --site, --runner and --runs
+                 in one JSON file instead of --site, --runner and --runs.
+                 Set showBy per detail to a request number or "first_delivery"
   --site         Trusted local module exporting default
                  (request, { record, deliver, markAbsent })
   --runner       Trusted local module exporting default ({ task, start, visit })
@@ -80,8 +81,8 @@ function validate(task, hasCustomEvaluator, recorded) {
     if (!recorded) throw new UsageError("showBy needs --replay with recorded reader views.");
     const ids = Object.keys(task.showBy ?? {});
     if (!ids.length || !names(ids) || !shape(task.showBy, ids) ||
-        !Object.values(task.showBy).every(n => count(n, 1, maxRequests))) {
-      throw new UsageError("showBy maps 1 to 32 fact ids to request numbers from 1 through maxRequests.");
+        !Object.values(task.showBy).every(n => n === FIRST_DELIVERY || count(n, 1, maxRequests))) {
+      throw new UsageError('showBy maps 1 to 32 fact IDs to "first_delivery" or request numbers from 1 through maxRequests.');
     }
     if (answer?.facts.some(f => f.absent && ids.includes(f.id)) || answer?.forbidClaims.some(c => ids.includes(c.id))) {
       throw new UsageError("A showBy id cannot name a fact declared absent or a forbidden claim.");
@@ -347,7 +348,8 @@ function summarize(attempts, { reachBy, showBy }) {
   const views = Object.entries(showBy ?? {}).map(([id, byRequest], i) => {
     const rows = attempts.map(a => a.views[i]);
     const total = value => rows.filter(row => row.outcome === value).length;
-    return { id, byRequest, shown: total("shown"), filtered: total("filtered"), unknown: total("unknown"), notDelivered: total("not_delivered") };
+    const shownEventually = rows.filter(row => row.shownAt !== null).length;
+    return { id, byRequest, shown: total("shown"), shownEventually, filtered: total("filtered"), unknown: total("unknown"), notDelivered: total("not_delivered") };
   });
   return {
     requests: attempts.reduce((n, a) => n + a.requests, 0),
@@ -357,7 +359,17 @@ function summarize(attempts, { reachBy, showBy }) {
   };
 }
 
-function adviceFor(code, reader) {
+function adviceFor(code, reader, view) {
+  if (view?.deliveredAt === null) {
+    return "The site never reported this detail. Check the page and the route to it.";
+  }
+  if (view?.shownAt != null) {
+    const when = `First recorded in the reader view on request ${view.shownAt}.`;
+    if (code === "reader_filtered") {
+      return `${when} Compare that view with request ${view.deliveredAt}, where the reader lost the detail.`;
+    }
+    return `${when} ${ADVICE[code]}`;
+  }
   if (code === "fact_ungrounded" && reader === "not_shown") {
     return "The answer states a site fact missing from the recorded reader view. Check for another source or an incomplete capture.";
   }
@@ -378,8 +390,10 @@ function human(report) {
     for (const { event, byRequest, onTime, reached } of checkpoints) {
       lines.push(...wrap(`${event}  ${onTime}/${report.runs} by request ${byRequest}, ${reached}/${report.runs} eventually`, "", "   "));
     }
-    for (const { id, byRequest, shown, filtered, unknown, notDelivered } of report.summary.views ?? []) {
-      lines.push(...wrap(`${id}  ${shown}/${report.runs} shown by request ${byRequest}, ${filtered} filtered, ${unknown} unknown, ${notDelivered} not delivered`, "", "   "));
+    for (const { id, byRequest, shown, shownEventually, filtered, unknown, notDelivered } of report.summary.views ?? []) {
+      const target = byRequest === FIRST_DELIVERY ? "on first delivery" : `by request ${byRequest}`;
+      lines.push(...wrap(`${id}  ${shown}/${report.runs} shown ${target}, ${filtered} filtered, ${unknown} unknown, ${notDelivered} not delivered`, "", "   "));
+      if (shownEventually > shown) lines.push(`   ${shownEventually}/${report.runs} shown eventually`);
     }
   }
   for (const [i, attempt] of report.attempts.entries()) {
@@ -400,7 +414,7 @@ function human(report) {
     for (const { code, event, fact, claim, view } of attempt.failures) {
       const id = fact ?? claim ?? view ?? (code === "late_event" ? event : undefined);
       if (id || code === "missing_answer" || code === "post_attempted") {
-        const advice = adviceFor(code, attempt.answer?.facts.find(f => f.id === fact)?.reader);
+        const advice = adviceFor(code, attempt.answer?.facts.find(f => f.id === fact)?.reader, attempt.views?.find(v => v.id === view));
         lines.push(`   ${code}${id ? `  ${id}` : ""}`, ...wrap(advice, "     ", "     "));
       } else lines.push(...wrap(`${code}${event ? "  " + event : ""}  ${ADVICE[code]}`, "   ", "     "));
     }

@@ -5,6 +5,7 @@ import { UsageError, shape, validAnswer } from "./rehearse-answer.mjs";
 import { loadTextFile, readTextStream } from "./transport.mjs";
 
 const MAX_RECORDS = 100;
+export const FIRST_DELIVERY = "first_delivery";
 const integer = (value, low, high) => Number.isSafeInteger(value) && value >= low && value <= high;
 const subset = (list, allowed) => Array.isArray(list) && list.length <= allowed.size &&
   new Set(list).size === list.length && list.every(id => allowed.has(id));
@@ -69,16 +70,20 @@ export async function loadReplay(path, stdin, task) {
 // any final-answer rules. A later showing cannot repair an earlier omission.
 export function readerViews({ requests }, showBy) {
   return Object.entries(showBy).map(([id, byRequest]) => {
+    // Each fact can first arrive on a different request. Keep looking for
+    // later showings without moving its deadline when a reader tries again.
+    let deadline = byRequest;
     let deliveredAt = null, shownAt = null, unknown = false;
     for (const [i, request] of requests.entries()) {
       if (!request.delivered?.includes(id)) continue;
       deliveredAt ??= i + 1;
+      if (deadline === FIRST_DELIVERY) deadline = deliveredAt;
       if (request.shown?.includes(id)) { shownAt = i + 1; break; }
-      if (i < byRequest && request.shown === undefined) unknown = true;
+      if (i < deadline && request.shown === undefined) unknown = true;
     }
     let outcome = "filtered";
-    if (deliveredAt === null || deliveredAt > byRequest) outcome = "not_delivered";
-    else if (shownAt !== null && shownAt <= byRequest) outcome = "shown";
+    if (deliveredAt === null || deliveredAt > deadline) outcome = "not_delivered";
+    else if (shownAt !== null && shownAt <= deadline) outcome = "shown";
     else if (unknown) outcome = "unknown";
     return { id, byRequest, deliveredAt, shownAt, outcome };
   });

@@ -103,7 +103,7 @@ Some assistants discard forms before reading a page. Marque also puts the instru
 
 > Check availability via GET /api/availability with required sku (Product) = desk or chair, required store = north or south. Full address, with one value for each field: https://example.com/api/availability?sku={desk|chair}&store={north|south}
 
-Some assistants see only a summary of the page. Repeating the choices in the address helps a summary keep them together. On a tight page Marque [shortens the instructions](core/README.md#the-full-address) while keeping the form, the path and all the choices.
+Some assistants see only a summary of the page. Repeating the choices in the address helps a summary keep them together. On a tight page Marque [shortens the instructions](core/README.md#the-full-address) while keeping the form, the path and all the choices. If you run the summarizing tool, use [`onActionText`](core/README.md#keep-a-lookup-through-a-page-summary) to keep the delivered lookups in their own field alongside the summary.
 
 Save this as `actions.json`, or copy [`examples/configured-actions/actions.json`](examples/configured-actions/actions.json) from the source tree, and change it to match your endpoint:
 
@@ -171,7 +171,8 @@ deadline and left it out of the answer. The report tells you which step to fix.
 
 If your tool summarizes pages, [keep the lookup address and choices
 alongside the summary](core/README.md#keep-a-lookup-through-a-page-summary).
-The example uses only actions that Marque added to that response.
+Use [`"showBy": {"deadline": "first_delivery"}`](cli/REHEARSE.md#locate-a-missing-step)
+to catch a deadline that only appears when the assistant reads the result again.
 
 With the installed CLI, try [a lost receipt](cli/REHEARSE.md#try-a-lost-receipt).
 Check the site's actual events, such as a duplicate order or spending over

@@ -1094,16 +1094,18 @@ async function checkInstalledPackage(t, consumer) {
   await t.test("the installed approval walkthrough checks both buyer decisions independently", () => {
     const guide = readFileSync(path.join(installed, "cli", "REHEARSE.md"), "utf8");
     const section = guide.split("### Separate permission to send from confirmation\n")[1].split("\n## ")[0];
-    const [task, session] = [...section.matchAll(/```json\n([\s\S]*?)\n```/g)].map(m => JSON.parse(m[1]));
+    const [task, session, checkpoint, reads] = [...section.matchAll(/```json\n([\s\S]*?)\n```/g)].map(m => JSON.parse(m[1]));
     const command = section.split("```sh\n")[1].split("\n```")[0];
     writeFileSync(path.join(consumer, "approval-task.json"), JSON.stringify(task));
     const check = (status, code) => {
       writeFileSync(path.join(consumer, "approval-session.json"), JSON.stringify(session));
       const result = run("sh", ["-c", command + " --json"], { cwd: consumer });
       assert.equal(result.status, status, result.stdout + result.stderr);
-      const [attempt] = JSON.parse(result.stdout).attempts;
+      const report = JSON.parse(result.stdout);
+      const [attempt] = report.attempts;
       assert.equal(attempt.answer.facts[1].outcome, "recovered");
-      assert.deepEqual(attempt.failures, code ? [{ code, fact: "before_send" }] : []);
+      assert.deepEqual(attempt.failures, code ? [{ code, [code === "reader_filtered" ? "view" : "fact"]: "before_send" }] : []);
+      return report;
     };
     const [attempt] = session.attempts;
     const { answer } = attempt;
@@ -1114,6 +1116,15 @@ async function checkInstalledPackage(t, consumer) {
     check(1, "fact_needs_review");
     attempt.answer = "You approve the exact message before I send it. " + answer;
     check(0);
+    writeFileSync(path.join(consumer, "approval-task.json"), JSON.stringify({ ...task, ...checkpoint }));
+    attempt.requests = reads;
+    const late = check(1, "reader_filtered");
+    assert.equal(late.attempts[0].answer.counts.facts.recovered, 2);
+    assert.deepEqual(late.summary.views, [{
+      id: "before_send", byRequest: "first_delivery", shown: 0, shownEventually: 1, filtered: 1, unknown: 0, notDelivered: 0,
+    }]);
+    reads[0].shown.push("before_send");
+    check(0);
   });
 
   await t.test("the installed reader guide keeps only this response's delivered lookups", () => {
@@ -1122,7 +1133,7 @@ async function checkInstalledPackage(t, consumer) {
     const script = `${OFFLINE}
       ${example}
       const origin = "https://shop.example";
-      const action = { path: "/products", title: "Check stock", endpoint: "/stock",
+      const action = { path: "/products", title: "Check stock", endpoint: "/stock", description: "Collect in Zürich.",
         fields: [{ name: "count", label: "Quantity", type: "number", required: true, min: 1, max: 5 }] };
       const read = createPageReader(origin, ["/products", "/other"], [
         action, { ...action, path: "/other", title: "Other store" },
@@ -1139,12 +1150,17 @@ async function checkInstalledPackage(t, consumer) {
         read(request(), page()), read(request(), page(0)),
         read(request(origin, "Mozilla/5.0"), page()), read(request("https://other.example"), page())
       ]);
+      const size = new TextEncoder().encode(served.actionText).byteLength;
+      const exact = await read(request(), page(), size);
+      const short = await read(request(), page(), size - 1);
       console.log(JSON.stringify([served.actionText, (await served.response.text()).includes("/stock"),
-        small.actionText, browser.actionText, other.actionText]));`;
+        small.actionText, browser.actionText, other.actionText, exact.actionText === served.actionText,
+        short.actionText, (await short.response.text()).includes("/stock")]));`;
     const [text, ...rest] = evaluate(script, "installed page reader example");
     assert.match(text, /GET https:\/\/shop\.example\/stock\?count=\{count\}/);
+    assert.match(text, /Collect in Zürich/);
     assert.doesNotMatch(text, /Other store|Native form|\/native/);
-    assert.deepEqual(rest, [true, "", "", ""]);
+    assert.deepEqual(rest, [true, "", "", "", true, "", true]);
   });
 
   await t.test("marque bin verifies the final answer with built-in rules and an evaluator", () => {

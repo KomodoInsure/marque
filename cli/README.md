@@ -883,7 +883,8 @@ marque rehearse --task task.json --replay sessions.json --json
 Use `showBy` for what the reader saw, `reachBy` for when it reached a step,
 and `readOnly` to flag any POST attempt. For example, check whether a
 reader got the lookup address on the first page and the quote on its second
-request.
+request. To check the first summary of the quote whenever it arrives, use
+[`"showBy": {"total": "first_delivery"}`](REHEARSE.md#locate-a-missing-step).
 
 Try a task against a local test site and check the events it records. A run
 can fail for a missing lookup, a repeated booking or a final charge above a

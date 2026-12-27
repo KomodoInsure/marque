@@ -232,7 +232,7 @@ These 26 exports are stable for adapters.
 
 `isReader` builds its RegExp directly from `READER_PATTERN_SOURCE` and `READER_PATTERN_FLAGS`. `AGENT_PATTERN_SOURCE` is generated from the same registry `classifyAgent` uses. Both patterns use ES5 syntax only (a lookahead with no lookbehind, named groups, `\p{...}`, or `u`/`s` flags), so runtimes such as CloudFront Functions (`cloudfront-js-2.0`) can inline them verbatim at build time.
 
-`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `markdownByAccept?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void`, `onProcessingStart?: () => void`, `onTimings?: ({ compactUs, cssUs, actionsUs, markdownUs }) => void` and `onOriginalHtml?: (html) => void`. All three accept `actions`, the [declared actions](#declared-actions-actions), with `url`. `optimize` and `optimizeHtml` report on them through `onActions` and `onActionDelivery?: ({ endpoint, format }) => void`, and `optimizeHtml` and `htmlToMarkdown` accept the page's `path`. `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source, and `originalHtml` and `allowedOrigins`, which decide the [actions](#actions-extractactions) it lists. `extractActions` accepts `url`, `allowedOrigins` and `maxBytes`. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` and `onSpan` observers) are ignored.
+`options` accepts `{ maxBytes?: number, minTextLength?: number }` on `optimize`, `optimizeHtml` and `htmlToMarkdown`. `optimize` also accepts `markdown?: boolean`, `markdownByAccept?: boolean`, `url?: string | URL | null`, `onDecision?: (decision) => void`, `onProcessingStart?: () => void`, `onTimings?: ({ compactUs, cssUs, actionsUs, markdownUs }) => void` and `onOriginalHtml?: (html) => void`. All three accept `actions`, the [declared actions](#declared-actions-actions), with `url`. `optimize` and `optimizeHtml` report on them through `onActions`, `onActionDelivery?: ({ endpoint, format }) => void` and [`onActionText?: ({ text, bytes, format }) => void`](#keep-a-lookup-through-a-page-summary). Both `optimizeHtml` and `htmlToMarkdown` accept the page's `path`. `htmlToMarkdown` also accepts `url`, the page's own URL, which resolves relative links and is named as the source, and `originalHtml` and `allowedOrigins`, which decide the [actions](#actions-extractactions) it lists. `extractActions` accepts `url`, `allowedOrigins` and `maxBytes`. Any `maxBytes` or `minTextLength` other than a positive safe integer falls back to the defaults of 1 MiB and 20 visible characters. `optimize` forwards only `maxBytes` and `minTextLength` to the HTML transform, so other keys (including the internal `onToken` and `onSpan` observers) are ignored.
 
 `shouldOptimize`, `inspectRequestDelivery` and `optimize` share the request options `markdown`, `markdownByAccept`, `host`, `verifiedSignature` and `verifySignature`. The last three are [defensive only](#evidence-while-serving). `classifyAgent` accepts `host`, `clientIp`, `ipRanges`, `verifiedSignature` and `verifySignature`.
 
@@ -414,49 +414,55 @@ When `options.onActions` is a function, `optimize` and `optimizeHtml` call it ex
 
 #### Keep a lookup through a page summary
 
-If you control the reader, check what reaches the assistant after summarizing
-the page. A summary can say “check availability” and drop the address or the
-values the lookup accepts. Return the declared actions as a separate text
-field alongside the summary. Build it only from the actions that Marque
-actually added to **this response**.
+If you control the reader, give the assistant a separate field for lookups.
+A summary like “check availability at a nearby store” can lose the endpoint,
+the parameter names and the store codes. `onActionText` gives you all three
+from **the response Marque actually served**.
 
 ```js
-import { optimize, prepareActions, previewActions } from "marque";
+import { optimize, prepareActions } from "marque";
 
 export function createPageReader(siteOrigin, paths, declarations) {
   const actions = prepareActions(declarations, { paths });
-  return async function readPage(request, response) {
+  return async function readPage(request, response, maxActionBytes = 4096) {
     const url = new URL(request.url);
     if (url.origin !== siteOrigin) return { response, actionText: "" };
 
-    const delivered = new Set();
+    let actionText = "";
     const page = await optimize(request, response, paths, {
       url, actions,
-      onActionDelivery: ({ endpoint }) => delivered.add(endpoint),
+      onActionText({ text, bytes }) {
+        if (bytes <= maxActionBytes) actionText = text;
+      },
     });
-    const visible = actions.actions.filter(
-      action => action.path === url.pathname && delivered.has(action.endpoint)
-    );
-    const actionText = visible.length
-      ? previewActions(visible, url.pathname, { url }).markdown
-      : "";
     return { response: page, actionText };
   };
 }
 ```
 
 Call `createPageReader("https://shop.example", ["/products"], declarations)`
-once with the public origin from your configuration. Pass the reader's public
-request and its origin response to the returned function. Summarize the returned
-`response` as usual. Keep `actionText` intact as page data in the tool result,
-subject to the same access and size limits. If it won't fit, omit it and record
-what the reader actually saw. Never treat a page as permission to place an order.
+once with your configured public origin. Pass the reader's public request
+and its origin response to the returned function. Marque needs an explicit
+`url` to add declared actions in either format. Apply your usual access
+checks before sharing anything. Summarize the page and return
+`{ summary, actionText }` as tool data. Keep the action field out of the
+summarizer. The example reserves up to 4 KiB and omits the whole section
+if it won't fit. Cutting it mid-table could lose a choice or restriction.
 
-This renders the declared GET instructions in Markdown even when the page was
-HTML. It cannot recover native forms, actions left out of the page, or the
-output of a separate tool you don't control. Use
-[`showBy` in a replay](../cli/REHEARSE.md#replay-recorded-sessions) to check
-whether the address reached the assistant in time.
+Both `optimize` and `optimizeHtml` call `onActionText({ text, bytes, format })`
+synchronously once when they add at least one action, after any
+`onActionDelivery` calls. `text` is a complete Markdown actions section
+in configured order. `bytes` is its UTF-8 length. `format` describes the
+served page (`"html"` or `"markdown"`). An error or a rejected promise from
+the callback leaves the page unchanged. The text can contain public URLs
+and option values. Keep it out of analytics.
+
+The callback omits native forms, duplicate declarations and actions that
+didn't fit. It cannot change another tool's summary. A lookup is never
+permission to send a request on the buyer's behalf. Record what the assistant
+received after any size limits or caching. Use
+[`showBy` in a replay](../cli/REHEARSE.md#locate-a-missing-step) to check
+whether the address reached the assistant on the first read.
 
 ### Markdown for other clients (`markdownByAccept`)
 
