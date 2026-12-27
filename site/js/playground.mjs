@@ -2,7 +2,7 @@ import { parseMarkdownActions } from "../../core/actions.mjs";
 import { PRESETS, presetById } from "../lib/presets.mjs";
 import { KINDS, estimateTokens } from "../lib/removed.mjs";
 import { CLIENTS, actionsAfterEdit, inspectPage, readActions } from "../lib/simulate.mjs";
-import { $, count, el, markedSource, selectTab, tabKeys } from "./dom.mjs";
+import { $, copyButton, count, el, markedSource, selectTab, tabKeys } from "./dom.mjs";
 
 const REASONS = {
   html_shell: "The page has no text until JavaScript runs.",
@@ -68,7 +68,12 @@ function showPane(side) {
   selectTab(pane.querySelector('[role="tablist"]'), $(`view-${id}`));
   const panel = $(`panel-${side}`);
   panel.setAttribute("aria-labelledby", `view-${id}`);
-  panel.replaceChildren(VIEWS[side][id][1]());
+  const view = VIEWS[side][id][1]();
+  panel.replaceChildren(view);
+  pane.querySelector(".copy")?.remove();
+  if (side === "after" && (id !== "markdown" || result.markdownBody !== null)) {
+    pane.querySelector("h2").append(copyButton(`Copy ${VIEWS.after[id][0]}`, () => view.textContent));
+  }
 }
 
 const size = (bytes, before) => [
@@ -91,6 +96,11 @@ function verdict() {
 function draw() {
   const { removal } = result;
   $("verdict").textContent = verdict();
+  const format = result.served.isOriginal ? "original" :
+    result.served.headers.some(([key, value]) => key === "content-type" && value.startsWith("text/markdown")) ? "markdown" : "compact";
+  for (const cell of document.querySelectorAll(".sizes dd")) {
+    cell.parentElement.classList.toggle("served", cell.id === `size-${format}`);
+  }
   $("size-original").replaceChildren(...size(removal.bytesBefore));
   $("size-compact").replaceChildren(...(result.compactBytes < removal.bytesBefore ? size(result.compactBytes, removal.bytesBefore) : ["None", el("small", {}, "the original is served")]));
   $("size-markdown").replaceChildren(...(result.markdownBytes === null ? ["None", el("small", {}, "it doesn't convert")] : size(result.markdownBytes, removal.bytesBefore)));
@@ -132,6 +142,7 @@ let turn = 0;
 async function run() {
   const mine = ++turn;
   const url = readUrl();
+  $("results").hidden = !url;
   if (!url) return;
   const actions = readActions($("actions").value, { path: url.pathname, url: url.href });
   const configured = actions.prepared?.actions.length ?? 0;
@@ -193,4 +204,6 @@ $("actions-toggle").addEventListener("click", () => {
   run();
 });
 
+$("controls").append(el("a", { class: "jump", href: "#results" }, "View results ↓"));
+document.querySelector(".bench").hidden = false;
 load(presetById(new URLSearchParams(location.search).get("sample")) ?? PRESETS[0]);

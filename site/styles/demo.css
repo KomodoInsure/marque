@@ -115,3 +115,25 @@ main>h2{margin-top:2.75rem;font-size:1.5rem}
 .py-16{padding-block:4rem}
 .py-20{padding-block:5rem}
 .py-24{padding-block:6rem}
+
+header,main{max-width:76rem;margin:auto}
+header{border-bottom:1px solid #89978f}
+.plans section{min-width:0}
+.price,.estimate output{font-variant-numeric:tabular-nums}
+.estimate label{flex:1;min-width:0}
+.estimate select,.estimate input{min-width:0;width:100%}
+.estimate output{flex-basis:100%;border-top:1px solid #89978f;padding-top:.75rem}
+@media(max-width:760px){
+  .plans{grid-template-columns:1fr;margin-top:1.5rem}
+  .plans section{min-height:0;display:grid;grid-template-columns:1fr auto;padding:1rem}
+  .price{font-size:1.25rem;margin:0}
+  .plans ul{grid-column:1/-1;margin-top:.65rem;font-size:.9375rem}
+  .estimate{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:1rem;gap:.75rem}
+  .estimate label:last-of-type,.estimate output{grid-column:1/-1}
+}
+@media(prefers-color-scheme:dark){
+  :root{color-scheme:dark;--text:#edf5ee;--sand:#29372f;--pine:#a4debc}
+  body{background:#14231b}
+  .plans section{color:#1c241f}
+  .estimate select,.estimate input{background:#14231b}
+}

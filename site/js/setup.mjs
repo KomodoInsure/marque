@@ -1,6 +1,6 @@
 import { DEFAULTS, FORMATS, HOSTS, SINKS, buildPlan, isOrigin, isPath, planAsText, unavailable } from "../lib/setup-plan.mjs";
 import { renderPlan } from "../lib/setup-view.mjs";
-import { $, copyText, el } from "./dom.mjs";
+import { $, copyButton, el } from "./dom.mjs";
 
 const query = new URLSearchParams(location.search);
 const state = {
@@ -40,7 +40,10 @@ $("controls").append(
       el("span", {}, "Show an endpoint you already have", el("small", {}, "The sample is a stock check at /api/availability"))))),
   el("fieldset", {}, el("legend", {}, "Analytics"), el("div", { class: "options two" }, ...choice("sink", SINKS)), el("p", { class: "hint", id: "sink-hint" })),
 );
-$("plan-actions").append(el("button", { type: "button", class: "button", onclick: event => copyText(event.currentTarget, planAsText(plan)) }, "Copy the whole plan"));
+$("controls").append(el("a", { class: "jump", href: "#instructions" }, "View setup plan ↓"));
+const copyPlan = copyButton("Copy plan", () => planAsText(plan));
+copyPlan.className = "button";
+$("plan-actions").append(copyPlan, copyButton("Copy link", () => location.href));
 
 const notice = el("p", { class: "notice", role: "status", hidden: true });
 $("plan").before(notice);
@@ -70,14 +73,17 @@ function update(adjusted) {
   const format = { html: "compact HTML", markdown: "with Markdown", accept: "Markdown for any client that asks" }[choices.format];
   $("plan-title").textContent = `${plan.host.name}, ${format}`;
   $("plan").innerHTML = renderPlan(plan); // renderPlan() escapes everything it is given
-  for (const head of document.querySelectorAll("#plan .snippet-head")) {
+  for (const [index, head] of document.querySelectorAll("#plan .snippet-head").entries()) {
     const code = head.parentElement.querySelector("code").textContent;
-    head.append(el("button", { type: "button", class: "copy", "aria-label": `Copy ${head.textContent}`, onclick: event => copyText(event.currentTarget, code) }, "Copy"));
+    head.querySelector("h3").id = `snippet-${index}`;
+    const button = copyButton("Copy", () => code);
+    button.setAttribute("aria-describedby", head.querySelector("h3").id);
+    head.append(button);
   }
 
   const next = new URLSearchParams();
   for (const key of ["host", "format", "sink", "path", "origin"]) if (state[key] !== DEFAULTS[key]) next.set(key, state[key]);
   if (choices.actions) next.set("actions", "on");
-  history.replaceState(null, "", next.size > 0 ? `?${next}` : location.pathname);
+  history.replaceState(null, "", location.pathname + (next.size > 0 ? `?${next}` : "") + location.hash);
 }
 update(fromLink);

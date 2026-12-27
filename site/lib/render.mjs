@@ -17,13 +17,13 @@ export const ENROLLED_PATHS = Object.freeze(Object.keys(PAGES).filter(path => PA
 export const escapeHtml = text => String(text).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const number = value => value.toLocaleString("en-US");
 
-const LINKS = [["/playground", "Playground"], ["/setup", "Setup"], ["/pricing-demo", "Demo page"], ["https://github.com/KomodoInsure/marque", "Source"]];
+const LINKS = [["/playground", "Playground"], ["/setup", "Setup"], ["/pricing-demo", "Demo"], ["https://github.com/KomodoInsure/marque", "GitHub"]];
 
 const nav = path => `<a class="skip" href="#main">Skip to the page</a>
 <nav class="nav wrap" aria-label="Main"><a class="brand" href="/"${path === "/" ? ' aria-current="page"' : ""}><span class="mark" aria-hidden="true"></span>Marque</a>
 <ul>${LINKS.map(([href, name]) => `<li><a href="${href}"${href === path ? ' aria-current="page"' : ""}>${name}</a></li>`).join("")}</ul></nav>`;
 
-const LETTERS = `<div class="letters" aria-hidden="true">${[..."Marque"].map((letter, i) => `<span style="--h:${[100, 72, 86, 72, 86, 72][i]}%">${letter}</span>`).join("")}</div>
+const LETTERS = `<div class="letters" aria-hidden="true">${[..."Marque"].map((letter, i) => `<span style="--h:${[100, 72, 86, 72, 86, 72][i]}%" data-text="${letter}"></span>`).join("")}</div>
 `;
 const footer = (closing = "") => `<footer class="foot on-field">
 <div class="foot-links">
@@ -61,7 +61,8 @@ const sizeSlots = (prefix, bytes) => ({
   [`${prefix}.compact`]: number(bytes.compact),
   [`${prefix}.markdown`]: bytes.markdown === null ? "no Markdown" : number(bytes.markdown),
   [`${prefix}.compactSide`]: Math.sqrt(bytes.compact / bytes.original).toFixed(3),
-  [`${prefix}.compactShare`]: String(Math.round((100 * bytes.compact) / bytes.original)),
+  [`${prefix}.savings`]: Math.round(100 * (1 - bytes.compact / bytes.original)),
+  [`${prefix}.markdownSavings`]: bytes.markdown === null ? null : Math.round(100 * (1 - bytes.markdown / bytes.original)),
 });
 
 /**

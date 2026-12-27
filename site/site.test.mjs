@@ -154,6 +154,16 @@ describe("what each client gets", () => {
     for (const event of samples) assert.deepEqual(validateAnalyticsEvent(event).ok, true, JSON.stringify(validateAnalyticsEvent(event)));
   });
 
+  test("the verification commands use the site origin and survive both conversions", async () => {
+    for (const headers of [BROWSER, READER, READER_MARKDOWN]) {
+      const { body } = await get("/", headers);
+      assert.ok(body.includes(`marque measure ${site.url}/`));
+      assert.ok(body.includes(`curl '${site.url}${ESTIMATE}?plan=team`));
+      assert.ok(body.includes(`${site.url}/ -A 'Claude-User/1.0' -H 'Accept: text/markdown' | wc -c`));
+      assert.ok(body.includes("Ten seats cost $490 a month before tax."));
+    }
+  });
+
   test("the home page states the sizes it is really served at", async () => {
     const original = await get("/", BROWSER);
     const stated = name => Number(original.body.match(new RegExp(`data-${name}="([\\d,]+)"`))[1].replaceAll(",", ""));
@@ -161,6 +171,9 @@ describe("what each client gets", () => {
     assert.equal(stated("compact"), (await get("/", READER)).bytes);
     assert.equal(stated("markdown"), (await get("/", READER_MARKDOWN)).bytes);
     const demo = await Promise.all([BROWSER, READER, READER_MARKDOWN].map(headers => get("/pricing-demo", headers)));
+    const savings = (before, after) => Math.round(100 * (1 - after / before));
+    assert.ok(original.body.includes(`<strong>${savings(original.bytes, stated("compact"))}% smaller</strong>`));
+    assert.ok(original.body.includes(`${savings(demo[0].bytes, demo[2].bytes)}% smaller ·`));
     for (const { bytes } of demo) assert.ok(original.body.includes(bytes.toLocaleString("en-US")), `the page names ${bytes}`);
   });
 });

@@ -51,13 +51,30 @@ export function markedSource(segments, limit = 60_000) {
   return fragment;
 }
 
-export async function copyText(button, text) {
+async function copyText(button, text) {
+  if (button.getAttribute("aria-disabled") === "true") return;
+  button.setAttribute("aria-disabled", "true");
   const label = button.textContent;
   try {
     await navigator.clipboard.writeText(text);
     button.textContent = "Copied";
   } catch {
-    button.textContent = "Select and copy";
+    button.textContent = "Copy manually";
+    // Keep the full text available even for a folded diff or a generated plan.
+    const field = el("textarea", { readonly: "", "aria-label": label, rows: 5 }, text);
+    const dialog = el("dialog", { "aria-label": label }, field,
+      el("button", { type: "button", class: "copy", onclick: () => dialog.close() }, "Close"));
+    dialog.addEventListener("close", () => dialog.remove());
+    document.body.append(dialog);
+    dialog.showModal();
+    field.select();
   }
-  setTimeout(() => { button.textContent = label; }, 1600);
+  setTimeout(() => { button.textContent = label; button.removeAttribute("aria-disabled"); }, 1600);
+}
+
+export function copyButton(label, read) {
+  return el("button", {
+    type: "button", class: "copy", "aria-live": "polite",
+    onclick: event => copyText(event.currentTarget, read()),
+  }, label);
 }

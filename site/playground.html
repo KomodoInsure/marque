@@ -15,9 +15,9 @@
 <header>{{nav}}</header>
 <main id="main" class="wrap">
 <div class="top"><h1>What would an assistant get?</h1>
-<p>Pick a sample or paste a page. Marque's own optimizer runs here in your browser, and your HTML is never uploaded.</p></div>
+<p>Pick a sample or paste HTML. Marque runs locally in this tab. Your HTML stays here.</p></div>
 <noscript><p class="notice">The playground needs JavaScript, because the optimizer runs in your browser. From a checkout, run node cli/check.mjs check --file page.html --public instead.</p></noscript>
-<div class="bench">
+<div class="bench" hidden>
 <div class="side" id="controls">
 <fieldset><legend>Page</legend><div class="options" id="presets"></div><p class="hint" id="preset-note"></p></fieldset>
 <div><label class="label" for="html">HTML</label><textarea id="html" rows="12" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
@@ -29,10 +29,11 @@
 <div><label class="label" for="actions">Configured actions, as JSON</label><textarea id="actions" rows="10" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="actions-status"></textarea>
 <p class="hint" id="actions-status" role="status"></p><button type="button" class="link-button" id="actions-toggle">Use the sample action</button></div>
 </div>
-<div class="result">
+<div class="result" id="results" tabindex="-1">
 <section class="verdict" aria-label="Result">
 <h2 class="verdict-line" id="verdict" role="status">Loading the optimizer</h2>
 <dl class="sizes"><div><dt>Original</dt><dd id="size-original">0</dd></div><div><dt>Compact HTML</dt><dd id="size-compact">0</dd></div><div><dt>Markdown</dt><dd id="size-markdown">0</dd></div></dl>
+<p class="breakdown">Original HTML breakdown before adding actions or converting to Markdown</p>
 <div class="bar" id="bar" role="img" aria-label="Where the bytes of the original page go"></div>
 <ul class="key" id="key"></ul>
 </section>
@@ -41,6 +42,7 @@
 <section class="pane" data-pane="before"><h2>The page as it is</h2><div class="pane-tabs" role="tablist" aria-label="The page as it is"></div></section>
 <section class="pane" data-pane="after"><h2>What Marque makes of it</h2><div class="pane-tabs" role="tablist" aria-label="What Marque makes of it"></div></section>
 </div>
+<div class="next"><a href="#controls">Edit inputs ↑</a><a class="button" href="/setup">Set up your host</a></div>
 </div>
 </div>
 </main>
