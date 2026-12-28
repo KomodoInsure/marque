@@ -21,7 +21,7 @@
 </div>
 <section class="wrap trial" id="try" aria-labelledby="try-title">
 <div><h2 id="try-title">Try it with your own AI assistant</h2>
-<p><a href="/pricing-demo" target="_blank" rel="noopener">Open the pricing demo</a> first. You’ll see plans and prices, with no calculator, form or API address. Then paste this into Claude, ChatGPT or Perplexity with web access.</p></div>
+<p><a href="/pricing-demo" target="_blank" rel="noopener">Open the demo pricing page</a> for Kestrel—a fictional SaaS product we built as a sample site to show Marque in action. You’ll see plans and prices, with no calculator, form or API address. Then paste this into Claude, ChatGPT or Perplexity with web access.</p></div>
 <div class="prompt">
 <p id="prompt">Visit {{canonical}}pricing-demo and use the page’s read-only lookup to price 18 Team seats billed annually. Show the exact URL you called and the annual total it returned. If you can’t call it, say so instead of calculating it yourself.</p>
 <div id="prompt-tools"><a href="#actions">Check the result ↓</a></div>
@@ -50,7 +50,7 @@ Markdown     {{self.markdown}}</pre>
 </div>
 </div>
 <div class="proof wrap">
-<p>This site runs Marque. The square shows how much of the original size remains after optimization.</p>
+<p>This site runs Marque itself (including the sample Kestrel lookup in the Assistant and Markdown tabs). The square shows how much of the original size remains after optimization.</p>
 <a href="#verify">Verify these numbers ↓</a>
 </div>
 </header>
@@ -65,17 +65,17 @@ Markdown     {{self.markdown}}</pre>
 <pre><code>curl -fsS --compressed -D /dev/stderr {{canonical}} -A 'Claude-User/1.0' -H 'Accept: text/markdown' | wc -c</code></pre>
 <p>With the CLI installed, <a href="https://github.com/KomodoInsure/marque/blob/main/cli/MEASURE.md">marque measure</a> checks the headers and compares wire bytes, decoded bytes and latency from your machine.</p>
 <pre><code>marque measure {{canonical}}</code></pre>
-<p>Try the same read-only action Marque adds to this page and the demo. <a href="/api/plan-estimate?plan=team&amp;seats=18&amp;billing=annual">See the annual quote for 18 Team seats</a>.</p>
+<p>Try the same sample read-only action (for Kestrel, the fictional demo product) that Marque adds to this page and the demo. <a href="/api/plan-estimate?plan=team&amp;seats=18&amp;billing=annual">See the annual quote for 18 Team seats</a>.</p>
 <pre><code>curl '{{canonical}}api/plan-estimate?plan=team&amp;seats=18&amp;billing=annual'</code></pre>
 </details>
 </section>
 <section class="block wrap" id="answers">
 <div class="intro">
 <h2 class="rise">One URL, two&nbsp;responses</h2>
-<p class="rise">The browser gets the price list. The assistant also gets a way to ask for a quote. Both keep the $49 monthly seat price. Ten seats cost $490 a month before tax.</p>
+<p class="rise">To show Marque on a customer-style page, we built a sample pricing page for Kestrel, a fictional SaaS product. Browsers get Kestrel’s plain price list. Assistants get a compact copy plus a read-only way to ask for a quote. Both keep the $49 monthly seat price. Ten seats cost $490 a month before tax.</p>
 </div>
 <div class="answers">
-<figure class="seen rise"><figcaption><a href="/pricing-demo">Open the pricing demo</a> <span>{{demo.original}} bytes of HTML, before any other file</span></figcaption>
+<figure class="seen rise"><figcaption><a href="/pricing-demo">Open the Kestrel sample page</a> <span>Fictional product demo · {{demo.original}} bytes of HTML, before any other file</span></figcaption>
 <div class="viewport" data-ui><iframe src="/pricing-demo" title="The Kestrel demo pricing page, as a browser shows it" loading="lazy"></iframe></div></figure>
 <figure class="read rise"><figcaption>Assistant requesting Markdown <span>{{demo.markdown}} bytes · {{demo.markdownSavings}}% smaller · {{demo.compact}} bytes as compact HTML</span></figcaption>
 <pre data-ui tabindex="0" aria-label="The demo page as Markdown">{{demo.text}}</pre></figure>
@@ -88,13 +88,13 @@ Markdown     {{self.markdown}}</pre>
 <p>Keep your templates and browser UI as they are. On your host, map a public page to an existing read-only <code>GET</code> endpoint in <code>actions.json</code>. Marque adds the action only to the assistant’s copy. Marque never calls your endpoint.</p>
 </div>
 <div class="quote">
-<div><p class="eyebrow">Kestrel / 18 Team seats</p><h3>$8,820 per year</h3></div>
-<p>Annual billing charges ten months at $49 per seat, before tax. Compare the assistant’s URL and answer with the response from this site.</p>
+<div><p class="eyebrow">Sample lookup result · Kestrel (fictional) / 18 Team seats</p><h3>$8,820 per year</h3></div>
+<p>For the fictional Kestrel demo, annual billing charges ten months at $49 per seat, before tax. Compare the assistant’s URL and answer with the response from this site.</p>
 <a class="button" href="/api/plan-estimate?plan=team&amp;seats=18&amp;billing=annual">Check the live JSON</a>
 </div>
 <div class="pair">
 <article class="panel"><h3>Your configuration</h3>
-<p>This entry comes from this site’s <a href="/actions.json">actions.json</a>. It defines the allowed plans, seat range and billing options for the pricing demo.</p>
+<p>This entry comes from this site’s <a href="/actions.json">actions.json</a>. It wires the fictional Kestrel demo page to a read-only quote endpoint, defining the allowed plans, seat range and billing options.</p>
 <pre tabindex="0" aria-label="Pricing demo configuration"><code id="action-config">{{action.config}}</code></pre></article>
 <article class="panel"><h3>What the agent receives</h3>
 <p>When possible, Marque puts the action near the top. Compact HTML gets a form and separate text instructions with the choices and, when space allows, the full address. Readers that discard forms can still keep the lookup in a summary.</p>
