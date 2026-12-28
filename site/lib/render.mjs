@@ -27,12 +27,12 @@ const LETTERS = `<div class="letters" aria-hidden="true">${[..."Marque"].map((le
 `;
 const footer = (closing = "") => `<footer class="foot on-field">
 <div class="foot-links">
-<div><h2>This site</h2><ul><li><a href="/playground">Playground</a></li><li><a href="/setup">Setup</a></li><li><a href="/pricing-demo">Demo pricing page</a></li></ul></div>
+<div><h2>This site</h2><ul><li><a href="/playground">Playground</a></li><li><a href="/setup">Setup</a></li><li><a href="/pricing-demo">Kestrel demo page</a></li></ul></div>
 <div><h2>Guides</h2><ul><li><a href="https://github.com/KomodoInsure/marque/blob/main/README.md">Read me</a></li><li><a href="https://github.com/KomodoInsure/marque/blob/main/core/README.md">Core</a></li><li><a href="https://github.com/KomodoInsure/marque/blob/main/integration/ADAPTER_ROUTES.md">Routing by host</a></li></ul></div>
 <div><h2>Tools</h2><ul><li><a href="https://github.com/KomodoInsure/marque/blob/main/cli/README.md">marque check</a></li><li><a href="https://github.com/KomodoInsure/marque/blob/main/cli/MEASURE.md">marque measure</a></li><li><a href="https://github.com/KomodoInsure/marque/blob/main/analytics/README.md">Analytics</a></li></ul></div>
 <div><h2>License</h2><ul><li><a href="https://github.com/KomodoInsure/marque/blob/main/LICENSE">AGPL-3.0-only</a></li><li><a href="https://github.com/KomodoInsure/marque/blob/main/assets/hosts/README.md">Host icon credits</a></li><li><a href="/assets/fonts/OFL.txt">Hanken Grotesk, OFL</a></li></ul></div>
 </div>
-<p class="foot-end">Host logos belong to their owners and don't imply endorsement. The Cloudflare icon is a generic cloud from Tabler Icons. Kestrel is a fictional product.</p>
+<p class="foot-end">Host logos belong to their owners and don't imply endorsement. The Cloudflare icon is a generic cloud from Tabler Icons. Kestrel is a fictional SaaS product used only as a sample site in Marque’s demos and playground.</p>
 ${closing}</footer>`;
 
 const hostList = () => HOSTS.map(host => `<li><a href="/setup?host=${host.id}" data-host="${host.id}">${host.icon ? `<img src="/assets/hosts/${host.icon}.svg" alt="" width="44" height="44">` : '<i class="mark" aria-hidden="true"></i>'}<b>${escapeHtml(host.name)}</b> <span>${escapeHtml(host.how)}</span></a></li>`).join("\n");

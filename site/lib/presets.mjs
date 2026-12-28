@@ -170,7 +170,7 @@ const hiddenTier = () => `<!doctype html>
 const estimateAction = path => [{
   path,
   title: "Estimate a Kestrel plan",
-  description: "Prices a plan for a number of seats. Read-only.",
+  description: "Prices a plan of Kestrel, the fictional sample product. Read-only.",
   endpoint: "/api/plan-estimate",
   fields: [
     { name: "plan", label: "Plan", type: "select", required: true, options: [{ value: "starter", label: "Starter" }, { value: "team", label: "Team" }] },
