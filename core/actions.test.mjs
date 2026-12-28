@@ -469,12 +469,15 @@ test("a heading in a code block is no section", () => {
     assert.deepEqual(parseMarkdownActions(`# T\n\n${code}\n`), []);
   }
   // Neither of Marque's own lines proves anything without a section, and a converter may add an introduction.
+  const start = "<!-- Start of actions -->";
   const end = "<!-- End of actions -->";
-  assert.deepEqual(parseMarkdownActions(`# T\n\nSource: https://a.example/\n\n${section}\n\n${end}\n\n## Actions\n\nText`), [action]);
-  assert.deepEqual(parseMarkdownActions(`Text\n\n${section}\n\n${end}\n\n## Actions\n\nText`), [action]);
-  assert.deepEqual(parseMarkdownActions(`## Actions\n\nText\n\n${end}\n\n${section}`), [], "what a first section ends with is not more actions");
+  assert.deepEqual(parseMarkdownActions(`# T\n\nSource: https://a.example/\n\n${start}\n\n${section}\n\n${end}\n\n## Actions\n\nText`), [action]);
+  assert.deepEqual(parseMarkdownActions(`Text\n\n${start}\n\n${section}\n\n${end}\n\n## Actions\n\nText`), [action]);
+  assert.deepEqual(parseMarkdownActions(`${start}\n\n## Actions\n\nText\n\n${end}\n\n${section}`), [], "what a first section ends with is not more actions");
+  assert.deepEqual(parseMarkdownActions(`${start}\n\nText\n\n${section}\n\n${end}`), [], "not right after start marker");
+  assert.deepEqual(parseMarkdownActions(`${section}\n\n${end}\n\n## Actions\n\nText`), [], "end without start is no leading section");
   const own = "<!-- Forms on this page -->";
-  const both = `${section}\n\n${end}\n\n`;
+  const both = `${start}\n\n${section}\n\n${end}\n\n`;
   assert.deepEqual(parseMarkdownActions(`${both}${section}`), [action], "not announced");
   assert.deepEqual(parseMarkdownActions(`${both}${own}\n\nText\n\n${section}`), [action], "not right after it");
   assert.deepEqual(parseMarkdownActions(`${both}\`\`\`\n${own}\n\n${section}\n\`\`\``), [action], "in a code block");

@@ -2347,8 +2347,11 @@ function readMarkdown(markdown) {
       else text.push(code);
       continue;
     }
+    if (line === MARKDOWN_ACTION_MARKERS.start) {
+      if (actionsAt === -1) actionsAt = text.length;
+      continue;
+    }
     if (line === MARKDOWN_ACTION_MARKERS.native) continue;
-    if (line === MARKDOWN_ACTION_MARKERS.heading && actionsAt === -1) actionsAt = text.length;
     if (line === MARKDOWN_ACTION_MARKERS.end) {
       if (actionsAt !== -1) actions = text.splice(actionsAt);
       continue;

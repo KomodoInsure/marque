@@ -1419,14 +1419,15 @@ export function extractActionsWithTimer(html, options, timer) {
 // invisible character, or starting with a quote) is written as a JSON string.
 
 const HEADING = "## Actions";
-// With declared actions a page has them in a section before its text, which the first line
-// ends, and its own forms in a last section, which the second line announces.
+// With declared actions a page has them in a section before its text, wrapped by the
+// first two lines, and its own forms in a last section, which the third line announces.
 // core/markdown.mjs escapes "<!" in the page's text, so outside a code block only Marque
 // writes these lines.
+const START_OF_SECTION = "<!-- Start of actions -->";
 const END_OF_SECTION = "<!-- End of actions -->";
 const OWN_FORMS = "<!-- Forms on this page -->";
-// Shared with the CLI's text checks. Neither comment is part of the page's visible text.
-export const MARKDOWN_ACTION_MARKERS = Object.freeze({ heading: HEADING, end: END_OF_SECTION, native: OWN_FORMS });
+// Shared with the CLI's text checks. None of these comments is part of the page's visible text.
+export const MARKDOWN_ACTION_MARKERS = Object.freeze({ start: START_OF_SECTION, heading: HEADING, end: END_OF_SECTION, native: OWN_FORMS });
 const COLUMNS = ["Parameter", "Label", "Type", "Required", "Default", "Values"];
 const TABLE_HEADER = `| ${COLUMNS.join(" | ")} |`;
 const TABLE_RULE = `|${" --- |".repeat(COLUMNS.length)}`;
@@ -1493,8 +1494,8 @@ export function renderActions(actions) {
   return [HEADING, ...new Set(actions.map(renderAction))].join("\n\n");
 }
 
-/** The section of declared actions that comes before the page's text, with the line that ends it. */
-export const renderLeadingActions = actions => `${renderActions(actions)}\n\n${END_OF_SECTION}`;
+/** The section of declared actions that comes before the page's text, wrapped by its start and end lines. */
+export const renderLeadingActions = actions => `${START_OF_SECTION}\n\n${renderActions(actions)}\n\n${END_OF_SECTION}`;
 /** The section of the page's own forms that ends a page with such a section, with the line that announces it. */
 export const renderOwnActions = actions => `${OWN_FORMS}\n\n${renderActions(actions)}`;
 
@@ -1534,9 +1535,9 @@ function readRow(line) {
 
 /**
  * Where the entries of the page's "## Actions" sections are, as { from, to }. The
- * first is before the page's text: the one that END_OF_SECTION ends. Then a second
- * counts only right after OWN_FORMS. Without such a first one it is the last section
- * alone. A heading in a code block is none.
+ * first is before the page's text: the one right after START_OF_SECTION that
+ * END_OF_SECTION ends. Then a second counts only right after OWN_FORMS. Without
+ * such a first one it is the last section alone. A heading in a code block is none.
  */
 function findSections(markdown) {
   const end = markdown.length;
@@ -1544,6 +1545,7 @@ function findSections(markdown) {
   let own = null;
   let last = null;
   let candidate = -1; // the start of what may turn out to be the leading section
+  let isStarted = false; // only blank lines since START_OF_SECTION
   let isAnnounced = false; // only blank lines since OWN_FORMS
   let fence = 0; // the length of the open code fence
   for (let at = 0; at <= end; ) {
@@ -1560,11 +1562,12 @@ function findSections(markdown) {
       } else if (line === HEADING) {
         last = { from: Math.min(next + 1, end), to: end };
         if (isAnnounced) own = last;
-        candidate = last.from;
+        candidate = isStarted ? last.from : -1;
       } else if (line === END_OF_SECTION && candidate !== -1) {
         leading ??= { from: candidate, to: at };
         candidate = -1;
       }
+      isStarted = line === START_OF_SECTION || (isStarted && line === "");
       isAnnounced = line === OWN_FORMS || (isAnnounced && line === "");
     }
     at = next + 1;
