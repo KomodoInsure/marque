@@ -265,12 +265,13 @@ describe("Markdown with actions before the page's text", () => {
   const textChecks = (markdown, expectText, forbidText = []) =>
     analyzeMarkdownAssertions({ markdown, baseUrl: TARGET, assertions: { expectText, forbidText } }).map(a => a.ok);
 
-  test("the section never splits the page's text, and its end mark is no text", async () => {
+  test("the section never splits the page's text, and its markers are no text", async () => {
     const { served } = await run(page(), ["--json", "--markdown"], { actions: [ACTION] });
     const markdown = served.toString("utf8");
+    assert.ok(markdown.includes("\n<!-- Start of actions -->\n\n## Actions\n"));
     assert.ok(markdown.includes("\n<!-- End of actions -->\n"));
-    assert.deepEqual(textChecks(markdown, ["Office furniture Tell us what you need", "Check availability"], ["End of actions"]), [true, true, true]);
-    assert.deepEqual(textChecks("# T\n\n```\n<!-- End of actions -->\n```\n", ["End of actions"]), [true]);
+    assert.deepEqual(textChecks(markdown, ["Office furniture Tell us what you need", "Check availability"], ["Start of actions", "End of actions"]), [true, true, true, true]);
+    assert.deepEqual(textChecks("# T\n\n```\n<!-- Start of actions -->\n<!-- End of actions -->\n```\n", ["Start of actions", "End of actions"]), [true, true]);
   });
 
   test("a long native form leaves room for both the configured lookup and the page's answer", async () => {
@@ -283,7 +284,7 @@ describe("Markdown with actions before the page's text", () => {
     assert.equal(completeWithin[4096], 1);
     assert.ok(actions[0].completeAtBytes < 4096 && actions[1].completeAtBytes > 8192);
     assert.match(served.subarray(0, 4096).toString("utf8"), /Tell us what you need/);
-    assert.deepEqual(textChecks(served.toString("utf8"), ["Location number 499"], ["Forms on this page", "End of actions"]), [true, true, true]);
+    assert.deepEqual(textChecks(served.toString("utf8"), ["Location number 499"], ["Forms on this page", "Start of actions", "End of actions"]), [true, true, true, true]);
   });
 
   test("the same lines in a code block are no action", () => {

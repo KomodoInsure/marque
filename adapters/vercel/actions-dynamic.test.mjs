@@ -176,6 +176,7 @@ function assertMarkdown(result, label, { original = HTML, native = true, ...acti
   const sections = result.body.split("\n## Actions\n");
   assert.equal(sections.length, native ? 3 : 2, `${label}: only the page's own form gets a second section`);
   const [intro, leading, own = ""] = sections;
+  assert.ok(intro.trimEnd().endsWith("<!-- Start of actions -->"), `${label}: leading section opens with start marker`);
   const [configured, prose] = leading.split("<!-- End of actions -->");
   assert.match(prose, /Standing desks and task chairs/, label);
   assert.equal(own.includes("/search"), native, label);

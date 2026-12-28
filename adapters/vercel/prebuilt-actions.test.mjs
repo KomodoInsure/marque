@@ -521,7 +521,7 @@ describe("optimizeEnrolledHtml: actions", () => {
       "it drops the action": [() => good.markdown.slice(0, good.markdown.indexOf("## Actions")), "action_missing"],
       "it changes the endpoint": [() => good.markdown.replaceAll(ENDPOINT, "/api/other"), /./],
       "it renames a field": [() => good.markdown.replaceAll("quantity", "amount"), /./],
-      "it is too large": [() => good.markdown.replace("## Actions", `${"More words. ".repeat(1000)}\n\n## Actions`), "not_smaller"],
+      "it is too large": [() => good.markdown.replace("<!-- Start of actions -->", `${"More words. ".repeat(1000)}\n\n<!-- Start of actions -->`), "not_smaller"],
     };
     for (const [label, [convert, reason]] of Object.entries(broken)) {
       const { page, summary } = await optimizeWith(convert);
