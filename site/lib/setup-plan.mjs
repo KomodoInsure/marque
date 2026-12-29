@@ -20,9 +20,9 @@ export const HOSTS = Object.freeze([
 ].map(Object.freeze));
 
 export const FORMATS = Object.freeze([
-  { id: "html", name: "Compact HTML", how: "The three named readers get smaller HTML" },
-  { id: "markdown", name: "Add Markdown", how: "Those readers get Markdown when they ask for it" },
-  { id: "accept", name: "Add Markdown for any client that asks", how: "Unnamed clients that prefer Markdown get it too" },
+  { id: "markdown", name: "Markdown + compact HTML", how: "Recommended: named assistants get Markdown when they ask, or compact HTML as fallback" },
+  { id: "accept", name: "Markdown for any client that asks", how: "Unnamed clients that prefer Markdown get it too; named assistants fall back to compact HTML" },
+  { id: "html", name: "Compact HTML only", how: "The three named readers get smaller HTML without Markdown" },
 ].map(Object.freeze));
 
 export const SINKS = Object.freeze([
@@ -54,7 +54,28 @@ export function unavailable(host, kind, id) {
   return id === "aws" ? NO_SQS[host] ?? null : null;
 }
 
-export const DEFAULTS = Object.freeze({ host: "cloudflare", format: "html", actions: false, sink: "off", path: "/pricing", origin: "https://example.com" });
+export const DEFAULTS = Object.freeze({ host: "cloudflare", format: "markdown", actions: false, sink: "off", path: "/pricing", origin: "https://example.com" });
+
+/** Default format for a host: Markdown where supported, compact HTML on nginx and Caddy. */
+export const defaultFormat = host => (unavailable(host, "format", DEFAULTS.format) ? "html" : DEFAULTS.format);
+
+/** Read setup choices from a URL query string (such as location.search). */
+export function choicesFromQuery(search) {
+  const query = new URLSearchParams(search);
+  return {
+    ...Object.fromEntries(["host", "format", "sink", "path", "origin"].filter(key => query.has(key)).map(key => [key, query.get(key)])),
+    actions: query.get("actions") === "on",
+  };
+}
+
+/** Serialize setup choices back into minimal URL query parameters. */
+export function queryFromChoices(choices) {
+  const next = new URLSearchParams();
+  for (const key of ["host", "sink", "path", "origin"]) if (choices[key] !== DEFAULTS[key]) next.set(key, choices[key]);
+  if (choices.format !== defaultFormat(choices.host)) next.set("format", choices.format);
+  if (choices.actions) next.set("actions", "on");
+  return next;
+}
 
 // nginx, Caddy and the Node.js handler: adapters/static builds their pages, and refuses a path that ends in a slash.
 const PREBUILT = new Set(["nginx", "caddy", "node"]);
@@ -92,7 +113,16 @@ export function normalize(input = {}) {
     return DEFAULTS[key];
   };
   const host = pick(HOSTS, "host", "host");
-  let format = pick(FORMATS, "format", "format");
+  const fallbackFormat = defaultFormat(host);
+  let format;
+  if (input.format === undefined) {
+    format = fallbackFormat;
+  } else if (FORMATS.some(item => item.id === input.format)) {
+    format = input.format;
+  } else {
+    adjusted.push(`That format isn't on the list. This plan uses the default, ${nameOf(FORMATS, fallbackFormat)}.`);
+    format = fallbackFormat;
+  }
   let sink = pick(SINKS, "sink", "analytics choice");
   let path = check("path", isPath, "That page isn't one exact path, such as /pricing.");
   const origin = check("origin", isOrigin, "That site isn't an https origin without a path.");

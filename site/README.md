@@ -17,7 +17,7 @@ The server reads the pages once, so restart it after an edit. `HOST`, `PORT` and
 | --- | --- | --- |
 | `/` | What Marque does, what it removes, the choices and the limits | Yes |
 | `/playground` | Runs `core/` in the browser on five samples or on HTML you paste | No |
-| `/setup` | Files, commands and limits for a host, a format, actions and an analytics sink | Yes |
+| `/setup` | Files, commands and limits for a host, format (Markdown by default where supported), actions and analytics sink | Yes |
 | `/pricing-demo` | A pricing page for Kestrel, a fictional product | Yes |
 | `/api/plan-estimate` | The read-only `GET` endpoint in [`actions.json`](actions.json) | |
 

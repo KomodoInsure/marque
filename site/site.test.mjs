@@ -24,7 +24,7 @@ import { planEstimate } from "./lib/plan-estimate.mjs";
 import { PRESETS } from "./lib/presets.mjs";
 import { describeRemoval, markAddition } from "./lib/removed.mjs";
 import { PAGES } from "./lib/render.mjs";
-import { FORMATS, HOSTS, SINKS, buildPlan, isOrigin, isPath, normalize, planAsText, unavailable } from "./lib/setup-plan.mjs";
+import { FORMATS, HOSTS, SINKS, buildPlan, choicesFromQuery, defaultFormat, isOrigin, isPath, normalize, planAsText, queryFromChoices, unavailable } from "./lib/setup-plan.mjs";
 import { CLIENTS, actionsAfterEdit, inspectPage, readActions, serve } from "./lib/simulate.mjs";
 import { createListener, startServer } from "./server.mjs";
 import worker from "./worker.mjs";
@@ -210,7 +210,8 @@ describe("what each client gets", () => {
     assert.equal(stated("markdown"), (await get("/", READER_MARKDOWN)).bytes);
     const demo = await Promise.all([BROWSER, READER, READER_MARKDOWN].map(headers => get("/pricing-demo", headers)));
     const savings = (before, after) => Math.round(100 * (1 - after / before));
-    assert.ok(original.body.includes(`<strong>${savings(original.bytes, stated("compact"))}% smaller</strong>`));
+    assert.ok(original.body.includes(`<strong>${savings(original.bytes, stated("markdown"))}% smaller</strong>`));
+    assert.match(original.body, /id="tab-readerMarkdown"[^>]*aria-selected="true"/);
     assert.ok(original.body.includes(`${savings(demo[0].bytes, demo[2].bytes)}% smaller ·`));
     for (const { bytes } of demo) assert.ok(original.body.includes(bytes.toLocaleString("en-US")), `the page names ${bytes}`);
   });
@@ -438,7 +439,39 @@ describe("the setup configurator", () => {
     assert.equal(new Set(plans.map(({ choices }) => choices.sink)).size, 7);
     assert.deepEqual([normalize({ host: "nginx", format: "accept", sink: "posthog" }).format, normalize({ host: "nginx", format: "accept", sink: "posthog" }).sink], ["html", "jsonl"]);
     assert.equal(normalize({ host: "aws", sink: "http" }).sink, "aws");
+    assert.equal(normalize().format, "markdown");
+    assert.equal(normalize({ actions: true }).format, "markdown");
+    assert.equal(normalize({ host: "cloudflare", format: "html" }).format, "html");
+    for (const host of ["nginx", "caddy"]) {
+      assert.equal(defaultFormat(host), "html");
+      const fallback = normalize({ host });
+      assert.deepEqual([fallback.format, fallback.adjusted], ["html", []], host);
+    }
     for (const plan of plans) assert.ok(plan.caveats.length > 0 && plan.rollback && planAsText(plan).includes(plan.guide.url), label(plan));
+  });
+
+  test("query parameters default to Markdown where supported and round-trip cleanly", async () => {
+    const fromQuery = search => {
+      const plan = buildPlan(choicesFromQuery(search));
+      return { choices: plan.choices, serialized: queryFromChoices(plan.choices).toString() };
+    };
+    const empty = fromQuery("");
+    assert.deepEqual([empty.choices.host, empty.choices.format, empty.choices.actions, empty.choices.adjusted, empty.serialized], ["cloudflare", "markdown", false, [], ""]);
+    const actionsOnly = fromQuery("?actions=on");
+    assert.deepEqual([actionsOnly.choices.host, actionsOnly.choices.format, actionsOnly.choices.actions, actionsOnly.choices.adjusted, actionsOnly.serialized], ["cloudflare", "markdown", true, [], "actions=on"]);
+    const htmlOnly = fromQuery("?format=html");
+    assert.deepEqual([htmlOnly.choices.format, htmlOnly.choices.adjusted, htmlOnly.serialized], ["html", [], "format=html"]);
+    const vercelAccept = fromQuery("?host=vercel&format=accept&actions=on");
+    assert.deepEqual([vercelAccept.choices.host, vercelAccept.choices.format, vercelAccept.choices.actions, vercelAccept.choices.adjusted, vercelAccept.serialized], ["vercel", "accept", true, [], "host=vercel&format=accept&actions=on"]);
+    const nginxDefault = fromQuery("?host=nginx");
+    assert.deepEqual([nginxDefault.choices.host, nginxDefault.choices.format, nginxDefault.choices.adjusted, nginxDefault.serialized], ["nginx", "html", [], "host=nginx"]);
+    const nginxMarkdown = fromQuery("?host=nginx&format=markdown");
+    assert.equal(nginxMarkdown.choices.format, "html");
+    assert.equal(nginxMarkdown.choices.adjusted.length, 1);
+    assert.equal(nginxMarkdown.serialized, "host=nginx");
+    const setupPage = await get("/setup", BROWSER);
+    assert.match(setupPage.body, /<h2 id="plan-title"[^>]*>Cloudflare Workers, Markdown \+ compact HTML<\/h2>/);
+    assert.ok(setupPage.body.includes("MARQUE_MARKDOWN = &quot;true&quot;"));
   });
 
   test("odd input never reaches a snippet", () => {
