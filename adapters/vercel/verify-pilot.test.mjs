@@ -16,7 +16,7 @@ import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:
 
 import { validateEvent } from "../../analytics/schema.mjs";
 import { aggregateStream } from "../../cli/report.mjs";
-import { isReader, optimizeHtml, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
+import { DEFAULT_MAX_BYTES, isReader, optimizeHtml, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
 import { READER_FAMILIES, readerFamily } from "../../core/reader.mjs";
 import { createSharedCache } from "../../integration/test-helpers/shared-cache.mjs";
 import { createHandleRequest } from "./index.mjs";
@@ -386,7 +386,7 @@ describe("pilot: build inputs", () => {
       "the pricing folder is a link": ["/pricing", both, (dir) => link(dir, "pricing", dirname(target))],
       "a parent folder is a link": ["/guides/pricing", LIMITS, (dir) => link(dir, "guides", layout(t, { "pricing/index.html": ORIGINAL }))],
       "index.html is empty": ["/pricing", { ...both, "pricing/index.html": "" }, () => {}],
-      "index.html is too large": ["/pricing", { ...both, "pricing/index.html": Buffer.alloc(2 * 1024 * 1024 + 1, "x") }, () => {}],
+      "index.html is too large": ["/pricing", { ...both, "pricing/index.html": Buffer.alloc(2 * DEFAULT_MAX_BYTES + 1, "x") }, () => {}],
       "pricing.html is a link": ["/pricing", LIMITS, (dir) => link(dir, "pricing.html", target)],
       "pricing.html is a folder": ["/pricing", { ...LIMITS, "pricing.html/index.html": ORIGINAL }, () => {}],
       "nothing matches": ["/pricing", LIMITS, () => {}],

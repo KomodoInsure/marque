@@ -239,7 +239,7 @@ Every other request keeps its own `Accept`. Core always sees the original one, s
 Know the tradeoffs before you turn it on:
 
 - With `Markdown=false`, those readers get compact HTML instead of your origin's Markdown.
-- If core cannot rewrite the page, for example because it is over 1 MiB, not public, or an empty JavaScript shell, they get your origin's full HTML, not its Markdown.
+- If core cannot rewrite the page, for example because it is over 2 MiB, not public, or an empty JavaScript shell, they get your origin's full HTML, not its Markdown.
 
 To undo only this, deploy with `FetchHtmlForActions=false`. With `SiteActions=false` it does nothing, so you can leave it on.
 
@@ -418,7 +418,7 @@ Add these to step 2 when your stack uses them, and `--actions` and `--markdown-b
 | `--markdown-by-accept` | Your build has it. Needs `--markdown`. Its pages are `markdown-by-accept` in `--representations` |
 | `--actions ./site-actions.json` | `SiteActions=true`, with the same file as your build |
 | `--fetch-html-for-actions` | `FetchHtmlForActions=true`. On a page with an action, one snapshot with `"accept": "text/html"` is then enough for HTML and Markdown |
-| `--max-response-bytes` | `MaxResponseBytes` is below 1 MiB |
+| `--max-response-bytes` | `MaxResponseBytes` is below 2 MiB |
 
 `--origin-base-url` is `https://` and your `SiteOriginDomain`, followed by `OriginPathPrefix` if you set one.
 
@@ -844,7 +844,7 @@ viewer ─► DefaultCacheBehavior (*) -> site origin (no Marque function, exist
 - **Credential isolation.** Because OAC (`always`) replaces viewer `Authorization` with SigV4, the viewer-request function routes every credentialed request to your site origin before signing. For `AWS_IAM` Function URLs, Lambda validates SigV4, strips `Authorization`, and populates `requestContext.authorizer.iam`. `handler.mjs` accepts service auth only when `authorizer.iam` carries an identity and `Authorization` is absent (or `AWS4-HMAC-SHA256 ...` from a local proxy). Outbound origin fetches copy only `accept` and `accept-language` (plus the conditional headers on a pass-through), set `user-agent: Marque-Origin-Fetch/1`, `accept-encoding: identity`, and `x-marque-origin-fetch: 1`, and strip all cookies, credentials, and `x-amz-*` headers.
 - **Fixed origin and loop guard.** The Lambda fetches `MARQUE_ORIGIN_BASE_URL` plus the enrolled path, rejecting loopback addresses, IP literals, and its own Function URL host. `x-marque-origin-fetch` forces `origin` if requests ever loop back through CloudFront.
 - **Compressed origins.** `fetch()` decodes gzip, deflate, br, and zstd. Decoded or rewritten bodies drop `Content-Encoding`, while raw undecoded pass-through bodies keep `Content-Encoding` and return base64-encoded bytes untouched.
-- **Size limits.** `MaxResponseBytes` caps at 4,500,000 (`MAX_RESPONSE_BYTES_LIMIT`), and `handler.mjs` caps the serialized JSON Function URL envelope at 6,000,000 bytes. Ineligible responses or HTML between core's 1 MiB limit and `MaxResponseBytes` return the untouched origin body marked `private, no-store` behind OAC. Larger bodies or envelopes return `502 response-too-large` (`private, no-store`). Config errors, timeouts, and upstream failures return `private, no-store` errors documented in [`lambda-url-v2.contract.md`](lambda-url-v2.contract.md).
+- **Size limits.** `MaxResponseBytes` caps at 4,500,000 (`MAX_RESPONSE_BYTES_LIMIT`), and `handler.mjs` caps the serialized JSON Function URL envelope at 6,000,000 bytes. Ineligible responses or HTML between core's 2 MiB limit and `MaxResponseBytes` return the untouched origin body marked `private, no-store` behind OAC. Larger bodies or envelopes return `502 response-too-large` (`private, no-store`). Config errors, timeouts, and upstream failures return `private, no-store` errors documented in [`lambda-url-v2.contract.md`](lambda-url-v2.contract.md).
 
 ## Unverified live AWS checks
 

@@ -13,16 +13,18 @@ import {
   ACTION_WINDOWS, STRUCTURAL_CHECK_ONLY, analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, isPlaceholderHost, locateActions,
   readConfiguredActions, redactUrlPath,
 } from "./analyze.mjs";
-import { formatHuman, formatJson, sanitize } from "./format.mjs";
+import { fmtInt, formatHuman, formatJson, sanitize } from "./format.mjs";
 import { extractSafeHeaders } from "./headers.mjs";
 import {
   DEFAULT_FILE_URL,
+  MAX_MAX_BYTES,
   TransportError,
   fetchTarget,
   loadActionsFile,
   loadFileFixture,
   parseHeaderArg,
   parseTargetUrl,
+  suggestMaxBytes,
 } from "./transport.mjs";
 
 export const EXIT_CODES = Object.freeze({
@@ -38,7 +40,6 @@ export const DEFAULT_USER_AGENT = "Claude-User/1.0";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const MIN_TIMEOUT_MS = 100;
 const MAX_TIMEOUT_MS = 60_000;
-const MAX_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_ACCEPT_LENGTH = 1024;
 
 export const HELP = `Usage:
@@ -469,6 +470,14 @@ function nextActionFor(report, plan) {
     case "review":
       return reviewNextAction(report);
     case "error":
+      if (report.error?.code === "body_too_large" && typeof report.error.maxBytes === "number") {
+        const cap = fmtInt(report.error.maxBytes);
+        const retry =
+          typeof report.error.suggestedMaxBytes === "number"
+            ? `re-run with --max-bytes ${report.error.suggestedMaxBytes} to check it, or leave this path unenrolled.`
+            : `this exceeds the ${fmtInt(MAX_MAX_BYTES)} byte CLI maximum; leave this path unenrolled.`;
+        return `Nothing was evaluated: the page exceeded --max-bytes (${cap} bytes); ${retry}`;
+      }
       return "Nothing was evaluated: fix the error above and re-run; do not enroll on this result.";
     case "bypass":
       return withReasonCode(bypassNextAction(report, plan), report.decision?.reason);
@@ -508,9 +517,35 @@ function bypassNextAction(report, plan) {
     return "Skipped by policy: --markdown-by-accept has no effect without --markdown; add --markdown to check Markdown for clients that are not named readers.";
   }
   if (report.configuredActions?.matched > 0 && ["not_smaller", "no_change", "too_large"].includes(reason)) {
-    const limit = reason === "too_large" ? "within --max-bytes" : "smaller than the original response";
+    const limit =
+      reason === "too_large"
+        ? `within --max-bytes${typeof plan?.maxBytes === "number" ? ` (${fmtInt(plan.maxBytes)} bytes)` : ""}`
+        : "smaller than the original response";
     const only = isMarkdownOnly(report) ? " This client can only get Markdown, never compact HTML." : "";
     return `Kept original: with the configured actions added, the rewrite would not stay ${limit}, so readers get the original HTML without them.${only} Shorten the actions, or remove them from the --actions file and re-run.`;
+  }
+  if (reason === "too_large" && typeof plan?.maxBytes === "number") {
+    const { maxBytes } = plan;
+    const rawLen = report.responseHeaders?.["content-length"];
+    const parsedLen = typeof rawLen === "string" && /^\d+$/.test(rawLen) ? Number(rawLen) : null;
+    const actualBytes = Number.isSafeInteger(parsedLen) && parsedLen > maxBytes ? parsedLen : null;
+    const bytesRead =
+      typeof report.decision?.bytesBefore === "number" && report.decision.bytesBefore > maxBytes
+        ? report.decision.bytesBefore
+        : null;
+    const suggested = suggestMaxBytes(actualBytes ?? bytesRead, maxBytes, { exact: actualBytes !== null });
+    const cap = fmtInt(maxBytes);
+    const size =
+      actualBytes !== null
+        ? `declared Content-Length (${fmtInt(actualBytes)} bytes) exceeds --max-bytes (${cap} bytes)`
+        : bytesRead !== null
+          ? `body exceeded --max-bytes (${cap} bytes) after reading ${fmtInt(bytesRead)} bytes`
+          : `the page exceeds --max-bytes (${cap} bytes)`;
+    const retry =
+      suggested !== null
+        ? `retry with --max-bytes ${suggested} only if the page is really that large, or leave it unenrolled.`
+        : `this exceeds the ${fmtInt(MAX_MAX_BYTES)} byte CLI maximum; leave it unenrolled.`;
+    return `Skipped: ${size}; ${retry}`;
   }
   if (reason === "no_change" && isMarkdownOnly(report)) {
     return "Kept original: Markdown would not shrink this page, and a client that is not a named reader never gets compact HTML.";
@@ -877,7 +912,14 @@ export async function check(plan, io = {}) {
   } catch (err) {
     report.error =
       err instanceof TransportError
-        ? { code: err.code, message: err.message }
+        ? {
+            code: err.code,
+            message: err.message,
+            ...(typeof err.maxBytes === "number" && { maxBytes: err.maxBytes }),
+            ...(typeof err.actualBytes === "number" && { actualBytes: err.actualBytes }),
+            ...(typeof err.bytesRead === "number" && { bytesRead: err.bytesRead }),
+            ...(typeof err.suggestedMaxBytes === "number" && { suggestedMaxBytes: err.suggestedMaxBytes }),
+          }
         : { code: "io_error", message: "unexpected input error" };
     if (err instanceof TransportError) {
       // Set only when the failure came after the response headers arrived.
@@ -931,10 +973,12 @@ export async function check(plan, io = {}) {
   let decision;
   if (coreDecision) {
     // Core's exact snapshot.
+    const isTooLarge = coreDecision.reason === "too_large" || coreDecision.blockers?.includes("too_large");
     decision = {
       outcome: String(coreDecision.outcome ?? "unknown"),
       reason: String(coreDecision.reason ?? "unspecified"),
       ...(coreDecision.blockers && { blockers: coreDecision.blockers }),
+      ...(isTooLarge && { maxBytes: plan.maxBytes }),
       bytesBefore: typeof coreDecision.bytesBefore === "number" ? coreDecision.bytesBefore : null,
       bytesAfter: typeof coreDecision.bytesAfter === "number" ? coreDecision.bytesAfter : null,
       ...(coreDecision.format === "markdown" && coreDecision.omittedForms > 0 && { omittedForms: coreDecision.omittedForms }),

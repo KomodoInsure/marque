@@ -57,7 +57,7 @@ test("public API surface is stable", () => {
   assert.equal(core.prepareActions.length, 2); // (config, options?)
   assert.equal(core.previewActions.length, 3); // (actions, path, options)
   assert.equal(core.optimize.constructor.name, "AsyncFunction");
-  assert.equal(core.DEFAULT_MAX_BYTES, 1_048_576);
+  assert.equal(core.DEFAULT_MAX_BYTES, 2_097_152);
   assert.deepEqual(core.DELIVERY_MODES, ["none", "reader", "markdown_only"]);
   assert.ok(Object.isFrozen(core.DELIVERY_MODES));
 });

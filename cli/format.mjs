@@ -5,6 +5,8 @@
 // findings can echo operator or page input. The human summary also neutralizes
 // HTML tags and absolute URLs, and redacts credential-bearing headers.
 
+import { suggestMaxBytes } from "./transport.mjs";
+
 // ANSI CSI / OSC / single-character escapes, then any remaining C0, DEL, C1.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
@@ -344,11 +346,30 @@ const RESPONSE_PROBLEMS = {
   body_unavailable: "There is no readable body.",
 };
 
-function otherBlockers(decision, verbose) {
+function tooLargeBlocker(decision, headers) {
+  const maxBytes = isNum(decision?.maxBytes) && decision.maxBytes > 0 ? decision.maxBytes : null;
+  const rawLen = headers?.get("content-length");
+  const parsedLen = typeof rawLen === "string" && /^\d+$/.test(rawLen) ? Number(rawLen) : null;
+  const actualBytes = Number.isSafeInteger(parsedLen) ? parsedLen : null;
+  if (maxBytes === null) return RESPONSE_PROBLEMS.too_large;
+  const suggested = suggestMaxBytes(actualBytes, maxBytes, { exact: actualBytes !== null });
+  const cap = fmtInt(maxBytes);
+  const retry =
+    suggested !== null
+      ? `; retry with --max-bytes ${suggested}.`
+      : actualBytes !== null
+        ? " and the CLI maximum."
+        : ".";
+  return actualBytes !== null
+    ? `Content-Length (${fmtInt(actualBytes)} bytes) exceeds --max-bytes (${cap} bytes)${retry}`
+    : `Content-Length exceeds --max-bytes (${cap} bytes)${retry}`;
+}
+
+function otherBlockers(decision, headers, verbose) {
   const others = list(decision?.blockers).slice(1);
   if (!others.length) return [];
   return ["Other blockers", ...others.flatMap(code => {
-    const message = RESPONSE_PROBLEMS[code] ?? clean(code);
+    const message = code === "too_large" ? tooLargeBlocker(decision, headers) : (RESPONSE_PROBLEMS[code] ?? clean(code));
     return wrap(verbose ? `${message} [${clean(code)}]` : message, "  - ", "    ");
   })];
 }
@@ -446,7 +467,7 @@ export function formatHuman(r, { verbose = false } = {}) {
   const optimized = verbose && headerMap(r.optimizedHeaders);
   if (optimized) sections.push(table("Local rewrite headers (simulated preview, not deployed)", allHeaderRows(optimized)));
   sections.push(resultSection(r, headers, verbose), configuredSection(r, verbose), availabilitySection(r, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));
-  sections.push(otherBlockers(r.decision, verbose));
+  sections.push(otherBlockers(r.decision, headers, verbose));
   if (list(r.questions).length) {
     sections.push(["Questions for the publisher (do not affect the verdict)", ...r.questions.flatMap(({ code, question }) =>
       wrap(clean(question) + (verbose ? ` [${clean(code)}]` : ""), "  - ", "    "))]);

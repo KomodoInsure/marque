@@ -2,7 +2,7 @@ import { isReader } from "./reader.mjs";
 import { inspectAgent } from "./agents.mjs";
 import { prefersMarkdown } from "./negotiation.mjs";
 
-export const DEFAULT_MAX_BYTES = 1_048_576; // 1 MiB
+export const DEFAULT_MAX_BYTES = 2_097_152; // 2 MiB
 
 // Request headers that mean the response may be personalised, partial,
 // previewed or a cache/protection bypass. Any one of them disables the rewrite.

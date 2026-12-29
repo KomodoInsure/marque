@@ -188,7 +188,9 @@ test("maxBytes caps the input size in UTF-8 bytes", () => {
   assert.ok(euroBytes > euro.length);
   assert.equal(optimizeHtml(euro, { maxBytes: euro.length }), euro); // fits in code units, not in bytes
   assert.notEqual(optimizeHtml(euro, { maxBytes: euroBytes }), euro);
-  const big = wrap("<script>x</script>" + "a".repeat(1_048_576));
+  const overOneMib = wrap("<script>x</script>" + "a".repeat(1_500_000));
+  assert.equal(optimizeHtml(overOneMib), wrap("a".repeat(1_500_000)));
+  const big = wrap("<script>x</script>" + "a".repeat(2_097_152));
   assert.equal(optimizeHtml(big), big);
 });
 

@@ -259,7 +259,7 @@ Each page then goes through the real handler twice, first as it is fetched and t
 
 ### Private partition invariant
 
-When `requireServiceAuth` is `true` (every OAC deployment) or the request carries `x-marque-variant: reader` or `observe`, every response leaving the handler carries `cache-control: private, no-store` with all `CDN_CACHE_HEADERS`, `expires`, `age`, and `pragma` removed. That applies to rewrites, unoptimized fallbacks (core decline or error, ineligible origin responses, HTML over 1 MiB, malformed or `no-transform` request `Cache-Control`, non-reader user-agents, bypass headers, viewer credentials), unfollowed 3xx redirects (preserving `location`), and raw encoded pass-through bodies.
+When `requireServiceAuth` is `true` (every OAC deployment) or the request carries `x-marque-variant: reader` or `observe`, every response leaving the handler carries `cache-control: private, no-store` with all `CDN_CACHE_HEADERS`, `expires`, `age`, and `pragma` removed. That applies to rewrites, unoptimized fallbacks (core decline or error, ineligible origin responses, HTML over 2 MiB, malformed or `no-transform` request `Cache-Control`, non-reader user-agents, bypass headers, viewer credentials), unfollowed 3xx redirects (preserving `location`), and raw encoded pass-through bodies.
 
 This guarantees that an unoptimized fallback or transient failure never stores public origin HTML under the `reader` or `observe` cache partition. Only local standalone mode (`requireServiceAuth: false` with neither variant) forwards origin `Cache-Control` and CDN headers untouched.
 
@@ -276,7 +276,7 @@ Buffered Function URLs cap the serialized JSON response envelope at 6,291,456 by
 - `toLambdaResponse` measures `Buffer.byteLength(JSON.stringify(response))` and returns `502 response-too-large` (`private, no-store`) above `LAMBDA_URL_MAX_ENVELOPE_BYTES = 6_000_000`. This catches both base64 expansion (4/3 growth on binary bodies) and JSON string escaping (`"` doubling to `\"`).
 - `maxResponseBytes` defaults to 4 MiB and caps at `MAX_RESPONSE_BYTES_LIMIT = 4_500_000`.
 - A declared `Content-Length` above `maxResponseBytes` cancels the body and returns `502 response-too-large`, and chunked streams overflowing `maxResponseBytes` abort mid-stream with the same error.
-- When `maxResponseBytes` is set below 1 MiB, core receives that tighter cap. HTML between core's 1 MiB cap and `maxResponseBytes` passes through unoptimized.
+- When `maxResponseBytes` is set below 2 MiB, core receives that tighter cap. HTML between core's 2 MiB cap and `maxResponseBytes` passes through unoptimized.
 
 ## Kestrel sample site coverage
 

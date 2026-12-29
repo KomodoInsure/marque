@@ -1,4 +1,4 @@
-// CPU time of hostile pages of 1 MiB (DEFAULT_MAX_BYTES) and of hostile headers.
+// CPU time of hostile pages of 2 MiB (DEFAULT_MAX_BYTES) and of hostile headers.
 //
 // Most cases repeat one small unit, so anything quadratic takes seconds instead of milliseconds.
 import { DEFAULT_MAX_BYTES, extractActions, htmlToMarkdown, inspectRequestDelivery, optimizeHtml } from "../../core/index.mjs";

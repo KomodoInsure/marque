@@ -275,7 +275,12 @@ describe("diagnostics in the report", () => {
           "response_set_cookie", "cache_control_not_public", "cdn_cache_control_forbidden", "too_large",
         ]);
       } else {
-        for (const label of ["Set-Cookie", "Cache-Control lacks public", "CDN cache header", "exceeds --max-bytes"]) {
+        for (const label of [
+          "Set-Cookie",
+          "Cache-Control lacks public",
+          "CDN cache header",
+          "Content-Length (25,000,000 bytes) exceeds --max-bytes (2,097,152 bytes); retry with --max-bytes 25165824.",
+        ]) {
           assert.ok(out.replace(/\s+/g, " ").includes(label), out);
         }
       }

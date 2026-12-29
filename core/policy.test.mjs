@@ -530,11 +530,13 @@ test("inspectResponseEligibility: content_length_invalid and too_large", () => {
   assertResponse(page({ "Content-Length": "100" }), 100, { ok: true, charset: null }, "at cap");
 });
 
-test("inspectResponseEligibility: a missing or invalid maxBytes means DEFAULT_MAX_BYTES, never fail open", () => {
+test("inspectResponseEligibility: a missing or invalid maxBytes means DEFAULT_MAX_BYTES (2 MiB), never fail open", () => {
+  assert.equal(DEFAULT_MAX_BYTES, 2_097_152);
   const over = String(DEFAULT_MAX_BYTES + 1);
   for (const maxBytes of [undefined, null, NaN, -1, 0, 1.5, "big", Infinity]) {
     assertResponse(page({ "Content-Length": over }), maxBytes, { ok: false, reason: "too_large" }, String(maxBytes));
     assertResponse(page({ "Content-Length": String(DEFAULT_MAX_BYTES) }), maxBytes, { ok: true, charset: null }, String(maxBytes));
+    assertResponse(page({ "Content-Length": "1800000" }), maxBytes, { ok: true, charset: null }, `${maxBytes} (1.8 MB)`);
   }
 });
 

@@ -75,7 +75,7 @@ every assertion holds and nothing needs review.
 | `--url <http(s)-url>` | File mode only. Virtual URL used for path and canonical resolution, never fetched. Default `https://example.invalid/check` |
 | `--user-agent <ua>` | Reader User-Agent. Default `Claude-User/1.0` |
 | `--timeout-ms <ms>` | URL fetch timeout, `100..60000`, default `10000` |
-| `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (1 MiB) |
+| `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (2 MiB) |
 | `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
 | `--accept <value>` | File mode only. Simulates the client's `Accept` header, in place of the one `--markdown` implies. Never sent anywhere, and never echoed in the report (see [Other agents](#other-agents)) |
 | `--actions <file>` | JSON array of your site's configured actions. Adds those for this path, checks that they arrive and says [how early](#how-early-an-action-is-complete) (see [Configured actions](#configured-actions)) |

@@ -14,7 +14,59 @@ import { extractSafeHeaders } from "./headers.mjs";
 export const DEFAULT_FILE_URL = "https://example.invalid/check";
 export const SIMULATED_PUBLIC_CACHE_CONTROL = "public, max-age=300";
 export const MAX_ACTIONS_FILE_BYTES = 1024 * 1024;
+export const MAX_MAX_BYTES = 64 * 1024 * 1024;
 export const SIMULATED_CONTENT_TYPE = "text/html; charset=utf-8";
+
+const MIB = 1_048_576;
+const fmtBytes = n => n.toLocaleString("en-US");
+
+/**
+ * Compute a valid --max-bytes retry value (> maxBytes, <= MAX_MAX_BYTES), or null
+ * when the observed size already exceeds MAX_MAX_BYTES.
+ * @param {number | null | undefined} observedBytes
+ * @param {number} maxBytes
+ * @param {{ exact?: boolean }} [options]
+ * @returns {number | null}
+ */
+export function suggestMaxBytes(observedBytes, maxBytes, { exact = false } = {}) {
+  const known = typeof observedBytes === "number" && Number.isSafeInteger(observedBytes) && observedBytes > 0 ? observedBytes : null;
+  if (known !== null && known > MAX_MAX_BYTES) return null;
+  if (exact) {
+    if (known === null) return null;
+    const target = Math.max(known, maxBytes + 1);
+    if (target > MAX_MAX_BYTES) return null;
+    return target >= MIB ? Math.min(MAX_MAX_BYTES, Math.ceil(target / MIB) * MIB) : target;
+  }
+  if (maxBytes >= MAX_MAX_BYTES) return null;
+  const target = Math.max(maxBytes * 2, known ?? maxBytes + 1);
+  return target >= MIB ? Math.min(MAX_MAX_BYTES, Math.ceil(target / MIB) * MIB) : Math.min(MAX_MAX_BYTES, target);
+}
+
+/** Safe, non-sensitive body_too_large message carrying cap, observed size and retry hint. */
+export function bodyTooLargeMessage({ kind, maxBytes, actualBytes, bytesRead, suggestedMaxBytes }) {
+  const cap = fmtBytes(maxBytes);
+  const retry =
+    typeof suggestedMaxBytes === "number"
+      ? `; retry with --max-bytes ${suggestedMaxBytes}`
+      : ` (exceeds the ${fmtBytes(MAX_MAX_BYTES)} byte CLI maximum)`;
+  if (kind === "declared") {
+    return typeof actualBytes === "number"
+      ? `declared Content-Length (${fmtBytes(actualBytes)} bytes) exceeds --max-bytes (${cap} bytes)${retry}`
+      : `declared Content-Length exceeds --max-bytes (${cap} bytes)${retry}`;
+  }
+  if (kind === "stream") {
+    return typeof bytesRead === "number"
+      ? `body exceeded --max-bytes (${cap} bytes) after reading ${fmtBytes(bytesRead)} bytes${retry}`
+      : `body exceeded --max-bytes (${cap} bytes)${retry}`;
+  }
+  if (typeof actualBytes === "number") {
+    return `file size (${fmtBytes(actualBytes)} bytes) exceeds --max-bytes (${cap} bytes)${retry}`;
+  }
+  if (typeof bytesRead === "number") {
+    return `file exceeded --max-bytes (${cap} bytes) after reading ${fmtBytes(bytesRead)} bytes${retry}`;
+  }
+  return `file exceeds --max-bytes (${cap} bytes)${retry}`;
+}
 
 /**
  * Error with a stable, non-sensitive code. `message` never carries upstream
@@ -28,6 +80,10 @@ export class TransportError extends Error {
     this.code = code;
     if (typeof details.status === "number") this.status = details.status;
     if (details.responseHeaders !== undefined) this.responseHeaders = details.responseHeaders;
+    if (typeof details.maxBytes === "number") this.maxBytes = details.maxBytes;
+    if (typeof details.actualBytes === "number") this.actualBytes = details.actualBytes;
+    if (typeof details.bytesRead === "number") this.bytesRead = details.bytesRead;
+    if (typeof details.suggestedMaxBytes === "number") this.suggestedMaxBytes = details.suggestedMaxBytes;
   }
 }
 
@@ -60,7 +116,7 @@ function cancelBody(response) {
   }
 }
 
-/** Read a WHATWG ReadableStream, at most limit bytes. Returns null when larger. */
+/** Read a WHATWG ReadableStream, at most limit bytes. */
 async function readStreamCapped(stream, limit) {
   const reader = stream.getReader();
   const chunks = [];
@@ -72,7 +128,7 @@ async function readStreamCapped(stream, limit) {
       total += value.byteLength;
       if (total > limit) {
         reader.cancel().catch(() => {});
-        return null;
+        return { ok: false, bytesRead: total };
       }
       chunks.push(value);
     }
@@ -89,7 +145,7 @@ async function readStreamCapped(stream, limit) {
     bytes.set(c, offset);
     offset += c.byteLength;
   }
-  return bytes;
+  return { ok: true, bytes };
 }
 
 function networkErrorCode(err) {
@@ -172,23 +228,42 @@ export async function fetchTarget(
   if (!respCheck.ok) {
     if (respCheck.reason === "too_large") {
       release();
-      throw new TransportError("body_too_large", `declared body exceeds --max-bytes (${maxBytes})`, received);
+      const rawLength = upstream.headers.get("content-length");
+      const parsedLength = rawLength !== null && /^\s*\d+\s*$/.test(rawLength) ? Number(rawLength) : null;
+      const actualBytes = Number.isSafeInteger(parsedLength) ? parsedLength : undefined;
+      const suggestedMaxBytes = suggestMaxBytes(actualBytes, maxBytes, { exact: true }) ?? undefined;
+      const message = bodyTooLargeMessage({ kind: "declared", maxBytes, actualBytes, suggestedMaxBytes });
+      throw new TransportError("body_too_large", message, {
+        ...received,
+        maxBytes,
+        actualBytes,
+        suggestedMaxBytes,
+      });
     }
     return { kind: "ineligible", response: upstream, responseHeaders, release };
   }
 
-  let bytes;
+  let read;
   try {
-    bytes = await readStreamCapped(upstream.body, maxBytes);
+    read = await readStreamCapped(upstream.body, maxBytes);
   } catch (err) {
     release();
     const code = networkErrorCode(err);
     if (code === "timeout") throw new TransportError("timeout", `body read timed out after ${timeoutMs} ms`, received);
     throw new TransportError("network_error", "error while reading the response body", received);
   }
-  if (bytes === null) {
-    throw new TransportError("body_too_large", `body exceeds --max-bytes (${maxBytes})`, received);
+  if (!read.ok) {
+    const { bytesRead } = read;
+    const suggestedMaxBytes = suggestMaxBytes(bytesRead, maxBytes, { exact: false }) ?? undefined;
+    const message = bodyTooLargeMessage({ kind: "stream", maxBytes, bytesRead, suggestedMaxBytes });
+    throw new TransportError("body_too_large", message, {
+      ...received,
+      maxBytes,
+      bytesRead,
+      suggestedMaxBytes,
+    });
   }
+  const { bytes } = read;
   const response = new Response(bytes, {
     status: upstream.status,
     statusText: upstream.statusText,
@@ -214,15 +289,15 @@ export async function fetchText(url, { prefix, label, userAgent, timeoutMs, maxB
     if (status >= 300 && status < 400) throw new TransportError(`${prefix}_redirect`, `${label} redirects (HTTP ${status}), and redirects are never followed; use its final URL`);
     throw new TransportError(`${prefix}_status`, `${label} answered HTTP ${status} instead of 200`);
   }
-  let bytes;
+  let read;
   try {
-    bytes = response.body ? await readStreamCapped(response.body, maxBytes) : new Uint8Array();
+    read = response.body ? await readStreamCapped(response.body, maxBytes) : { ok: true, bytes: new Uint8Array() };
   } catch (err) {
     if (networkErrorCode(err) === "timeout") throw new TransportError("timeout", `body read timed out after ${timeoutMs} ms`);
     throw new TransportError("network_error", "error while reading the response body");
   }
-  if (bytes === null) throw new TransportError(`${prefix}_too_large`, `${label} is larger than ${maxBytes} bytes`);
-  return decodeText(bytes, { prefix, label });
+  if (!read.ok) throw new TransportError(`${prefix}_too_large`, `${label} is larger than ${maxBytes} bytes`);
+  return decodeText(read.bytes, { prefix, label });
 }
 
 /** Statuses the Response constructor refuses outright or refuses with a body. */
@@ -243,20 +318,23 @@ function syntheticResponse(status, headers) {
  */
 async function readBoundedFile(path, maxBytes, { prefix, label, tooLarge }) {
   const fail = (code, message) => new TransportError(`${prefix}_${code}`, `${label} ${message}`);
-  const oversized = () => new TransportError(tooLarge.code, tooLarge.message);
+  const oversized = sizes =>
+    typeof tooLarge === "function" ? tooLarge(sizes) : new TransportError(tooLarge.code, tooLarge.message);
   let handle;
   try {
     handle = await open(path, "r");
     const stat = await handle.stat();
     if (!stat.isFile()) throw fail("not_regular", "path is not a regular file");
-    if (stat.size > maxBytes) throw oversized();
+    if (stat.size > maxBytes) {
+      throw oversized({ actualBytes: Number.isSafeInteger(stat.size) ? stat.size : undefined });
+    }
     const buffer = new Uint8Array(maxBytes + 1);
     let total = 0;
     for (;;) {
       const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
       if (bytesRead === 0) break;
       total += bytesRead;
-      if (total > maxBytes) throw oversized();
+      if (total > maxBytes) throw oversized({ bytesRead: total });
     }
     return buffer.slice(0, total);
   } catch (err) {
@@ -333,7 +411,11 @@ export async function loadFileFixture(path, { maxBytes, public: simulatePublic =
   const bytes = await readBoundedFile(path, maxBytes, {
     prefix: "file",
     label: "input",
-    tooLarge: { code: "body_too_large", message: `file exceeds --max-bytes (${maxBytes})` },
+    tooLarge: ({ actualBytes, bytesRead }) => {
+      const suggestedMaxBytes = suggestMaxBytes(actualBytes ?? bytesRead, maxBytes, { exact: actualBytes !== undefined }) ?? undefined;
+      const message = bodyTooLargeMessage({ kind: "file", maxBytes, actualBytes, bytesRead, suggestedMaxBytes });
+      return new TransportError("body_too_large", message, { maxBytes, actualBytes, bytesRead, suggestedMaxBytes });
+    },
   });
 
   // Repeated headers combine with HTTP semantics (Headers.append joins them with

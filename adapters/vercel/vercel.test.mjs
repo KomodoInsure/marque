@@ -2035,7 +2035,7 @@ describe("vercel: opt-in serving metrics", () => {
   test("no response changes, whatever the page, and nothing about the measurement leaks into a header", async () => {
     const page = { "content-type": HTML_TYPE, "cache-control": "public, max-age=300" };
     const stream = (start) => async () => new Response(new ReadableStream({ start }), { headers: page });
-    const big = PRICING_HTML.replace("</body>", `<p>${"x".repeat(1_100_000)}</p></body>`);
+    const big = PRICING_HTML.replace("</body>", `<p>${"x".repeat(core.DEFAULT_MAX_BYTES)}</p></body>`);
     const pages = {
       pricing: fetchOrigin,
       streamed: async () => new Response(slowBody(PRICING_HTML, async () => {}), { headers: page }),
@@ -2300,7 +2300,7 @@ describe("vercel: a page with nothing to remove still has a smaller Markdown ver
         "404": respondWith(CLEAN, { status: 404 }), "203": respondWith(CLEAN, { status: 203 }), "another charset": respondWith(CLEAN, { "content-type": "text/html; charset=iso-8859-1" }),
         "not HTML": respondWith(CLEAN, { "content-type": "text/plain" }), "SPA shell": respondWith(shell), "too little text": respondWith("<!doctype html><p>Plans</p>"),
         "truncated markup": respondWith(CLEAN.slice(0, CLEAN.lastIndexOf("<a href") + 4)), "invalid UTF-8": respondWith(Buffer.concat([Buffer.from(CLEAN), Buffer.from([0xff])])),
-        "over core's limit": respondWith(CLEAN.replace("</body>", `<p>${"x".repeat(1_100_000)}</p></body>`)), empty: respondWith(""),
+        "over core's limit": respondWith(CLEAN.replace("</body>", `<p>${"x".repeat(core.DEFAULT_MAX_BYTES)}</p></body>`)), empty: respondWith(""),
       };
       for (const metrics of [false, true]) {
         for (const [name, respond] of Object.entries(refused)) {

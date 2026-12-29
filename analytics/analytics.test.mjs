@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { classifyAgent } from "../core/agents.mjs";
-import { optimize, shouldOptimize } from "../core/index.mjs";
+import { DEFAULT_MAX_BYTES, optimize, shouldOptimize } from "../core/index.mjs";
 import { requestEligibility } from "../core/policy.mjs";
 import * as analytics from "./index.mjs";
 import * as schema from "./schema.mjs";
@@ -1013,7 +1013,7 @@ test("end to end: responses that stay original report why, with bytes only for d
     [page({ headers: { "Set-Cookie": "a=b" } }), "response_set_cookie", null],
     [page({ headers: { "Content-Type": "application/json" } }), "not_html", null],
     [page({ status: 301, headers: { Location: "/plans" } }), "status_not_200", null],
-    [page({ headers: { "Content-Length": "2000000" } }), "too_large", null],
+    [page({ headers: { "Content-Length": String(DEFAULT_MAX_BYTES + 1) } }), "too_large", null],
     [page({ body: malformed }), "malformed_html", utf8(malformed)],
     [page({ body: shell }), "html_shell", utf8(shell)],
     [page({ body: "" }), "empty_body", 0],
