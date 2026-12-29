@@ -3596,3 +3596,41 @@ describe("a page the origin withdraws while a newer fetch of it is under way", (
     assert.ok((await countsOf()).c > both.c);
   });
 });
+
+describe("markdownForReaders cache isolation", () => {
+  const readerHeaders = (ua, accept) => ({ "user-agent": ua, ...(accept === undefined ? {} : { accept }) });
+
+  test("validates markdownForReaders option and forbids combining with representation", () => {
+    for (const bad of ["true", 1, null, {}]) {
+      assert.throws(() => createCompactHtmlCache({ markdown: true, markdownForReaders: bad }), /markdownForReaders must be a boolean/);
+    }
+    assert.throws(() => createCompactHtmlCache({ representation: "html", markdownForReaders: true }), /cannot be combined/);
+    assert.doesNotThrow(() => createCompactHtmlCache({ markdown: false, markdownForReaders: true }));
+  });
+
+  test("skips compact-HTML cache for named readers with text/html or */*, caches q=0 and malformed Accept, never mixes formats", async () => {
+    const r = rig({ markdown: true, markdownForReaders: true });
+    // Seed HTML cache via a named reader that explicitly refuses Markdown (q=0).
+    assert.deepEqual(await r.get(readerHeaders("Claude-User/1.0", "text/markdown;q=0")), ["miss", "v1"]);
+    assert.deepEqual(await r.get(readerHeaders("Claude-User/1.0", "text/markdown;q=0")), ["hit", "v1"]);
+    assert.deepEqual(await r.get(readerHeaders("Claude-User/1.0", "text/markdown;;")), ["hit", "v1"]);
+    // Named readers sending text/html, */*, or no Accept must bypass the compact-HTML cache.
+    for (const [ua, accept] of [
+      ["ChatGPT-User/1.0", "text/html"],
+      ["Claude-User/1.0", "*/*"],
+      ["Perplexity-User/1.0", undefined],
+      ["Claude-User/1.0", "text/markdown"],
+    ]) {
+      r.script(page("md-v2"));
+      assert.deepEqual(await r.get(readerHeaders(ua, accept)), ["bypass", "md-v2"], `${ua} ${accept}`);
+    }
+    // Cached HTML entry stays intact for readers that refuse Markdown.
+    assert.deepEqual(await r.get(readerHeaders("Claude-User/1.0", "text/markdown;q=0")), ["hit", "v1"]);
+  });
+
+  test("markdownForReaders has no effect when markdown is false", async () => {
+    const r = rig({ markdown: false, markdownForReaders: true });
+    assert.deepEqual(await r.get(readerHeaders("ChatGPT-User/1.0", "text/html")), ["miss", "v1"]);
+    assert.deepEqual(await r.get(readerHeaders("ChatGPT-User/1.0", "text/html")), ["hit", "v1"]);
+  });
+});

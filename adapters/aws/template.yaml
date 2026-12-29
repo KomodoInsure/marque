@@ -120,6 +120,16 @@ Parameters:
     Description: >-
       true = answer readers whose Accept header prefers it with Markdown instead of compact HTML.
       Needs PublicSiteOrigin. Off by default.
+  MarkdownForReaders:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'false'
+      - 'true'
+    Description: >-
+      true = serve Markdown directly to the three named readers (ChatGPT-User, Claude-User,
+      Perplexity-User) even when their Accept header does not ask for text/markdown, unless Accept
+      explicitly refuses it (q=0) or is malformed. Needs Markdown=true. Off by default.
   MarkdownByAccept:
     Type: String
     Default: '__MARQUE_MARKDOWN_BY_ACCEPT__'
@@ -381,6 +391,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref PublicSiteOrigin, '']]
         AssertDescription: SiteActions=true needs PublicSiteOrigin
+  MarkdownForReadersNeedsMarkdown:
+    RuleCondition: !Equals [!Ref MarkdownForReaders, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref Markdown, 'true']
+        AssertDescription: MarkdownForReaders=true needs Markdown=true
   MarkdownByAcceptNeedsMarkdown:
     RuleCondition: !Equals [!Ref MarkdownByAccept, 'true']
     Assertions:
@@ -479,6 +494,7 @@ Resources:
           MARQUE_MAX_RESPONSE_BYTES: !Ref MaxResponseBytes
           MARQUE_REQUIRE_SERVICE_AUTH: 'true'
           MARQUE_MARKDOWN: !Ref Markdown
+          MARQUE_MARKDOWN_FOR_READERS: !Ref MarkdownForReaders
           MARQUE_MARKDOWN_BY_ACCEPT: !Ref MarkdownByAccept
           MARQUE_SITE_ORIGIN: !Ref PublicSiteOrigin
           MARQUE_ACTIONS_ENABLED: !Ref SiteActions

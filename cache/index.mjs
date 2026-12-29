@@ -154,6 +154,9 @@ function openStore(config) {
  *   true, memory store options or a memory store. The shared store still confirms every use.
  * @param {boolean} [options.markdown] set it when `transform` may answer with Markdown. Requests that prefer
  *   Markdown then bypass the cache, which only ever holds HTML, and replayed pages vary on Accept
+ * @param {boolean} [options.markdownForReaders] set it alongside `markdown: true` when `transform` serves
+ *   Markdown directly to the three named readers. Named readers whose Accept does not explicitly refuse
+ *   Markdown (`q=0`) or parse malformed then bypass this HTML cache too. Not together with `representation`
  * @param {"html" | "markdown"} [options.representation] hold pages of exactly this format, which `transform` must
  *   declare in Content-Type; a page of any other is served but not stored. No request bypasses the cache for the
  *   format it prefers, so send it only those whose answer has this one. Not together with `markdown: true`

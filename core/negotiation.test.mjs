@@ -4,15 +4,20 @@ import { readFileSync } from "node:fs";
 import * as negotiation from "./negotiation.mjs";
 import { parseHtmlContentType } from "./policy.mjs";
 
-const { prefersMarkdown } = negotiation;
+const { prefersMarkdown, rejectsMarkdown } = negotiation;
 
 function assertAll(expected, headers) {
   for (const header of headers) assert.equal(prefersMarkdown(header), expected, JSON.stringify(header));
 }
 
-test("the module exports one single-parameter function", () => {
-  assert.deepEqual(Object.keys(negotiation), ["prefersMarkdown"]);
+function assertRejects(expected, headers) {
+  for (const header of headers) assert.equal(rejectsMarkdown(header), expected, JSON.stringify(header));
+}
+
+test("the module exports two single-parameter functions", () => {
+  assert.deepEqual(Object.keys(negotiation), ["prefersMarkdown", "rejectsMarkdown"]);
   assert.equal(prefersMarkdown.length, 1);
+  assert.equal(rejectsMarkdown.length, 1);
 });
 
 test("the module imports nothing and uses no Node-only API", () => {
@@ -277,4 +282,82 @@ test("non-strings are false and never throw", () => {
     new String("text/markdown"), new Headers({ accept: "text/markdown" }), hostile,
   ]) assert.equal(prefersMarkdown(value), false);
   assert.equal(prefersMarkdown(), false);
+});
+
+test("rejectsMarkdown: missing, empty, or omitting text/markdown returns false", () => {
+  assertRejects(false, [
+    undefined,
+    null,
+    "",
+    " ",
+    "\t",
+    ",",
+    ",,",
+    "text/html",
+    "text/html,application/xhtml+xml",
+    "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
+    "*/*",
+    "text/*",
+    "application/json",
+    "text/markdown",
+    "text/markdown;q=0.5, text/html",
+    "text/markdown;charset=iso-8859-1;q=0",
+    "text/markdown;charset=utf-8;q=0.5, text/*;q=0, */*;q=0",
+    "text/html, text/*;q=0.5, */*;q=0",
+    'text/html; profile="text/markdown;q=0"',
+  ]);
+  assert.equal(rejectsMarkdown(), false);
+});
+
+test("rejectsMarkdown: explicit q=0 refusal returns true", () => {
+  assertRejects(true, [
+    "text/markdown;q=0",
+    "TEXT/Markdown;Q=0",
+    "text/markdown;q=0.000",
+    "text/markdown;q=0.",
+    "text/markdown;q=0, */*",
+    "text/markdown;q=0.9, text/markdown;q=0",
+    "text/markdown;q=0, text/markdown;q=0.9",
+    "text/markdown;charset=utf-8;q=0",
+    "text/markdown;charset=UTF-8;q=0, text/html",
+    "text/*;q=0",
+    "text/*;charset=utf-8;q=0, text/html",
+    "text/html, */*;q=0",
+    "*/*;q=0",
+  ]);
+});
+
+test("rejectsMarkdown: malformed, oversized, control-char, or non-string input fails closed (true)", () => {
+  const hostile = { toString() { throw new Error("no"); }, get length() { throw new Error("no"); } };
+  assertRejects(true, [
+    "text/markdown;q=2",
+    "text/markdown;;",
+    'text/html; a="unclosed',
+    "*/markdown",
+    "text/html\r\n",
+    `text/html\u0000`,
+    "text/html" + " ".repeat(4097),
+    true,
+    false,
+    0,
+    1,
+    NaN,
+    {},
+    [],
+    ["text/html"],
+    new String("text/html"),
+  ]);
+  assert.equal(rejectsMarkdown(hostile), true);
+});
+
+test("prefersMarkdown(h) implies !rejectsMarkdown(h)", () => {
+  for (const h of [
+    "text/markdown",
+    "text/markdown;q=0.9, text/html;q=0.8",
+    "text/markdown, */*;q=0",
+    "text/markdown;charset=utf-8, text/*;q=0",
+  ]) {
+    assert.equal(prefersMarkdown(h), true, h);
+    assert.equal(rejectsMarkdown(h), false, h);
+  }
 });

@@ -8,7 +8,7 @@ import { access, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as core from "../core/index.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
-import { responseBlockers } from "../core/policy.mjs";
+import { rejectsMarkdown, responseBlockers } from "../core/policy.mjs";
 import {
   ACTION_WINDOWS, STRUCTURAL_CHECK_ONLY, analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, isPlaceholderHost, locateActions,
   readConfiguredActions, redactUrlPath,
@@ -75,6 +75,8 @@ Input:
   --max-bytes <n>            Max response bytes (default ${core.DEFAULT_MAX_BYTES})
   --markdown                 Check what a reader that asks for Markdown would get
                              (converted locally; the live request is unchanged)
+  --markdown-for-readers     With --markdown, serve Markdown to named readers even
+                             without Accept: text/markdown (unless they refuse it)
   --markdown-by-accept       With --markdown, also check non-reader clients that
                              prefer Markdown (they never get compact HTML)
   --accept <value>           (file) Local Accept header, e.g. "text/html"
@@ -137,7 +139,7 @@ const LIST_OPTIONS = new Map([
   ["expect-action", "expectAction"],
   ["verified-equivalent", "verifiedEquivalent"],
 ]);
-const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-by-accept"]);
+const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-for-readers", "markdown-by-accept"]);
 
 export function parseIntStrict(raw, name, min, max) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`--${name} must be an integer`);
@@ -165,6 +167,7 @@ export function parseArgs(argv) {
     force: false,
     verbose: false,
     markdown: false,
+    "markdown-for-readers": false,
     "markdown-by-accept": false,
     help: false,
     seen: new Set(),
@@ -307,6 +310,7 @@ export function buildPlan(opts) {
     force: opts.force,
     verbose: opts.verbose,
     markdown: opts.markdown,
+    markdownForReaders: opts["markdown-for-readers"],
     markdownByAccept: opts["markdown-by-accept"],
     accept,
     actionsFile: opts.actions,
@@ -562,18 +566,22 @@ export function withSavings(decision) {
 }
 
 /** Whether a diagnostic option asks for report.agent. */
-const wantsAgent = plan => plan.accept !== undefined || plan.markdownByAccept === true;
+const wantsAgent = plan => plan.accept !== undefined || plan.markdownByAccept === true || plan.markdownForReaders === true;
 
 /** The core options that decide what a request may be served. */
 const deliveryOptions = plan => ({
   ...(plan.markdown && { markdown: true }),
+  ...(plan.markdownForReaders && { markdownForReaders: true }),
   ...(plan.markdownByAccept && { markdownByAccept: true }),
 });
+
+/** Whether --markdown implies a local Accept: text/markdown when none was given. */
+const implyMarkdownAccept = plan => plan.markdown && (!plan.markdownForReaders || plan.markdownByAccept);
 
 /** Where the local request's Accept header comes from. */
 function acceptSource(plan) {
   if (plan.accept !== undefined) return "explicit";
-  return plan.markdown ? "implied_markdown" : "none";
+  return implyMarkdownAccept(plan) ? "implied_markdown" : "none";
 }
 
 /**
@@ -589,6 +597,10 @@ function agentReport(request, paths, plan, headerNames) {
     kind,
     verification,
     prefersMarkdown,
+    ...(plan.markdownForReaders && {
+      markdownForReaders: true,
+      rejectsMarkdown: rejectsMarkdown(request.headers.get("accept")),
+    }),
     deliveryMode: delivery.mode,
     allowCompactHtml: delivery.allowCompactHtml,
     allowMarkdown: delivery.allowMarkdown,
@@ -821,9 +833,9 @@ async function serveHtml(report, { plan, paths, response, originalBytes, origina
  * the compact HTML, which is the served page itself unless that is Markdown, and
  * core's account of the configured actions in it.
  */
-async function compareMarkdown(report, { served, output, htmlActions, ...input }) {
+async function compareMarkdown(report, { served, output, htmlActions, request, ...input }) {
   const { decision } = report;
-  const { originalHtml, page } = input;
+  const { originalHtml, page, plan } = input;
   let compactHtml = output;
   let htmlBytesAfter = decision.bytesAfter;
   if (served) ({ html: compactHtml, bytes: htmlBytesAfter, actions: htmlActions } = await serveHtml(report, input));
@@ -831,7 +843,10 @@ async function compareMarkdown(report, { served, output, htmlActions, ...input }
   if (!served) {
     const { markdown, reason, declaredActions } = inspectMarkdown(compactHtml, { ...page, originalHtml });
     // Only --accept can turn Markdown down for a reader; then nothing failed.
-    if (report.agent?.prefersMarkdown === false) fallbackReason = "markdown_not_preferred";
+    const declinedByAccept = plan.markdownForReaders
+      ? rejectsMarkdown(request.headers.get("accept"))
+      : report.agent?.prefersMarkdown === false;
+    if (declinedByAccept) fallbackReason = "markdown_not_preferred";
     else if (markdown === null) fallbackReason = reason;
     else if (Buffer.byteLength(markdown, "utf8") >= htmlBytesAfter) fallbackReason = "not_smaller";
     // Core never serves Markdown in place of HTML with configured actions that the Markdown lacks.
@@ -860,7 +875,7 @@ export async function check(plan, io = {}) {
   const report = baseReport(plan);
   const pathname = plan.url.pathname;
   const paths = [pathname];
-  const accept = plan.accept ?? (plan.markdown ? "text/markdown" : null);
+  const accept = plan.accept ?? (implyMarkdownAccept(plan) ? "text/markdown" : null);
   // Read by core only: fetchTarget() still sends just the User-Agent.
   const localHeaders = { "user-agent": plan.userAgent, ...(accept !== null && { accept }) };
   const request = new Request(plan.url.href, { method: "GET", headers: localHeaders });
@@ -1029,7 +1044,7 @@ export async function check(plan, io = {}) {
     if (plan.markdown) {
       report.decision.format = markdownServed ? "markdown" : "html";
       ({ compactHtml: transformedHtml, htmlActions } = await compareMarkdown(report, {
-        served: markdownServed, output: transformedOutput, htmlActions, plan, paths, response, originalBytes, originalHtml, page,
+        served: markdownServed, output: transformedOutput, htmlActions, request, plan, paths, response, originalBytes, originalHtml, page,
       }));
     }
     const input = { assertions: plan.assertions, baseUrl: plan.url.href };
@@ -1114,7 +1129,9 @@ function withMarkdown(analysis, report, markdown, input) {
       severity: "review",
       message:
         (report.markdown.fallbackReason === "markdown_not_preferred"
-          ? "The reader's Accept does not prefer Markdown, so it gets compact HTML."
+          ? report.agent?.markdownForReaders
+            ? "The reader's Accept refuses Markdown or is malformed, so it gets compact HTML."
+            : "The reader's Accept does not prefer Markdown, so it gets compact HTML."
           : `Markdown conversion fell back to compact HTML (${report.markdown.fallbackReason}).`) + configured,
     });
     return { ...analysis, findings };

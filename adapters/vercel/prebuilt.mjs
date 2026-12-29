@@ -125,6 +125,8 @@ function headersForPath(rules, enrolledPath) {
  * @param {boolean} [options.markdown] also refuse header rules that Markdown responses cannot carry, as if every
  *   enrolled page had a Markdown version. buildStaticOutput() knows which ones do, and checks only those
  * @param {boolean} [options.observeAgents] also route other known agents, and any request that asks for Markdown
+ * @param {boolean} [options.markdownForReaders] with `markdown`, serve Markdown directly to the three named readers
+ *   even when Accept does not ask for it, unless Accept refuses it (`q=0`) or is malformed
  * @param {boolean} [options.markdownByAccept] with `markdown`, also route requests whose Accept header names text/markdown
  * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, also route bots that Vercel verified
  * @returns {{ version: 3, routes: object[] }}
@@ -345,6 +347,8 @@ function swapIntoPlace(vercelDir, stage) {
  * @param {boolean} [options.observeAgents] route every agent core knows to the function, so that events can say which
  *   agent made a request. No response changes. With every kind of analytics off it does nothing, and the summary's
  *   `observeAgents` is false
+ * @param {boolean} [options.markdownForReaders] with `markdown`, serve Markdown directly to the three named readers
+ *   even when Accept does not ask for it, unless Accept refuses it (`q=0`) or is malformed
  * @param {boolean} [options.markdownByAccept] with `markdown`, also route requests whose Accept header names text/markdown
  * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, take the word of Vercel's request headers for
  *   which bot it verified. Only for a deployment that Vercel itself serves
@@ -366,11 +370,11 @@ function swapIntoPlace(vercelDir, stage) {
  */
 export async function buildStaticOutput({
   staticDir, outDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
-  profile = false, markdown = false, metrics = false, siteOrigin = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH,
+  profile = false, markdown = false, markdownForReaders = false, metrics = false, siteOrigin = null, middlewarePath = DEFAULT_MIDDLEWARE_PATH,
   trailingSlash = false, cleanUrls = false, headerRules = [], observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
   agentIpRanges = null, actions, actionIds, quiet = false,
 } = {}) {
-  for (const [name, value] of Object.entries({ markdown, metrics })) {
+  for (const [name, value] of Object.entries({ markdown, markdownForReaders, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
   const origin = assertSiteOrigin(siteOrigin);
@@ -430,7 +434,7 @@ export async function buildStaticOutput({
     }
     bundle = createFunctionBundle({
       pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsPostHog: posthog,
-      analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, markdown, metrics: isMeasured, ...observation.options, deliveredActions, actionIds: ids,
+      analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, markdown, markdownForReaders, metrics: isMeasured, ...observation.options, deliveredActions, actionIds: ids,
       middlewarePath,
     });
   }
@@ -459,6 +463,7 @@ export async function buildStaticOutput({
     analyticsEnv: resolvedAnalyticsEnv,
     profile: bundle !== null && profile === true,
     markdown: bundle !== null && markdown,
+    markdownForReaders: bundle !== null && markdown && markdownForReaders,
     metrics: bundle !== null && isMeasured,
     siteOrigin: origin,
     ...summarizeObservation(observation, bundle !== null),
@@ -470,7 +475,7 @@ export async function buildStaticOutput({
     edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
     enrolledSummary,
   };
-  if (!quiet) console.log(describeBuild(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
+  if (!quiet) console.log(describeBuild(summary, { markdownForReaders, metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
   return summary;
 }
 
@@ -634,6 +639,8 @@ ${POSTHOG_USAGE}
 ${ACTIONS_USAGE}
   --observe-agents         let analytics events say which known agent made a request (off by default). Routes those
                            agents to the function. No response changes. Without analytics this has no effect
+  --markdown-for-readers   with --markdown, serve Markdown directly to the three named readers even when
+                           Accept does not ask for text/markdown, unless Accept refuses it with q=0 (off by default)
   --markdown-by-accept     with --markdown, also route requests whose Accept header names text/markdown (off by default)
   --trust-vercel-verified-bot
                            with --observe-agents, take the word of Vercel's request headers for which bot it verified
@@ -650,7 +657,7 @@ const FLAGS = {
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
   profile: { type: "boolean" }, markdown: { type: "boolean" }, metrics: { type: "boolean" }, "site-origin": { type: "string" }, actions: { type: "string" },
   "action-ids": { type: "string" },
-  "observe-agents": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
+  "observe-agents": { type: "boolean" }, "markdown-for-readers": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
   "trailing-slash": { type: "boolean" },
   "clean-urls": { type: "boolean" }, "headers-json": { type: "string" }, "middleware-path": { type: "string" },
   quiet: { type: "boolean" }, help: { type: "boolean", short: "h" },
@@ -699,6 +706,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       analyticsEnv: flags["analytics-env"],
       profile: flags.profile,
       markdown: flags.markdown,
+      markdownForReaders: flags["markdown-for-readers"],
       metrics: flags.metrics,
       siteOrigin: flags["site-origin"],
       actions,

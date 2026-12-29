@@ -614,3 +614,70 @@ describe("privacy and formatting", () => {
     assert.equal(sanitize("\u05e9\u05dc\u05d5\u05dd caf\u00e9 \u{1f600}"), "\u05e9\u05dc\u05d5\u05dd caf\u00e9 \u{1f600}");
   });
 });
+
+describe("--markdown-for-readers", () => {
+  const FOR_READERS = ["--markdown", "--markdown-for-readers"];
+
+  test("help lists --markdown-for-readers and rejects a value", async () => {
+    assert.match(HELP, /^ {2}--markdown-for-readers {2,}\S/m);
+    const bad = await capture(["check", TARGET, "--markdown-for-readers=1"]);
+    assert.equal(bad.code, EXIT_CODES.usage);
+    assert.match(bad.err, /--markdown-for-readers takes no value/);
+  });
+
+  test("ChatGPT-User (Accept: text/html), Claude-User (Accept: */*), and default reader without Accept get Markdown", async () => {
+    for (const [ua, extra] of [
+      ["ChatGPT-User/1.0", ["--accept", "text/html,application/xhtml+xml"]],
+      ["Claude-User/1.0", ["--accept", "*/*"]],
+      ["Perplexity-User/1.0", []],
+    ]) {
+      const { code, report } = await json(PAGE, [...FOR_READERS, "--user-agent", ua, ...extra]);
+      assert.equal(code, EXIT_CODES.pass, `${ua} ${extra.join(" ")}`);
+      assert.equal(report.decision.format, "markdown");
+      assert.equal(report.markdown.served, true);
+      assert.equal(report.optimizedHeaders["content-type"], "text/markdown; charset=utf-8");
+      assert.equal(report.agent.markdownForReaders, true);
+      assert.equal(report.agent.rejectsMarkdown, false);
+      assert.equal(report.agent.prefersMarkdown, false);
+      if (extra.length === 0) assert.equal(report.agent.acceptSource, "none");
+      const human = await runFile(PAGE, [...FOR_READERS, "--user-agent", ua, ...extra]);
+      assert.match(flat(human.out), /Delivery reader: Markdown if it converts and is smaller, else compact HTML/);
+    }
+  });
+
+  test("Claude-User with Accept: text/markdown;q=0 or malformed Accept falls back to compact HTML", async () => {
+    for (const accept of ["text/markdown;q=0", "text/markdown;;"]) {
+      const { code, report } = await json(PAGE, [...FOR_READERS, "--user-agent", "Claude-User/1.0", "--accept", accept]);
+      assert.equal(code, EXIT_CODES.review, accept);
+      assert.equal(report.decision.format, "html", accept);
+      assert.equal(report.markdown.served, false, accept);
+      assert.equal(report.markdown.fallbackReason, "markdown_not_preferred", accept);
+      assert.equal(report.agent.markdownForReaders, true);
+      assert.equal(report.agent.rejectsMarkdown, true);
+    }
+  });
+
+  test("conversion failure with Accept: text/html reports the real conversion failure reason, not markdown_not_preferred", async () => {
+    const { code, report } = await json(TOO_DEEP, [...FOR_READERS, "--user-agent", "ChatGPT-User/1.0", "--accept", "text/html"]);
+    assert.equal(code, EXIT_CODES.review);
+    assert.equal(report.decision.format, "html");
+    assert.equal(report.markdown.served, false);
+    assert.notEqual(report.markdown.fallbackReason, "markdown_not_preferred");
+  });
+
+  test("unnamed client with Accept: */* is still bypassed even with --markdown-by-accept", async () => {
+    const report = await assertBypass(
+      PAGE,
+      [...FOR_READERS, "--markdown-by-accept", "--user-agent", "curl/8.7.1", "--accept", "*/*"],
+      "markdown_not_preferred",
+    );
+    assert.equal(report.agent.deliveryMode, "none");
+  });
+
+  test("without --markdown, --markdown-for-readers serves compact HTML", async () => {
+    const { code, report } = await json(PAGE, ["--markdown-for-readers", "--user-agent", "ChatGPT-User/1.0", "--accept", "text/html"]);
+    assert.equal(code, EXIT_CODES.pass);
+    assert.equal("markdown" in report, false);
+    assert.equal(report.agent.allowMarkdown, false);
+  });
+});

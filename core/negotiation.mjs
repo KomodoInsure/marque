@@ -144,3 +144,44 @@ export function prefersMarkdown(acceptHeader) {
   if (htmlQ.has("text/html")) return markdownQ > htmlQ.get("text/html");
   return markdownQ >= (htmlQ.get("text/*") ?? htmlQ.get("*/*") ?? 0);
 }
+
+/**
+ * True when an Accept header explicitly refuses UTF-8 Markdown (`q=0`), or is
+ * oversized, non-string or malformed (fail closed to HTML). Never throws.
+ *
+ * Unlike prefersMarkdown(), a missing or empty header, or one that simply
+ * omits text/markdown (such as `text/html,application/xhtml+xml` or a wildcard),
+ * returns false so that opt-in reader-direct Markdown can still serve it.
+ *
+ * - An explicit text/markdown range (UTF-8 or no charset) decides first; when
+ *   repeated the lowest q counts, so q=0 always refuses.
+ * - Otherwise an explicit text/* range (UTF-8 or no charset) with q=0 refuses.
+ * - Otherwise a wildcard range with q=0 refuses.
+ * @param {unknown} acceptHeader
+ * @returns {boolean}
+ */
+export function rejectsMarkdown(acceptHeader) {
+  if (acceptHeader === null || acceptHeader === undefined) return false;
+  if (typeof acceptHeader !== "string" || acceptHeader.length > MAX_ACCEPT_BYTES) return true;
+  if (NOT_FIELD_TEXT.test(acceptHeader)) return true;
+  const ranges = parseAccept(acceptHeader);
+  if (ranges === null) return true;
+
+  let markdownQ = null;
+  let textWildcardQ = null;
+  let anyWildcardQ = null;
+  for (const { type, q, charset } of ranges) {
+    if (type === "text/markdown") {
+      if (charset === null || UTF8_LABELS.has(charset)) markdownQ = Math.min(markdownQ ?? 1, q);
+    } else if (type === "text/*") {
+      if (charset === null || UTF8_LABELS.has(charset)) textWildcardQ = Math.min(textWildcardQ ?? 1, q);
+    } else if (type === "*/*") {
+      anyWildcardQ = Math.min(anyWildcardQ ?? 1, q);
+    }
+  }
+
+  if (markdownQ !== null) return markdownQ === 0;
+  if (textWildcardQ !== null) return textWildcardQ === 0;
+  if (anyWildcardQ !== null) return anyWildcardQ === 0;
+  return false;
+}

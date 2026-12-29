@@ -89,12 +89,13 @@ export function table(title, pairs) {
 /** A titled section, or nothing when it has no lines. */
 export const section = (title, lines) => (lines.length ? [...wrap(title, "", "  "), ...lines] : []);
 
-// --- Agent (only with --accept or --markdown-by-accept)
+// --- Agent (only with --accept, --markdown-by-accept or --markdown-for-readers)
 
 function deliveryText(a) {
   if (a.deliveryMode === "markdown_only") return "markdown_only: Markdown or original HTML, never compact HTML";
   if (a.deliveryMode === "reader") {
-    return `reader: ${a.allowMarkdown && a.prefersMarkdown ? "Markdown if it converts and is smaller, else compact HTML" : "compact HTML"}`;
+    const wantsMarkdown = a.allowMarkdown && (a.markdownForReaders ? a.rejectsMarkdown === false : a.prefersMarkdown);
+    return `reader: ${wantsMarkdown ? "Markdown if it converts and is smaller, else compact HTML" : "compact HTML"}`;
   }
   return `none: original HTML (${clean(a.deliveryReason ?? "unknown")})`;
 }
@@ -115,10 +116,16 @@ const MARKDOWN_ONLY_LIMITS =
 /** The local request, who core takes it for, and what that client may be served. */
 function agentSection(a) {
   if (!a) return [];
+  const mdMode = !a.allowMarkdown
+    ? "inactive (needs --markdown)"
+    : a.rejectsMarkdown
+      ? "readers (refused by Accept)"
+      : "readers (default unless refused)";
   return table("Agent (local classification)", [
     ["Local headers", localHeadersText(a)],
     ["Identity", `${clean(a.family ?? "unknown")} (${clean(a.kind)}, ${clean(a.verification)})`],
     ["Markdown pref", a.prefersMarkdown ? "yes" : "no"],
+    ...(a.markdownForReaders ? [["Markdown mode", mdMode]] : []),
     ["Delivery", deliveryText(a)],
     ["Limits", a.deliveryMode === "markdown_only" ? MARKDOWN_ONLY_LIMITS : ""],
   ]);

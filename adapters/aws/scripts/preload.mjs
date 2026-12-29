@@ -180,6 +180,7 @@ export async function generateAwsPreload({
   publicPaths = DEFAULT_PUBLIC_PATHS,
   actions,
   markdown = false,
+  markdownForReaders = false,
   markdownByAccept = false,
   fetchHtmlForActions = false,
   maxResponseBytes,
@@ -199,10 +200,11 @@ export async function generateAwsPreload({
 } = {}) {
   const paths = validateBuildPublicPaths(publicPaths);
   const settings = {
-    originBaseUrl, siteOrigin, paths, actions, markdown, markdownByAccept, fetchHtmlForActions, requireServiceAuth: true,
+    originBaseUrl, siteOrigin, paths, actions, markdown, markdownForReaders, markdownByAccept, fetchHtmlForActions, requireServiceAuth: true,
     timeoutMs: MAX_TIMEOUT_MS, ...(maxResponseBytes === undefined ? {} : { maxResponseBytes }),
   };
   const cfg = validateLambdaUrlConfig(settings);
+  if (markdownForReaders && !markdown) throw new TypeError("markdownForReaders needs markdown");
   if (markdownByAccept && !markdown) throw new TypeError("markdownByAccept needs markdown"); // a handler ignores it then
   if ((snapshots === undefined) === (fetchPage === undefined)) throw new TypeError("give either snapshots, or fetch with capturedAt");
   if (fetchPage !== undefined && typeof fetchPage !== "function") throw new TypeError("fetch must be a function");
@@ -331,7 +333,10 @@ export async function generateAwsPreload({
 }
 
 /** `--name`, `--name=true` or `--name=false`. */
-const FLAGS = { "--markdown": "markdown", "--markdown-by-accept": "markdownByAccept", "--fetch-html-for-actions": "fetchHtmlForActions" };
+const FLAGS = {
+  "--markdown": "markdown", "--markdown-for-readers": "markdownForReaders",
+  "--markdown-by-accept": "markdownByAccept", "--fetch-html-for-actions": "fetchHtmlForActions",
+};
 
 const wholeNumber = (option, value) => {
   if (!/^\d{1,15}$/.test(value)) throw new Error(`${option} needs a whole number`);

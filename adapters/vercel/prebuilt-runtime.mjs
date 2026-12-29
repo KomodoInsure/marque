@@ -9,7 +9,7 @@
 // adapter's shared contracts.
 // Analytics, content negotiation, the clock and the region are passed in, so a build without them carries
 // none of that code. Anything ineligible, and any failure, continues to the site's own static file.
-import { CDN_CACHE_HEADERS, inspectRequestDelivery } from "../../core/policy.mjs";
+import { CDN_CACHE_HEADERS, inspectRequestDelivery, rejectsMarkdown as coreRejectsMarkdown } from "../../core/policy.mjs";
 import {
   CACHE_STATUS_HEADERS, CONDITIONAL_REQUEST_HEADERS, NO_EVIDENCE, assertExactPath, assertObservationOptions, computeProcessingUs, copyForTelemetry,
   createServingEvidenceReader, hasConditionalHeader, mergeVaryHeader, normalizeRegion, selectCompression,
@@ -257,6 +257,10 @@ function analyticsOptions(analytics, createCollector) {
  *   ran, and the page's estimated compressed sizes. No response changes
  * @param {() => number | undefined} [options.nowMs] a monotonic clock in milliseconds, for `metrics`
  * @param {() => string | undefined} [options.readRegion] the region the function runs in, for `metrics`
+ * @param {boolean} [options.markdownForReaders] off by default, and nothing without `markdown`: serve a page's
+ *   Markdown directly to the three named readers even when Accept does not ask for it, unless Accept explicitly
+ *   refuses it (`q=0`) or is malformed. Never applies to browsers, crawlers or unnamed `markdownByAccept` clients
+ * @param {(accept: string | null) => boolean} [options.rejectsMarkdown] defaults to core's
  * @param {boolean} [options.markdownByAccept] off by default, and nothing without `markdown`: also answer other
  *   clients whose Accept header prefers Markdown, unless they may be a browser or a crawler. They get a page's
  *   Markdown or the static file, never compact HTML. The routes must bring their requests here
@@ -281,7 +285,7 @@ function analyticsOptions(analytics, createCollector) {
  */
 export function createPrebuiltMiddleware({
   paths, pages, responseHeaders, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, analytics, analyticsForRequest, createCollector,
-  isInternalSubrequest, waitUntil, markdown = false, prefersMarkdown, markdownHeaders, metrics = false, nowMs, readRegion,
+  isInternalSubrequest, waitUntil, markdown = false, markdownForReaders = false, prefersMarkdown, rejectsMarkdown, markdownHeaders, metrics = false, nowMs, readRegion,
   observeAgents = false, markdownByAccept = false, getAgentEvidence = null, createExposureRecorder, actionIds, deliveredActions,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createPrebuiltMiddleware needs a non-empty array of exact paths");
@@ -289,12 +293,15 @@ export function createPrebuiltMiddleware({
   const enrolled = Object.freeze([...paths]);
   if (new Set(enrolled).size !== enrolled.length) throw new TypeError("marque: enrolled paths must be unique");
   if (!(pages instanceof Map) && !isPlainObject(pages)) throw new TypeError("marque: pages must be a plain object or a Map");
-  for (const [name, value] of Object.entries({ markdown, metrics })) {
+  for (const [name, value] of Object.entries({ markdown, markdownForReaders, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
   const { markdownByAccept: effectiveMarkdownByAccept } = assertObservationOptions({ markdown, markdownByAccept, observeAgents });
+  const effectiveMarkdownForReaders = markdown && markdownForReaders;
   const readEvidence = createServingEvidenceReader({ getAgentEvidence });
   if (markdown && typeof prefersMarkdown !== "function") throw new TypeError("marque: markdown needs a prefersMarkdown function");
+  const rejects = rejectsMarkdown ?? coreRejectsMarkdown;
+  if (effectiveMarkdownForReaders && typeof rejects !== "function") throw new TypeError("marque: markdownForReaders needs a rejectsMarkdown function");
 
   assertExactPath(internalPath);
   if (internalPath.endsWith("/")) throw new TypeError("marque: internalPath must name the function, without a trailing slash");
@@ -361,7 +368,12 @@ export function createPrebuiltMiddleware({
 
   const readClock = () => (metrics && typeof nowMs === "function" ? attempt(nowMs) : undefined);
   const servingRegion = () => (typeof readRegion === "function" ? normalizeRegion(attempt(readRegion)) : null);
-  const wantsMarkdown = (request) => markdown && attempt(() => prefersMarkdown(request.headers.get("accept"))) === true;
+  const wantsMarkdown = (request, isReader = false) => {
+    if (!markdown) return false;
+    const accept = attempt(() => request.headers.get("accept"));
+    if (isReader && effectiveMarkdownForReaders) return attempt(() => rejects(accept)) === false;
+    return attempt(() => prefersMarkdown(accept)) === true;
+  };
 
   /** The estimated sizes, before and after, in the coding the request prefers. Nothing without both. */
   function compressionOf(request, { compressed }, format) {
@@ -447,7 +459,7 @@ export function createPrebuiltMiddleware({
       return nextResponse();
     }
 
-    if (delivery.allowMarkdown && wantsMarkdown(request)) {
+    if (delivery.allowMarkdown && wantsMarkdown(request, delivery.mode === "reader")) {
       if (entry.markdownState === "pending") keep(encodeMarkdown(entry));
       if (entry.markdownState === "ready") return serve("markdown", entry.markdownBytes, entry.markdownBytesAfter, markdownTuples.get(pathname));
       if (!delivery.allowCompactHtml) {

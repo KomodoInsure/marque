@@ -326,7 +326,7 @@ describe("the cache's scope", () => {
     const { binding, cacheVersion, namespaces } = bindingOf({ originBaseUrl: `${BACKEND}/base/` });
     const { buildFingerprint, actionsSha256, ...rest } = binding;
     assert.deepEqual(rest, {
-      schema: "marque.aws.cache-scope.v1", siteOrigin: SITE, origin: BACKEND, pathPrefix: "/base", markdown: true, markdownByAccept: true,
+      schema: "marque.aws.cache-scope.v1", siteOrigin: SITE, origin: BACKEND, pathPrefix: "/base", markdown: true, markdownForReaders: false, markdownByAccept: true,
       fetchHtmlForActions: false, optimizeMaxBytes: core.DEFAULT_MAX_BYTES, userVersion: null,
     });
     for (const digest of [buildFingerprint, actionsSha256, cacheVersion]) assert.match(digest, /^[0-9a-f]{64}$/);
@@ -337,7 +337,7 @@ describe("the cache's scope", () => {
   test("any other setting that shapes a page is another version, and no other setting is", () => {
     const base = bindingOf().cacheVersion;
     const others = [
-      { originBaseUrl: "https://other.aster.example" }, { originBaseUrl: `${BACKEND}/base` }, { siteOrigin: "https://aster.example" }, { markdownByAccept: false },
+      { originBaseUrl: "https://other.aster.example" }, { originBaseUrl: `${BACKEND}/base` }, { siteOrigin: "https://aster.example" }, { markdownForReaders: true }, { markdownByAccept: false },
       { markdown: false }, { maxResponseBytes: 65_536 }, { actions: ACTIONS }, { actions: [{ ...ACTIONS[0], title: "Compare" }] }, { actions: ACTIONS, fetchHtmlForActions: true },
     ].map((options) => bindingOf(options).cacheVersion);
     others.push(bindingOf({}, { version: "2" }).cacheVersion);
@@ -1536,5 +1536,76 @@ describe("stage timing", () => {
     assert.deepEqual(await run({}), off);
     assert.deepEqual(await run({ cache: false }), off);
     assert.equal(off.events.length, 4);
+  });
+});
+
+describe("markdownForReaders on AWS with separate HTML and Markdown cache slots", () => {
+  test("routes named readers with text/html or */* to Markdown cache slot, q=0/malformed to HTML cache slot, and never mixes them", async () => {
+    const site = createSite();
+    const timings = [];
+    const handler = createHandler({
+      ...HANDLER_OPTIONS,
+      markdown: true,
+      markdownForReaders: true,
+      markdownByAccept: true,
+      cache: true,
+      fetch: site.fetch,
+      timingSampleRate: 1,
+      onTiming: (t) => timings.push(t),
+    });
+
+    const call = ({ ua = READER, accept } = {}) => handler(createOacSignedEvent({
+      rawPath: "/pricing",
+      userAgent: ua,
+      headers: accept === undefined ? {} : { accept },
+    }));
+
+    // 1. Named reader refusing Markdown populates HTML cache slot only.
+    const html1 = await call({ ua: "Claude-User/1.0", accept: "text/markdown;q=0" });
+    assert.equal(html1.statusCode, 200);
+    assert.match(html1.headers["content-type"], /^text\/html/);
+    assert.equal(timings.at(-1).cache, "miss");
+
+    // 2. Named readers with text/html and */* populate and hit the Markdown cache slot (never receiving cached HTML!).
+    const md1 = await call({ ua: "ChatGPT-User/1.0", accept: "text/html,application/xhtml+xml" });
+    assert.equal(md1.statusCode, 200);
+    assert.equal(md1.headers["content-type"], "text/markdown; charset=utf-8");
+    assert.equal(timings.at(-1).cache, "miss");
+
+    // Second request with same Accept hits Markdown cache slot.
+    const md1Hit = await call({ ua: "ChatGPT-User/1.0", accept: "text/html,application/xhtml+xml" });
+    assert.equal(md1Hit.headers["content-type"], "text/markdown; charset=utf-8");
+    assert.equal(md1Hit.body, md1.body);
+    assert.equal(timings.at(-1).cache, "hit");
+
+    const md2 = await call({ ua: "Claude-User/1.0", accept: "*/*" });
+    assert.equal(md2.statusCode, 200);
+    assert.equal(md2.headers["content-type"], "text/markdown; charset=utf-8");
+    assert.equal(md2.body, md1.body);
+
+    // 3. Named reader refusing Markdown (q=0) hits HTML cache slot, and malformed Accept also gets compact HTML (never Markdown!).
+    const html1Hit = await call({ ua: "Claude-User/1.0", accept: "text/markdown;q=0" });
+    assert.equal(html1Hit.statusCode, 200);
+    assert.match(html1Hit.headers["content-type"], /^text\/html/);
+    assert.equal(html1Hit.body, html1.body);
+    assert.equal(timings.at(-1).cache, "hit");
+
+    const htmlMalformed = await call({ ua: "Claude-User/1.0", accept: "text/markdown;;" });
+    assert.equal(htmlMalformed.statusCode, 200);
+    assert.match(htmlMalformed.headers["content-type"], /^text\/html/);
+    assert.equal(htmlMalformed.body, html1.body);
+
+    // 4. Unnamed client with Accept: */* is bypassed (original HTML, never cached Markdown or compact HTML).
+    const unnamed = await call({ ua: NON_READER_USER_AGENTS[0], accept: "*/*" });
+    assert.equal(unnamed.statusCode, 200);
+    assert.match(unnamed.headers["content-type"], /^text\/html/);
+    assert.ok(unnamed.body.includes("<script"), "unnamed client gets original unoptimized HTML");
+  });
+
+  test("configFromEnv reads MARQUE_MARKDOWN_FOR_READERS and requires boolean in validateLambdaUrlConfig", () => {
+    assert.equal(configFromEnv({ MARQUE_ORIGIN_BASE_URL: BACKEND, MARQUE_PUBLIC_PATHS: "/pricing" }).markdownForReaders, false);
+    assert.equal(configFromEnv({ MARQUE_ORIGIN_BASE_URL: BACKEND, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_MARKDOWN_FOR_READERS: "true" }).markdownForReaders, true);
+    assert.equal(configFromEnv({ MARQUE_ORIGIN_BASE_URL: BACKEND, MARQUE_PUBLIC_PATHS: "/pricing", MARQUE_MARKDOWN_FOR_READERS: "false" }).markdownForReaders, false);
+    assert.throws(() => validateLambdaUrlConfig({ ...HANDLER_OPTIONS, markdownForReaders: "true" }), /markdownForReaders must be a boolean/);
   });
 });

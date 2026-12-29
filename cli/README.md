@@ -77,6 +77,7 @@ every assertion holds and nothing needs review.
 | `--timeout-ms <ms>` | URL fetch timeout, `100..60000`, default `10000` |
 | `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (2 MiB) |
 | `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
+| `--markdown-for-readers` | With `--markdown`, turns on core's `markdownForReaders` so named readers get Markdown even without `Accept: text/markdown` (unless their `Accept` refuses it with `q=0` or is malformed) |
 | `--accept <value>` | File mode only. Simulates the client's `Accept` header, in place of the one `--markdown` implies. Never sent anywhere, and never echoed in the report (see [Other agents](#other-agents)) |
 | `--actions <file>` | JSON array of your site's configured actions. Adds those for this path, checks that they arrive and says [how early](#how-early-an-action-is-complete) (see [Configured actions](#configured-actions)) |
 | `--markdown-by-accept` | Turns on core's `markdownByAccept`. Needs `--markdown` to serve Markdown to a client that is not a named reader (see [Other agents](#other-agents)) |
@@ -121,10 +122,14 @@ marque check --file ./pricing.html --public --markdown --preview-out ./pricing.m
 ```
 
 With `--markdown`, the check asks core for the page as a reader sending
-`Accept: text/markdown` would, with core's `markdown` option on. The conversion
-runs locally: URL mode still sends the same single `GET` with only a
-`User-Agent`. It doesn't show that your adapter has the `markdown` option on. To
-see what a live page serves, use [`marque measure`](#marque-measure).
+`Accept: text/markdown` would, with core's `markdown` option on. Add
+`--markdown-for-readers` to check core's `markdownForReaders: true` mode, where
+named readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) receive Markdown
+even without `Accept: text/markdown` (for example with `--accept "text/html"` or
+`--accept "*/*"`) unless `Accept` explicitly refuses Markdown (`text/markdown;q=0`)
+or is malformed. The conversion runs locally: URL mode still sends the same single
+`GET` with only a `User-Agent`. It doesn't show that your adapter has the `markdown`
+option on. To see what a live page serves, use [`marque measure`](#marque-measure).
 
 - **Sizes.** The report shows the Markdown and the compact HTML, each compared
   with the original page.
@@ -801,7 +806,7 @@ enroll the one that answers `200`.
 | Option | Notes |
 |---|---|
 | `--url-origin <origin>` | `--dir` only. The site's public origin, such as `https://example.com`. Never fetched. Needed with `--actions`, and then it must be `https:`, or `http:` on a loopback host |
-| `--markdown`, `--markdown-by-accept`, `--user-agent <ua>`, `--timeout-ms <ms>`, `--max-bytes <n>` | As in [`marque check`](#options), for every page. The timeout also covers fetching the sitemap |
+| `--markdown`, `--markdown-for-readers`, `--markdown-by-accept`, `--user-agent <ua>`, `--timeout-ms <ms>`, `--max-bytes <n>` | As in [`marque check`](#options), for every page. The timeout also covers fetching the sitemap |
 | `--actions <file>` | The site's [configured actions](#configured-actions), read once. A refused file stops the audit before any request. A page that is itself an action's endpoint is an `error` (`page_is_action_endpoint`), and so is a live page that has an action but is on plain `http:` (`actions_need_https`). The report counts the entries that match no audited page and gives their positions, from 0 |
 | `--concurrency <n>` | Pages checked at once, `1..8`, default `4` |
 | `--max-urls <n>` | Pages checked in total, `1..200`, default `50` |

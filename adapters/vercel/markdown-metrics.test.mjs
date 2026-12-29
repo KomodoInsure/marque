@@ -1608,3 +1608,83 @@ describe("a form that CSS hides", () => {
     assert.equal(await (await send(reader())).text(), compact);
   });
 });
+
+describe("markdownForReaders across Vercel handler, middleware, prebuilt, and cache", () => {
+  const HTML = pageOf({ body: LIMITS.repeat(3) });
+  const COMPACT = optimizeHtml(HTML);
+  const MARKDOWN = htmlToMarkdown(COMPACT, { url: `${SITE_ORIGIN}/coverage/`, originalHtml: HTML });
+  const respond = () => new Response(HTML, { headers: { "content-type": HTML_TYPE, "cache-control": "public, max-age=60" } });
+  const OPTIONS = { paths: ["/coverage/"], markdown: true, markdownForReaders: true, siteOrigin: SITE_ORIGIN };
+
+  test("rejects non-boolean markdownForReaders", () => {
+    for (const bad of ["true", 1, null]) {
+      assert.throws(() => createHandleRequest({ ...OPTIONS, upstream: respond, markdownForReaders: bad }), /markdownForReaders must be true or false/);
+      assert.throws(() => createMiddleware({ ...OPTIONS, loadPage: respond, markdownForReaders: bad }), /markdownForReaders must be true or false/);
+    }
+  });
+
+  test("createHandleRequest with cache: true isolates compact HTML and Markdown for named readers", async () => {
+    let calls = 0;
+    const upstream = async () => { calls++; return respond(); };
+    const send = createHandleRequest({ ...OPTIONS, markdownByAccept: true, upstream, cache: true });
+
+    // 1. Seed compact-HTML cache with a named reader refusing Markdown (q=0).
+    const html1 = await send(requestTo("/coverage/", { ua: USER_AGENTS.readers["Claude-User"], headers: { accept: "text/markdown;q=0" } }));
+    assert.equal(html1.headers.get("content-type"), HTML_TYPE);
+    assert.equal(await html1.text(), COMPACT);
+    assert.equal(calls, 1);
+
+    // Second refusal hits cache (still 1 upstream call).
+    const html2 = await send(requestTo("/coverage/", { ua: USER_AGENTS.readers["Claude-User"], headers: { accept: "text/markdown;q=0" } }));
+    assert.equal(await html2.text(), COMPACT);
+    assert.equal(calls, 1);
+
+    // 2. Named readers with text/html, */*, or missing Accept bypass compact-HTML cache and get Markdown.
+    for (const [ua, headers] of [
+      [USER_AGENTS.readers["ChatGPT-User"], { accept: "text/html,application/xhtml+xml" }],
+      [USER_AGENTS.readers["Claude-User"], { accept: "*/*" }],
+      [USER_AGENTS.readers["Perplexity-User"], {}],
+    ]) {
+      const res = await send(requestTo("/coverage/", { ua, headers }));
+      assert.equal(res.headers.get("content-type"), MARKDOWN_TYPE, `${ua} ${JSON.stringify(headers)}`);
+      assert.equal(await res.text(), MARKDOWN);
+    }
+    assert.equal(calls, 4, "each Markdown request bypassed the compact-HTML cache");
+
+    // 3. Cached compact HTML is still intact for a malformed Accept or q=0.
+    const malformed = await send(requestTo("/coverage/", { ua: USER_AGENTS.readers["Claude-User"], headers: { accept: "text/markdown;;" } }));
+    assert.equal(malformed.headers.get("content-type"), HTML_TYPE);
+    assert.equal(await malformed.text(), COMPACT);
+    assert.equal(calls, 4);
+
+    // 4. Unnamed client with Accept: */* is still bypassed (original HTML), even with markdownByAccept: true.
+    const unnamed = await send(requestTo("/coverage/", { ua: "curl/8.0", headers: { accept: "*/*" } }));
+    assert.equal(await unnamed.text(), HTML);
+    assert.equal(calls, 5);
+  });
+
+  test("createMiddleware and prebuilt serve Markdown to named readers without Accept: text/markdown", async () => {
+    const middleware = createMiddleware({ ...OPTIONS, markdownByAccept: true, loadPage: respond });
+    const { outputDir, summary } = await build("prebuilt", { ...OPTIONS, markdownByAccept: true }, { staticDir: staticSite({ "/coverage/": HTML }) });
+    assert.equal(summary.markdownForReaders, true);
+    const prebuilt = await serve(outputDir);
+
+    for (const [name, send] of [["middleware", middleware], ["prebuilt", prebuilt]]) {
+      for (const [ua, headers] of [
+        [USER_AGENTS.readers["ChatGPT-User"], { accept: "text/html" }],
+        [USER_AGENTS.readers["Claude-User"], { accept: "*/*" }],
+      ]) {
+        const res = await send(requestTo("/coverage/", { ua, headers }));
+        assert.equal(res.headers.get("content-type"), MARKDOWN_TYPE, `${name} ${ua}`);
+        assert.equal(await res.text(), MARKDOWN, `${name} ${ua}`);
+      }
+      const refused = await send(requestTo("/coverage/", { ua: USER_AGENTS.readers["Claude-User"], headers: { accept: "text/markdown;q=0" } }));
+      assert.equal(refused.headers.get("content-type"), HTML_TYPE, name);
+      assert.equal(await refused.text(), COMPACT, name);
+
+      const unnamed = await send(requestTo("/coverage/", { ua: "curl/8.0", headers: { accept: "*/*" } }));
+      if (name === "middleware") assert.equal(unnamed.headers.get(MIDDLEWARE_NEXT_HEADER), "1");
+      else assert.equal(await unnamed.text(), HTML);
+    }
+  });
+});

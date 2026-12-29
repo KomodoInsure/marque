@@ -609,11 +609,11 @@ function exposureRecordingFor(getRecordExposures, activeActions, pathname) {
  * @param {(request: Request) => Promise<Response>} upstream
  * @param {((snapshot: unknown) => void) | undefined} safeOnDecision
  * @param {(request: Request) => object | null} servingEvidence
- * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, markdownByAccept?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, tracker?: object | null, actions?: object | null, fetchHtmlForActions?: boolean, getRecordExposures?: () => ((deliveries: object[], event: object | null) => unknown) | null }) => Promise<Response>}
+ * @returns {(request: Request, options?: { readerNoTransform?: boolean, markdown?: boolean, markdownForReaders?: boolean, markdownByAccept?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, tracker?: object | null, actions?: object | null, fetchHtmlForActions?: boolean, getRecordExposures?: () => ((deliveries: object[], event: object | null) => unknown) | null }) => Promise<Response>}
  */
 function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
   return async function handleRequest(request, {
-    readerNoTransform = false, markdown: isMarkdownOn = false, markdownByAccept = false, siteOrigin = null, metrics = false,
+    readerNoTransform = false, markdown: isMarkdownOn = false, markdownForReaders = false, markdownByAccept = false, siteOrigin = null, metrics = false,
     observeAgents = false, tracker = null, actions = null, fetchHtmlForActions = false,
     getRecordExposures = undefined,
   } = {}) {
@@ -624,10 +624,11 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
     // only turn a request down. When the source fails nobody knows who is asking, so only
     // named readers are served.
     const evidence = enrolled.length > 0 ? servingEvidence(request) : null;
+    const forReaders = markdown && markdownForReaders;
     const byAccept = markdown && markdownByAccept && evidence !== null;
     const defensive = pickSet(evidence, SERVING_EVIDENCE_KEYS);
     const hasPolicyOptions = byAccept || Object.keys(defensive).length > 0;
-    const policy = { ...(markdown ? { markdown: true } : {}), ...(byAccept ? { markdownByAccept: true } : {}), ...defensive };
+    const policy = { ...(markdown ? { markdown: true } : {}), ...(forReaders ? { markdownForReaders: true } : {}), ...(byAccept ? { markdownByAccept: true } : {}), ...defensive };
     let eligible = false;
     try {
       eligible = enrolled.length > 0 && (hasPolicyOptions
@@ -733,11 +734,11 @@ function makeHandler(enrolled, upstream, safeOnDecision, servingEvidence) {
  * are the same too. So is `actions`, except that the list is checked in full here: an
  * entry that does not fit `paths`, or a list without a usable `siteOrigin`, throws.
  * `actionIds` is the same as well: without `actions` and `analytics` it does nothing.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean, actionIds?: Record<string, string> | Map<string, string> }} options
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownForReaders?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean, actionIds?: Record<string, string> | Map<string, string> }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createHandleRequest({
-  paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
+  paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, markdownForReaders = false, siteOrigin = null, metrics = false,
   observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false, actionIds,
 } = {}) {
   const publicOrigin = assertSiteOrigin(siteOrigin);
@@ -758,7 +759,7 @@ export function createHandleRequest({
     (isObserving ? collector.startRequest(request, { agentEvidence: analyticsEvidence(request) ?? {} }) : collector.startRequest(request));
   return function handleRequest(request) {
     return handler(request, {
-      markdown: markdown === true, markdownByAccept: markdownByAccept === true, siteOrigin: publicOrigin, metrics: metrics === true,
+      markdown: markdown === true, markdownForReaders: markdownForReaders === true, markdownByAccept: markdownByAccept === true, siteOrigin: publicOrigin, metrics: metrics === true,
       observeAgents: isObserving, tracker: collector ? track(request) : null,
       actions: prepared, fetchHtmlForActions: fetchHtmlForActions === true, getRecordExposures: () => exposures && ((delivered, event) => exposures.record(request, delivered, { event })),
     });
@@ -778,6 +779,10 @@ export function createHandleRequest({
  * those. In code it is `analytics.agentAnalyticsEngine`. See README.md.
  *
  * `markdown` lets core answer readers whose Accept prefers it with Markdown.
+ * `markdownForReaders` (also off by default, and nothing without `markdown` and a
+ * valid site origin) serves Markdown directly to the three named readers even when
+ * Accept does not ask for it, unless Accept explicitly refuses it (`q=0`) or is
+ * malformed. Per env, `MARQUE_MARKDOWN_FOR_READERS` overrides it like `MARQUE_MARKDOWN`.
  * `metrics` adds the serving format and processing time to analytics events, and
  * does nothing without analytics. Both are off by default. Per env,
  * `MARQUE_MARKDOWN` and `MARQUE_METRICS` override them: exactly "true" turns one
@@ -822,10 +827,10 @@ export function createHandleRequest({
  * `analytics.actionIds`. `MARQUE_ACTION_IDS`, the same map as JSON, replaces both per
  * env, and "{}" turns it off. Invalid entries are ignored, and an invalid variable
  * counts nothing. `MARQUE_ANALYTICS_ENABLED` "false" ignores the variable.
- * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean, actionIds?: Record<string, string> | Map<string, string> }} options
+ * @param {{ paths?: string[], upstream?: (request: Request) => Promise<Response>, onDecision?: (snapshot: unknown) => unknown, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownForReaders?: boolean, siteOrigin?: string | null, metrics?: boolean, observeAgents?: boolean, markdownByAccept?: boolean, getAgentEvidence?: (request: Request) => object | null | undefined, actions?: object[] | object, fetchHtmlForActions?: boolean, actionIds?: Record<string, string> | Map<string, string> }} options
  */
 export function createWorker({
-  paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, siteOrigin = null, metrics = false,
+  paths = DEFAULT_PATHS, upstream = (request) => fetch(request), onDecision, analytics, markdown = false, markdownForReaders = false, siteOrigin = null, metrics = false,
   observeAgents = false, markdownByAccept = false, getAgentEvidence, actions, fetchHtmlForActions = false, actionIds,
 } = {}) {
   const codeSiteOrigin = assertSiteOrigin(siteOrigin);
@@ -873,6 +878,7 @@ export function createWorker({
       return route.handler(request, {
         readerNoTransform,
         markdown: envFlag(env?.MARQUE_MARKDOWN, markdown === true),
+        markdownForReaders: envFlag(env?.MARQUE_MARKDOWN_FOR_READERS, markdownForReaders === true),
         markdownByAccept: envFlag(env?.MARQUE_MARKDOWN_BY_ACCEPT, markdownByAccept === true),
         siteOrigin: resolveSiteOrigin(env?.MARQUE_SITE_ORIGIN, codeSiteOrigin),
         metrics: envFlag(env?.MARQUE_METRICS, metrics === true),

@@ -1,6 +1,8 @@
 import { isReader } from "./reader.mjs";
 import { inspectAgent } from "./agents.mjs";
-import { prefersMarkdown } from "./negotiation.mjs";
+import { prefersMarkdown, rejectsMarkdown } from "./negotiation.mjs";
+
+export { rejectsMarkdown };
 
 export const DEFAULT_MAX_BYTES = 2_097_152; // 2 MiB
 
@@ -318,7 +320,7 @@ function nonReaderExclusion(agent, request) {
  * navigation_request.
  * @param {Request} request
  * @param {string[]} paths exact URL paths, e.g. ["/pricing"]
- * @param {{ markdown?: boolean, markdownByAccept?: boolean } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
+ * @param {{ markdown?: boolean, markdownForReaders?: boolean, markdownByAccept?: boolean } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
  * @returns {Readonly<{ ok: boolean, mode: "none" | "reader" | "markdown_only", allowCompactHtml: boolean, allowMarkdown: boolean, reason: string | null }>}
  */
 export function inspectRequestDelivery(request, paths, options = {}) {
@@ -327,6 +329,7 @@ export function inspectRequestDelivery(request, paths, options = {}) {
     // A getter that throws is caught below, as invalid_input.
     const markdown = options?.markdown === true;
     const markdownByAccept = markdown && options?.markdownByAccept === true;
+    void (markdown && options?.markdownForReaders === true);
     if (request.method !== "GET") return noDelivery("method_not_get");
 
     let url;

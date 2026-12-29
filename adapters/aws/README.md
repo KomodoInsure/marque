@@ -136,6 +136,8 @@ curl -s -o /dev/null -w '%{http_code}\n' "$(aws cloudformation describe-stacks -
 
 Set the stack parameter `Markdown=true` (Lambda variable `MARQUE_MARKDOWN`, default `false`) to answer readers whose `Accept` prefers Markdown with `Content-Type: text/markdown; charset=utf-8`. Readers that do not ask for Markdown, and pages core cannot safely convert, still get compact HTML.
 
+Optionally add `MarkdownForReaders=true` (Lambda variable `MARQUE_MARKDOWN_FOR_READERS`, default `false`, requires `Markdown=true`) to serve Markdown directly to the three named readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) even when they send `Accept: text/html...`, `Accept: */*`, or no `Accept` header, unless their `Accept` explicitly refuses Markdown (`text/markdown;q=0`) or is malformed. Named readers then use the separate Markdown cache slot when `ReaderCache=true`, keeping HTML and Markdown entries isolated. It never applies to browsers, crawlers, or unnamed `MarkdownByAccept` clients.
+
 `Markdown=true` also needs `PublicSiteOrigin` (Lambda variable `MARQUE_SITE_ORIGIN`), your site's exact public `https` origin:
 
 ```sh
@@ -415,6 +417,7 @@ Add these to step 2 when your stack uses them, and `--actions` and `--markdown-b
 | --- | --- |
 | `--site-origin https://www.example.com` | Your stack sets `PublicSiteOrigin`. Markdown and actions need it |
 | `--markdown` | `Markdown=true`. Add `markdown` to `--representations` to preload Markdown too. If your page has `Accept` in `Vary`, that needs a second snapshot, captured with `"accept": "text/markdown"` |
+| `--markdown-for-readers` | `MarkdownForReaders=true`. Needs `--markdown` |
 | `--markdown-by-accept` | Your build has it. Needs `--markdown`. Its pages are `markdown-by-accept` in `--representations` |
 | `--actions ./site-actions.json` | `SiteActions=true`, with the same file as your build |
 | `--fetch-html-for-actions` | `FetchHtmlForActions=true`. On a page with an action, one snapshot with `"accept": "text/html"` is then enough for HTML and Markdown |

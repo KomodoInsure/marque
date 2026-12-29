@@ -32,6 +32,8 @@ The Worker runs only on the exact paths you enroll. When a user-initiated AI ret
 
    Optionally set `MARQUE_MARKDOWN = "true"` to answer readers whose `Accept` prefers Markdown with `Content-Type: text/markdown; charset=utf-8`. It is off by default. Readers that do not ask for Markdown, and pages core cannot safely convert, still get compact HTML. Generated copies in either format carry `Cache-Control: private, no-store` and `Vary: User-Agent, Accept`.
 
+   Optionally add `MARQUE_MARKDOWN_FOR_READERS = "true"` (in code: `markdownForReaders: true`) to serve Markdown directly to the three named readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) even when they send `Accept: text/html...`, `Accept: */*`, or no `Accept` header, unless their `Accept` explicitly refuses Markdown (`text/markdown;q=0`) or is malformed. It is off by default, requires `MARQUE_MARKDOWN = "true"` and a valid `MARQUE_SITE_ORIGIN`, and never applies to browsers, crawlers, or unnamed `MARQUE_MARKDOWN_BY_ACCEPT` clients.
+
    Markdown also needs `MARQUE_SITE_ORIGIN`, your site's exact public origin. Markdown names its source and resolves links with it, never with the request's own host, which can be a `workers.dev` or local address.
 
    ```toml

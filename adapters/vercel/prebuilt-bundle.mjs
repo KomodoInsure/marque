@@ -743,7 +743,7 @@ export function describePages(enrolledSummary) {
  * @returns {string[]}
  */
 export function describeExtras(summary, requested = {}) {
-  const { enabled, markdown, metrics, siteOrigin, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actions = [], actionIds = {} } = summary;
+  const { enabled, markdown, markdownForReaders = false, metrics, siteOrigin, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actions = [], actionIds = {} } = summary;
   const isIgnored = enabled && requested.metrics && !metrics;
   const hadNoEffect = (name) => enabled && Boolean(requested[name]) && !summary[name];
   const isCounted = Boolean(summary.analytics || summary.analyticsHttp || summary.analyticsPostHog);
@@ -756,6 +756,8 @@ export function describeExtras(summary, requested = {}) {
     ...Object.entries(actionIds).map(([endpoint, alias]) => `  counted       ${endpoint} as ${alias}, once for each page served with it, in analytics events only`),
     ...uncounted.map((endpoint) => `  not counted   ${endpoint}: ${whyNotCounted}`),
     ...(markdown ? [`  markdown      on, for readers whose Accept header prefers it. Site origin ${siteOrigin ?? "not given"}`] : []),
+    ...(markdownForReaders ? ["  for readers   on: named readers get Markdown directly unless Accept refuses it"] : []),
+    ...(hadNoEffect("markdownForReaders") ? ["  for readers   no effect: Markdown is off"] : []),
     ...(metrics ? ["  metrics       on, in analytics events only"] : []),
     ...(isIgnored ? ["  metrics       no effect: analytics is off, and only its events carry them"] : []),
     ...(markdownByAccept ? ["  by Accept     on: requests whose Accept header names text/markdown are routed to the function too"] : []),
@@ -1285,7 +1287,7 @@ function evidenceSource({ trustsVerifiedBots, hasIpRanges }) {
 }
 
 function indexSource({
-  analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, exposures, middlewarePath, generator,
+  analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, markdownForReaders, measured, observation, exposures, middlewarePath, generator,
 }) {
   const counted = analytics || analyticsHttp || posthog !== null;
   const { observeAgents, markdownByAccept, trustVercelVerifiedBot: trustsVerifiedBots } = observation.signals;
@@ -1313,7 +1315,8 @@ ${analyticsHttp ? `${previewOidcSelfAccess ? PREVIEW_HTTP_SINK_SOURCE : HTTP_SIN
   isInternalSubrequest,` : ""}${markdown ? `
   markdown: true,
   prefersMarkdown,
-  markdownHeaders: (path) => MARKDOWN_HEADERS[path],` : ""}${measured ? `
+  markdownHeaders: (path) => MARKDOWN_HEADERS[path],` : ""}${markdownForReaders ? `
+  markdownForReaders: true,` : ""}${measured ? `
   metrics: true,
   nowMs: now,
   readRegion: functionRegion,` : ""}${markdownByAccept ? `
@@ -1345,6 +1348,8 @@ ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOUR
  * @param {boolean} [options.previewOidcSelfAccess] let the HTTP sink reach a collector in the same protected
  *   preview deployment. Needs `analyticsHttp` and the "test" environment
  * @param {boolean} [options.markdown] answer readers that prefer Markdown with it
+ * @param {boolean} [options.markdownForReaders] with `markdown`, serve Markdown directly to the three named readers
+ *   even when Accept does not ask for it, unless Accept refuses it (`q=0`) or is malformed. Without `markdown` it does nothing
  * @param {boolean} [options.metrics] add serving time, region and estimated compressed sizes to events. Without
  *   analytics it does nothing, and the pages' estimates are left out. It never changes a response
  * @param {boolean} [options.observeAgents] let events say which agent made a request. Without analytics it does nothing
@@ -1363,12 +1368,13 @@ ${profile && !measured ? MEASURING_SOURCE : ""}${profile ? PROFILED_HANDLER_SOUR
  */
 export function createFunctionBundle({
   pages, responseHeaders, markdownHeaders = responseHeaders, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv, profile = false,
-  previewOidcSelfAccess = false, markdown = false, metrics = false, observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
+  previewOidcSelfAccess = false, markdown = false, markdownForReaders = false, metrics = false, observeAgents = false, markdownByAccept = false, trustVercelVerifiedBot = false,
   agentIpRanges = null, deliveredActions = {}, actionIds, middlewarePath, generator = "adapters/vercel/prebuilt.mjs",
 }) {
-  for (const [name, value] of Object.entries({ markdown, metrics })) {
+  for (const [name, value] of Object.entries({ markdown, markdownForReaders, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
+  const effectiveMarkdownForReaders = markdown && markdownForReaders;
   const posthog = resolvePostHog({ analyticsPostHog, analyticsHttp, analyticsEnv });
   if (typeof previewOidcSelfAccess !== "boolean") throw new TypeError("marque: previewOidcSelfAccess must be true or false");
   if (previewOidcSelfAccess && !(analyticsHttp === true && analyticsEnv === "test")) {
@@ -1411,7 +1417,7 @@ export const ACTION_IDS = Object.freeze(${json(exposures.actionIds)});
 export const DELIVERED_ACTIONS = Object.freeze(${json(exposures.deliveredActions)});
 ` : ""}`],
     [INDEX_FILE, indexSource({
-      analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, measured, observation, exposures, middlewarePath, generator,
+      analytics, analyticsHttp, posthog, analyticsEnv, profile, previewOidcSelfAccess, markdown, markdownForReaders: effectiveMarkdownForReaders, measured, observation, exposures, middlewarePath, generator,
     })],
   ]);
   assertPortableBundle(files, {

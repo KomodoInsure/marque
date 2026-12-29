@@ -272,6 +272,7 @@ export function validateLambdaUrlConfig({
   functionUrlDomain,
   siteOrigin = null,
   markdown = false,
+  markdownForReaders = false,
   metrics = false,
   region = null,
   observeAgents = false,
@@ -300,7 +301,7 @@ export function validateLambdaUrlConfig({
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0 || maxResponseBytes > MAX_RESPONSE_BYTES_LIMIT) {
     throw new TypeError(`maxResponseBytes must be an integer in 1..${MAX_RESPONSE_BYTES_LIMIT}`);
   }
-  for (const [name, value] of Object.entries({ requireServiceAuth, markdown, metrics, observeAgents, markdownByAccept, fetchHtmlForActions })) {
+  for (const [name, value] of Object.entries({ requireServiceAuth, markdown, markdownForReaders, metrics, observeAgents, markdownByAccept, fetchHtmlForActions })) {
     if (typeof value !== "boolean") throw new TypeError(`${name} must be a boolean`);
   }
   const publicOrigin = normalizeSiteOrigin(siteOrigin, functionUrlDomain);
@@ -322,6 +323,7 @@ export function validateLambdaUrlConfig({
     requireServiceAuth,
     siteOrigin: publicOrigin,
     markdown,
+    markdownForReaders: markdown && markdownForReaders, // does nothing without markdown
     metrics,
     region,
     observeAgents,
@@ -465,6 +467,9 @@ const sampleRateFromEnv = (value) => (typeof value === "string" && /^(?:0(?:\.\d
  *   MARQUE_FUNCTION_URL_DOMAIN   optional, extra self-loop guard
  *   MARQUE_MARKDOWN              exactly "true" lets core answer readers that prefer it with Markdown.
  *                                Needs MARQUE_SITE_ORIGIN
+ *   MARQUE_MARKDOWN_FOR_READERS  exactly "true" serves Markdown directly to the three named readers even
+ *                                when Accept does not ask for it, unless Accept refuses it (q=0) or is
+ *                                malformed. Does nothing without MARQUE_MARKDOWN
  *   MARQUE_SITE_ORIGIN           https://www.example, the site's public origin, for the source and links in
  *                                Markdown. Unset or empty is null; any other invalid value is refused
  *   MARQUE_MARKDOWN_BY_ACCEPT    exactly "true" also answers other clients whose Accept prefers Markdown.
@@ -531,6 +536,7 @@ export function configFromEnv(env = process.env) {
     requireServiceAuth: rawAuth !== "false",
     siteOrigin: env.MARQUE_SITE_ORIGIN === undefined || env.MARQUE_SITE_ORIGIN === "" ? null : env.MARQUE_SITE_ORIGIN,
     markdown: env.MARQUE_MARKDOWN === "true",
+    markdownForReaders: env.MARQUE_MARKDOWN_FOR_READERS === "true",
     metrics: env.MARQUE_METRICS === "true",
     region: runtimeRegion(env),
     observeAgents: env.MARQUE_OBSERVE_AGENTS === "true",
@@ -1010,7 +1016,7 @@ export const hashActions = (prepared) => sha256Hex(canonicalJson(prepared?.actio
 
 /** The fields of a binding. A preload's has all of them and no other, also where the value is null. */
 const CACHE_BINDING_KEYS = Object.freeze([
-  "schema", "buildFingerprint", "siteOrigin", "origin", "pathPrefix", "markdown", "markdownByAccept", "fetchHtmlForActions",
+  "schema", "buildFingerprint", "siteOrigin", "origin", "pathPrefix", "markdown", "markdownForReaders", "markdownByAccept", "fetchHtmlForActions",
   "optimizeMaxBytes", "actionsSha256", "userVersion",
 ]);
 const CACHE_BINDING_KEY_SET = new Set(CACHE_BINDING_KEYS);
@@ -1030,6 +1036,7 @@ export function computeAwsCacheBinding(cfg, { namespace, version } = {}) {
     origin: cfg.origin,
     pathPrefix: cfg.pathPrefix,
     markdown: cfg.markdown,
+    markdownForReaders: cfg.markdownForReaders,
     markdownByAccept: cfg.markdownByAccept,
     fetchHtmlForActions: cfg.fetchHtmlForActions,
     optimizeMaxBytes: optimizeMaxBytesOf(cfg),
@@ -1275,6 +1282,7 @@ function notifyQuietly(hook, value) {
 }
 
 const prefersMarkdown = coreModule.prefersMarkdown ?? (() => false); // undefined in an older core
+const rejectsMarkdown = policyModule.rejectsMarkdown ?? (() => true); // fail closed to HTML in an older core
 
 /** What core lets this client have: "reader", "markdown_only", or null when it does not say. */
 function deliveryModeOf(coreRequest, delivery, cfg, core) {
@@ -1300,7 +1308,9 @@ function routeToCache(coreRequest, headers, rawPath, delivery, cfg, core) {
   const isAskedForAsItIs = cfg.fetchHtmlForActions && hasActionOn(rawPath, cfg) && SIGNED_REQUEST_HEADERS.some((n) => n in headers);
   if (mode === null || isAskedForAsItIs) return { mode, slot: null };
   if (mode === "markdown_only") return { mode, slot: cfg.markdownByAccept ? "markdownByAccept" : null };
-  return { mode, slot: cfg.markdown && prefersMarkdown(coreRequest.headers.get("accept")) === true ? "markdown" : "html" };
+  const accept = coreRequest.headers.get("accept");
+  const wantsMd = cfg.markdown && (cfg.markdownForReaders ? rejectsMarkdown(accept) === false : prefersMarkdown(accept) === true);
+  return { mode, slot: wantsMd ? "markdown" : "html" };
 }
 
 /**
@@ -1895,6 +1905,7 @@ async function serveFromOrigin(
     const original = origin.clone();
     const options = { maxBytes: optimizeMaxBytes };
     if (cfg.markdown) options.markdown = true;
+    if (cfg.markdownForReaders) options.markdownForReaders = true;
     if (cfg.actions !== null) {
       options.actions = cfg.actions;
       // The operator's own public origin: never the backend, a request header or domainName.
@@ -2013,7 +2024,8 @@ async function serveFromOrigin(
  * Production factory. Validates configuration once.
  * deps: { originBaseUrl, paths, timeoutMs?, maxResponseBytes?, requireServiceAuth?,
  *         functionUrlDomain?, siteOrigin? (public https origin; required with markdown and with actions),
- *         markdown? (default false), markdownByAccept? (default false; nothing without markdown),
+ *         markdown? (default false), markdownForReaders? (default false; nothing without markdown),
+ *         markdownByAccept? (default false; nothing without markdown),
  *         actions? (default: none; the site's read-only GET actions, as core's prepareActions() takes them.
  *         Only configFromEnv() reads the bundled file, so this option replaces it),
  *         fetchHtmlForActions? (default false; nothing without actions. Asks the origin for HTML when a
@@ -2077,7 +2089,7 @@ const ENV_KEYS = [
   "MARQUE_ANALYTICS_ENABLED", "MARQUE_ANALYTICS_JSON", "MARQUE_ANALYTICS_ENV", "MARQUE_ANALYTICS_PAGE_ALIASES",
   "MARQUE_ANALYTICS_DURABLE_MODE", "MARQUE_ANALYTICS_SQS_QUEUE_URL", "MARQUE_ANALYTICS_SNS_TOPIC_ARN",
   "MARQUE_ANALYTICS_ENQUEUE_TIMEOUT_MS", "MARQUE_ANALYTICS_AWS_REGION", "MARQUE_ANALYTICS_AWS_ENDPOINT",
-  "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP", "MARQUE_MARKDOWN", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
+  "MARQUE_ANALYTICS_ALLOW_LOOPBACK_HTTP", "MARQUE_MARKDOWN", "MARQUE_MARKDOWN_FOR_READERS", "MARQUE_SITE_ORIGIN", "MARQUE_METRICS", "AWS_REGION",
   "MARQUE_OBSERVE_AGENTS", "MARQUE_MARKDOWN_BY_ACCEPT", "MARQUE_ACTIONS_ENABLED",
   "MARQUE_FETCH_HTML_FOR_ACTIONS", "MARQUE_ACTION_IDS",
   "MARQUE_CACHE", "MARQUE_CACHE_PRELOAD", "MARQUE_CACHE_MAX_TTL_MS", "MARQUE_CACHE_MAX_STALE_REVALIDATE_MS",

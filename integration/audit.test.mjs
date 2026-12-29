@@ -570,7 +570,7 @@ describe("exit codes and usage", () => {
     let out = "";
     assert.equal(await runCli(["audit", "--help"], { stdout: { write: s => (out += s) } }), 0);
     assert.equal(out, AUDIT_HELP);
-    for (const option of ["--urls", "--sitemap", "--dir", "--public", "--url-origin", "--markdown", "--markdown-by-accept", "--actions", "--user-agent", "--concurrency", "--max-urls", "--timeout-ms", "--max-bytes", "--json", "--emit-paths"]) {
+    for (const option of ["--urls", "--sitemap", "--dir", "--public", "--url-origin", "--markdown", "--markdown-for-readers", "--markdown-by-accept", "--actions", "--user-agent", "--concurrency", "--max-urls", "--timeout-ms", "--max-bytes", "--json", "--emit-paths"]) {
       assert.match(out, new RegExp(`^ {2}${option}\\b`, "m"));
     }
   });
@@ -649,4 +649,13 @@ test("audit reports 2 MiB default cap and body_too_large sizes with --max-bytes 
   assert.match(flat(human.out), /\/big-declared \(body_too_large, 2,500,000 bytes > 2,097,152\)/);
   assert.match(flat(human.out), /\/big-stream \(body_too_large, read 2,\d{3},\d{3}\+ bytes > 2,097,152\)/);
   assert.match(flat(human.out), /2 pages exceeded --max-bytes \(2,097,152 bytes\); retry with --max-bytes 4194304\./);
+});
+
+test("--markdown-for-readers reaches every check and is recorded in options", async () => {
+  const root = await site({ "pricing.html": PASS_HTML });
+  const res = await audit(["--dir", root, "--public", "--markdown", "--markdown-for-readers", "--user-agent", "ChatGPT-User/1.0", "--json"]);
+  assert.equal(res.code, 0);
+  assert.equal(res.report.options.markdown, true);
+  assert.equal(res.report.options.markdownForReaders, true);
+  assert.equal(res.report.pages[0].markdown.served, true);
 });

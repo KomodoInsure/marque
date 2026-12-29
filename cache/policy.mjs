@@ -6,8 +6,10 @@
 // (RFC 9111), and everything fails closed: anything ambiguous is served but not
 // stored. Entries read back from an external store are not trusted either: see
 // validateStoredEntry().
-import { prefersMarkdown } from "../core/negotiation.mjs";
-import { CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, isPublicCacheControl, parseDirectives, parseHtmlContentType } from "../core/policy.mjs";
+import { prefersMarkdown, rejectsMarkdown } from "../core/negotiation.mjs";
+import {
+  CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, inspectRequestDelivery, isPublicCacheControl, parseDirectives, parseHtmlContentType,
+} from "../core/policy.mjs";
 
 /** The shape of an entry record. A store drops, or never returns, entries of a version it does not know. */
 export const CACHE_FORMAT_VERSION = 1;
@@ -94,7 +96,7 @@ const OPTION_RANGES = Object.freeze({
 const OPTION_NAMES = new Set([
   ...Object.keys(DEFAULT_CACHE_OPTIONS),
   "now", "allowedOrigins", "allowedVaryHeaders", "absentOnlyVaryHeaders", "extraReplayHeaders",
-  "namespace", "version", "store", "frontCache", "onStoreError", "markdown", "representation",
+  "namespace", "version", "store", "frontCache", "onStoreError", "markdown", "markdownForReaders", "representation",
 ]);
 
 // Credentials and per-client values. Never a variant key, and never worth
@@ -625,14 +627,17 @@ export function normalizeCacheOptions(options, { validateStore = isCacheStore, v
     frontCache = false,
     onStoreError,
     markdown = false,
+    markdownForReaders = false,
     representation,
   } = options;
   if (typeof coalesce !== "boolean") throw new TypeError("marque: cache coalesce must be a boolean");
   if (typeof requestIdentityEncoding !== "boolean") throw new TypeError("marque: cache requestIdentityEncoding must be a boolean");
   if (typeof markdown !== "boolean") throw new TypeError("marque: cache markdown must be a boolean");
+  if (typeof markdownForReaders !== "boolean") throw new TypeError("marque: cache markdownForReaders must be a boolean");
   if (representation !== undefined) {
     if (!REPRESENTATIONS.includes(representation)) throw new TypeError('marque: cache representation must be "html" or "markdown"');
     if (markdown) throw new TypeError("marque: cache representation cannot be combined with markdown: true");
+    if (markdownForReaders) throw new TypeError("marque: cache representation cannot be combined with markdownForReaders: true");
   }
   if (typeof now !== "function") throw new TypeError("marque: cache now must be a function");
   if (allowedOrigins !== undefined && (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0)) {
@@ -654,6 +659,7 @@ export function normalizeCacheOptions(options, { validateStore = isCacheStore, v
     coalesce,
     requestIdentityEncoding,
     markdown,
+    markdownForReaders: markdown && markdownForReaders,
     representation: representation ?? null, // null: HTML only, also without a declared type
     now,
     store,
@@ -774,7 +780,14 @@ export function isCacheStore(value) {
  * True when a request may be answered with Markdown, which this cache of HTML
  * pages neither holds nor stores. Core alone reads Accept.
  */
-const mayWantMarkdown = headers => prefersMarkdown(headers.get("accept")) === true;
+function mayWantMarkdown(request, headers, config) {
+  const accept = headers.get("accept");
+  if (prefersMarkdown(accept) === true) return true;
+  if (config.markdownForReaders !== true) return false;
+  const pathname = new URL(request.url).pathname;
+  const delivery = inspectRequestDelivery(request, [pathname], { markdown: true, markdownForReaders: true });
+  return delivery.mode === "reader" && rejectsMarkdown(accept) === false;
+}
 
 /**
  * What the cache needs to know about a request, or null when the request must
@@ -797,7 +810,7 @@ export function inspectRequest(request, canonicalUrl, config) {
     if (config.allowedOrigins && !config.allowedOrigins.has(url.origin)) return null;
 
     const { headers } = request;
-    if (config.markdown === true && mayWantMarkdown(headers)) return null;
+    if (config.markdown === true && mayWantMarkdown(request, headers, config)) return null;
     if (!originConsistent(headers, url)) return null;
     if ([...UNSAFE_REQUEST_HEADERS, ...config.absentOnlyVaryHeaders].some(h => headers.has(h))) return null;
     if ([...headers.keys()].some(h => h.startsWith("cf-access-"))) return null;

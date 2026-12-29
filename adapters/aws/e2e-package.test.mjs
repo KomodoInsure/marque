@@ -1236,8 +1236,16 @@ describe("3. rendered template.yaml structure", () => {
       assert.notEqual(parameterProblem(templateText, name, "yes"), null);
       assert.equal(templateText.split(`!Ref ${name}\n`).length - 1, 1, `${name} changes nothing but the variable`);
     }
-    // Besides that, Markdown only appears in two rules: it needs the public origin, and MarkdownByAccept needs it.
-    assert.equal(templateText.match(/!Ref Markdown\b/g).length, 3);
+    // Besides that, Markdown appears in three rules: it needs the public origin, and MarkdownByAccept and MarkdownForReaders need it.
+    assert.equal(templateText.match(/!Ref Markdown\b/g).length, 4);
+    // MarkdownForReaders parameter, rule, and env var are wired cleanly and off by default.
+    assert.match(fn, /^          MARQUE_MARKDOWN_FOR_READERS: !Ref MarkdownForReaders$/m);
+    const mfr = parameter("MarkdownForReaders");
+    assert.deepEqual([scalar(mfr, "Type"), scalar(mfr, "Default")], ["String", "'false'"]);
+    assert.deepEqual(listValues(mfr, /^\s*AllowedValues:\s*$/), ["'false'", "'true'"]);
+    assert.equal(extracted.configFromEnv({ MARQUE_MARKDOWN_FOR_READERS: "true" }).markdownForReaders, true);
+    assert.equal(extracted.configFromEnv({ MARQUE_MARKDOWN_FOR_READERS: "false" }).markdownForReaders, false);
+    assert.match(templateText, /^\s+MarkdownForReadersNeedsMarkdown:\s*$/m);
     assert.doesNotMatch(fn, /AWS_REGION:/, "Lambda reserves it and sets it itself");
   });
 

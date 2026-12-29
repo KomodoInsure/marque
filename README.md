@@ -86,6 +86,8 @@ Choose one integration for each page. They all use the same optimizer.
 
 Markdown is off by default. With `markdown: true`, an assistant whose `Accept` header prefers `text/markdown` gets the page as `text/markdown; charset=utf-8`. An assistant that doesn't ask for Markdown still gets compact HTML, and so does any page that can't be converted cleanly or wouldn't get smaller. Browsers and crawlers still get the original.
 
+Some live assistants (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) send `Accept: text/html...` or `Accept: */*` instead of `Accept: text/markdown`. To serve Markdown to those three named readers even without `Accept: text/markdown` (unless their `Accept` explicitly refuses it with `text/markdown;q=0` or is malformed), also enable **`markdownForReaders: true`**: `MARQUE_MARKDOWN_FOR_READERS = "true"` on Cloudflare, `MarkdownForReaders=true` on AWS, `--markdown-for-readers` on Vercel static/overlay builds, or `markdownForReaders: true` in code on Vercel, Node.js, `marque/cache`, and custom Web handlers. It is off by default, requires `markdown: true`, and never applies to browsers, crawlers, or unnamed `markdownByAccept` clients.
+
 | Host | How to turn it on |
 | --- | --- |
 | [Cloudflare Workers](adapters/cloudflare/README.md) | `MARQUE_MARKDOWN = "true"` and `MARQUE_SITE_ORIGIN = "https://example.com"` |

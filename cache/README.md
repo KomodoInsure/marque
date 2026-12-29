@@ -64,15 +64,18 @@ compact page.
 ### With Markdown
 
 If your `transform` calls `optimize()` with `markdown: true`, create the cache with
-`markdown: true` as well. It is off by default. **This cache only ever holds HTML:**
+`markdown: true` as well. If you also pass `markdownForReaders: true` to `optimize()`,
+pass `markdownForReaders: true` to the cache too. Both are off by default. **This cache only ever holds HTML:**
 
-- A request whose `Accept` prefers Markdown bypasses the cache. It reads, stores and purges
-  nothing, and does not wait for or share another request's fetch.
+- A request whose `Accept` prefers Markdown bypasses the cache. With `markdownForReaders: true`,
+  a named reader whose `Accept` does not explicitly refuse Markdown (`text/markdown;q=0` or
+  malformed) also bypasses the cache. Bypassed requests read, store and purge nothing, and
+  do not wait for or share another request's fetch.
 - A Markdown page from `transform` is served but never stored; a stored HTML page stays if its ETag still matches and is superseded if the origin sent a newer version.
 - Pages stored before you turned the option on are safe to keep. They still go only to readers
   that take HTML, now with `Accept` in `Vary`.
 
-`Accept` is read by core's `prefersMarkdown()` (`core/negotiation.mjs`).
+`Accept` is read by core's `prefersMarkdown()` and `rejectsMarkdown()` (`core/negotiation.mjs`).
 
 ### One cache per format
 

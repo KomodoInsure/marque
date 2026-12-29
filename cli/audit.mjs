@@ -59,6 +59,9 @@ Input (exactly one):
 
 Options:
   --markdown           Also check the Markdown a reader can ask for
+  --markdown-for-readers
+                       With --markdown, serve Markdown to named readers even
+                       without Accept: text/markdown
   --markdown-by-accept With --markdown, also for clients that are not named readers
   --actions <file>     JSON array of the site's configured actions
   --user-agent <ua>    Reader User-Agent (default "${DEFAULT_USER_AGENT}")
@@ -89,7 +92,7 @@ Examples:
 const VALUE_OPTIONS = new Set([
   "urls", "sitemap", "dir", "url-origin", "actions", "user-agent", "concurrency", "max-urls", "timeout-ms", "max-bytes",
 ]);
-const FLAG_OPTIONS = new Set(["public", "markdown", "markdown-by-accept", "json", "emit-paths", "help"]);
+const FLAG_OPTIONS = new Set(["public", "markdown", "markdown-for-readers", "markdown-by-accept", "json", "emit-paths", "help"]);
 
 function parseOptions(argv) {
   const values = new Map();
@@ -154,7 +157,7 @@ function buildAuditPlan({ values, flags }) {
   const base = origin ?? new URL("/", DEFAULT_FILE_URL);
   const args = mode === "dir" ? ["--file=page.html", "--public", `--url=${base.href}`] : [base.href];
   for (const name of ["user-agent", "timeout-ms", "max-bytes"]) if (values.has(name)) args.push(`--${name}=${values.get(name)}`);
-  for (const name of ["markdown", "markdown-by-accept"]) if (flags.has(name)) args.push(`--${name}`);
+  for (const name of ["markdown", "markdown-for-readers", "markdown-by-accept"]) if (flags.has(name)) args.push(`--${name}`);
   return {
     mode,
     source: mode === "sitemap" ? parseSitemapSource(values.get("sitemap")) : values.get(mode),
@@ -611,7 +614,7 @@ async function runPlan(plan, io) {
     if (!(err instanceof TransportError)) throw err;
     return { ...report, error: { code: err.code, message: err.message }, nextAction: "Nothing was audited: fix the error above and re-run." };
   }
-  const { markdown, markdownByAccept } = plan.page;
+  const { markdown, markdownForReaders, markdownByAccept } = plan.page;
   const results = await mapLimit(pages, plan.concurrency, page => auditPage(plan, page, actions, io));
   const summaries = results.map(({ summary }) => summary).sort(rankPages);
   const counts = Object.fromEntries(VERDICTS.map(verdict => [verdict, summaries.filter(page => page.verdict === verdict).length]));
@@ -619,7 +622,7 @@ async function runPlan(plan, io) {
   Object.assign(report, {
     verdict,
     exitCode: EXIT_CODES[verdict],
-    options: { markdown, markdownByAccept, actions: actions !== undefined, concurrency: plan.concurrency, maxUrls: plan.maxUrls, maxBytes: plan.page.maxBytes },
+    options: { markdown, markdownForReaders, markdownByAccept, actions: actions !== undefined, concurrency: plan.concurrency, maxUrls: plan.maxUrls, maxBytes: plan.page.maxBytes },
     counts,
     totals: {
       rewritten: totalsOf(summaries, markdown),
