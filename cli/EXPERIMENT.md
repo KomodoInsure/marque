@@ -1,6 +1,6 @@
 # Compare a site change with `marque experiment`
 
-Can a buyer find the right next step, explain it accurately and stop before a purchase? Run the same tasks against two versions of a site. Set the minimum improvement and the mistakes you will never accept **before** collecting results. Marque compares the paired attempts locally. It never routes live traffic.
+`marque experiment` runs the same buyer tasks against two versions of a site (or matched session recordings) and compares completion locally, without touching live traffic. You declare the minimum net improvement and blocking guardrails in the plan **before** collecting results.
 
 ## Try it offline
 

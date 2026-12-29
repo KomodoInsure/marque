@@ -1,6 +1,6 @@
 # Integration demo and acceptance suite
 
-This folder contains the offline Kestrel sample site, the quickstart demo, and the shared cross-adapter acceptance suite. The default tests run against the real [`core/index.mjs`](../core/index.mjs) with Node 22+ and make no external network calls.
+This folder holds the tests that cross module boundaries: the shared acceptance suite for adapters, the end-to-end CLI and analytics tests, and the release checks. It also has a small demo and Kestrel, the fictional site that the demo and tests run against. The default tests run offline on Node 22+ against the real [`core/index.mjs`](../core/index.mjs).
 
 ## Quickstart demo
 
@@ -8,13 +8,13 @@ This folder contains the offline Kestrel sample site, the quickstart demo, and t
 node integration/demo.mjs
 ```
 
-`npm run demo` runs the same command. It finishes in well under a second, exits `0`, and opens no port. The output measures sample HTML bytes and preserved facts on the offline Kestrel fixture site across three checks.
+`npm run demo` runs the same command. It sends requests to the Kestrel site in process, without opening a port, and checks:
 
 - **Enrolled pages (`/pricing`, `/guides/migration`).** Compares browser bytes against `Claude-User/1.0` bytes, verifies every price, plan limit, canonical tag, and JSON-LD block stays intact, confirms `Cache-Control: private, no-store` and `Vary: User-Agent`, and checks that all stale headers and removable markup are gone.
 - **Excluded pages (`/app`, `/pricing-estimator`, `/old-pricing`, `/account`).** Confirms readers receive the exact origin response byte for byte.
 - **Shared cache isolation.** Runs `browser -> reader -> browser -> reader` and `reader -> browser -> reader` through an in-memory shared cache and confirms only the origin HTML is stored.
 
-This demo measures HTML markup reduction on fixture pages. There is no evidence that Marque increases citations.
+The byte counts describe these fixture pages. They don't predict savings on your site, and they say nothing about whether assistants cite a page more often.
 
 Pass `--serve [port]` to serve the same handler on `127.0.0.1` (port `4173` by default, or `0` for any free loopback port) so you can inspect responses with `curl`. Plain `demo.mjs` and automated tests never open a port.
 
@@ -30,14 +30,14 @@ Avoid `curl -I` when inspecting reader headers because `HEAD` bypasses optimizat
 
 ## Tests
 
-Requires Node 22 or newer, offline, with zero installs.
+These need Node 22 or newer and no installed packages.
 
 ```sh
 node --test integration/*.test.mjs   # integration folder only
 npm test                             # core/, cache/, analytics/, adapters/, and integration/
 ```
 
-Two opt-in suites need a real server binary, so `npm test` leaves them out. Each starts its own Redis or Valkey on a free local port and removes it afterward.
+Two more suites need a Redis or Valkey binary and aren't part of `npm test`. Each starts its own Redis or Valkey on a free local port and removes it afterward.
 
 ```sh
 export MARQUE_REDIS_BIN=redis-server                               # or valkey-server, as a name or path
@@ -60,7 +60,7 @@ npm run test:analytics:redis                                       # integration
 | `/old-pricing` | `301` redirect passed through untouched |
 | `/account` | Private signed-in page passed through untouched |
 
-`/app` and `/pricing-estimator` demonstrate why enrollment requires an explicit list of exact, reviewed paths.
+`/app` and `/pricing-estimator` are the reason enrollment takes a list of exact, reviewed paths.
 
 ## Layout
 

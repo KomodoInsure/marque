@@ -1,9 +1,6 @@
 # Durable analytics queue
 
-Buffers **accepted** analytics events, `marque.response.v1`, `marque.agent_observation.v1` and
-`marque.action.v1`, in a queue you run until your collector confirms them. The
-[Postgres outbox](#events-for-configured-actions) does not take `marque.action.v1`. A collector outage then does not drop them, up to the queue's capacity and
-retention limits. It is opt-in, and a failing queue never changes a served response.
+`marque/analytics/queue` buffers accepted analytics events (`marque.response.v1`, `marque.agent_observation.v1`, and `marque.action.v1`) in a queue you run until your collector confirms delivery. Collector outages won't drop queued events up to your queue's capacity and retention limits. Queueing is opt-in, and queue failures never affect served responses. (The [Postgres outbox](#events-for-configured-actions) does not accept `marque.action.v1`.)
 
 Events can still be lost:
 

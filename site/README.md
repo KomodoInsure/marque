@@ -1,6 +1,6 @@
 # The Marque site
 
-Marque's website: an overview, a playground, a setup configurator and a small demo page. It has no dependencies and no build step for local use. It also serves itself through Marque, so you can ask it for its own compact pages.
+This is Marque's own website: an overview, a playground, a setup configurator and a demo pricing page. It runs from the checkout with no dependencies and no build step, and its pages are served through Marque, so you can request the compact versions.
 
 ## Run it
 
@@ -61,7 +61,7 @@ vercel deploy --prebuilt --prod
 
 In this repository, [`.github/workflows/deploy-site.yml`](../.github/workflows/deploy-site.yml) automates the Vercel prebuilt deployment on every push to `main` (and via manual dispatch) using the `SITE_ORIGIN` repository variable and the `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` repository secrets.
 
-**A plain file host.** `site/dist/public` works for browsers, with `/playground` mapped to `playground.html` and `.mjs` sent as JavaScript. Nobody gets a compact copy there, and there is no `/api/plan-estimate`, so the home page's claims about itself would be false. Use it for a preview only.
+**A plain file host.** `site/dist/public` works for browsers, with `/playground` mapped to `playground.html` and `.mjs` sent as JavaScript. Use this for previews only. It serves no compact copies and has no `/api/plan-estimate`, so what the home page says about itself wouldn't be true.
 
 The tests run the Node.js server, the Worker over a stand-in for its asset binding, and the Vercel build. Run `node cli/check.mjs measure <url>` against any deployment to verify its live responses.
 

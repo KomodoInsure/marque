@@ -28,7 +28,7 @@ textarea{font:.8125rem/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 .option:has(:focus-visible){outline:3px solid var(--link);outline-offset:-3px}
 .option:has(:disabled){cursor:not-allowed;color:var(--muted)}
 .option:has(:disabled):hover{background:var(--surface)}
-.option img,.option .mark{width:1.5rem;height:1.5rem}
+.option img{width:1.5rem;height:1.5rem}
 .option.has-icon{grid-template-columns:auto auto 1fr}
 .option small{display:block;font-size:.875rem;line-height:1.35;color:var(--muted)}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}

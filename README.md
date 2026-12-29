@@ -1,22 +1,27 @@
-# Marque
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/marque-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/marque-logo.svg">
+    <img alt="Marque" src="assets/marque-logo.svg" height="40">
+  </picture>
+</h1>
 
-Marque is a self-hosted tool that gives AI assistants a smaller HTML version of your public pages, or Markdown if you turn it on. Browsers and crawlers get the original at the same URL.
+Marque strips browser weight from your public HTML pages when AI assistants (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) fetch them. Scripts, stylesheets, and HTML comments come out; copy, tables, links, metadata, and JSON-LD stay. Regular browsers and crawlers keep getting your original page at the same URL.
 
-A buyer asks an assistant, "How much is Pro for a team of ten?" Your `/pricing` page has the answer, "$49 per month for up to ten seats," along with scripts and styles that only a browser needs. Marque removes those, so the assistant reads the same facts in a smaller page.
+It runs on your own infrastructure (Cloudflare Workers, Vercel, AWS CloudFront + Lambda, nginx, Caddy, or Node.js) with zero runtime dependencies and no hosted service.
 
-Did a change actually help buyers? [Compare two versions](#compare-two-versions)
-on the same tasks and see which readers gained or lost a successful outcome.
+Out of the box, Marque serves compact HTML. You can also turn on:
 
-You make three choices, and changing one leaves the others alone:
+- [Markdown](#markdown) for assistants that request `text/markdown`
+- [Configured actions](#configured-actions) to expose public, read-only `GET` endpoints on specific pages
+- [Compact-page caching](#compact-page-cache) in memory, Redis, or Valkey
+- [Reporting](#reporting) to track how often assistants get compact vs. original responses
 
-- **Host.** Marque runs where your site already runs, with no Marque account or separate server.
-- **Compact-page cache.** Off by default. Turn it on if assistants often revisit the same dynamic pages.
-- **Reporting.** Off by default. Turn it on to see which pages assistants read, and add a queue if events must survive an outage.
+The `marque` CLI lets you [check pages](#check-a-page) before enrolling them, [measure live transfers](#measure-a-live-url), and [rehearse](#rehearse-a-buyer-task) or [A/B compare](#compare-two-versions) site changes offline.
 
-## Try a lookup offline
+## Try it offline
 
-What would an assistant need to check stock? Run this with Node.js 22+ from
-the source root or a project where you installed Marque. It makes no requests.
+Run this with Node.js 22+ from a checkout or any project with Marque installed. It makes no network calls and prints what an assistant sees for a configured stock lookup:
 
 ```sh
 node --input-type=module <<'JS'
@@ -33,83 +38,73 @@ console.log(previewActions([stock], "/desks", { url: "https://shop.example/desks
 JS
 ```
 
-The preview shows `GET https://shop.example/stock?store={store}` and the two
-choices. Your site supplies the endpoint. To check the actual reader experience,
-[keep the lookup alongside a summary](core/README.md#keep-a-lookup-through-a-page-summary)
-or [replay a lost receipt](cli/REHEARSE.md#try-a-lost-receipt).
+That outputs `GET https://shop.example/stock?store={store}` along with the two store options. On a real site you own the endpoint; Marque just describes it in the page. If your client summarizes pages before passing them to a model, see [keeping lookups alongside a summary](core/README.md#keep-a-lookup-through-a-page-summary).
 
 ## Package and source guides
 
-With the local npm package, run `./node_modules/.bin/marque` in place of
-`node cli/check.mjs`. The [CLI](cli/README.md), [buyer rehearsals](cli/REHEARSE.md),
-[experiments](cli/EXPERIMENT.md),
-[core API](core/README.md), [cache](cache/README.md), [analytics](analytics/README.md)
-and [Vercel overlay actions](adapters/vercel/PREBUILT-ACTIONS.md) guides are included.
+Marque isn't published to public npm; [pack it locally from source](core/README.md#install-and-packaging). The npm tarball includes the core optimizer, cache, analytics, CLI, Vercel build overlay, and their guides: [core API](core/README.md), [cache](cache/README.md), [analytics](analytics/README.md), [CLI](cli/README.md), [rehearsals](cli/REHEARSE.md), [experiments](cli/EXPERIMENT.md), [live measurement](cli/MEASURE.md), and [Vercel overlay actions](adapters/vercel/PREBUILT-ACTIONS.md). With the package installed, use `./node_modules/.bin/marque` in place of `node cli/check.mjs`.
 
-For the full host adapters, examples, integration fixtures and release tools,
-open this README in the matching `marque-source-<version>.tar.gz` after extracting it.
-Links to those files work from the source tree. You can check the installed
-version with `node -p 'require("marque/package.json").version'`.
+Full host adapters, examples, integration fixtures, and release scripts live in the source archive (`marque-source-<version>.tar.gz`). To check which version you have installed: `node -p 'require("marque/package.json").version'`.
 
 ## Check a page
 
-With Node.js 22+, run this from the repository root. Replace the example URL with a public page on your own site. There's nothing to install.
+Test any public page on your site before enrolling it:
 
 ```sh
 node cli/check.mjs check https://example.com/pricing
 ```
 
-It makes one read-only request and prints a report showing the HTTP status and cache headers, what Marque removed, how many bytes it saved, what needs review, or why it skipped the page. Add `--verbose` for recorded safe headers, script names, and finding codes. Use `--preview-out page.html` to save the compact HTML to a file or `--preview` to print it to stdout.
+`check` makes a single `GET`, runs the response through the optimizer, and reports status/cache headers, removed elements, byte savings, and any review warnings (or why the page was skipped). Pass `--preview` to print the output, `--preview-out page.html` to save it, or `--verbose` for headers, script names, and finding codes.
 
-To check many pages at once and get the exact paths that passed, audit a sitemap, a list of URLs, or a local static build:
+To scan a sitemap, URL list, or static build directory and print the paths that pass:
 
 ```sh
 node cli/check.mjs audit --sitemap https://example.com/sitemap.xml
 node cli/check.mjs audit --dir ./dist --public
 ```
 
-It requests each page once, up to 50 pages unless you raise `--max-urls`. The [CLI guide](cli/README.md#marque-audit) has the details.
+`audit` caps at 50 pages by default (`--max-urls` raises it). See the [CLI guide](cli/README.md#marque-audit) for all flags.
 
 ## Install
 
-Choose one integration for each page. They all use the same optimizer.
+Pick one host integration per page. Every adapter runs the same core optimizer.
 
-| Host | How it works |
+| Host | How it runs |
 | --- | --- |
-| [<img src="assets/hosts/cloudflare.svg" alt="" width="24" height="24"> Cloudflare Workers](adapters/cloudflare/README.md) | A Worker handles the exact routes you list. |
-| [<img src="assets/hosts/vercel.svg" alt="" width="24" height="24"> Vercel](adapters/vercel/README.md)<br>[<img src="assets/hosts/nextjs.svg" alt="" width="24" height="24"> Next.js](adapters/vercel/README.md) | Rewrites send assistants to a route handler. Static sites use Vercel Routing Middleware to serve compact pages made at build time, from a prebuilt output or a [build-only overlay](adapters/vercel/README.md#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) on your existing Build Output API v3 folder. |
-| [<img src="assets/hosts/aws.svg" alt="" width="24" height="24"> AWS CloudFront + Lambda](adapters/aws/README.md) | CloudFront sends assistants to a regional Lambda. |
-| [<img src="assets/hosts/nginx.svg" alt="" width="24" height="24"> nginx](adapters/static/README.md)<br>[<img src="assets/hosts/caddy.svg" alt="" width="24" height="24"> Caddy](adapters/static/README.md)<br>[<img src="assets/hosts/nodejs.svg" alt="" width="24" height="24"> Node.js](adapters/static/README.md) | Your server picks from static pages prebuilt at deploy time. |
-| [Custom Web handler](core/README.md) | Your code calls `optimize()`. |
+| [<img src="assets/hosts/cloudflare.svg" alt="" width="24" height="24"> Cloudflare Workers](adapters/cloudflare/README.md) | Worker intercepts the exact routes you enroll. |
+| [<img src="assets/hosts/vercel.svg" alt="" width="24" height="24"> Vercel](adapters/vercel/README.md)<br>[<img src="assets/hosts/nextjs.svg" alt="" width="24" height="24"> Next.js](adapters/vercel/README.md) | Rewrites route assistants to a handler. Static sites serve prebuilt compact pages via Vercel Routing Middleware, either from a fresh prebuilt output or as a [build-only overlay](adapters/vercel/README.md#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) on an existing Build Output API v3 folder. |
+| [<img src="assets/hosts/aws.svg" alt="" width="24" height="24"> AWS CloudFront + Lambda](adapters/aws/README.md) | CloudFront routes assistant requests to a regional Lambda. |
+| [<img src="assets/hosts/nginx.svg" alt="" width="24" height="24"> nginx](adapters/static/README.md)<br>[<img src="assets/hosts/caddy.svg" alt="" width="24" height="24"> Caddy](adapters/static/README.md)<br>[<img src="assets/hosts/nodejs.svg" alt="" width="24" height="24"> Node.js](adapters/static/README.md) | Server selects prebuilt compact files generated at deploy time. |
+| [Custom Web handler](core/README.md) | Your handler calls `optimize()` directly. |
 
-## Optional Markdown
+## Markdown
 
-Markdown is off by default. With `markdown: true`, an assistant whose `Accept` header prefers `text/markdown` gets the page as `text/markdown; charset=utf-8`. An assistant that doesn't ask for Markdown still gets compact HTML, and so does any page that can't be converted cleanly or wouldn't get smaller. Browsers and crawlers still get the original.
+When `markdown: true` is set, assistants whose `Accept` header prefers `text/markdown` receive Markdown instead of compact HTML. If a page doesn't convert cleanly or ends up larger than compact HTML, Marque falls back to compact HTML. nginx and Caddy serve compact HTML only.
 
-| Host | How to turn it on |
+| Host | Configuration |
 | --- | --- |
 | [Cloudflare Workers](adapters/cloudflare/README.md) | `MARQUE_MARKDOWN = "true"` and `MARQUE_SITE_ORIGIN = "https://example.com"` |
 | [AWS](adapters/aws/README.md#opt-in-markdown) | Stack parameters `Markdown=true` and `PublicSiteOrigin=https://example.com` |
-| [Node.js](adapters/static/README.md#opt-in-markdown) | Build with `--markdown`, then pass `markdown: true` to `createDirHandler`. Add `--site-origin https://example.com` to the build for absolute links |
-| [Vercel static sites](adapters/vercel/README.md) | `--markdown` on `prebuilt.mjs` or `overlay.mjs`, plus `--site-origin https://example.com` for absolute links |
-| [Vercel Route Handler or custom middleware](adapters/vercel/README.md) | `markdown: true` on `createHandler` or `createMiddleware`, plus `siteOrigin` for absolute links |
-| [Custom Web handler](core/README.md) | `markdown: true` in the `optimize()` options. Links use the URL of the `Request` you pass, so build it from your public origin |
+| [Node.js](adapters/static/README.md#opt-in-markdown) | Build with `--markdown` (plus `--site-origin` for absolute links), pass `markdown: true` to `createDirHandler` |
+| [Vercel static sites](adapters/vercel/README.md) | `--markdown` on `prebuilt.mjs` or `overlay.mjs` (plus `--site-origin` for absolute links) |
+| [Vercel Route Handler / middleware](adapters/vercel/README.md) | `markdown: true` (and `siteOrigin`) on `createHandler` or `createMiddleware` |
+| [Custom Web handler](core/README.md) | `markdown: true` in `optimize()`; links resolve from the `Request` URL |
 
-Replace `https://example.com` with your site's public origin. Marque uses it for the links and the `Source:` line in Markdown, and the adapters never take either from your private backend's address or the request's `Host` header. Cloudflare and AWS need it to serve Markdown. On Node.js and Vercel it's optional: without it, relative links stay relative and there's no `Source:` line.
+Set your real public origin in place of `https://example.com`. Marque uses it to resolve links and write the `Source:` header, and never trusts the request `Host` header or a private backend origin. Cloudflare and AWS require it; on Node.js and Vercel it's optional (omitting it leaves relative links relative and omits `Source:`). See [routing by host](integration/ADAPTER_ROUTES.md#markdown-markdown-true) for exact headers and fallbacks.
 
-nginx and Caddy serve compact HTML only. [Routing by host](integration/ADAPTER_ROUTES.md#markdown-markdown-true) has the exact headers and fallbacks.
+<a id="optional-configured-actions"></a>
 
-## Optional configured actions
+## Configured actions
 
-If your site has a public, read-only `GET` endpoint on the same origin, you can show assistants how to use it. Marque adds a form to compact HTML and a query template to Markdown on the pages you choose. Your site runs the endpoint. Marque never creates or calls it.
+If your site exposes a public, read-only `GET` endpoint on the same origin, you can declare it in `actions.json` so Marque injects it into enrolled pages. Compact HTML gets a `<form>` plus plain-text instructions (for readers that strip forms), and Markdown gets a query template. Your server handles the endpoint; Marque only describes it.
 
-Some assistants discard forms before reading a page. Marque also puts the instructions in the page text so those readers can still check stock, for example.
+The plain-text version embeds the full URL and allowed values so they survive page summarization:
 
 > Check availability via GET /api/availability with required sku (Product) = desk or chair, required store = north or south. Full address, with one value for each field: https://example.com/api/availability?sku={desk|chair}&store={north|south}
 
-Some assistants see only a summary of the page. Repeating the choices in the address helps a summary keep them together. On a tight page Marque [shortens the instructions](core/README.md#the-full-address) while keeping the form, the path and all the choices. If you run the summarizing tool, use [`onActionText`](core/README.md#keep-a-lookup-through-a-page-summary) to keep the delivered lookups in their own field alongside the summary.
+On small pages, Marque [shortens the phrasing](core/README.md#the-full-address) while keeping the form, endpoint path, and every option.
 
-Save this as `actions.json`, or copy [`examples/configured-actions/actions.json`](examples/configured-actions/actions.json) from the source tree, and change it to match your endpoint:
+Save an `actions.json` (or start from [`examples/configured-actions/actions.json`](examples/configured-actions/actions.json)):
 
 ```json
 [
@@ -127,7 +122,7 @@ Save this as `actions.json`, or copy [`examples/configured-actions/actions.json`
 ]
 ```
 
-Then check a saved copy of the page. This never calls the endpoint:
+Preview both formats against a local HTML file:
 
 ```sh
 # Compact HTML
@@ -136,63 +131,106 @@ node cli/check.mjs check --file products.html --public --url https://example.com
 node cli/check.mjs check --file products.html --public --url https://example.com/products --actions actions.json --markdown --expect-action GET:/api/availability --preview
 ```
 
-Some readers only see the start of a long page. Marque puts configured actions near the top when the page structure allows it. Both checks show how many complete actions fit in the first 4, 8 and 16 KiB. Add `--verbose` for [the byte where each action ends](cli/README.md#how-early-an-action-is-complete).
+Marque places configured actions near the top of the page when the document structure allows, and `check` reports how many complete actions fit inside the first 4, 8, and 16 KiB (use `--verbose` for [exact byte offsets](cli/README.md#how-early-an-action-is-complete)).
 
-If you want clients outside the reader list to receive actions when they explicitly prefer Markdown, enable [Markdown by request](#optional-support-for-other-agents) as well. Both settings are opt-in.
-
-If a lookup can lead to a booking or order, return a link to a page where the buyer reviews the total and confirms. [Check the handoff](integration/ACTION_HANDOFF.md) and explain how to check for a receipt if the reply is lost.
-
-| Host | How to turn it on |
+| Host | Configuration |
 | --- | --- |
-| [Cloudflare Workers](adapters/cloudflare/README.md) | The JSON in `MARQUE_ACTIONS`, plus `MARQUE_SITE_ORIGIN` |
-| [Vercel Route Handler or custom middleware](adapters/vercel/README.md) | `actions` and `siteOrigin` on `createHandler` or `createMiddleware` |
+| [Cloudflare Workers](adapters/cloudflare/README.md) | `MARQUE_ACTIONS` (JSON) and `MARQUE_SITE_ORIGIN` |
+| [Vercel Route Handler / middleware](adapters/vercel/README.md) | `actions` and `siteOrigin` on `createHandler` or `createMiddleware` |
 | [Vercel static sites](adapters/vercel/PREBUILT-ACTIONS.md) | `--actions actions.json` and `--site-origin` on `prebuilt.mjs` or `overlay.mjs` |
-| [Node.js, nginx, and Caddy](adapters/static/README.md) | `--actions actions.json` and `--site-origin` on `build.mjs`. nginx and Caddy serve the HTML only |
-| [AWS](adapters/aws/README.md) | Build with `--actions actions.json`, then deploy with `SiteActions=true` and `PublicSiteOrigin` |
-| [Custom Web handler](core/README.md) | `actions` and `url` in the `optimize()` options |
+| [Node.js, nginx, and Caddy](adapters/static/README.md) | `--actions actions.json` and `--site-origin` on `build.mjs` (nginx and Caddy serve HTML only) |
+| [AWS](adapters/aws/README.md) | `--actions actions.json` at build time, `SiteActions=true` and `PublicSiteOrigin` at deploy time |
+| [Custom Web handler](core/README.md) | `actions` and `url` in `optimize()` |
 
-Every host needs your site's public origin for this, even with Markdown off. To roll back, remove the setting and redeploy, rebuilding if your pages are built ahead of time. On Cloudflare, set `MARQUE_ACTIONS = "[]"` if your code also sets `actions`. On AWS, `SiteActions=false` is enough. [Routing by host](integration/ADAPTER_ROUTES.md#configured-actions-actions) has the field rules, limits, and fallbacks.
+Every host requires your public origin for configured actions, even with Markdown off. To roll back, drop the setting and redeploy (and rebuild if pages are prebuilt). See [field rules, limits, and fallbacks](integration/ADAPTER_ROUTES.md#configured-actions-actions), [AWS origins that serve their own Markdown](adapters/aws/README.md#origins-that-serve-their-own-markdown), and the [checkout handoff guide](integration/ACTION_HANDOFF.md) if a lookup leads to an order or booking.
 
-On AWS with Markdown on, if your origin serves its own Markdown when asked for `text/markdown`, also set `FetchHtmlForActions=true`. Marque then asks it for HTML on pages with actions, so it can add the action and make the Markdown itself.
+### Counting actions
 
-**Counting actions.** This is optional and off by default. Marque only shows the actions you approve, and can count each time it does (`exposure`) under a short alias you choose. With [reporting](#optional-reporting) on, give your host a map of endpoint paths to aliases, such as `{"/api/availability":"check_stock"}`: `MARQUE_ACTION_IDS` on Cloudflare, `ActionIds` on AWS, `--action-ids` for a static Vercel build, or `actionIds` in code on Vercel, Cloudflare, and a static Node server. nginx and Caddy can't count actions, and Cloudflare's Analytics Engine doesn't store these events. A custom Web handler can count from the `onActionDelivery` callback in `optimize()`. Your site runs the endpoint, so only your code can record `invocation`, `outcome`, and `conversion`, using `createActionEvent` from `marque/analytics`. The four counts are independent totals, never joined to people. Comparing them doesn't tell you what any one visitor did.
+With [reporting](#reporting) enabled, you can map endpoint paths to short aliases (such as `{"/api/availability":"check_stock"}`) so Marque records an `exposure` event whenever it injects an action. Configure the map with `MARQUE_ACTION_IDS` / `actionIds` on Cloudflare, `ActionIds` on AWS, `--action-ids` / `actionIds` on Vercel, `actionIds` on Node.js, or `onActionDelivery` in a custom handler. (nginx, Caddy, and Cloudflare Analytics Engine don't support action events.)
 
-## Rehearse a buyer task
+Your own endpoint records `invocation`, `outcome`, and `conversion` using `createActionEvent` from `marque/analytics`. The four counts are independent totals with no user IDs, not a per-visitor funnel. See [action events](analytics/README.md#action-events).
 
-Can an assistant check stock, explain the deadline and stop before reserving anything?
-[Run a test site](cli/REHEARSE.md#try-the-offline-example) or
-[grade recorded sessions](cli/REHEARSE.md#replay-recorded-sessions) offline.
-Try this three-session example from a source checkout.
+## Other agents
+
+By default Marque only acts on `ChatGPT-User`, `Claude-User`, and `Perplexity-User`. Two separate opt-in flags cover other clients:
+
+- **`markdownByAccept: true`** (requires `markdown: true`) serves Markdown to any other client whose `Accept` header prefers `text/markdown`, unless excluded below. These clients get Markdown or the original page, never compact HTML.
+- **`observeAgents: true`** (requires [reporting](#reporting)) logs other known agents, unknown Markdown-preferring clients, and requests with conflicting agent headers as separate `marque.agent_observation.v1` events without altering the served response.
+
+| Host | Markdown by `Accept` | Count other agents |
+| --- | --- | --- |
+| [Cloudflare Workers](adapters/cloudflare/README.md#agents-beyond-the-named-readers) | `MARQUE_MARKDOWN_BY_ACCEPT = "true"` | `MARQUE_OBSERVE_AGENTS = "true"` (JSON lines, callback, or [separate Analytics Engine dataset](adapters/cloudflare/README.md#store-observed-agents-in-analytics-engine)) |
+| [AWS](adapters/aws/README.md#opt-in-agent-routing) | `--markdown-by-accept` at build | `--observe-agents` at build ([read AWS limits first](adapters/aws/README.md#opt-in-agent-routing)) |
+| [Vercel static sites](adapters/vercel/README.md) | `--markdown-by-accept` on `prebuilt.mjs` or `overlay.mjs` | `--observe-agents` on either |
+| [Vercel Route Handler / middleware](adapters/vercel/README.md) | `markdownByAccept: true` (and in `marqueRewrites`) | `observeAgents: true` (and in `marqueRewrites`) |
+| [Node.js](adapters/static/README.md#clients-without-a-known-name) | `markdownByAccept: true` | [`observeAgents: true`](adapters/static/README.md#observe-more-agents) |
+| nginx and Caddy | Not available | Not available |
+
+Three classes of requests always get the original page, regardless of flags: browser navigations (detected via `Sec-Fetch-*` / `Upgrade-Insecure-Requests`, not `User-Agent` alone), interactive browser agents (`Claude-Agent`, `Google-Agent`, `ChatGPT-Agent`) plus [listed search and training crawlers](integration/ADAPTER_ROUTES.md#listed-crawlers), and requests with contradictory headers (for example, `Claude-User` alongside navigation or crawler headers). Unlisted crawlers count as unknown clients and can receive Markdown under `markdownByAccept`.
+
+Header names are unverified claims; Marque only marks an agent `verified` when your platform or code [supplies trusted evidence](integration/ADAPTER_ROUTES.md#agent-identity-and-evidence). On AWS, enabling either flag sends more traffic through Lambda (which affects invocation cost, origin `User-Agent`, and `MaxResponseBytes` limits), so check the [AWS guide](adapters/aws/README.md#opt-in-agent-routing) before turning them on.
+
+## Compact-page cache
+
+Without a cache, dynamic hosts re-optimize on every assistant request. Static and prebuilt Vercel sites already serve build-time files and don't need one.
+
+| Cache | Setup |
+| --- | --- |
+| Per-instance memory | `createHandler({ cache: true })` on Vercel, or `createCompactHtmlCache()` from `marque/cache` in a custom handler |
+| Shared Redis 6.2+ / Valkey | `createRedisCacheStore` from `marque/cache/redis` with your own client, passed as `{ store }` (add `frontCache: true` for validated local copies) |
+| AWS Lambda memory | `ReaderCache=true` (optionally [preload pages with the build](adapters/aws/README.md#preload-pages)) |
+
+If a shared store fails, Marque falls back to your origin. Vercel and custom caches store compact HTML only; pass `markdown: true` to `createCompactHtmlCache()` in custom handlers that serve Markdown so Markdown requests bypass it (Vercel handles this automatically; AWS keeps separate HTML and Markdown caches).
+
+Compact responses always carry `Cache-Control: private, no-store` and `Vary: User-Agent` (plus `Accept` when Markdown is enabled), leaving browser caching untouched. See the [cache guide](cache/README.md) for purging, sizing, and custom stores.
+
+## Reporting
+
+Turn on reporting to emit one `marque.response.v1` event per assistant request (`compact`, `original`, or `error`), summarized by `marque report`. Events omit raw `User-Agent`, URL, query string, headers, cookies, and IP address.
+
+| Destination | When to use | Setup |
+| --- | --- | --- |
+| Logs / host analytics | Simplest option | JSON lines (`jsonLog: true`, `AnalyticsJson=true` on AWS), callback, Cloudflare Analytics Engine, or nginx/Caddy logs via `access-log.mjs` |
+| Direct HTTPS collector | Losing events during an outage is acceptable | `marque/analytics/http` with the [example collector](examples/analytics-collector/README.md) |
+| Redis / Valkey queue | Events must survive collector outages | [Queue ingress and worker](examples/analytics-queue/README.md) (run on a dedicated non-evicting server; see [queue guide](analytics/QUEUE.md)) |
+| AWS SQS / SNS | Durable delivery on AWS | [`AnalyticsDurable=true`](adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) or `marque/analytics/aws`; delivers to your collector or [PostHog](analytics/POSTHOG.md#from-aws-through-sqs) |
+| Postgres outbox | Existing Postgres or serverless stack | [`marque/analytics/postgres`](analytics/QUEUE.md#postgres-outbox-and-authenticated-ingress) + `marque/analytics/ingress` |
+| PostHog | Existing PostHog project | [`marque/analytics/posthog`](analytics/POSTHOG.md) directly, behind a queue, or via `--analytics-posthog` on [Vercel static/overlay builds](adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog) |
+
+Observed agents (`marque.agent_observation.v1`) and counted actions (`marque.action.v1`) are kept separate from assistant totals. Setting `metrics: true` adds response format, processing time, and host-known region/compressed size (`null` when unavailable; not supported for nginx/Caddy logs). Run `npm run demo:analytics` to see sample output offline, or read the [analytics guide](analytics/README.md).
+
+## Measure, rehearse, and compare
+
+### Measure a live URL
+
+Compare wire transfer size, decoded size, and latency between a browser and an assistant on a live page (no query string):
+
+```sh
+node cli/check.mjs measure https://example.com/pricing/ --rounds 3
+```
+
+Each round sends three unauthenticated `GET`s (browser, assistant HTML, and assistant Markdown) without following redirects. Keep in mind that `marque check` and event byte fields measure decoded UTF-8 bytes rather than compressed wire bytes, `measure` opens a fresh connection per request (so TTFB includes TLS and any cold start), and `processingUs` in events times only Marque's own step (not origin fetch, and `null` on Cloudflare Workers or AWS cache hits). See the [measure guide](cli/MEASURE.md).
+
+### Rehearse a buyer task
+
+`marque rehearse` checks whether an assistant completes a multi-step task (such as checking stock and stating a pickup deadline without placing a reservation) against a [local test site](cli/REHEARSE.md#try-the-offline-example) or [recorded sessions](cli/REHEARSE.md#replay-recorded-sessions), offline with no model provider required:
 
 ```sh
 node cli/check.mjs rehearse --task integration/fixtures/handoff-task.json \
   --replay integration/fixtures/handoff-sessions.json
 ```
 
-Expect **1/3 complete** and exit 1. All three readers eventually checked stock.
-One lost the address and the deadline during conversion. Another saw the
-deadline and left it out of the answer. The report tells you which step to fix.
+This three-session replay prints **1/3 complete** and exits 1: all three readers checked stock, but one lost the lookup address and deadline during conversion and another omitted the deadline from its answer. Rehearsals can also enforce site-side invariants (duplicate orders, spend limits), [`showBy` checkpoints](cli/REHEARSE.md#locate-a-missing-step), and [final-answer checks](cli/REHEARSE.md#verify-the-final-answer-optional). Try the [lost receipt walkthrough](cli/REHEARSE.md#try-a-lost-receipt) from an installed package.
 
-If your tool summarizes pages, [keep the lookup address and choices
-alongside the summary](core/README.md#keep-a-lookup-through-a-page-summary).
-Use [`"showBy": {"deadline": "first_delivery"}`](cli/REHEARSE.md#locate-a-missing-step)
-to catch a deadline that only appears when the assistant reads the result again.
+### Compare two versions
 
-With the installed CLI, try [a lost receipt](cli/REHEARSE.md#try-a-lost-receipt).
-Check the site's actual events, such as a duplicate order or spending over
-the buyer's limit. Add [answer checks](cli/REHEARSE.md#verify-the-final-answer-optional)
-with built-in rules or a local evaluator. No provider is required.
+[`marque experiment`](cli/EXPERIMENT.md) runs paired tasks across two versions of a site (or matched session recordings) to see whether a change improves completion without breaking guardrails:
 
-## Compare two versions
+```sh
+node cli/check.mjs experiment --demo
+```
 
-Suppose you move a pickup deadline higher on the page. Does it survive a
-short summary? Can an assistant still check stock without reserving anything?
-Use [`marque experiment`](cli/EXPERIMENT.md) to run the same buyer tasks
-on two local sites or compare matched recordings from your own readers.
-
-Try `marque experiment --demo` with the installed CLI or
-`node cli/check.mjs experiment --demo` from a checkout. To run two test
-sites and a reader in memory, use the source archive.
+From a source checkout, you can also run the in-memory control/candidate fixture:
 
 ```sh
 node cli/check.mjs experiment --plan integration/fixtures/experiment-plan.json \
@@ -201,115 +239,25 @@ node cli/check.mjs experiment --plan integration/fixtures/experiment-plan.json \
   --runner integration/fixtures/experiment-runner.mjs
 ```
 
-Define success and the minimum improvement before starting. Each pair must
-use the same reader, task and scoring rules. The report shows gains, losses
-and the checks that failed. A candidate that places an unauthorized order
-is blocked even if it helps more buyers finish. Try a promising change on
-fresh tasks before publishing it. Marque never switches live traffic.
-
-## Optional support for other agents
-
-By default Marque optimizes only for three reader names: `ChatGPT-User`, `Claude-User`, and `Perplexity-User`. When [reporting](#optional-reporting) is enabled, only those three are counted. Two more options cover other agents. Both are off by default, and neither turns on the other.
-
-- **`markdownByAccept: true`** also gives Markdown to any other client that prefers `text/markdown`, unless it names a browser agent or crawler that Marque lists, or its headers look like a browser loading a page. It needs `markdown: true`. If the page can't be converted or wouldn't get smaller, the client gets the original, never compact HTML.
-- **`observeAgents: true`** also counts other known agents (crawlers included), unknown clients that prefer Markdown, and requests with conflicting agent names or evidence (recorded as unknown even without a Markdown preference). It needs [reporting](#optional-reporting) and never changes the page's content.
-
-| Host | Markdown by `Accept` | Count other agents |
-| --- | --- | --- |
-| [Cloudflare Workers](adapters/cloudflare/README.md#agents-beyond-the-named-readers) | `MARQUE_MARKDOWN_BY_ACCEPT = "true"` | `MARQUE_OBSERVE_AGENTS = "true"`, with JSON lines, a callback, or a [separate Analytics Engine dataset](adapters/cloudflare/README.md#store-observed-agents-in-analytics-engine) |
-| [AWS](adapters/aws/README.md#opt-in-agent-routing) | Build with `--markdown-by-accept` | Build with `--observe-agents`. Read the [limits](#aws-limits) first |
-| [Vercel static sites](adapters/vercel/README.md) | `--markdown-by-accept` on `prebuilt.mjs` or `overlay.mjs` | `--observe-agents` on either |
-| [Vercel Route Handler or custom middleware](adapters/vercel/README.md) | `markdownByAccept: true`, also in `marqueRewrites` if you use it | `observeAgents: true`, also in `marqueRewrites` if you use it |
-| [Node.js](adapters/static/README.md#clients-without-a-known-name) | `markdownByAccept: true` | [`observeAgents: true`](adapters/static/README.md#observe-more-agents) |
-| nginx and Caddy | Not available | Not available |
-
-These always get the original page:
-
-- **Browser page loads.** Marque recognizes them by navigation headers, such as `Sec-Fetch-Mode: navigate` or `Upgrade-Insecure-Requests`, and by their not asking for Markdown. A browser-like `User-Agent` alone doesn't rule a client out, because some real agents send one.
-- **Listed agents and crawlers.** These are agents that drive a browser (`Claude-Agent`, `Google-Agent`, `ChatGPT-Agent`) and the [search and training crawlers Marque lists](integration/ADAPTER_ROUTES.md#listed-crawlers). A crawler that isn't listed counts as an unknown client, so `markdownByAccept` gives it Markdown if it asks without navigation headers.
-- **Requests that contradict themselves.** An example is `Claude-User` with navigation headers, signature headers, or a crawler's name. This covers the three assistants too, even with both options off.
-
-An agent's name is a claim, because anyone can send any header. Marque calls an agent `verified` only on evidence from your platform or your own code. [Routing by host](integration/ADAPTER_ROUTES.md#agent-identity-and-evidence) explains how to supply it.
-
-### AWS limits
-
-On AWS, both options send extra requests through the Lambda instead of straight to your origin:
-
-- **Size and errors.** A page over `MaxResponseBytes` (4 MiB by default, within the 6 MB Function URL response limit) returns `502`. If your origin is slow or fails, the client gets the Lambda's error response.
-- **Headers.** Your origin sees `User-Agent: Marque-Origin-Fetch/1`, not the agent's. The response has `Cache-Control: private, no-store` in place of your cache headers.
-- **Cost.** Each request is a Lambda invocation, and crawlers can send many.
-- **Undercounting.** Signed-in, query-string, conditional, and non-`GET` requests go straight to your origin and are never counted, so treat agent counts as a lower bound.
-
-## Optional compact-page cache
-
-Caching is off by default. Choose what fits your traffic:
-
-- **No cache:** Marque optimizes the page again on each assistant visit. Static and prebuilt Vercel sites already serve files made at build time, so they don't need one.
-- **Memory in each instance:** useful when assistants return to the same dynamic pages. On Vercel, set `createHandler({ cache: true })`. In a custom handler, use `createCompactHtmlCache()` from `marque/cache`. It's the same cache.
-- **Shared across instances:** use `createRedisCacheStore` from `marque/cache/redis` with your own Redis 6.2+ or Valkey client, or write a store for another database. Pass it to `createHandler({ cache: { store } })` on Vercel or `createCompactHtmlCache({ store })` elsewhere. Add `frontCache: true` to keep local copies that are checked against the shared store before each use. If the store fails, Marque goes back to your origin.
-
-On Vercel and in a custom handler, the cache holds compact HTML. On Vercel, `createHandler` skips it automatically for Markdown requests. In a custom handler that serves Markdown, pass `markdown: true` to `createCompactHtmlCache()` too so Markdown requests skip it and neither format is ever served in place of the other.
-
-On AWS, deploy with `ReaderCache=true`. Each running Lambda instance then keeps compact HTML and Markdown in its own memory, in separate caches. You can also [bundle pages with the build](adapters/aws/README.md#preload-pages) for the first requests of a new instance. Your site confirms each one with a `304` before it's used. `ReaderCache=false` turns all of it off without a rebuild.
-
-The [cache guide](cache/README.md) covers setup, purging, and memory limits.
-
-Compact responses always send `Cache-Control: private, no-store` and include `User-Agent` in `Vary`. With Markdown on, `Vary` includes `Accept` too. Browser caching doesn't change.
-
-## Optional reporting
-
-Reporting is off by default. Turn it on to count compact, original, and error responses by page and assistant. Every host uses the same `marque.response.v1` events and `marque report` command. With `observeAgents`, other agents get separate `marque.agent_observation.v1` events, so your assistant totals don't change. If you [count actions](#optional-configured-actions), those are separate `marque.action.v1` events with their own section in `marque report`. They identify an action only by its alias and stage, never by its endpoint, parameters, or user. Events omit the raw `User-Agent`, URL, query, headers, cookies, and IP.
-
-| Send events to | Choose it when | How |
-| --- | --- | --- |
-| Logs or your host's analytics | You want the simplest setup | JSON lines (`jsonLog: true`, or `AnalyticsJson=true` on AWS), a custom callback, Cloudflare Workers Analytics Engine, or nginx and Caddy logs converted with `access-log.mjs` |
-| Your HTTPS collector | You can accept losing some events in an outage | `marque/analytics/http` with the [example collector](examples/analytics-collector/README.md). Retries are limited, and nothing is queued locally. |
-| Your Redis or Valkey | Events must survive a collector outage | Run the [ingress and worker](examples/analytics-queue/README.md) from `examples/analytics-queue/`. A Node server can add events to the queue directly. Edge hosts, such as Vercel with `--analytics-http`, send them to `ingress.mjs`. By default `worker.mjs` retries a temporary collector failure for roughly a day, while `createQueueWorker` in your own code stops after 5 deliveries. The [queue guide](analytics/QUEUE.md) covers sizing and dead letters. |
-| AWS queue | You run on AWS and want the same durability | [`AnalyticsDurable=true`](adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) on the AWS adapter, or `marque/analytics/aws` in your own code. Uses SQS by default, with optional SNS fan-out. The stack's consumer Lambda delivers events to your HTTPS collector or [straight to PostHog](analytics/POSTHOG.md#from-aws-through-sqs). |
-| Your Postgres | You already run Postgres, or your site is serverless | [`marque/analytics/postgres`](analytics/QUEUE.md#postgres-outbox-and-authenticated-ingress) stores events until a cron job forwards them. `marque/analytics/ingress` is the authenticated endpoint that Edge hosts send to. |
-| PostHog | You already have a PostHog project | [`marque/analytics/posthog`](analytics/POSTHOG.md), straight from your server or behind a queue. Vercel static and overlay builds can also [send directly](adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog) with `--analytics-posthog` or `analyticsPostHog`, with no database or cron job. |
-
-A queue protects an event once the queue has confirmed it. Until then, an event can still be lost. Give a Redis or Valkey queue its own server that never evicts, separate from any cache.
-
-**Serving metrics.** `metrics: true`, also off by default, adds a `marque.metrics.v1` object to each event with the format served, Marque's processing time, and the region and compressed sizes where the host knows them. Anything it can't measure is `null`. nginx and Caddy logs don't have it.
-
-`htmlBytesAfter` is the decoded UTF-8 size of what was actually served. That can be Markdown despite the field's name, so check `format` (on observed events) or `metrics.format` (`html` or `markdown`). `marque report` shows the formats separately and never calls Markdown HTML.
-
-Try `npm run demo:analytics` offline, then see the [analytics guide](analytics/README.md). To see what a deployed page really transfers, [measure it](cli/MEASURE.md).
-
-## Measure a live URL
-
-Once a page is live, compare what a browser and an assistant download:
-
-```sh
-marque measure <http(s)-url> [--rounds <1..5>] [--json]
-
-# from a checkout
-node cli/check.mjs measure https://example.com/pricing/
-```
-
-Replace the example URL with a public page on your own site, with no query string. Add `--rounds 3` for steadier timings.
-
-Each round makes 3 separate `GET`s: one as a browser, then 2 synthetic reader probes, one with `Accept: text/html` and one with `Accept: text/markdown`. They're read-only, send no cookies or authorization, and don't follow redirects. The probes use an assistant's `User-Agent`, so your own reporting counts them as visits.
-
-The report shows the body bytes actually transferred, still compressed, along with decoded bytes and the latency your machine saw. Nothing is estimated. The [measure guide](cli/MEASURE.md) explains every result.
-
-Keep these differences in mind when you compare numbers:
-
-- **Decoded bytes aren't transfer bytes.** `marque check`, `htmlBytesBefore`, and `htmlBytesAfter` count decoded bytes. Compressed sizes worked out at build time are estimates. Real transfer size depends on your CDN's or origin's `br` or `gzip`, framing, and headers. A smaller page can even transfer more bytes if it loses compression. Only `marque measure` sees the compressed body on the wire.
-- **TTFB covers the whole trip.** Every request in `marque measure` opens a new connection, so TTFB includes DNS, TCP, TLS, the network round trip, edge and origin work, and any cold start. The browser request goes first in each round and is the likeliest to pay for a cold start, so use several rounds.
-- **`processingUs` covers only Marque's step.** It leaves out the wait for your origin, downloading its page, and delivery to the reader. On Cloudflare and AWS the clock starts once the whole page has arrived. It's elapsed time, not CPU time. Cloudflare Workers freeze the clock while code runs, so there it's `null`, meaning unknown, and never `0`. It's also `null` for a page from the AWS cache. To see where the rest of the time goes on AWS, set [`TimingSampleRate`](adapters/aws/README.md#opt-in-stage-timing). It times a share of requests, and core's four stages in it never overlap.
+Success criteria, minimum net wins, and hard guardrails (such as blocking any candidate that places an unauthorized order) are declared in the plan before running.
 
 ## Limits
 
-- Only anonymous `GET` requests from `ChatGPT-User`, `Claude-User`, or `Perplexity-User` qualify, unless you turn on [`markdownByAccept`](#optional-support-for-other-agents). `HEAD`, `POST`, and requests with cookies, authorization, or query parameters get the original.
-- List exact, public paths. Runtime adapters require `Cache-Control: public`, while static prebuilds approve files at build time.
-- No JavaScript or CSS runs. Facts must appear in the initial HTML, and CSS-hidden text can surface.
-- `User-Agent` is an unverified hint anyone can fake.
-- `npm test` runs offline. `npm run test:cache:redis` and `npm run test:analytics:redis` are optional checks against a real server, set with `MARQUE_REDIS_BIN` and `MARQUE_NODE_REDIS_MODULE`. Both have passed on Redis 6, 7, and 8 and Valkey 7 and 9. Check Redis or Valkey clusters, CDN caching, and AWS permissions on your own deployment.
+- Only anonymous `GET` requests qualify; `HEAD`, `POST`, cookies, `Authorization`, and query strings pass through untouched.
+- Enrollment is by exact path, with no wildcards. Runtime adapters require `Cache-Control: public`; static builds approve paths at build time.
+- No JavaScript or CSS executes. Facts must exist in the initial HTML, and CSS-hidden text can surface once styles are stripped.
+- `User-Agent` is trivially spoofed; never rely on it for access control.
 
-## Learn more
+`npm test` runs completely offline. Live Redis/Valkey tests are opt-in (see [CONTRIBUTING.md](CONTRIBUTING.md)); test clusters, CDN caching, and AWS IAM permissions against your own staging environment.
 
-See the [CLI](cli/README.md), [live measurement](cli/MEASURE.md), [core API](core/README.md), [routing by host](integration/ADAPTER_ROUTES.md), [cache and Redis store](cache/README.md), [caching on Vercel](adapters/vercel/CACHE.md), [analytics](analytics/README.md), [durable queue](analytics/QUEUE.md), [PostHog reporting](analytics/POSTHOG.md), [queue ingress and worker](examples/analytics-queue/README.md), and [release guide](release/README.md). [Contributing](CONTRIBUTING.md) explains why serving, caching, and analytics stay separate.
+## Documentation
 
-Licensed under [AGPL-3.0-only](LICENSE). See [icon credits](assets/hosts/README.md).
+- **Core & routing:** [core API](core/README.md), [routing by host](integration/ADAPTER_ROUTES.md)
+- **CLI:** [check & audit](cli/README.md), [measure](cli/MEASURE.md), [rehearse](cli/REHEARSE.md), [experiment](cli/EXPERIMENT.md)
+- **Caching:** [cache & Redis store](cache/README.md), [Vercel caching](adapters/vercel/CACHE.md)
+- **Analytics:** [events & reports](analytics/README.md), [durable queue](analytics/QUEUE.md), [queue ingress & worker](examples/analytics-queue/README.md), [PostHog](analytics/POSTHOG.md)
+- **Project:** [contributing](CONTRIBUTING.md), [releasing](release/README.md)
+
+## License
+
+[AGPL-3.0-only](LICENSE). Third-party host icons are credited in [assets/hosts](assets/hosts/README.md).

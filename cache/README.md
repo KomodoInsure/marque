@@ -1,16 +1,14 @@
 # Marque cache
 
-Keeps compact pages, so a repeat visit by an AI reader needs neither a fetch of the
-original page nor another `optimize()` run.
+`marque/cache` caches compact pages so repeat visits from an AI reader skip both the
+origin fetch and another `optimize()` run. It uses standard Web APIs only, has no
+dependencies, and isn't tied to a host. Pages stay in per-instance memory unless you pass
+a shared store.
 
-- **It follows the origin's headers.** A page is stored only when its own
-  `Cache-Control` says a shared cache may store it. Anything ambiguous is served, not
-  stored.
-- **It never serves an expired page on its own authority.** The origin confirms it with a
-  `304` first, and origin errors reach the reader.
-- **It runs anywhere.** Standard Web APIs only, no dependencies and nothing specific to a
-  host.
-- **Sharing is opt-in.** Pages live in each instance's memory until you pass a store.
+The origin's headers decide what is stored. A page is kept only when its own `Cache-Control`
+says a shared cache may store it, and anything ambiguous is served without being stored. Once
+a page expires, the origin has to confirm it with a `304` before it's served again. Origin
+errors reach the reader.
 
 | Import | What it is |
 |---|---|
