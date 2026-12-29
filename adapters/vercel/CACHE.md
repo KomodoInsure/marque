@@ -155,7 +155,7 @@ Responses to readers do not change, and a `304` must still meet [every condition
 
 ## What is stored, and for how long
 
-The origin's response must be a `200` that core can optimize, with `Cache-Control: public`. It is not stored if any of these apply:
+The origin's response must be a `200` that core can optimize, with `Cache-Control: public` or a positive `s-maxage`. It is not stored if any of these apply:
 
 - `private`, `no-store` or `no-transform` in `Cache-Control` or a CDN header such as `CDN-Cache-Control`
 - `Set-Cookie`, `Clear-Site-Data`, `Signature`, `Signature-Input` or `WWW-Authenticate`
@@ -185,7 +185,7 @@ There is no `stale-while-revalidate` or `stale-if-error`. If revalidation return
 A `304` renews the stored page only when all of these hold:
 
 - `ETag` is present and identical to the stored one, including any `W/` prefix.
-- `Cache-Control` is present and valid, with `public` and without `private`, `no-store` or `no-transform`. **An `ETag` alone is not enough.**
+- `Cache-Control` is present and valid, with `public` or a positive `s-maxage` and without `private`, `no-store` or `no-transform`. **An `ETag` alone is not enough.**
 - CDN headers, `Age` and `Date` pass the same checks as on a `200`.
 - `Vary` names the same headers as the stored page. If the page had a `Vary`, the `304` must repeat it.
 - None of `Set-Cookie`, `Clear-Site-Data`, `Signature`, `Signature-Input` or `WWW-Authenticate` is present.

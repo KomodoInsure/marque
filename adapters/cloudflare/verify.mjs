@@ -28,7 +28,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 import { extractActions, optimize, prepareActions } from "../../core/index.mjs";
-import { parseDirectives } from "../../core/policy.mjs";
+import { isPublicCacheControl, parseDirectives } from "../../core/policy.mjs";
 import { createWorker, DEFAULT_PATHS, isTrustedActionOrigin, parseSiteOrigin } from "./index.mjs";
 import { ENROLLED_PATHS, ORIGIN_URL, fetchOrigin } from "../../integration/site/origin.mjs";
 import { ENROLLED_PAGES, INELIGIBLE_RESPONSES, STALE_HEADERS, USER_AGENTS } from "../../integration/fixtures/cases.mjs";
@@ -74,10 +74,7 @@ const hasForbiddenCacheDirective = (cc) => {
   const d = parseDirectives(cc);
   return d.malformed || d.names.has("private") || d.names.has("no-store");
 };
-const isPublicOptimizableCacheControl = (cc) => {
-  const d = parseDirectives(cc);
-  return !d.malformed && d.names.has("public") && !["private", "no-store", "no-transform"].some((n) => d.names.has(n));
-};
+const isPublicOptimizableCacheControl = isPublicCacheControl;
 function sameCacheControl(a, b) {
   if (!a && !b) return true; // both absent or empty
   const x = parseDirectives(a);

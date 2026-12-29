@@ -814,6 +814,27 @@ describe("edge verify: directive-aware Cache-Control (reordered, extended, parti
     assert.equal(report.observations.find((o) => o.label === "reader1").cacheControl, "no-store, private");
   });
 
+  test('origin sending positive s-maxage without public passes --phase on (exit 0), while s-maxage=0 fails', async () => {
+    const okFetch = stagedFetch({
+      respond: ({ kind, real }) => (kind !== "reader" && kind !== "readerMarkdown"
+        ? withHeaders(real(), { "cache-control": "s-maxage=1800, stale-while-revalidate" })
+        : undefined),
+    });
+    const ok = await runMain(okFetch, ["--phase", "on"]);
+    assert.equal(ok.code, 0, JSON.stringify(ok.report.checks.filter((c) => !c.ok)));
+    assert.equal(ok.report.ok, true);
+
+    const zeroFetch = stagedFetch({
+      respond: ({ kind, n, real }) => (kind === "browser" && n === 1
+        ? withHeaders(real(), { "cache-control": "s-maxage=0" })
+        : undefined),
+    });
+    const zero = await runMain(zeroFetch, ["--phase", "on"]);
+    assert.equal(zero.code, 1);
+    assert.equal(zero.report.ok, false);
+    assert.ok(failedIds(zero.report).includes("browser1: 200 HTML, public optimizable cache-control"), failedIds(zero.report).join(" | "));
+  });
+
   test('loopback: "no-store, private" on the origin fails --phase rollback through the CLI (exit 1)', async (t) => {
     const lb = await startLoopback(t, {
       mode: "disabled",

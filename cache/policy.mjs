@@ -7,7 +7,7 @@
 // stored. Entries read back from an external store are not trusted either: see
 // validateStoredEntry().
 import { prefersMarkdown } from "../core/negotiation.mjs";
-import { CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, parseDirectives, parseHtmlContentType } from "../core/policy.mjs";
+import { CDN_CACHE_HEADERS, UNSAFE_REQUEST_HEADERS, isPublicCacheControl, parseDirectives, parseHtmlContentType } from "../core/policy.mjs";
 
 /** The shape of an entry record. A store drops, or never returns, entries of a version it does not know. */
 export const CACHE_FORMAT_VERSION = 1;
@@ -306,9 +306,10 @@ export function inspectCdnHeaders(headers) {
 /**
  * Whether a 200 or 304 response may be stored, and until when it is fresh.
  *
- * `Cache-Control: public` is required and there is no heuristic lifetime: a
- * response without an explicit one can only be stored for revalidation, which
- * needs an ETag. CDN override headers can shorten the lifetime, never extend it.
+ * `Cache-Control: public` or a strictly positive unquoted `s-maxage` is
+ * required and there is no heuristic lifetime: a response without an explicit
+ * one can only be stored for revalidation, which needs an ETag. CDN override
+ * headers can shorten the lifetime, never extend it.
  *
  * A refusal has a stable snake_case reason that carries no response data.
  * @param {Headers} headers
@@ -321,14 +322,15 @@ export function computeFreshness(headers, { requestTimeMs, responseTimeMs, maxTt
   if (!Number.isFinite(requestTimeMs) || !Number.isFinite(responseTimeMs)) return refuse("invalid_clock");
   if (FORBIDDEN_RESPONSE_HEADERS.some(h => headers.has(h))) return refuse("forbidden_header");
 
-  const { names, malformed, numeric } = parseControl(headers.get("cache-control"));
+  const rawControl = headers.get("cache-control");
+  const { names, malformed, numeric } = parseControl(rawControl);
   if (malformed) return refuse("cache_control_malformed");
   if (names.size === 0) return refuse("cache_control_missing");
   if (FORBIDDEN_DIRECTIVES.some(d => names.has(d))) return refuse("cache_control_forbidden");
-  if (!names.has("public")) return refuse("cache_control_not_public");
   const sMaxAge = parseDeltaSeconds(numeric.get("s-maxage"));
   const maxAge = parseDeltaSeconds(numeric.get("max-age"));
   if (sMaxAge.valid === false || maxAge.valid === false) return refuse("ambiguous_cache_control");
+  if (!isPublicCacheControl(rawControl)) return refuse("cache_control_not_public");
   let requiresRevalidation = names.has("no-cache"); // `no-cache="field"` too
 
   const cdn = inspectCdnHeaders(headers);
@@ -1112,9 +1114,10 @@ export function inspectUpstreamResponse(upstream, reader, config) {
  */
 export function revokesUrl(headers, reader, variants, config) {
   try {
-    const { names, malformed } = parseControl(headers.get("cache-control"));
+    const rawControl = headers.get("cache-control");
+    const { names, malformed } = parseControl(rawControl);
     const vary = parseVary(headers, reader, config);
-    return malformed || FORBIDDEN_DIRECTIVES.some(d => names.has(d)) || (names.size > 0 && !names.has("public")) ||
+    return malformed || FORBIDDEN_DIRECTIVES.some(d => names.has(d)) || (names.size > 0 && !isPublicCacheControl(rawControl)) ||
       inspectCdnHeaders(headers).reason !== null ||
       FORBIDDEN_RESPONSE_HEADERS.some(h => headers.has(h)) ||
       hasNonReplayablePolicy(headers) ||

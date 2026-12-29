@@ -126,7 +126,16 @@ test("unsupported requests and responses pass through unchanged", async () => {
     { output: { "Cache-Control": "public, no-store" } },
     { output: { "Cache-Control": "public, no-transform" } },
     { output: { "Cache-Control": "max-age=60" } },
-    { output: { "Cache-Control": "s-maxage=60, publicity" } },
+    { output: { "Cache-Control": "max-age=60, publicity" } },
+    { output: { "Cache-Control": "s-maxage=0, publicity" } },
+    { output: { "Cache-Control": "s-maxage=00" } },
+    { output: { "Cache-Control": "s-maxage=abc" } },
+    { output: { "Cache-Control": 's-maxage="60"' } },
+    { output: { "Cache-Control": 's-maxage="60"x' } },
+    { output: { "Cache-Control": "s-maxage=60, private" } },
+    { output: { "Cache-Control": "s-maxage=60, no-store" } },
+    { output: { "Cache-Control": "s-maxage=60, no-transform" } },
+    { output: { "Cache-Control": "s-maxage=60, s-maxage=0" } },
     { output: { "Cache-Control": "" } },
     { output: { "Content-Type": "application/json" } },
     { output: { "Content-Type": "text/plain" } },
@@ -201,7 +210,16 @@ test("a non-UTF-8 <meta charset> without a header charset passes through", async
 });
 
 test("Cache-Control parsing is case-insensitive and directive based", async () => {
-  for (const policy of ["PUBLIC, max-age=60", "max-age=60,public", "public", 's-maxage=60, public, stale-while-revalidate=30', 'public, no-cache="a, private"']) {
+  for (const policy of [
+    "PUBLIC, max-age=60",
+    "max-age=60,public",
+    "public",
+    "s-maxage=1800, stale-while-revalidate",
+    "s-maxage=1",
+    "S-MAXAGE=60, max-age=0",
+    "s-maxage=60, public, stale-while-revalidate=30",
+    'public, no-cache="a, private"',
+  ]) {
     const result = await run({ output: { "Cache-Control": policy } });
     assert.equal(result.headers.get("cache-control"), "private, no-store", policy);
   }

@@ -1502,14 +1502,15 @@ export function isOptimizableOriginResponse(response, maxBytes = DEFAULT_MAX_BYT
 
 /**
  * Did core actually rewrite? Decided from the returned headers, never object identity.
- * optimize() only runs on responses whose Cache-Control is `public` without `private` or
- * `no-store`, and a rewrite always carries `private, no-store` plus `Vary: User-Agent`.
+ * optimize() only runs on responses whose Cache-Control is `public` or positive `s-maxage`
+ * without `private` or `no-store`, and a rewrite always carries `private, no-store` plus
+ * `Vary: User-Agent`.
  */
 export function isRewrittenResponse(response) {
   if (!response || typeof response !== "object" || !response.headers?.get) return false;
   if (response.status !== 200) return false;
   const cc = directives(response.headers.get("cache-control"));
-  if (!cc.has("private") || !cc.has("no-store") || cc.has("public")) return false;
+  if (!cc.has("private") || !cc.has("no-store") || cc.has("public") || cc.has("s-maxage")) return false;
   const vary = (response.headers.get("vary") || "").split(",").map((t) => t.trim().toLowerCase());
   return vary.includes("user-agent") || vary.includes("*");
 }

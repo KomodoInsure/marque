@@ -336,7 +336,7 @@ const RESPONSE_PROBLEMS = {
   response_signed: "The response is signed and must stay intact.",
   cache_control_malformed: "Cache-Control is malformed.",
   cache_control_forbidden: "Cache-Control contains private, no-store or no-transform.",
-  cache_control_not_public: "Cache-Control lacks public. Only mark content public if it is identical for everyone.",
+  cache_control_not_public: "Cache-Control lacks public or a positive s-maxage. Only mark content public if it is identical for everyone.",
   cdn_cache_control_malformed: "A CDN cache header is malformed.",
   cdn_cache_control_forbidden: "A CDN cache header forbids rewriting.",
   content_length_invalid: "Content-Length is invalid.",

@@ -618,6 +618,7 @@ describe("no object-identity reliance", () => {
   test("isRewrittenResponse is header-based", () => {
     assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store", vary: "User-Agent" } })), true);
     assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "public, max-age=60", vary: "User-Agent" } })), false);
+    assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store, s-maxage=60", vary: "User-Agent" } })), false);
     assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store" } })), false);
     assert.equal(isRewrittenResponse(new Response("x", { status: 500, headers: { "cache-control": "private, no-store", vary: "*" } })), false);
     assert.equal(isRewrittenResponse(null), false);
@@ -1650,6 +1651,7 @@ describe("inspectOriginResponseEligibility reasons", { skip: corePolicy ? false 
     [null, html({ "content-type": "text/html" })],
     [null, html({ "content-type": "text/html; charset=us-ascii" })],
     [null, html({ "cache-control": 'public, ext="a, private"' })],
+    [null, html({ "cache-control": "s-maxage=1800, stale-while-revalidate" })],
     [null, html({ "content-length": String(DEFAULT_MAX_BYTES) })],
     ["invalid_response", () => null],
     ["status_not_200", () => createOriginResponse({ status: 404 })],
@@ -1659,7 +1661,9 @@ describe("inspectOriginResponseEligibility reasons", { skip: corePolicy ? false 
     ["response_signed", html({ "signature-input": "sig=()" })],
     ["cache_control_malformed", html({ "cache-control": 'public, ext="x, private' })],
     ["cache_control_forbidden", html({ "cache-control": "public, no-transform" })],
+    ["cache_control_forbidden", html({ "cache-control": "s-maxage=60, private" })],
     ["cache_control_not_public", html({ "cache-control": "max-age=60" })],
+    ["cache_control_not_public", html({ "cache-control": "s-maxage=0" })],
     ...CDN_CACHE_HEADERS.flatMap((name) => [
       ["cdn_cache_control_malformed", html({ [name]: 'max-age=60, ext="x, no-store' })],
       ["cdn_cache_control_forbidden", html({ [name]: "private" })],

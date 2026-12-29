@@ -46,33 +46,24 @@ export const CDN_CACHE_HEADERS = Object.freeze([
 ]);
 
 const FORBIDDEN_DIRECTIVES = ["private", "no-store", "no-transform"];
+const MAX_DELTA_SECONDS = 2_147_483_648; // RFC 9111 §1.2.2
 
 const TCHAR = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]$/;
 const isTchar = c => c !== undefined && TCHAR.test(c);
 const isOws = c => c === " " || c === "\t";
 
 /**
- * Strict RFC 9111 §5.2 parser for Cache-Control style headers (also used for
- * CDN-Cache-Control, Surrogate-Control, Edge-Control and friends).
- *
- *   #cache-directive           (RFC 9110 §5.6.1 list; empty elements allowed)
- *   cache-directive = token [ "=" ( token / quoted-string ) ]
- *
- * Any deviation from that grammar marks the whole value `malformed` and
- * returns no names: a `"` where a directive name is expected, an empty name
- * or `=` value, a `"` or `\` in an unquoted value, anything but OWS after a
- * value before the next `,`, an unclosed quoted-string or a dangling escape.
- * Callers that make a security decision must then fail closed, because a
- * stray quote (even an even number of them, e.g. two combined header lines
- * that each end in an unclosed quote) could hide `private`, `no-store` or
- * `no-transform` from a lenient parser.
+ * Internal RFC 9111 §5.2 directive parser that also captures `s-maxage`
+ * arguments and whether each argument was quoted, without changing the shape
+ * returned by `parseDirectives()`.
  * @param {string | null | undefined} value
- * @returns {{ names: Set<string>, malformed: boolean }}
+ * @returns {{ names: Set<string>, sMaxAges: { value: string | null, quoted: boolean }[], malformed: boolean }}
  */
-export function parseDirectives(value) {
+function parseDirectiveRecords(value) {
   const names = new Set();
-  if (value == null || value === "") return { names, malformed: false };
-  const fail = () => ({ names: new Set(), malformed: true });
+  const sMaxAges = [];
+  if (value == null || value === "") return { names, sMaxAges, malformed: false };
+  const fail = () => ({ names: new Set(), sMaxAges: [], malformed: true });
   const s = String(value);
   const n = s.length;
   let i = 0;
@@ -90,11 +81,14 @@ export function parseDirectives(value) {
     const name = s.slice(nameStart, i).toLowerCase();
     skipOws();
 
+    let arg = null;
+    let quoted = false;
     if (i < n && s[i] === "=") {
       i++;
       skipOws();
       if (i >= n) return fail(); // empty value
       if (s[i] === '"') {
+        quoted = true;
         // quoted-string with quoted-pair escapes.
         i++;
         let closed = false;
@@ -116,15 +110,75 @@ export function parseDirectives(value) {
         const valueStart = i;
         while (i < n && isTchar(s[i])) i++;
         if (i === valueStart) return fail(); // empty value, or `"`/`\`/other non-tchar
+        arg = s.slice(valueStart, i);
       }
       skipOws();
     }
 
     if (i < n && s[i] !== ",") return fail(); // trailing garbage after the directive
     names.add(name);
+    if (name === "s-maxage") sMaxAges.push({ value: arg, quoted });
     if (i < n) i++; // consume ","
   }
-  return { names, malformed: false };
+  return { names, sMaxAges, malformed: false };
+}
+
+/**
+ * True when `s-maxage` is present and every occurrence is a strictly positive,
+ * unquoted RFC 9111 §5.2.2.10 delta-seconds integer (`1*DIGIT`, > 0) with no
+ * conflicting values. Fails closed on quoted, missing, non-digit, zero, or
+ * disagreeing duplicate occurrences.
+ * @param {{ value: string | null, quoted: boolean }[]} sMaxAges
+ * @returns {boolean}
+ */
+function hasPositiveSharedMaxAge(sMaxAges) {
+  if (sMaxAges.length === 0) return false;
+  let seconds = null;
+  for (const { value, quoted } of sMaxAges) {
+    if (quoted || value === null || !/^\d+$/.test(value)) return false;
+    const parsed = Math.min(Number(value), MAX_DELTA_SECONDS);
+    if (!(parsed > 0)) return false;
+    if (seconds !== null && parsed !== seconds) return false;
+    seconds = parsed;
+  }
+  return seconds !== null;
+}
+
+/**
+ * Strict RFC 9111 §5.2 parser for Cache-Control style headers (also used for
+ * CDN-Cache-Control, Surrogate-Control, Edge-Control and friends).
+ *
+ *   #cache-directive           (RFC 9110 §5.6.1 list; empty elements allowed)
+ *   cache-directive = token [ "=" ( token / quoted-string ) ]
+ *
+ * Any deviation from that grammar marks the whole value `malformed` and
+ * returns no names: a `"` where a directive name is expected, an empty name
+ * or `=` value, a `"` or `\` in an unquoted value, anything but OWS after a
+ * value before the next `,`, an unclosed quoted-string or a dangling escape.
+ * Callers that make a security decision must then fail closed, because a
+ * stray quote (even an even number of them, e.g. two combined header lines
+ * that each end in an unclosed quote) could hide `private`, `no-store` or
+ * `no-transform` from a lenient parser.
+ * @param {string | null | undefined} value
+ * @returns {{ names: Set<string>, malformed: boolean }}
+ */
+export function parseDirectives(value) {
+  const { names, malformed } = parseDirectiveRecords(value);
+  return { names, malformed };
+}
+
+/**
+ * True when a Cache-Control value parses cleanly, excludes `private`,
+ * `no-store`, and `no-transform`, and grants shared-cache eligibility via
+ * `public` or a strictly positive unquoted `s-maxage` delta-seconds directive.
+ * @param {string | null | undefined} value
+ * @returns {boolean}
+ */
+export function isPublicCacheControl(value) {
+  const cc = parseDirectiveRecords(value);
+  return !cc.malformed &&
+    !FORBIDDEN_DIRECTIVES.some(d => cc.names.has(d)) &&
+    (cc.names.has("public") || hasPositiveSharedMaxAge(cc.sMaxAges));
 }
 
 /**
@@ -409,13 +463,13 @@ function* responseChecks(response, maxBytes) {
     if (h.has("set-cookie")) yield "response_set_cookie";
     if (h.has("signature") || h.has("signature-input")) yield "response_signed";
 
-    // Forbidden directives are checked before `public`, so `private, no-store`
-    // reports the stronger reason.
-    const cc = parseDirectives(h.get("cache-control"));
+    // Forbidden directives are checked before `public` / positive `s-maxage`,
+    // so `private, no-store` reports the stronger reason.
+    const cc = parseDirectiveRecords(h.get("cache-control"));
     if (cc.malformed) yield "cache_control_malformed";
     else {
       if (FORBIDDEN_DIRECTIVES.some(d => cc.names.has(d))) yield "cache_control_forbidden";
-      if (!cc.names.has("public")) yield "cache_control_not_public";
+      if (!cc.names.has("public") && !hasPositiveSharedMaxAge(cc.sMaxAges)) yield "cache_control_not_public";
     }
 
     for (const name of CDN_CACHE_HEADERS) {

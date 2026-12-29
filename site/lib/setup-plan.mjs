@@ -367,7 +367,7 @@ const BUILDERS = {
       ],
       run: [{ title: "Copy Marque into the project", code: lines("mkdir -p lib/marque/adapters", "cp -R ../marque/core ../marque/analytics ../marque/cache lib/marque/", "cp -R ../marque/adapters/vercel lib/marque/adapters/") }],
       caveats: [
-        "A prerendered page.js sends s-maxage without public, so Marque passes it through. Give createHandler a loadPage for those pages.",
+        "A prerendered page.js sends positive s-maxage and is optimized via self-fetch. Give createHandler a loadPage to serve bundled static HTML without a self-fetch.",
         "Dynamic pages send private and are never rewritten. Don't add a headers() rule that sets public to get around it.",
         ...(path !== "/" && path.endsWith("/") ? [`Without trailingSlash: true, Next.js redirects ${path} before the rewrite, and Marque never sees it.`] : []),
         ...(actions ? ["A wrong actions list throws when the handler starts. There is no environment variable for it."] : []),

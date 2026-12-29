@@ -79,17 +79,17 @@ Exporting all seven HTTP methods ensures a reader `HEAD` or `POST` that matches 
 
 ### Cache headers on Next.js routes
 
-Core rewrites only HTTP `200` `text/html` responses whose `Cache-Control` includes `public` and excludes `private`, `no-store`, and `no-transform`. Observed headers from Next.js App Router routes (tested on Next 16.5.3 `next start`) behave as follows.
+Core rewrites only HTTP `200` `text/html` responses whose `Cache-Control` includes `public` or a strictly positive `s-maxage` and excludes `private`, `no-store`, and `no-transform`. Observed headers from Next.js App Router routes (tested on Next 16.5.3 `next start`) behave as follows.
 
 | Enrolled route | `Cache-Control` emitted by Next | Default Marque install |
 | --- | --- | --- |
 | Route Handler (`route.js`) setting `cache-control: public, max-age=300` | As set | Optimized |
-| Static prerendered `page.js` | `s-maxage=31536000` | Passed through (no `public`), use `loadPage` below |
+| Static prerendered `page.js` | `s-maxage=31536000` | Optimized (positive `s-maxage`); use `loadPage` below to avoid self-fetch |
 | Dynamic `page.js` (uses `headers()`, cookies, or `force-dynamic`) | `private, no-cache, no-store, max-age=0, must-revalidate` | Passed through, ineligible |
 
 Never add a `headers()` rule setting `Cache-Control: public` on an enrolled path in `next.config.mjs` or `vercel.json`, even wrapped in `marqueHeaders`. Next applies `headers()` unconditionally by source path and across every method after the route responds, overriding route headers and turning `force-dynamic`, signed-in `Cookie`, or `POST` responses into `public`.
 
-For static prerendered `page.js` routes, use `loadPage` below. It supplies `Cache-Control: public` only inside the Marque handler for requests core already approved, leaving Next's own static response and browser caching untouched.
+For static prerendered `page.js` routes, you can also use `loadPage` below to read bundled HTML directly without a self-fetch, leaving Next's own static response and browser caching untouched.
 
 ### Static `page.js` with `loadPage`
 
@@ -166,7 +166,7 @@ export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
 });
 ```
 
-- **Stored pages.** The self-fetched page must be a `200` that core can optimize, with `Cache-Control: public` and either an explicit lifetime (`s-maxage`, `max-age`, or `Expires`) or an `ETag`. `Set-Cookie` prevents storage. So does a `Vary` that names anything beyond `Accept`, `Accept-Language`, `Accept-Encoding`, and the Next.js framework headers. A nonce in `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, or `Link` prevents storing that variant completely. The cache never drops `Content-Security-Policy` to store a page, and the compact response is served directly with those headers intact.
+- **Stored pages.** The self-fetched page must be a `200` that core can optimize, with `Cache-Control: public` or a positive `s-maxage`, and either an explicit lifetime (`s-maxage`, `max-age`, or `Expires`) or an `ETag`. `Set-Cookie` prevents storage. So does a `Vary` that names anything beyond `Accept`, `Accept-Language`, `Accept-Encoding`, and the Next.js framework headers. A nonce in `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, or `Link` prevents storing that variant completely. The cache never drops `Content-Security-Policy` to store a page, and the compact response is served directly with those headers intact.
 - **Freshness.** A stored page is reused for the upstream lifetime that remains, up to 5 minutes. After that, a page with an `ETag` is revalidated with `If-None-Match`, and a `304` renews it. Cacheable fetches request `Accept-Encoding: identity` when the reader permits it, because a compressed `200` and an uncompressed `304` can carry different `ETag`s, and [`CACHE.md`](./CACHE.md#uncompressed-fetches) explains the `requestIdentityEncoding` option (default `true`) that controls this. A page without an `ETag` is fetched again. Upstream errors reach the reader as they are.
 - **Public headers.** Compact responses keep `Cache-Control: private, no-store`, `User-Agent` in `Vary`, and no CDN cache or cache-status headers, so shared caches never store them. A reused page repeats a fixed list of safe headers, including `Content-Security-Policy`, `Strict-Transport-Security`, and `X-Robots-Tag`. It omits custom headers outside that list.
 - **Scope.** Memory belongs to one instance and is lost when Vercel recycles it or you redeploy. The cache never stores pages returned by `loadPage` in `createHandler` or pages served by a custom `createMiddleware({ loadPage })`. If `loadPage` returns `null`, the handler self-fetches the page and may cache it. Sites built with [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) have their compact bytes compiled at build time and do not use this option.

@@ -374,7 +374,7 @@ const NEXT_ACTIONS = {
   response_signed: `Skipped by policy: signed responses are never rewritten; ${LEAVE}`,
   cache_control_malformed: `Skipped by policy: Cache-Control is malformed; fix the header or ${LEAVE}`,
   cache_control_forbidden: `Skipped by policy: Cache-Control forbids the rewrite (private / no-store / no-transform); ${LEAVE}`,
-  cache_control_not_public: `Skipped by policy: verify Cache-Control: public on this page or ${LEAVE}`,
+  cache_control_not_public: `Skipped by policy: verify Cache-Control: public or a positive s-maxage on this page or ${LEAVE}`,
   cdn_cache_control_malformed: `Skipped by policy: a CDN cache header is malformed; fix it or ${LEAVE}`,
   cdn_cache_control_forbidden: `Skipped by policy: a CDN cache header forbids the rewrite; ${LEAVE}`,
   content_length_invalid: `Skipped by policy: Content-Length is invalid; fix the header or ${LEAVE}`,
