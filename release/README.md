@@ -1,16 +1,17 @@
 # Releasing Marque
 
-Marque `0.6.0` is a **private, self-hosted source release** under `AGPL-3.0-only`.
-`package.json` stays `"private": true`: nothing is published to the public npm
-registry. Operators get local artifacts and run them offline.
+Marque isn't published to the public npm registry, and `package.json` stays
+`"private": true` to prevent it. A release is a set of files that you build locally
+and hand to the operator. These are the files for `0.6.0`, licensed under
+`AGPL-3.0-only`:
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.6.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, host icons, CI |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.6.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, Marque logos, host icons, CI |
 | Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.6.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque audit`, `npx marque report` or `marque/vercel/overlay` in its build script |
 | The same files, packed by npm | `npm pack` | `marque-0.6.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
-All are built from the working tree with no network access, no dependencies and no
+The builds read the working tree and need no network access, dependencies or
 credentials. `release/dist/` and `*.tgz` are git-ignored.
 
 ## Build
@@ -81,9 +82,10 @@ and `integration/fixtures/handoff-sessions.json`), [paired experiments](../cli/E
 action events in `marque report`,
 `integration/report-actions.test.mjs`, and the import boundaries,
 `integration/portability-boundaries.test.mjs`), both release scripts
-(`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md` and the
-eight `assets/hosts/` files (seven icons and their `README.md`). If any is missing the
-build fails before it creates or writes anything. There is no "incomplete" mode.
+(`scripts/release-source.mjs`, `scripts/release-package.mjs`), `CONTRIBUTING.md`, the
+three logo files (`assets/marque-logo.svg`, `marque-logo-dark.svg`, `marque-mark.svg`) and the
+eight `assets/hosts/` files (seven icons and their `README.md`). If any is missing, the
+build fails before it creates or writes anything.
 
 `npm run release:package` packs the files that the `package.json` `files` patterns select, the same
 ones as `npm pack`. It requires every file listed under
@@ -189,7 +191,7 @@ node -e 'import("marque/vercel/overlay").then((m) => console.log(typeof m.overla
 npx marque --help
 npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review, 3 bypass
 # products.html: a saved HTML copy of your page. actions.json: copy the JSON example under
-# "Optional configured actions" in node_modules/marque/README.md (examples are not in the npm tarball).
+# "Configured actions" in node_modules/marque/README.md (examples are not in the npm tarball).
 npx marque check --file products.html --public --url https://example.com/products --actions actions.json --expect-action GET:/api/availability --preview
 npx marque audit --dir dist --public --emit-paths # the paths in a static build that pass
 npx marque report events.jsonl               # summarize recorded events
@@ -207,8 +209,8 @@ The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICEN
 `cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, `cli/EXPERIMENT.md`,
 `cli/example-plan.json`, `cli/example-pairs.json`, the five Vercel overlay modules (`adapters/vercel/overlay.mjs`,
 `adapters/vercel/prebuilt-bundle.mjs`, `adapters/vercel/prebuilt-runtime.mjs`, `adapters/vercel/rewrites.mjs`,
-`adapters/vercel/contracts.mjs`) and their guide `adapters/vercel/PREBUILT-ACTIONS.md`, and the host icons and their credits, listed by exact name in
-`package.json` (`assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
+`adapters/vercel/contracts.mjs`) and their guide `adapters/vercel/PREBUILT-ACTIONS.md`, and the Marque logos, host icons and icon credits, listed by exact name in
+`package.json` (`assets/marque-logo.svg`, `assets/marque-logo-dark.svg`, `assets/marque-mark.svg`, `assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
 `cloudflare.svg`, `nextjs.svg`, `nginx.svg`, `nodejs.svg`, `vercel.svg`): no tests, store conformance or live-service harnesses, other adapter files, examples, integration suite or release
 tooling. The only `bin` is `marque`; `cli/audit.mjs`, `cli/report.mjs` and `cli/measure.mjs` are packed as executables but are not `bin` entries. `import "marque"` and `import "marque/core"` load the Web-API-only core
 and never import `cache/`, `analytics/` or `cli/`. `import "marque/cache"` loads the
@@ -238,7 +240,7 @@ the source archive.
 
 ## Vendor and pin the package in a separate site repository
 
-A private site repository can carry the exact package file and install it with no registry.
+A site repository can carry the package file itself and install it without a registry.
 Copy `marque-0.6.0.tgz` and `marque-0.6.0.tgz.sha256` from `release/dist/` into its `vendor/`
 directory and verify them there:
 
@@ -452,7 +454,7 @@ committed yet are included and nothing else is:
   `postgres.live.mjs`, `roles.sql` and `schema.sql`, by exact name
 - `examples/analytics-posthog/`: only `README.md`, `dashboard-template.json`, `provision-dashboard.mjs`
   (mode `0755`) and `queries.sql`, by exact name
-- `assets/hosts/`: the same eight files as the npm tarball, by exact name
+- `assets/` and `assets/hosts/`: the same three logo files and eight host files as the npm tarball, by exact name
 - `scripts/release-source.mjs`, `scripts/release-package.mjs`, `release/README.md`, `.github/workflows/ci.yml`
 
 Never included: `.git`, `node_modules`, any `dist/`, `coverage/`, `data/`, `state/`, `appendonlydir/`,

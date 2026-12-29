@@ -20,7 +20,7 @@ const number = value => value.toLocaleString("en-US");
 const LINKS = [["/playground", "Playground"], ["/setup", "Setup"], ["/pricing-demo", "Demo"], ["https://github.com/KomodoInsure/marque", "GitHub"]];
 
 const nav = path => `<a class="skip" href="#main">Skip to the page</a>
-<nav class="nav wrap" aria-label="Main"><a class="brand" href="/"${path === "/" ? ' aria-current="page"' : ""}><span class="mark" aria-hidden="true"></span>Marque</a>
+<nav class="nav wrap" aria-label="Main"><a class="brand" href="/"${path === "/" ? ' aria-current="page"' : ""}><img src="/assets/mark.svg" alt="" width="24" height="24">Marque</a>
 <ul>${LINKS.map(([href, name]) => `<li><a href="${href}"${href === path ? ' aria-current="page"' : ""}>${name}</a></li>`).join("")}</ul></nav>`;
 
 const LETTERS = `<div class="letters" aria-hidden="true">${[..."Marque"].map((letter, i) => `<span style="--h:${[100, 72, 86, 72, 86, 72][i]}%" data-text="${letter}"></span>`).join("")}</div>
@@ -35,7 +35,7 @@ const footer = (closing = "") => `<footer class="foot on-field">
 <p class="foot-end">Host logos belong to their owners and don't imply endorsement. The Cloudflare icon is a generic cloud from Tabler Icons. Kestrel is a fictional SaaS product used only as a sample site in Marque’s demos and playground.</p>
 ${closing}</footer>`;
 
-const hostList = () => HOSTS.map(host => `<li><a href="/setup?host=${host.id}" data-host="${host.id}">${host.icon ? `<img src="/assets/hosts/${host.icon}.svg" alt="" width="44" height="44">` : '<i class="mark" aria-hidden="true"></i>'}<b>${escapeHtml(host.name)}</b> <span>${escapeHtml(host.how)}</span></a></li>`).join("\n");
+const hostList = () => HOSTS.map(host => `<li><a href="/setup?host=${host.id}" data-host="${host.id}"><img src="/assets/${host.icon ? `hosts/${host.icon}` : "mark"}.svg" alt="" width="44" height="44"><b>${escapeHtml(host.name)}</b> <span>${escapeHtml(host.how)}</span></a></li>`).join("\n");
 
 /** Fill the slots. An unknown one is a mistake in the template, so it throws. */
 function fill(template, values) {

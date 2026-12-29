@@ -1,10 +1,6 @@
 # Send events to PostHog
 
-`createPostHogSink` sends `marque.response.v1` events, and
-[`marque.agent_observation.v1`](#marque_agent_observation) and [`marque.action.v1`](#marque_action) ones if you
-turn them on, straight to a PostHog project from your server or Edge function, so you can chart them next to your product data. It is opt-in, has no
-dependency and does not use the PostHog SDK. Marque itself stays vendor-neutral: this is one
-destination among [several](./README.md#record-events), and nothing loads it until you do.
+`createPostHogSink` sends `marque.response.v1` events directly to a PostHog project from your server or Edge function, along with [`marque.agent_observation.v1`](#marque_agent_observation) and [`marque.action.v1`](#marque_action) when enabled. It uses `fetch` directly (no PostHog SDK or extra dependencies) and is loaded only when imported explicitly as one [analytics destination](./README.md#record-events) among several.
 
 Import it from its own package path, `marque/analytics/posthog`. In a source checkout that is
 `./analytics/posthog.mjs` from the repository root.

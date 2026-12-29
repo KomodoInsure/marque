@@ -1,21 +1,25 @@
 # marque check
 
-Operator CLI that runs one public page through Marque's core optimizer
-(`core.optimize`, the same code every adapter runs) and checks whether that
-exact path is ready to enroll. It covers markup and policy only, so verify live
-cache and staging behavior separately. It never rewrites HTML itself, never publishes,
-never writes to Git, and needs nothing beyond Node 22+.
+`marque check` checks whether a public page is ready to enroll. It runs the page
+through `core.optimize` (the same code every adapter uses) and reports what was
+removed, how many bytes were saved, and any warnings that need manual review. It
+needs only Node 22+ and never modifies or publishes your site. Because it checks
+markup and response policy only, verify live caching separately on staging or
+production.
 
-The same binary also has [`marque audit`](#marque-audit), which checks many pages
-and lists the paths to enroll, [`marque report`](#marque-report), which summarizes
-the analytics events a deployed adapter records,
-[`marque measure`](#marque-measure), which measures what a live page serves,
-[`marque rehearse`](#marque-rehearse), which checks one buyer task, and
-[`marque experiment`](#marque-experiment), which compares two versions on matched tasks.
+The same binary has five other commands:
 
-With the installed CLI, you can [try a lost receipt](REHEARSE.md#try-a-lost-receipt)
-offline. For the linked adapter tables and checkout fixtures, use the
-[matching source archive](../README.md#package-and-source-guides).
+| Command | Use it to |
+|---|---|
+| [`marque audit`](#marque-audit) | Check many pages and list the paths to enroll |
+| [`marque measure`](#marque-measure) | Measure what a live page transfers |
+| [`marque report`](#marque-report) | Summarize the analytics events an adapter records |
+| [`marque rehearse`](#marque-rehearse) | Test whether an assistant can finish a buyer task |
+| [`marque experiment`](#marque-experiment) | Compare two versions of a site on the same tasks |
+
+The linked adapter tables and checkout fixtures are in the
+[matching source archive](../README.md#package-and-source-guides), not the npm
+package.
 
 ```sh
 marque check <http(s)-url> [options]
@@ -549,20 +553,19 @@ The rewritten page appears only when you ask for it with `--preview` or
 
 ## Questions for the publisher
 
-A passing page can still leave an assistant guessing. For example, a page
-may list a base price and a mandatory fee without letting the buyer see the
-total before placing an order. `marque check` asks about likely gaps in the
-page's English text, including total price, required charges, safe retries,
+A page can pass and still be unclear. It might list a base price and a mandatory
+fee, for example, without showing the total before the order is placed.
+`marque check` asks about likely gaps in the page's English text, including total price, required charges, safe retries,
 unconfirmed answers, price ranges, testable features and links to exceptions.
 It also calls out conditions in sidebars, prices under multiple rows of
 table headings, prices in hidden templates and claims in page descriptions
 or structured data. Some clients flatten tables or discard all but the main
 text. Put the amount, billing period and caveats together where possible.
 
-Treat these as prompts for review. They do not affect the verdict, exit code
-or enrollment recommendations. A question can miss context on another page.
-The absence of a question cannot establish that an order is safe. Test the
-actual path with [`marque rehearse`](REHEARSE.md).
+The questions don't affect the verdict, exit code or enrollment recommendations.
+They can miss context that is on another page, and having none doesn't mean an
+order is safe to place. Test the actual path with
+[`marque rehearse`](REHEARSE.md).
 
 ## Report fields
 
@@ -888,25 +891,28 @@ response headers, local file names and the URLs it skipped.
 
 ## marque rehearse
 
-With existing records, [replay a batch](REHEARSE.md#replay-recorded-sessions)
-without making new requests. The [lost receipt example](REHEARSE.md#try-a-lost-receipt)
-works from the installed package.
+Grades whether an assistant completed a buyer task, using the events your site
+recorded. It works on sessions you already have or on a local test site.
+
+To [replay recorded sessions](REHEARSE.md#replay-recorded-sessions) without making
+any requests:
 
 ```sh
 marque rehearse --task task.json --replay sessions.json --json
 ```
 
-Use `showBy` for what the reader saw, `reachBy` for when it reached a step,
-and `readOnly` to flag any POST attempt. For example, check whether a
-reader got the lookup address on the first page and the quote on its second
-request. To check the first summary of the quote whenever it arrives, use
-[`"showBy": {"total": "first_delivery"}`](REHEARSE.md#locate-a-missing-step).
+In the task, `showBy` sets what the reader must have seen by a given request,
+`reachBy` sets when it must reach a step, and `readOnly` flags any `POST` attempt.
+[`"showBy": {"total": "first_delivery"}`](REHEARSE.md#locate-a-missing-step)
+checks the first summary that contains the total, whichever request that was. The
+[lost receipt example](REHEARSE.md#try-a-lost-receipt) runs from the installed
+package.
 
-Try a task against a local test site and check the events it records. A run
-can fail for a missing lookup, a repeated booking or a final charge above a
-limit. Only use trusted test modules. The site, runner and any evaluator execute
-as Node code with your permissions. The [guide](REHEARSE.md) includes working
-offline examples and how to connect an assistant.
+To run a task against a test site instead, pass a site module and a runner. A run
+can fail for a missing lookup, a repeated booking or a charge above a limit. The
+site, runner and any evaluator execute as Node code with your permissions, so use
+only modules you trust. The [guide](REHEARSE.md) has offline examples and explains
+how to connect an assistant.
 
 ```sh
 marque rehearse --task task.json --site site.mjs --runner runner.mjs --runs 3
@@ -922,10 +928,9 @@ marque rehearse --task task.json --site site.mjs --runner runner.mjs --evaluator
 
 ## marque experiment
 
-Would putting a deadline next to the lookup help an assistant explain it?
-Choose buyer tasks and readers, then set the fewest net gains worth a change
-and the most losses you can accept. Each task uses the same checks as
-[`marque rehearse`](#marque-rehearse).
+Compares two versions of a site on the same buyer tasks. The plan names the tasks
+and readers, the fewest net gains that justify the change and the most losses you
+accept. Each task uses the same checks as [`marque rehearse`](#marque-rehearse).
 
 ```sh
 marque experiment --demo
@@ -934,10 +939,10 @@ marque experiment --plan plan.json --replay pairs.json --json
 marque experiment --plan plan.json --control current.mjs --candidate next.mjs --runner reader.mjs
 ```
 
-Use `--dry-run` to check the plan and count attempts before running any
-trusted modules. They run with your permissions and can incur charges.
-Only the full experiment can recommend a candidate. The [experiment
-guide](EXPERIMENT.md) includes a replay you can run from the installed
+`--dry-run` checks the plan and counts the attempts without running any modules.
+Site and runner modules execute with your permissions and may incur charges, so
+run it first. Only a full experiment can recommend a candidate. The
+[experiment guide](EXPERIMENT.md) has a replay that runs from the installed
 package, a local site example and the decision rules.
 
 ## marque measure
@@ -949,8 +954,8 @@ transferred bytes and time to first byte (TTFB).
 marque measure <url> [--rounds N] [--json]
 ```
 
-**It sends 3 real requests per round: the original page, compact HTML and
-Markdown. They may count in your analytics.** `--rounds` defaults to `1`, with a
+Each round sends three real requests, for the original page, compact HTML and
+Markdown, and they may count in your analytics. `--rounds` defaults to `1`, with a
 maximum of `5`.
 
 For options, exit codes, header checks and privacy, see

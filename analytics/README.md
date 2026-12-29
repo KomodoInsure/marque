@@ -1,23 +1,21 @@
 # Marque analytics
 
-Answers one question per page and assistant: when an assistant fetched the page
-for a person, how often did Marque serve the compact copy?
+Marque analytics counts how often each assistant got the compact copy of a page, the
+original, or an error. It covers `GET` requests from `ChatGPT-User`, `Claude-User` and
+`Perplexity-User` on the exact pages you configure, so it isn't site-wide analytics.
+Assistants are identified by `User-Agent`, which any client can fake, so treat the counts
+as estimates.
 
-- **Counted:** `GET` requests from `ChatGPT-User`, `Claude-User` and
-  `Perplexity-User` on the exact pages you configure. Nothing else is counted,
-  so this is not site-wide analytics. [Observing agents](#observe-agents) adds other
-  AI agents as separate events, and leaves these counts as they are.
-  [Action events](#action-events), `marque.action.v1`, are a third schema with its own
-  opt-in, for counting the actions you configure on any host.
-- **An estimate:** the assistant name comes from the `User-Agent`, an unverified
-  hint that anyone can send.
-- **Off by default:** nothing is recorded until you configure a destination.
-- **Self-contained:** Marque needs no external API or database. Events go only
-  where you send them.
+Nothing is recorded until you configure a destination, and events go only where you send
+them. Marque itself needs no external API or database.
+
+Two related event types have their own switches and leave these counts alone:
+[agent observations](#observe-agents) cover other AI agents, and
+[action events](#action-events) cover the lookups you configure on a page.
 
 ## Try it offline
 
-From a source checkout, with no setup and no network:
+From a source checkout:
 
 ```sh
 npm run demo:analytics
@@ -29,28 +27,27 @@ same events through `marque report`, as you would with your own log.
 
 ## What an event means
 
-An event records the response the adapter selected for one request: `compact`,
-`original` or `error`. It does not show that the assistant received all of it,
-read it or cited it. Requests that never reach the adapter, such as those a CDN
-answers from its cache, are not counted.
+An event records the response the adapter chose for one request: `compact`,
+`original` or `error`. It can't tell you whether the assistant received all of it,
+read it or cited it. A request that never reaches the adapter, such as one a CDN
+answers from its cache, isn't counted.
 
 ## Record events
 
-The [source archive](../README.md#package-and-source-guides) includes the example
-collectors and setup steps for each host.
+Each host adapter has its own setup steps:
 
 - [Cloudflare Workers](../adapters/cloudflare/README.md#opt-in-response-analytics)
 - [Vercel and Next.js](../adapters/vercel/README.md#opt-in-response-analytics)
 - [AWS CloudFront and Lambda](../adapters/aws/README.md#opt-in-response-analytics)
 - [Static sites on nginx, Caddy, or Node](../adapters/static/README.md#opt-in-response-analytics)
 
-Adapter guides ship with the source checkout, not the npm tarball.
+The adapter guides and example collectors are in the
+[source archive](../README.md#package-and-source-guides), not the npm package.
 
 The common format is JSON lines, one event per line, which `marque report` reads
 directly. nginx and Caddy logs need the converter in the static guide first.
 
-**Count each request once.** Marque does not deduplicate events, so this part is
-yours:
+Marque doesn't deduplicate events. To count each request once:
 
 - Choose one destination per deployment. If you do send events to two, never
   merge both into one report.
@@ -209,7 +206,7 @@ const collector = createAnalyticsCollector({
 });
 ```
 
-It does two things:
+With it on:
 
 - **The three readers keep their event,** `marque.response.v1`, which gains `agent` and
   `format`.
@@ -225,10 +222,10 @@ Each request still produces at most one event.
 {"schema":"marque.agent_observation.v1","ts":"2026-12-01T09:00:00Z","environment":"production","adapter":"custom","page":"/pricing","agent":{"schema":"marque.agent.v1","family":"FirecrawlAgent","kind":"fetcher","verification":"claimed","prefersMarkdown":true},"result":"compact","reason":"optimized","format":"markdown","htmlBytesBefore":6412,"htmlBytesAfter":2345}
 ```
 
-**Why two schemas.** Your reader counts must not jump because you started to look at crawlers.
-Anything that counts `marque.response.v1` events keeps the same meaning before and after you
-turn this on, the compact share included. An observation has no `reader` field, so nothing can
-take it for a reader visit.
+Observations have a schema of their own so that your reader counts don't jump when you start
+looking at crawlers. Anything that counts `marque.response.v1` events, the compact share
+included, means the same before and after. An observation has no `reader` field, so it can't be
+mistaken for a reader visit.
 
 #### The agent
 
@@ -375,8 +372,8 @@ observation. An older HTTP collector or ingress answers `400`, which is final, a
 ### Action events
 
 `marque.action.v1` counts what happens to the [actions you declare](../core/README.md#declared-actions-actions),
-such as a stock check. It is off by default and has its own switch, `createActionPublisher`. Turning
-it on changes neither `marque.response.v1` nor `marque.agent_observation.v1`.
+such as a stock check. You turn it on by creating a publisher with `createActionPublisher`. The other
+two event types don't change.
 
 | `stage` | Who records it | What it counts |
 |---|---|---|
@@ -385,8 +382,8 @@ it on changes neither `marque.response.v1` nor `marque.agent_observation.v1`.
 | `outcome` | Your site | How a call ended |
 | `conversion` | Your site | A result that you define, such as an order |
 
-**Each stage is an independent count.** Nothing joins one stage to another or to a person, and Marque
-never assumes a conversion. A difference between two stages does not show what any visitor did.
+Each stage is an independent count. Nothing joins one stage to another or to a person, so the
+difference between two stages doesn't show what any visitor did.
 
 #### The event
 
@@ -770,9 +767,8 @@ or ingestion route, but an event is lost if PostHog stays unreachable past a few
 [Vercel guide](../adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog)
 has the setup, and [`POSTHOG.md`](./POSTHOG.md#direct-or-durable) compares it with a queue.
 
-The host, the destination and durability are separate choices. Whichever you make,
-[count each request once](#record-events): send it to PostHog directly or through a queue,
-never both.
+Send events to PostHog directly or through a queue, never both, so that
+[each request is counted once](#record-events).
 
 ## Read the report
 

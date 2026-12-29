@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 import {
+  BRAND_ASSET_FILES,
   FIXED_MTIME,
   HOST_ASSET_FILES,
   REQUIRED_FILES,
@@ -118,12 +119,14 @@ const EXPERIMENT_FILES = [
   "integration/fixtures/experiment-site.mjs",
 ];
 /** The only files either artifact may ship from assets/. */
+const BRAND_ASSETS = BRAND_ASSET_FILES.map((name) => `assets/${name}`);
 const HOST_ASSETS = HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`);
+const PACKAGED_ASSETS = [...BRAND_ASSETS, ...HOST_ASSETS];
 const HOST_ICONS = HOST_ASSETS.filter((f) => f.endsWith(".svg"));
 /** Shipped files that must always be in the curated source archive. */
 const SHIPPED = [
   "CONTRIBUTING.md",
-  ...HOST_ASSETS,
+  ...PACKAGED_ASSETS,
   "core/actions.mjs",
   "core/agents.mjs",
   "core/agents.test.mjs",
@@ -1360,9 +1363,10 @@ test("package.json and package-lock.json release invariants", () => {
   assert.ok(pkg.files.includes("cli/EXPERIMENT.md"));
   assert.ok(pkg.files.includes("cli/example-plan.json"));
   assert.ok(pkg.files.includes("cli/example-pairs.json"));
-  for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS]) assert.ok(pkg.files.includes(f), `package.json files lists ${f}`);
+  for (const f of ["CONTRIBUTING.md", ...PACKAGED_ASSETS]) assert.ok(pkg.files.includes(f), `package.json files lists ${f}`);
+  assert.ok(BRAND_ASSET_FILES.length > 0, "BRAND_ASSET_FILES is not empty");
   assert.ok(HOST_ASSET_FILES.length > 0, "HOST_ASSET_FILES is not empty");
-  assert.deepEqual(pkg.files.filter((f) => /^!?assets\b/.test(f)).sort(), [...HOST_ASSETS].sort(), "package.json files lists exactly the host assets");
+  assert.deepEqual(pkg.files.filter((f) => /^!?assets\b/.test(f)).sort(), [...PACKAGED_ASSETS].sort(), "package.json files lists exactly the packaged assets");
   // Spelled out, so that widening the allowlist in the release script is noticed here.
   assert.ok(Object.isFrozen(VERCEL_OVERLAY_PACKAGE_FILES));
   assert.deepEqual(VERCEL_OVERLAY_PACKAGE_FILES, ["overlay.mjs", "prebuilt-bundle.mjs", "prebuilt-runtime.mjs", "rewrites.mjs", "contracts.mjs", "PREBUILT-ACTIONS.md"].map((name) => `adapters/vercel/${name}`));
@@ -1403,7 +1407,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
     assert.equal(info.filename, `marque-${VERSION}.tgz`);
     const files = info.files.map((f) => f.path).sort();
 
-    for (const f of ["LICENSE", "README.md", "package.json", "core/README.md", ...CORE_FILES, "CONTRIBUTING.md", ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
+    for (const f of ["LICENSE", "README.md", "package.json", "core/README.md", ...CORE_FILES, "CONTRIBUTING.md", ...PACKAGED_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
       assert.ok(files.includes(f), `tarball missing ${f}`);
     }
     assert.ok(!files.some((f) => f.startsWith("core/scripts/")), "tarball must not ship core/scripts/");
@@ -1411,7 +1415,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
       assert.doesNotMatch(f, /^(\.github|examples|integration|release|scripts)\//, `tarball must not ship ${f}`);
       assert.doesNotMatch(f, /\.test\.mjs$/, `tarball must not ship tests: ${f}`);
       assert.doesNotMatch(f, /^core\/scripts\//, `tarball must not ship ${f}`);
-      if (HOST_ASSETS.includes(f) || VERCEL_OVERLAY_PACKAGE_FILES.includes(f)) continue;
+      if (PACKAGED_ASSETS.includes(f) || VERCEL_OVERLAY_PACKAGE_FILES.includes(f)) continue;
       assert.doesNotMatch(f, /^adapters\//, `tarball must not ship ${f}`);
       assert.match(f, /^(LICENSE|README\.md|CONTRIBUTING\.md|package\.json|core\/[^/]+\.mjs|core\/README\.md|cache\/[^/]+\.mjs|cache\/README\.md|analytics\/[^/]+\.mjs|analytics\/(?:README|QUEUE|POSTHOG)\.md|cli\/[^/]+\.mjs|cli\/(?:README|MEASURE|REHEARSE|EXPERIMENT)\.md|cli\/example-(?:plan|pairs)\.json)$/, `unexpected tarball file ${f}`);
     }
@@ -1441,10 +1445,10 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
     const listing = ok(run("tar", ["-tzf", tgz]), "tar -tzf").stdout.split("\n").filter(Boolean);
     assert.ok(!listing.some((p) => p.startsWith("package/core/scripts")), "package/core/scripts is not in the tarball");
     for (const f of [...CACHE_DEV_FILES, ...ANALYTICS_DEV_FILES]) assert.ok(!listing.includes(`package/${f}`), `package/${f} is not in the tarball`);
-    for (const f of ["CONTRIBUTING.md", ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
+    for (const f of ["CONTRIBUTING.md", ...PACKAGED_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) assert.ok(listing.includes(`package/${f}`), `package/${f} is in the tarball`);
     ok(run("tar", ["-xzf", tgz, "-C", extracted]), "tar -xzf");
     assert.ok(readFileSync(path.join(extracted, "package", "LICENSE")).equals(ROOT_LICENSE), "LICENSE in tarball is byte-identical");
-    for (const f of ["CONTRIBUTING.md", "adapters/vercel/PREBUILT-ACTIONS.md", ...HOST_ASSETS]) {
+    for (const f of ["CONTRIBUTING.md", "adapters/vercel/PREBUILT-ACTIONS.md", ...PACKAGED_ASSETS]) {
       const parts = f.split("/");
       assert.ok(readFileSync(path.join(extracted, "package", ...parts)).equals(readFileSync(path.join(ROOT, ...parts))), `${f} in tarball is byte-identical`);
     }
@@ -2027,7 +2031,7 @@ test("release:package is byte-for-byte reproducible and holds exactly what npm p
 
     assert.ok(Object.isFrozen(PACKAGE_REQUIRED_FILES) && Object.isFrozen(PACKAGE_EXECUTABLE_FILES));
     assert.deepEqual([...PACKAGE_EXECUTABLE_FILES].sort(), ["cli/audit.mjs", "cli/check.mjs", "cli/measure.mjs", "cli/report.mjs"]);
-    for (const f of ["LICENSE", "README.md", "CONTRIBUTING.md", "package.json", "core/README.md", ...CORE_FILES, ...HOST_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
+    for (const f of ["LICENSE", "README.md", "CONTRIBUTING.md", "package.json", "core/README.md", ...CORE_FILES, ...PACKAGED_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
       assert.ok(PACKAGE_REQUIRED_FILES.includes(f), `PACKAGE_REQUIRED_FILES lists ${f}`);
     }
     assert.equal(new Set(PACKAGE_REQUIRED_FILES).size, PACKAGE_REQUIRED_FILES.length, "no duplicates");
@@ -2149,10 +2153,11 @@ test("release:package fails closed on missing files, bad metadata, stray pattern
     // package.json "files": only exact names and <directory>/*.mjs with its test exclusion after it.
     const drop = (list, entry) => list.splice(list.indexOf(entry), 1);
     for (const [what, edit, pattern] of [
-      ["asset glob", (f) => f.push("assets/hosts/*.svg"), /not an exact host asset/],
-      ["asset directory", (f) => f.push("assets"), /not an exact host asset/],
-      ["other asset", (f) => f.push("assets/logo.png"), /not an exact host asset/],
+      ["asset glob", (f) => f.push("assets/hosts/*.svg"), /not an exact packaged asset/],
+      ["asset directory", (f) => f.push("assets"), /not an exact packaged asset/],
+      ["other asset", (f) => f.push("assets/logo.png"), /not an exact packaged asset/],
       ["unlisted asset", (f) => drop(f, "assets/hosts/aws.svg"), /must list assets\/hosts\/aws\.svg/],
+      ["unlisted brand asset", (f) => drop(f, "assets/marque-logo.svg"), /must list assets\/marque-logo\.svg/],
       ...VERCEL_OVERLAY_PACKAGE_FILES.map((rel) => [`unlisted ${rel}`, (f) => drop(f, rel), new RegExp(`must list ${escape(rel)}$`)]),
       ...["adapters", "adapters/vercel", "adapters/vercel/*.mjs", "adapters/vercel/pre*.mjs", "adapters/vercel/handler.mjs", "adapters/vercel/middleware.mjs", "adapters/vercel/prebuilt.mjs", "adapters/vercel/overlay.test.mjs", "adapters/vercel/README.md", "adapters/vercel/CACHE.md", "adapters/vercel/*.md", "adapters/vercel/vercel.json", "Adapters/vercel/overlay.mjs", "!adapters/vercel/overlay.mjs", "adapters/aws/handler.mjs", "adapters/cloudflare/index.mjs", "adapters/static/index.mjs"].map((entry) => [entry, (f) => f.push(entry), /must not ship/]),
       ...["examples", "integration/demo.mjs", "scripts/release-package.mjs", "release/README.md", "core/scripts/run-tests.mjs", "core/scripts"].map((entry) => [entry, (f) => f.push(entry), /must not ship/]),
@@ -2647,19 +2652,20 @@ test("source archive extracts cleanly and runs offline", async (t) => {
   }
 });
 
-test("README host icon references match packaged assets", () => {
+test("README brand and host asset references match packaged assets", () => {
   const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
   const sources = [
-    ...readme.matchAll(/<img\b[^>]*?\ssrc="(assets\/hosts\/[^"]+)"[^>]*>/gi),
-    ...readme.matchAll(/!\[[^\]]*\]\((assets\/hosts\/[^)\s]+)[^)]*\)/g),
+    ...readme.matchAll(/<(?:img|source)\b[^>]*?\s(?:src|srcset)="(assets\/[^"]+)"[^>]*>/gi),
+    ...readme.matchAll(/!\[[^\]]*\]\((assets\/[^)\s]+)[^)]*\)/g),
   ].map((m) => m[1]);
   const released = collectReleaseFiles().files.map((f) => f.path);
   for (const src of sources) {
     assert.ok(existsSync(path.join(ROOT, ...src.split("/"))), `${src} exists`);
-    assert.ok(HOST_ASSETS.includes(src), `${src} is a packaged host asset`);
+    assert.ok(PACKAGED_ASSETS.includes(src), `${src} is a packaged asset`);
     assert.ok(released.includes(src), `${src} is in the source release`);
   }
   for (const icon of HOST_ICONS) assert.ok(sources.includes(icon), `README.md shows ${icon}`);
+  for (const logo of ["assets/marque-logo.svg", "assets/marque-logo-dark.svg"]) assert.ok(sources.includes(logo), `README.md shows ${logo}`);
   for (const target of ["assets/hosts/README.md", "CONTRIBUTING.md"]) assert.ok(readme.includes(`](${target})`), `README.md links to ${target}`);
 });
 
@@ -2752,6 +2758,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   assert.ok(pack.includes(`grep '^package/adapters/' "$pack/files.txt" | grep -vxFf "$pack/vercel-overlay.txt"`), "pack smoke test rejects unexpected package/adapters/ files");
   assert.ok(pack.includes('import { VERCEL_OVERLAY_PACKAGE_FILES } from "./scripts/release-package.mjs"'), "pack smoke test derives the Vercel overlay files from the manifest");
   assert.match(pack, /for f in [^;\n]*\$\(cat "\$pack\/vercel-overlay\.txt"\)[^;\n]*; do/, "pack smoke test requires every Vercel overlay file");
+  assert.ok(pack.includes("BRAND_ASSET_FILES"), "pack smoke test derives brand assets from the manifest");
   assert.ok(pack.includes("HOST_ASSET_FILES"), "pack smoke test derives host assets from the manifest");
   assert.ok(pack.includes("package/CONTRIBUTING.md"), "pack smoke test checks CONTRIBUTING.md");
   assert.ok(pack.includes("package/assets/"), "pack smoke test checks package/assets/");

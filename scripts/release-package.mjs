@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import {
+  BRAND_ASSET_FILES,
   HOST_ASSET_FILES,
   REPO_ROOT,
   ReleaseError,
@@ -32,7 +33,9 @@ import {
   walkReleaseTree,
 } from "./release-source.mjs";
 
+const BRAND_ASSETS = Object.freeze(BRAND_ASSET_FILES.map((name) => `assets/${name}`));
 const HOST_ASSETS = Object.freeze(HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`));
+const PACKAGE_ASSETS = Object.freeze([...BRAND_ASSETS, ...HOST_ASSETS]);
 
 /** The build-time Vercel overlay: its five modules and its PREBUILT-ACTIONS.md guide. Exact names only, so no other adapter file or doc can slip in. */
 export const VERCEL_OVERLAY_PACKAGE_FILES = Object.freeze([
@@ -101,7 +104,7 @@ export const PACKAGE_REQUIRED_FILES = Object.freeze([
   "cli/experiment.mjs",
   "cli/experiment-score.mjs",
   ...VERCEL_OVERLAY_PACKAGE_FILES,
-  ...HOST_ASSETS,
+  ...PACKAGE_ASSETS,
 ]);
 
 /** Files packed with mode 0755 and required to start with a node shebang. Other package.json bin targets join them at build time. */
@@ -166,7 +169,7 @@ function parsePackageFiles(rootDir, entries) {
     assertSafeRelPath(target);
     if (!/^(?:[\w.-]+\/)*[\w.*-]+$/.test(target) || target.includes("**")) refuse(entry, "is not an exact path or a * within a file name");
     if (SOURCE_ONLY.test(target) && !(include && VERCEL_OVERLAY_PACKAGE_FILES.includes(target))) refuse(entry, "names files the package must not ship");
-    if (/^assets(?:\/|$)/i.test(target) && !(include && HOST_ASSETS.includes(target))) refuse(entry, "is not an exact host asset");
+    if (/^assets(?:\/|$)/i.test(target) && !(include && PACKAGE_ASSETS.includes(target))) refuse(entry, "is not an exact packaged asset");
     const glob = target.includes("*");
     if (include && glob) {
       if (!/\/\*\.mjs$/.test(target)) refuse(entry, "may include by pattern only as <directory>/*.mjs");
@@ -178,7 +181,7 @@ function parsePackageFiles(rootDir, entries) {
     // npm matches without regard to case.
     return { path: target, include, re: new RegExp(globToRegExp(target).source, "i") };
   });
-  for (const file of [...VERCEL_OVERLAY_PACKAGE_FILES, ...HOST_ASSETS]) {
+  for (const file of [...VERCEL_OVERLAY_PACKAGE_FILES, ...PACKAGE_ASSETS]) {
     if (!entries.includes(file)) throw new ReleaseError(`package.json files must list ${file}`);
   }
   return rules;
@@ -221,7 +224,7 @@ export function collectPackageFiles(rootDir = REPO_ROOT) {
 
   for (const rel of found.keys()) {
     const isOverlay = VERCEL_OVERLAY_PACKAGE_FILES.includes(rel);
-    if ((SOURCE_ONLY.test(rel) && !isOverlay) || DEV_ONLY.test(rel) || !(LAYOUT.test(rel) || HOST_ASSETS.includes(rel) || isOverlay)) {
+    if ((SOURCE_ONLY.test(rel) && !isOverlay) || DEV_ONLY.test(rel) || !(LAYOUT.test(rel) || PACKAGE_ASSETS.includes(rel) || isOverlay)) {
       throw new ReleaseError(`refusing file outside the package layout: ${rel}`);
     }
   }

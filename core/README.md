@@ -1,8 +1,10 @@
 # Marque core
 
-Marque core is a portable optimizer for approved public HTML pages. When a user-initiated AI retrieval reader (`ChatGPT-User`, `Claude-User`, or `Perplexity-User`) requests an enrolled page, it removes scripts other than JSON-LD, `<style>` blocks, presentation-only inline `style` attributes, stylesheet and preload links, and HTML comments. Text, tables, links, metadata, canonical tags, and JSON-LD stay intact. The opt-in [`markdownByAccept`](#markdown-for-other-clients-markdownbyaccept) option also serves Markdown, never compact HTML, to other clients that ask for it and are not browsers or crawlers. The repository demo measures sample HTML bytes on offline fixtures, and there is no evidence that Marque increases citations.
+The core takes a request and your origin's response, and returns either a smaller version of the page or the original response untouched. The host adapters are wrappers around it, and you can call it from any Web handler.
 
-The runtime is plain ESM JavaScript with zero dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`, and `performance` only for [`onTimings`](#stage-timings-ontimings)), so it runs unchanged on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun, and AWS Lambda. It makes no network calls, no AI calls, and no telemetry. The same input always produces the same output.
+By default it rewrites enrolled public pages for three user-initiated AI readers: `ChatGPT-User`, `Claude-User` and `Perplexity-User`. It removes scripts other than JSON-LD, `<style>` blocks, presentation-only inline `style` attributes, stylesheet and preload links, and HTML comments. Text, tables, links, metadata, canonical tags and JSON-LD stay intact. [`markdown`](#serving-markdown-markdown) adds a Markdown version for readers that prefer it, and [`markdownByAccept`](#markdown-for-other-clients-markdownbyaccept) offers that version to other clients.
+
+The runtime is plain ESM with no dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`, and `performance` for [`onTimings`](#stage-timings-ontimings)), so the same code runs on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun and AWS Lambda. It is deterministic and makes no network or model calls.
 
 ```js
 import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, extractActions, prepareActions, prefersMarkdown } from "marque";
@@ -18,7 +20,7 @@ export default {
 
 ## Install and packaging
 
-The package is `marque` version `0.6.0`. It sets `"private": true` and is unpublished on public npm registries, so pack it locally from a source checkout and install the tarball offline.
+`marque` `0.6.0` isn't published to the public npm registry (`package.json` sets `"private": true`). Pack it from a source checkout and install the tarball, which works offline.
 
 ```sh
 # in the marque source checkout
@@ -29,19 +31,19 @@ npm pack                                   # writes marque-0.6.0.tgz
 npm install /path/to/marque/marque-0.6.0.tgz
 ```
 
-The `marque-0.6.0.tgz` tarball ships five things.
+The tarball contains:
 
-- The portable core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `responsive`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
+- The core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `responsive`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
 - The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
 - Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
 - The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
-- The `marque` CLI includes `check`, `audit`, `rehearse`, `experiment`, `report` and `measure`. The executable is `./cli/check.mjs`. Its helpers ship with it.
+- The `marque` CLI, with `check`, `audit`, `rehearse`, `experiment`, `report` and `measure`. The executable is `./cli/check.mjs`, and its helpers ship with it.
 
-The tarball also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, `cli/EXPERIMENT.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, and the local host `.svg` icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
+It also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, `cli/EXPERIMENT.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, the three Marque logo files in `assets/`, and the host icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
 
-Tests, store conformance suites and live-service test harnesses stay out. Except for the five Vercel overlay files behind `"marque/vercel/overlay"`, hosting adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`), and research prototypes (`examples/`) are only in the versioned source distribution and source checkout, so repository paths pointing to those folders do not exist in an installed tarball.
+Tests, store conformance suites and live-service test harnesses are left out. Apart from the five overlay files, so are the host adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`) and prototypes (`examples/`). Those are only in the source archive and checkout, so paths into them don't exist in an installed package.
 
-`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same 26 portable Web-API exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
+`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same 26 exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
 
 | Import | File | Provides |
 | --- | --- | --- |
@@ -68,7 +70,7 @@ The CLI (`marque check`, `marque report` and `marque measure`) is reachable only
 - `Claude-User` ([Anthropic crawlers](https://support.claude.com/en/articles/8896518-does-anthropic-crawl-data-from-the-web-and-how-can-site-owners-block-the-crawler))
 - `Perplexity-User` ([Perplexity crawlers](https://docs.perplexity.ai/docs/resources/perplexity-crawlers))
 
-Provider bots serve distinct roles and do not behave alike. `isReader` matches only the three user-triggered retrieval tokens, and by default Marque serves the original page HTML for every other category.
+The same providers also run search crawlers, training crawlers and hosted browsers under other names. `isReader` matches only the three user-triggered tokens, and by default everything else gets the original page.
 
 | Traffic role | Documented tokens and clients | `isReader` and Marque behavior |
 | --- | --- | --- |
@@ -81,11 +83,11 @@ Named crawlers, browser agents, and ordinary browser page loads keep the origina
 
 Perplexity classifies `PerplexityBot` strictly as a search and indexing crawler and states it does not crawl for model training. Anthropic documents `Claude-Agent` as a hosted browser that may need JavaScript for interactive tasks, so leaving browser traffic untouched keeps interactive pages working. Look-alike substrings such as `NotChatGPT-User`, `Claude-UserPreview`, `Claude-User-Preview`, `X-ChatGPT-User/1.0`, and `ChatGPT-Users` also return `false`.
 
-A `User-Agent` header is an unverified format hint that any client can send. It proves neither caller identity nor user intent, and grants no access, so keep authentication and access control at your site and enable public pages only. Many AI-assisted tools fetch through ordinary browsers, proxies, or other clients, so Marque makes no claim to detect all AI traffic.
+Any client can send any `User-Agent`, so treat it as a hint about format and nothing more. Enroll public pages only, and keep authentication and access control at your site. Many AI tools also fetch through ordinary browsers, proxies or other clients, and Marque won't recognize those.
 
 ## Agent classification and verification
 
-Two modules answer two different questions.
+Eligibility and identification live in separate modules:
 
 - `core/reader.mjs` decides who may be served compact HTML. It holds the three readers above and nothing else, and `isReader` is unchanged.
 - `core/agents.mjs` names known agents for observation. `classifyAgent(request, options?)` says who appears to be calling and how reliable that is, never what to serve. A family listed here gains no eligibility.
@@ -160,7 +162,7 @@ Malformed or conflicting input fails closed to `{ family: null, kind: "unknown",
 
 ## Checking a page before enrolling
 
-Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before adding a path to your enrolled list, confirm that the raw HTML served before hydration contains every price, limit, and caveat you want a buyer to read.
+Marque works on the HTML your server sends and runs no JavaScript or CSS. Before you enroll a path, confirm that this HTML, before hydration, contains every price, limit and caveat a reader needs.
 
 ### SSR and prerendered React versus client-rendered content
 
@@ -180,14 +182,14 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 
 ### Local preview check
 
-Preflight a route with the `marque check` CLI before enrolling it. See [`cli/README.md`](../cli/README.md), which ships next to this file in both the source checkout and the `0.6.0` tarball.
+Run `marque check` on a route before enrolling it:
 
 ```sh
 marque check https://example.com/pricing          # live URL (source checkout: node cli/check.mjs check <url>)
 marque check --file dist/pricing.html --public    # local file, simulated public response
 ```
 
-The CLI runs `core.optimize()`, which applies the same request, response, cache-policy, and HTML rules every adapter runs, then reports the decision, reason, and byte savings. You can assert required facts, links, forms, and tools, and uncertain script or CSS dependencies are flagged for review. A skipped or non-smaller rewrite never counts as a pass. Live URL mode never fakes `public`. File mode bypasses by default until you pass `--public` or explicit `--header` values, and those are labelled in the report as a simulation. All flags, exit codes, privacy guarantees, and runnable examples are in [`cli/README.md`](../cli/README.md).
+It calls `optimize()`, so the page goes through the same request, response, cache-policy and HTML rules as on any adapter, and reports the decision, the reason and the bytes saved. You can assert that particular facts, links, forms and tools survive. Script or CSS dependencies it can't judge are flagged for review, and a page that is skipped or doesn't get smaller doesn't pass. A local file is bypassed until you pass `--public` or explicit `--header` values, which the report labels as a simulation. The [CLI guide](../cli/README.md) has the flags, exit codes and runnable examples.
 
 Avoid `curl -s https://example.com/pricing | grep '$49'`. It gives false positives by matching `"$49"` inside `__NEXT_DATA__` or `self.__next_f.push(...)` scripts and false negatives when React SSR splits text as `$<!-- -->49`. Calling `optimizeHtml()` directly skips every HTTP eligibility check, so use it for static builds, not route preflight.
 
@@ -299,7 +301,7 @@ As in a browser, submitting a `GET` form replaces any query in its `action`, so 
 
 ### Declared actions (`actions`)
 
-Some pages offer an action only through script, such as an availability check whose `<form>` has no `action`. If the server answers a plain `GET` request with the same result, you can declare that action. Marque then adds it to the rewritten page, as an ordinary form in compact HTML and as an entry of `## Actions` in Markdown. Both have the same endpoint, fields and allowed values. Nobody who gets the original page sees it. Without `actions`, or with `null`, nothing changes.
+Some pages offer an action only through script, such as an availability check whose `<form>` has no `action`. If the server answers a plain `GET` with the same result, you can declare it. Marque adds it to the rewritten page as an ordinary form in compact HTML, or as an entry under `## Actions` in Markdown, with the same endpoint, fields and allowed values. The original page doesn't change. Without `actions`, or with `null`, nothing is added.
 
 ```js
 import { optimize, prepareActions } from "marque";
@@ -383,7 +385,7 @@ When you convert compact HTML yourself, pass the same `actions` and `url`: `html
 
 #### The full address
 
-The address uses the publisher's origin from `url` and shows what each field takes. A client summarizing a page can keep the address and drop the list beside it. Including the choices in the address gives the model another way to find them.
+The address uses the publisher's origin from `url` and shows what each field takes. It repeats the choices because a client that summarizes the page may keep the address and drop the list beside it.
 
 `previewActions` shows the longest version. For an actual page, Marque tries that version first. If the result would be too large, Marque shortens the explanation around the address, then falls back to the GET path and field instructions alone. Every version keeps all the controls, choices, bounds and defaults. If even the shortest version won't fit, `onActions` reports `over_budget`. Use `marque check --preview` to inspect what fits on your page.
 
@@ -427,10 +429,10 @@ When `options.onActions` is a function, `optimize` and `optimizeHtml` call it ex
 
 #### Keep a lookup through a page summary
 
-If you control the reader, give the assistant a separate field for lookups.
-A summary like “check availability at a nearby store” can lose the endpoint,
-the parameter names and the store codes. `onActionText` gives you all three
-from **the response Marque actually served**.
+If your own tool summarizes pages before the assistant sees them, the summary
+can lose the endpoint, parameter names and allowed values of a lookup.
+`onActionText` gives you the actions section from the response Marque served,
+so you can pass it to the assistant in a separate field.
 
 ```js
 import { optimize, prepareActions } from "marque";
@@ -454,13 +456,12 @@ export function createPageReader(siteOrigin, paths, declarations) {
 ```
 
 Call `createPageReader("https://shop.example", ["/products"], declarations)`
-once with your configured public origin. Pass the reader's public request
-and its origin response to the returned function. Marque needs an explicit
-`url` to add declared actions in either format. Apply your usual access
-checks before sharing anything. Summarize the page and return
-`{ summary, actionText }` as tool data. Keep the action field out of the
-summarizer. The example reserves up to 4 KiB and omits the whole section
-if it won't fit. Cutting it mid-table could lose a choice or restriction.
+once with your public origin, then pass each public request and its origin
+response to the function it returns. Apply your usual access checks before
+sharing anything. Summarize the page and return `{ summary, actionText }` as
+tool data, without running `actionText` through the summarizer. The example
+allows it 4 KiB and drops the whole section if it's longer, because cutting it
+mid-table could lose a choice or a restriction.
 
 Both `optimize` and `optimizeHtml` call `onActionText({ text, bytes, format })`
 synchronously once when they add at least one action, after any
@@ -470,19 +471,19 @@ served page (`"html"` or `"markdown"`). An error or a rejected promise from
 the callback leaves the page unchanged. The text can contain public URLs
 and option values. Keep it out of analytics.
 
-The callback omits native forms, duplicate declarations and actions that
-didn't fit. It cannot change another tool's summary. A lookup is never
-permission to send a request on the buyer's behalf. Record what the assistant
-received after any size limits or caching. Use
-[`showBy` in a replay](../cli/REHEARSE.md#locate-a-missing-step) to check
-whether the address reached the assistant on the first read.
-To test the effect, [compare paired sessions](../cli/EXPERIMENT.md) with
-and without the separate field. Use the same summary and size limit for
-both, and check that the next lookup selects the right option.
+The section leaves out native forms, duplicate declarations and actions that
+didn't fit. Including a lookup doesn't authorize the assistant to send a
+request on the buyer's behalf.
+
+To check that the address reaches the assistant on the first read, record what
+it received after any size limits or caching and use
+[`showBy` in a replay](../cli/REHEARSE.md#locate-a-missing-step). To measure
+the effect, [compare paired sessions](../cli/EXPERIMENT.md) with and without
+the separate field, keeping the summary and size limit the same.
 
 ### Markdown for other clients (`markdownByAccept`)
 
-Pass `markdownByAccept: true` as well to extend Markdown to clients that are not one of the three readers. Both options must be exactly `true`. Without `markdown: true` it does nothing, and by default only the readers are served.
+Pass `markdownByAccept: true` along with `markdown: true` to serve Markdown to clients other than the three readers. Both must be exactly `true`, and `markdownByAccept` does nothing alone.
 
 ```js
 optimize(request, await fetch(request), paths, { markdown: true, markdownByAccept: true });
@@ -644,7 +645,7 @@ CloudFront lowercases viewer header names, matching `UNSAFE_REQUEST_HEADERS` dir
 
 ### Request (`shouldOptimize`)
 
-Every condition below must hold for `shouldOptimize` to return `true`.
+`shouldOptimize` returns `true` when all of these hold.
 
 - The HTTP method is `GET`. `HEAD` and all other methods pass through.
 - `url.pathname` matches one entry in `paths` exactly. Matching is case-sensitive and includes trailing slashes, with no prefixes, wildcards, or extra percent-decoding. Standard `URL` parsing normalizes dot segments first, so `/guides/../pricing` resolves to `/pricing`.
@@ -655,7 +656,7 @@ Every condition below must hold for `shouldOptimize` to return `true`.
 
 ### Response (`optimize`, checked before reading the body)
 
-Every condition below must hold before `optimize` reads the body.
+`optimize` reads the body only when all of these hold.
 
 - The status code is `200`.
 - The `Content-Type` essence is `text/html`. If a `charset` parameter is present, it must be a UTF-8 label or `us-ascii`/`ascii`. Any other charset (ISO-8859-1, Shift_JIS, windows-1252, UTF-16) bypasses the rewrite.
@@ -712,7 +713,7 @@ After building the rewrite, `optimize` cancels the original response body to rel
 
 The transform uses a small deterministic tokenizer implementing the WHATWG tokenizer states required for safe stripping (data, tags with quoted attributes where `>` inside quotes stays inside the tag, comments including `<!-->`, `<!--->` and `--!>`, RCDATA `title`/`textarea`, RAWTEXT `style`/`xmp`/`iframe`/`noembed`/`noframes`, `plaintext`, and script data including escaped and double-escaped states).
 
-It removes six kinds of markup.
+It removes:
 
 - `<script>` elements, except when `type` is `application/ld+json` (matched case-insensitively, trimmed, allowing `;` parameters). JSON-LD stays byte for byte even if its strings contain `<!--`, `<style>`, or `</style>`.
 - `<style>` elements.
@@ -723,12 +724,12 @@ It removes six kinds of markup.
 
 All other markup and attributes stay intact, including the doctype, `<title>`, `<meta>`, `<link rel="canonical">`, headings, tables, lists, `<details>`, `<small>`, `<noscript>`, and `class`, `id`, `data-*`, `href`, `alt`, `aria-*`, `hidden`, and semantic attributes. A literal `<` or `>` in text (`< 5 seats`, `> $100`) stays as text.
 
-The transform returns the input unchanged in five cases.
+The transform returns the input unchanged when:
 
 - The input is missing, empty, exceeds `maxBytes` in UTF-8 bytes, or contains NUL.
 - The markup is malformed, meaning EOF arrives inside a tag, comment, doctype, `<script>`, `<style>`, `<title>`, `<textarea>`, another RAWTEXT element, or an inert `<template>`.
 - The page trips the JavaScript shell heuristic (`html_shell`). Visible text outside `<noscript>`, `<script>`, `<style>`, `<title>`, inert `<template>`, hidden elements, closed `<dialog>`, and comments has fewer than `minTextLength` letters, digits, or currency symbols, or (when a non-JSON-LD `<script>` was removed) has fewer than 200 such characters and contains phrasing such as "enable JavaScript" or "JavaScript is required". Negated phrasing ("no JavaScript is required", "does not require JavaScript", "you don't need to enable JavaScript", "no need to enable JavaScript", "works without JavaScript") does not trigger this check. When a script is removed, partial shells (a near-empty `<main>` when the text outside header, nav, and footer is also under `minTextLength` or an app mount is near-empty too, a near-empty app mount surrounded only by header, nav, and footer text, or a short "enable JavaScript" notice outside that chrome) also fall back.
-- Marque finds markup that browsers could read differently once something is removed. It looks for a stray `<` or `&` that would join the text after a removed node, raw text whose end depends on broken nesting around `<svg>`, `<math>` or `<select>`, content of a `<noscript>` that reaches past the first `</noscript>`, a `<frameset>`, and more than 256 open elements inside `<svg>` or `<math>`. This is a list of known cases, not a full HTML parser.
+- The markup is of a kind that browsers could read differently once something is removed. Marque looks for a stray `<` or `&` that would join the text after a removed node, raw text whose end depends on broken nesting around `<svg>`, `<math>` or `<select>`, content of a `<noscript>` that reaches past the first `</noscript>`, a `<frameset>`, and more than 256 open elements inside `<svg>` or `<math>`. This is a list of known cases, not a full HTML parser.
 - The page holds an unresolved streamed React Suspense boundary (`streamed_suspense`): a removed script calls `$RC`, `$RS`, or `$RX` with an id that matches a `<template>` or hidden element on the page.
 
 A plain `<template>` is inert because browsers never render its contents without script. Its contents (including scripts, styles, stylesheet links, and comments) stay byte for byte and never count toward visible text, so `<div id="root"></div><template>…prices…</template><script src="/app.js">` still falls back as a shell. An unclosed `<template>` also falls back. An HTML `<template>` in `<foreignObject>` is just as inert, but a `<template>` directly in `<svg>` or `<math>` is ordinary markup. A Declarative Shadow DOM `<template shadowrootmode="open|closed">` renders without script, so Marque treats it as normal content when `shadowrootmode` is ASCII case-insensitively equal to `open` or `closed` (no whitespace padding), unless it sits inside an inert template.

@@ -8,7 +8,7 @@ const state = { ...choices };
 
 const choice = (key, list) => list.map(({ id, name, how, icon }) => el("label", { class: `option${icon === undefined ? "" : " has-icon"}` },
   el("input", { type: "radio", name: key, value: id, onchange: () => { state[key] = id; update(); } }),
-  icon === undefined ? null : icon ? el("img", { src: `/assets/hosts/${icon}.svg`, alt: "", width: "24", height: "24" }) : el("i", { class: "mark", "aria-hidden": "true" }),
+  icon === undefined ? null : el("img", { src: `/assets/${icon ? `hosts/${icon}` : "mark"}.svg`, alt: "", width: "24", height: "24" }),
   el("span", {}, name, el("small", {}, how))));
 
 const field = (key, label, isValid, problem) => {
