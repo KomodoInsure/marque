@@ -1,9 +1,6 @@
 # marque measure
 
-Requests one public URL as a browser and as an AI reader, then compares what
-really crossed the wire: transferred bytes, decoded bytes and latency. It claims
-savings only when the response headers also keep the reader's version away from
-browsers. It needs nothing beyond Node 22+.
+`marque measure` fetches a public URL as both a browser and an AI reader, then compares wire transfer bytes, decoded bytes, and latency. It reports savings only when response headers also keep the reader copy out of shared browser caches. Requires Node 22+.
 
 ```sh
 marque measure <http(s)-url> [options]

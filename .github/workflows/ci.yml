@@ -72,7 +72,8 @@ jobs:
           cat "$pack/files.txt"
           # The only files allowed under package/assets/.
           node --input-type=module -e '
-            import { HOST_ASSET_FILES } from "./scripts/release-source.mjs";
+            import { BRAND_ASSET_FILES, HOST_ASSET_FILES } from "./scripts/release-source.mjs";
+            for (const f of BRAND_ASSET_FILES) console.log(`package/assets/${f}`);
             for (const f of HOST_ASSET_FILES) console.log(`package/assets/hosts/${f}`);
           ' > "$pack/assets.txt"
           # The only files allowed under package/adapters/.

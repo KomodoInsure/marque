@@ -1,21 +1,8 @@
-# Can an assistant finish the task?
+# marque rehearse
 
-Use `marque check` to see what reaches a reader. Use `marque rehearse` to
-try a buyer's task on a test site and check what the site actually did.
-For example, an assistant might say a desk is in stock after reading the
-catalog. A passing run should require the site to confirm the right desk at
-the right store. It should fail if the assistant also reserves it.
+`marque check` inspects what reaches a reader on a single page. `marque rehearse` runs a multi-step buyer task against a local test site and checks what the site actually recorded, such as confirming that the assistant looked up stock at the right store and didn't place an unauthorized reservation.
 
-By default, only the site's events count. You can also
-[check the final answer](#verify-the-final-answer-optional) for facts the buyer
-needs and claims the assistant shouldn't make.
-
-To compare the same task across page versions and readers, put this task
-in a [`marque experiment` plan](EXPERIMENT.md). Keep the prompt and rules
-fixed and compare each pair of attempts.
-
-If you already have tool traces and site records, [replay recorded sessions](#replay-recorded-sessions).
-The [lost receipt example](#try-a-lost-receipt) works with the installed CLI alone.
+By default, grading uses only the site's recorded events. You can also [check the final answer](#verify-the-final-answer-optional) for required facts and disallowed claims, [replay recorded sessions](#replay-recorded-sessions) from existing tool traces, or pair tasks across two site versions in [`marque experiment`](EXPERIMENT.md). The [lost receipt example](#try-a-lost-receipt) runs directly from the installed CLI.
 
 ## Try the offline example
 

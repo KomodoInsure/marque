@@ -41,6 +41,9 @@ export const FIXED_MTIME = 1767225600;
 
 export const ROOT_FILES = Object.freeze(["LICENSE", "README.md", "CONTRIBUTING.md", "package.json", "package-lock.json", ".gitignore"]);
 
+/** Marque brand SVGs used by README.md: exact names only, so no other asset can slip in. */
+export const BRAND_ASSET_FILES = Object.freeze(["marque-logo.svg", "marque-logo-dark.svg", "marque-mark.svg"]);
+
 /** Host icons used by README.md, plus their credits: exact names only, so no other asset can slip in. */
 export const HOST_ASSET_FILES = Object.freeze(["README.md", "aws.svg", "caddy.svg", "cloudflare.svg", "nextjs.svg", "nginx.svg", "nodejs.svg", "vercel.svg"]);
 
@@ -71,6 +74,7 @@ export const CURATED_DIRS = Object.freeze([
   { dir: "examples/analytics-postgres", patterns: ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"] },
   // Exact names only: API keys, notes or stray scripts beside the dashboard command must never ship.
   { dir: "examples/analytics-posthog", patterns: ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"] },
+  { dir: "assets", patterns: BRAND_ASSET_FILES },
   { dir: "assets/hosts", patterns: HOST_ASSET_FILES },
   { dir: "scripts", patterns: ["release-source.mjs", "release-package.mjs"] },
   { dir: "release", patterns: ["README.md"] },
@@ -80,6 +84,7 @@ export const CURATED_DIRS = Object.freeze([
 /** Files every release must contain; any one missing fails the build before anything is written. */
 export const REQUIRED_FILES = Object.freeze([
   ...ROOT_FILES,
+  ...BRAND_ASSET_FILES.map((name) => `assets/${name}`),
   ...HOST_ASSET_FILES.map((name) => `assets/hosts/${name}`),
   "core/index.mjs",
   "core/actions.mjs",

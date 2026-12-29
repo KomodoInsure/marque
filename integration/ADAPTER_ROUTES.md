@@ -1,6 +1,6 @@
 # Adapter routes and cache safety
 
-Marque ships four adapters serving compact HTML, or [Markdown if you opt in](#markdown-markdown-true), to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on infrastructure you already run (static web servers, Vercel, Cloudflare, or CloudFront, plus an optional standalone CloudFront test stack) without a WAF. Every adapter wraps [`core/index.mjs`](../core/index.mjs) with zero database or external npm dependencies. Only `aws` deploys new compute resources (one on-demand regional Lambda behind CloudFront, plus a consumer Lambda if you turn on durable analytics).
+Marque ships four host adapters for static servers, Vercel, Cloudflare, and AWS CloudFront. Each wraps [`core/index.mjs`](../core/index.mjs) with no database, WAF, or external npm dependencies to serve compact HTML (and optionally [Markdown](#markdown-markdown-true)) to `ChatGPT-User`, `Claude-User`, and `Perplexity-User`. Only `aws` provisions new compute: one on-demand regional Lambda behind CloudFront, plus a consumer Lambda when durable analytics is enabled.
 
 | Adapter | Best fit | Runtime HTML work | Core calls | Guide |
 | --- | --- | --- | --- | --- |

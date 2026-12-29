@@ -50,9 +50,7 @@ pre code{font-size:inherit;overflow-wrap:normal}
 .nav ul a:hover,.nav ul a[aria-current]{text-decoration:underline;text-decoration-thickness:.1em}
 .nav .brand{display:flex;align-items:center;gap:.6rem;font-weight:500;font-size:var(--lead);letter-spacing:-.04em;margin-right:auto}
 .nav ul{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem}
-.mark{position:relative;width:1.35rem;height:1.35rem;background:var(--step);flex:none}
-.mark::after{content:"";position:absolute;left:0;bottom:0;width:45%;height:45%;background:var(--accent)}
-.on-field .mark{background:#fff}
+.brand img{width:1.5rem;height:1.5rem;flex:none}
 
 /* The hero: one page, three clients, one open folder. */
 .hero{background:var(--field);color:var(--field-ink);display:flex;flex-direction:column}
@@ -199,7 +197,7 @@ section.block{padding-block:var(--section) 0}
 .hosts li a{border-top:1px solid var(--step);display:grid;grid-template-columns:3.25rem minmax(0,1fr) auto;align-items:center;gap:0 1.25rem;padding-block:.7rem;color:inherit;text-decoration:none;transition:opacity .24s,color .16s}
 .hosts li b{overflow-wrap:anywhere;font-weight:500;font-size:clamp(1.65rem,3.5vw,3.5rem);line-height:1;letter-spacing:-.05em}
 .hosts li span{grid-column:2;color:var(--muted);margin-top:.15rem}
-.hosts li img,.hosts li .mark{width:2.75rem;height:2.75rem}
+.hosts li img{width:2.75rem;height:2.75rem}
 .hosts li a::after{content:"→";grid-column:3;grid-row:1;font-size:1.5rem}
 .hosts li a:is(:hover,:focus-visible) b{color:var(--link)}
 @media(min-width:901px){.hosts .previewing{color:var(--link);border-color:currentColor}}
@@ -314,7 +312,7 @@ details.q a{color:inherit}
   .tile.title{min-height:0;padding-bottom:1.5rem}
   .tile .macro,.tile.slim .macro,.tile.wide .macro{font-size:13vw}
   .hosts li a{grid-template-columns:2.25rem minmax(0,1fr) auto;gap:0 1rem}
-  .hosts li img,.hosts li .mark{width:2rem;height:2rem}
+  .hosts li img{width:2rem;height:2rem}
   .close{grid-template-columns:1fr 1fr}
   .close .main{grid-column:1/-1;order:-1}
   .close .edge{min-height:7rem}
