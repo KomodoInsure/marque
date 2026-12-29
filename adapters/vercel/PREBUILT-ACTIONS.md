@@ -58,11 +58,11 @@ A `select` takes `options` and `default`. A `number` takes `min`, `max`, `step` 
 **With the installed npm package,** add Marque to the output of `vercel build`:
 
 ```sh
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output \
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output \
   --paths /products --site-origin https://example.com --markdown --actions actions.json
 ```
 
-For a folder of static files, call `buildNativeStaticOutput()` from `"marque/vercel/overlay"` in your build script.
+For a folder of static files, call `buildNativeStaticOutput()` from `"@komodoinsure/marque/vercel/overlay"` in your build script.
 
 **With the source checkout or source archive,** `prebuilt.mjs` also builds from a folder of static files. It is not in the npm package:
 
@@ -71,10 +71,10 @@ node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel --c
   --paths /products --site-origin https://example.com --markdown --actions actions.json
 ```
 
-In code, `overlayBuildOutput()` and `buildNativeStaticOutput()` from `"marque/vercel/overlay"`, and `buildStaticOutput()` from the source's `adapters/vercel/prebuilt.mjs`, take the same array as `actions`, or what core's `prepareActions()` returned:
+In code, `overlayBuildOutput()` and `buildNativeStaticOutput()` from `"@komodoinsure/marque/vercel/overlay"`, and `buildStaticOutput()` from the source's `adapters/vercel/prebuilt.mjs`, take the same array as `actions`, or what core's `prepareActions()` returned:
 
 ```js
-import { overlayBuildOutput } from "marque/vercel/overlay";
+import { overlayBuildOutput } from "@komodoinsure/marque/vercel/overlay";
 
 await overlayBuildOutput({
   outputDir: ".vercel/output", paths: ["/products"], siteOrigin: "https://example.com", markdown: true, actions,
@@ -92,7 +92,7 @@ The report and the summary's `actions` list each lookup. The overlay adds `endpo
 Off by default. Give a lookup an alias, and turn on any kind of analytics:
 
 ```sh
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output \
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output \
   --paths /products --site-origin https://example.com --actions actions.json \
   --analytics-json --action-ids '{"/api/availability":"check_stock"}'
 ```

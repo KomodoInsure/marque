@@ -138,7 +138,7 @@ function sinkModule(sink, { from, siteId, secret, exported = true }) {
 }
 
 /** Where a file on `host` finds an analytics module: a checkout in ./marque, or the installed package. */
-const analyticsFrom = host => (host === "node" ? name => `./marque/analytics/${name}.mjs` : name => `marque/analytics/${name}`);
+const analyticsFrom = host => (host === "node" ? name => `./marque/analytics/${name}.mjs` : name => `@komodoinsure/marque/analytics/${name}`);
 
 /** A Node sink that writes to a queue itself, for hosts that can hold a connection open. */
 function queueModule(sink, from) {
@@ -223,7 +223,7 @@ const redisWorker = viaHttp => ({
     "  --collector-url https://collector.example.com/v1/events",
   ),
 });
-const printSql = name => `node --input-type=module -e 'import { ${name} } from "marque/analytics/postgres"; console.log(${name}())'`;
+const printSql = name => `node --input-type=module -e 'import { ${name} } from "@komodoinsure/marque/analytics/postgres"; console.log(${name}())'`;
 const PSQL = 'psql "$OWNER_DATABASE_URL" -v ON_ERROR_STOP=1';
 const POSTGRES_SETUP = [
   { title: "Create the table", at: "checkout", note: "From the root of a Marque checkout. Review the SQL, then run it as the database owner.", code: lines(`${printSql("createPostgresSchemaSql")} > ~/marque-schema.sql`, `${PSQL} -f ~/marque-schema.sql`) },
@@ -245,7 +245,7 @@ function queueSteps(sink, { host, viaHttp }) {
   if (sink === "aws" && host !== "aws") {
     return [
       { title: "Deploy the consumer", note: "First give the queue a visibility timeout of 180 seconds and a redrive policy to a dead-letter queue, such as maxReceiveCount 5. The role needs AWSLambdaSQSQueueExecutionRole. Set MARQUE_COLLECTOR_URL and MARQUE_COLLECTOR_TOKEN on the function. Without ReportBatchItemFailures, SQS deletes the events that failed.", code: lines(
-        `zip -qr consumer.zip consumer.mjs ${host === "node" ? "marque/analytics marque/core" : "node_modules/marque"}`,
+        `zip -qr consumer.zip consumer.mjs ${host === "node" ? "marque/analytics marque/core" : "node_modules/@komodoinsure/marque"}`,
         "aws lambda create-function --function-name marque-consumer --runtime nodejs22.x --timeout 30 \\", '  --handler consumer.handler --zip-file fileb://consumer.zip --role "$ROLE_ARN"',
         'aws lambda create-event-source-mapping --function-name marque-consumer --event-source-arn "$QUEUE_ARN" \\', "  --batch-size 10 --function-response-types ReportBatchItemFailures",
       ) },
@@ -362,12 +362,12 @@ const BUILDERS = {
       files: actions ? [file("actions.json", "json", JSON.stringify([exampleAction(path)], null, 2))] : [],
       run: [{ title: "Build, add Marque, deploy", code: lines(
         "vercel build --prod",
-        `node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths ${path}${flags.length ? " \\" : ""}`,
+        `node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths ${path}${flags.length ? " \\" : ""}`,
         flags.map((flag, i) => `  ${flag}${i < flags.length - 1 ? " \\" : ""}`),
         "vercel deploy --prebuilt --prod",
       ) }],
       caveats: [
-        "Marque isn't on the public npm registry. Install the tarball from a release, and see core/README.md for how to make one.",
+        "Install `@komodoinsure/marque` from npm (or pack a tarball from a release; see core/README.md).",
         "Repeat all three commands on every deploy. A deploy that ends with vercel build goes out without Marque.",
         "Pages served by a function or a prerender, such as most Next.js routes, can't be added this way. Use a trailing slash in --paths if your site does.",
         ...(["http", "redis", "postgres"].includes(sink) ? ["Set MARQUE_ANALYTICS_URL and MARQUE_ANALYTICS_TOKEN on the Vercel project. The build never reads them."] : []),
@@ -445,8 +445,8 @@ const BUILDERS = {
         ...(actions ? [file("actions.mjs", "js", `export const ACTIONS = ${JSON.stringify([exampleAction(path)], null, 2)};`)] : []),
         ...(sinkFile ? [file("sink.mjs", "js", sinkFile)] : []),
         file("handler.mjs", "js", lines(
-          `import { optimize${actions ? ", prepareActions" : ""} } from "marque";`,
-          counts ? 'import { createAnalyticsCollector } from "marque/analytics";' : [], actions ? 'import { ACTIONS } from "./actions.mjs";' : [], usesSink ? 'import { sink } from "./sink.mjs";' : [], "",
+          `import { optimize${actions ? ", prepareActions" : ""} } from "@komodoinsure/marque";`,
+          counts ? 'import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";' : [], actions ? 'import { ACTIONS } from "./actions.mjs";' : [], usesSink ? 'import { sink } from "./sink.mjs";' : [], "",
           `const paths = [${quote(path)}];`, `const siteOrigin = ${quote(origin)};`, actions ? "const actions = prepareActions(ACTIONS, { paths });" : [],
           counts ? `const collector = createAnalyticsCollector({ paths, ${sink === "jsonl" ? "jsonLog: true" : "onEvent: sink"} });` : [], "",
           "export function createHandler(upstream) {", `  return async function handle(request${counts ? ", { waitUntil } = {}" : ""}) {`,
@@ -513,7 +513,7 @@ function serverSnippet(server, { path, origin, format, actions, sink }) {
 
 // Where a plan's commands run, and what marque's CLI is called there.
 const CHECKOUT = { folder: "Run the commands from the root of a Marque checkout.", cli: "node cli/check.mjs" };
-const PACKAGE = { folder: "Run the commands from your project's folder, with the marque package installed, unless a step says otherwise.", cli: "npx marque" };
+const PACKAGE = { folder: "Run the commands from your project's folder, with the @komodoinsure/marque package installed, unless a step says otherwise.", cli: "npx marque" };
 const BESIDE = { folder: "Run the commands from the folder that holds dist, with a Marque checkout in ./marque, unless a step says otherwise.", cli: "node marque/cli/check.mjs" };
 const PLACES = {
   cloudflare: CHECKOUT, aws: CHECKOUT, vercel: PACKAGE, custom: PACKAGE, nginx: BESIDE, caddy: BESIDE, node: BESIDE,

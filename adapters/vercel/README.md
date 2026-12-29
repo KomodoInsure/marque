@@ -1,6 +1,6 @@
 # Marque on Vercel and Next.js
 
-Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. By default, browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static pages use a small one, added to an [existing Vercel build](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or to a [static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static pages. Two more options are off by default: [Markdown](#opt-in-markdown) for readers that ask for it, and [serving metrics](#serving-metrics) in analytics events. So are two for [other agents](#other-agents): `observeAgents` counts them, and `markdownByAccept` gives Markdown to other clients that ask for it. Static and overlay builds can also send those events [straight to PostHog](#direct-posthog-delivery---analytics-posthog--analyticsposthog), with no database or cron job.
+Serves Marque's compact HTML to user-initiated AI retrieval readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) on sites already deployed to Vercel. By default, browsers, hosted interactive browsers, search and indexing crawlers, and model training crawlers bypass Marque code completely. Installation needs no DNS or host move, no Firewall rules, no plan upgrade, and no external dependencies. Next.js and function-based sites need no Middleware either. Prebuilt static pages use a small one, added to an [existing Vercel build](#augmenting-an-existing-vercel-build-overlaymjs--komodoinsuremarqueverceloverlay) or to a [static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs). [`core/index.mjs`](../../core/index.mjs) does all the HTML rewriting, on request in the handler and at build time for prebuilt static pages. Two more options are off by default: [Markdown](#opt-in-markdown) for readers that ask for it, and [serving metrics](#serving-metrics) in analytics events. So are two for [other agents](#other-agents): `observeAgents` counts them, and `markdownByAccept` gives Markdown to other clients that ask for it. Static and overlay builds can also send those events [straight to PostHog](#direct-posthog-delivery---analytics-posthog--analyticsposthog), with no database or cron job.
 
 ```
 adapters/vercel/
@@ -17,7 +17,7 @@ adapters/vercel/
                    Accept-Encoding, verified-bot and IP range rules shared by every entry point
   index.mjs        re-exports plus createHandleRequest test hook, which takes createHandler's options
   vercel.json      identical rules for non-Next deployments
-  overlay.mjs      CLI and marque/vercel/overlay API that add Marque to an existing .vercel/output,
+  overlay.mjs      CLI and @komodoinsure/marque/vercel/overlay API that add Marque to an existing .vercel/output,
                    take it out again, or build one from static files (buildNativeStaticOutput)
   prebuilt.mjs     CLI and buildStaticOutput, which optimize enrolled pages and build .vercel/output for a
                    static site, plus an offline model of its routing
@@ -151,13 +151,13 @@ An enrolled homepage `/` maps to `api/marque/__root.mjs`. Wrap any existing `ver
 node --input-type=module -e 'import {marqueRewrites} from "./adapters/vercel/rewrites.mjs"; console.log(JSON.stringify({rewrites: marqueRewrites(["/pricing","/guides/migration"])}, null, 2))'
 ```
 
-On non-Next deployments, Vercel's route table evaluates `{ "handle": "filesystem" }` before `vercel.json` `rewrites`, so a static file such as `pricing.html` or `index.html` is served before the rewrite runs. Enroll rendered routes, use the Next.js setup where `beforeFiles` runs before the filesystem, [add Marque to the build output](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay), or [build a static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs).
+On non-Next deployments, Vercel's route table evaluates `{ "handle": "filesystem" }` before `vercel.json` `rewrites`, so a static file such as `pricing.html` or `index.html` is served before the rewrite runs. Enroll rendered routes, use the Next.js setup where `beforeFiles` runs before the filesystem, [add Marque to the build output](#augmenting-an-existing-vercel-build-overlaymjs--komodoinsuremarqueverceloverlay), or [build a static site](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs).
 
 Each rewrite rule uses all 16 allowed `missing` entries (`maxItems: 16`), so avoid appending extra items. Each enrolled path consumes 1 route out of Vercel's 2,048 routes per deployment (plus 17 per path when guarding existing headers with `marqueHeaders`). The options for [other agents](#routing) raise the first number to 2, 3, or 4.
 
 ## Optional compact page cache (`cache: true`)
 
-Off by default. With `cache: true`, each function instance keeps compact pages in its own memory and reuses them for later eligible reader requests, with no dependencies. Instances can also [share pages through a store](#sharing-pages-between-instances). It works in the Next.js and non-Next setups above. The code lives in the top-level `cache/` folder (`marque/cache`). [`CACHE.md`](./CACHE.md) covers its cache rules, options, and invalidation.
+Off by default. With `cache: true`, each function instance keeps compact pages in its own memory and reuses them for later eligible reader requests, with no dependencies. Instances can also [share pages through a store](#sharing-pages-between-instances). It works in the Next.js and non-Next setups above. The code lives in the top-level `cache/` folder (`@komodoinsure/marque/cache`). [`CACHE.md`](./CACHE.md) covers its cache rules, options, and invalidation.
 
 ```js
 export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
@@ -169,7 +169,7 @@ export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
 - **Stored pages.** The self-fetched page must be a `200` that core can optimize, with `Cache-Control: public` and either an explicit lifetime (`s-maxage`, `max-age`, or `Expires`) or an `ETag`. `Set-Cookie` prevents storage. So does a `Vary` that names anything beyond `Accept`, `Accept-Language`, `Accept-Encoding`, and the Next.js framework headers. A nonce in `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, or `Link` prevents storing that variant completely. The cache never drops `Content-Security-Policy` to store a page, and the compact response is served directly with those headers intact.
 - **Freshness.** A stored page is reused for the upstream lifetime that remains, up to 5 minutes. After that, a page with an `ETag` is revalidated with `If-None-Match`, and a `304` renews it. Cacheable fetches request `Accept-Encoding: identity` when the reader permits it, because a compressed `200` and an uncompressed `304` can carry different `ETag`s, and [`CACHE.md`](./CACHE.md#uncompressed-fetches) explains the `requestIdentityEncoding` option (default `true`) that controls this. A page without an `ETag` is fetched again. Upstream errors reach the reader as they are.
 - **Public headers.** Compact responses keep `Cache-Control: private, no-store`, `User-Agent` in `Vary`, and no CDN cache or cache-status headers, so shared caches never store them. A reused page repeats a fixed list of safe headers, including `Content-Security-Policy`, `Strict-Transport-Security`, and `X-Robots-Tag`. It omits custom headers outside that list.
-- **Scope.** Memory belongs to one instance and is lost when Vercel recycles it or you redeploy. The cache never stores pages returned by `loadPage` in `createHandler` or pages served by a custom `createMiddleware({ loadPage })`. If `loadPage` returns `null`, the handler self-fetches the page and may cache it. Sites built with [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) or [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) have their compact bytes compiled at build time and do not use this option.
+- **Scope.** Memory belongs to one instance and is lost when Vercel recycles it or you redeploy. The cache never stores pages returned by `loadPage` in `createHandler` or pages served by a custom `createMiddleware({ loadPage })`. If `loadPage` returns `null`, the handler self-fetches the page and may cache it. Sites built with [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--komodoinsuremarqueverceloverlay) or [`prebuilt.mjs`](#static-sites-via-build-output-api-v3-prebuiltmjs--prebuilt-runtimemjs) have their compact bytes compiled at build time and do not use this option.
 - **Markdown.** With [`markdown: true`](#opt-in-markdown), the cache still holds compact HTML only. A request that prefers Markdown never reads, stores, or invalidates a cached page, so each one loads the page again. Cached HTML is sent with `Accept` in `Vary`, including pages stored before you turned Markdown on.
 
 `cache` also accepts an options object, or a cache made with `createCompactHtmlCache()`, which `handler.mjs` exports. Create that cache once at module scope to call its `stats()`, `invalidate(url)`, `invalidatePath(pathname)`, or `clear()`. In memory, each call returns at once and affects only the instance that runs it.
@@ -185,7 +185,7 @@ The Next.js App Router adds framework headers to `Vary`, and `absentOnlyVaryHead
 cache: { store, frontCache: true, version: process.env.VERCEL_DEPLOYMENT_ID },
 ```
 
-`store` comes from the opt-in Redis/Valkey module `marque/cache/redis`, or is your own. `frontCache: true` keeps local copies that the shared store confirms before every use, and `version` gives each deployment its own pages. Prefer this form over a cache you make yourself. `createHandler` then sets `absentOnlyVaryHeaders` for you, and it works even when `marque/cache` is installed separately from a copied `adapters/vercel/`.
+`store` comes from the opt-in Redis/Valkey module `@komodoinsure/marque/cache/redis`, or is your own. `frontCache: true` keeps local copies that the shared store confirms before every use, and `version` gives each deployment its own pages. Prefer this form over a cache you make yourself. `createHandler` then sets `absentOnlyVaryHeaders` for you, and it works even when `@komodoinsure/marque/cache` is installed separately from a copied `adapters/vercel/`.
 
 - **Purges** return promises and reach every instance with the same `namespace` and `version`.
 - **Limits.** Marque caps variants per URL, entry size, and lifetime. How much the store holds in total is up to its own `maxmemory` and eviction policy.
@@ -315,7 +315,7 @@ To roll back, remove `actions` and redeploy. No cache needs purging, because no 
 - Only `GET` endpoints on the site's own origin can be described.
 - A page that core refuses to optimize gets no action either.
 
-## Augmenting an existing Vercel build (`overlay.mjs` / `marque/vercel/overlay`)
+## Augmenting an existing Vercel build (`overlay.mjs` / `@komodoinsure/marque/vercel/overlay`)
 
 Use this for a site that already runs `vercel build`, or whose framework writes `.vercel/output` itself, and serves the pages you want to enroll as static HTML. `overlay.mjs` adds Marque to that Build Output API v3 folder and keeps everything else the build produced.
 
@@ -337,7 +337,7 @@ Run the overlay after `vercel build` and before `vercel deploy --prebuilt`, from
 
 ```sh
 vercel build
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/
 vercel deploy --prebuilt
 ```
 
@@ -384,7 +384,7 @@ node .../adapters/vercel/overlay.mjs --output-dir .vercel/output (--paths /a/,/b
 
 ### From an installed package
 
-The overlay runs from a Marque checkout, an extracted source archive, or a `node_modules/marque` install, including pnpm's symlinked layout. Marque is not on the public npm registry, so install the tarball as described in [`release/README.md`](../../release/README.md#vendor-and-pin-the-package-in-a-separate-site-repository).
+The overlay runs from a Marque checkout, an extracted source archive, or a `node_modules/@komodoinsure/marque` install, including pnpm's symlinked layout. Install `@komodoinsure/marque` from npm, or vendor the offline tarball as described in [`release/README.md`](../../release/README.md#vendor-and-pin-the-package-in-a-separate-site-repository).
 
 The target is normally the `.vercel/output` of the site that has Marque installed. The overlay refuses an output folder that is inside the Marque package or that contains it.
 
@@ -393,7 +393,7 @@ The npm tarball holds exactly five files from this folder: `overlay.mjs`, `prebu
 ### Calling it from a build script
 
 ```js
-import { overlayBuildOutput } from "marque/vercel/overlay";
+import { overlayBuildOutput } from "@komodoinsure/marque/vercel/overlay";
 
 const summary = await overlayBuildOutput({
   outputDir: ".vercel/output",
@@ -465,7 +465,7 @@ The original `config.json` is kept in a state file beside the output folder, whe
 ### Rolling back (`--off`)
 
 ```sh
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --off
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --off
 ```
 
 This restores the original `config.json` byte for byte and removes the function and the state file. Then deploy the folder. You can also run `vercel build` without the overlay step and deploy that. Neither changes a deployment that is already live.
@@ -478,7 +478,7 @@ A preview's analytics collector can be a function in the same deployment, such a
 
 ```sh
 vercel build
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
   --analytics-http --analytics-env test --preview-oidc-self-access
 vercel deploy --prebuilt
 ```
@@ -508,7 +508,7 @@ Marque does not read `vercel.json` or any environment variable here. Your script
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { getTransformedRoutes } from "@vercel/routing-utils";
-import { buildNativeStaticOutput } from "marque/vercel/overlay";
+import { buildNativeStaticOutput } from "@komodoinsure/marque/vercel/overlay";
 
 const siteDir = path.resolve(import.meta.dirname, "..");
 const { headers = [] } = JSON.parse(readFileSync(path.join(siteDir, "vercel.json"), "utf8"));
@@ -590,7 +590,7 @@ Vercel does not keep the emitted order. When it merges `vercel.json`, it moves t
 
 ## Static sites via Build Output API v3 (`prebuilt.mjs` + `prebuilt-runtime.mjs`)
 
-Use this for a site that is only files, such as an Astro or Eleventy build. If the site already runs `vercel build` and needs what that build produces, [add Marque to it](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) instead. A `vercel.json` rewrite cannot help there, because Vercel serves the static file at the `filesystem` step before it looks at rewrites. A Build Output API v3 route with `middlewarePath` runs before `{ "handle": "filesystem" }`, so it can answer a reader first.
+Use this for a site that is only files, such as an Astro or Eleventy build. If the site already runs `vercel build` and needs what that build produces, [add Marque to it](#augmenting-an-existing-vercel-build-overlaymjs--komodoinsuremarqueverceloverlay) instead. A `vercel.json` rewrite cannot help there, because Vercel serves the static file at the `filesystem` step before it looks at rewrites. A Build Output API v3 route with `middlewarePath` runs before `{ "handle": "filesystem" }`, so it can answer a reader first.
 
 Run this from a Marque checkout, with your built site as `--static-dir` and one of its pages in `--paths`.
 
@@ -609,7 +609,7 @@ The build also runs `core.optimize()` on each enrolled page, verifies the exact 
 
 `--trailing-slash` and `--clean-urls` add `308` redirects like the `vercel.json` settings of the same names. Use the ones your site uses today. The trailing-slash redirect also applies to files without an extension, including those under `/.well-known/`. With both options, every page must be a `<name>/index.html` file. The build refuses flat files such as `about.html`, because Vercel's Build Output overrides cannot serve them at a trailing-slash URL.
 
-**Static files only.** The deployment is your files plus the generated `config.json`. Your `vercel.json` is not read, and custom redirects and rewrites and serverless functions are not carried over. A custom `404.html` is not supported either, so the build refuses a site that has one, with or without `--off`. If your site needs any of them, use [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay).
+**Static files only.** The deployment is your files plus the generated `config.json`. Your `vercel.json` is not read, and custom redirects and rewrites and serverless functions are not carried over. A custom `404.html` is not supported either, so the build refuses a site that has one, with or without `--off`. If your site needs any of them, use [`overlay.mjs`](#augmenting-an-existing-vercel-build-overlaymjs--komodoinsuremarqueverceloverlay).
 
 ### Flags and options
 
@@ -787,7 +787,7 @@ createHandler({ paths: ["/pricing"], markdown: true, siteOrigin: "https://exampl
 
 ```sh
 # existing Vercel build
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
   --markdown --site-origin https://example.com
 # static site
 node adapters/vercel/prebuilt.mjs --static-dir dist --out-dir ../site-vercel \
@@ -1052,7 +1052,7 @@ Off by default. `metrics: true`, or `--metrics` on `overlay.mjs` and `prebuilt.m
 
 ### HTTP delivery to your own collector
 
-`createHttpSink` in [`analytics/http.mjs`](../../analytics/http.mjs) POSTs each event to an HTTPS collector you run. Import it from that file in the copied-folder setup below. The npm tarball exposes the same file as the separate `marque/analytics/http` export, and `marque/analytics` never imports it. Pass `url` and `token` as functions so both secrets are read at runtime and stay out of your source and builds.
+`createHttpSink` in [`analytics/http.mjs`](../../analytics/http.mjs) POSTs each event to an HTTPS collector you run. Import it from that file in the copied-folder setup below. The npm tarball exposes the same file as the separate `@komodoinsure/marque/analytics/http` export, and `@komodoinsure/marque/analytics` never imports it. Pass `url` and `token` as functions so both secrets are read at runtime and stay out of your source and builds.
 
 ```js
 // app/api/marque/[...path]/route.js
@@ -1131,14 +1131,14 @@ It needs a PostHog project and its project token, and nothing else: no Postgres 
 ```sh
 # Preview
 vercel build
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
   --analytics-posthog --posthog-site-id example.com --posthog-host us \
   --posthog-token-env POSTHOG_PROJECT_TOKEN --analytics-env test
 vercel deploy --prebuilt
 
 # Production
 vercel build --prod
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
   --analytics-posthog --posthog-site-id example.com --posthog-host us \
   --posthog-token-env POSTHOG_PROJECT_TOKEN --analytics-env production
 vercel deploy --prebuilt --prod
@@ -1339,7 +1339,7 @@ node --test adapters/vercel/vercel.test.mjs adapters/vercel/cache.test.mjs adapt
 
 `vercel.test.mjs` runs the shared Kestrel acceptance suite (`integration/acceptance/harness.mjs`) through the offline rewrite matcher and handler against real `core/index.mjs`, plus unit tests covering the 16-header `missing` cap, handler-only bypass headers, `loadPage` gating and homepage `/` mapping, flag-free Next regex compilation, `marqueHeaders` complement rules, internal routing header stripping, loop blocking, open-proxy `404`s, `vercel.json` parity, stale header removal, and opt-in analytics (outcomes, uncounted traffic, sink isolation, and redaction).
 
-`cache.test.mjs` covers the compact page cache's freshness, revalidation, variants, isolation, bounds, and concurrency through the real handler, core, and analytics. It also covers instances that share a store, deployments kept apart by `version`, stores that fail, and a second installed copy of `marque/cache`.
+`cache.test.mjs` covers the compact page cache's freshness, revalidation, variants, isolation, bounds, and concurrency through the real handler, core, and analytics. It also covers instances that share a store, deployments kept apart by `version`, stores that fail, and a second installed copy of `@komodoinsure/marque/cache`.
 
 `overlay.test.mjs` covers `overlayBuildOutput` on synthetic Vercel builds: what it keeps, route order, inherited headers, every refusal, repeated runs, stale, edited, and orphaned output, restoring after a failed write, the `--off` rollback, the command line, and preview self-access. It covers `buildNativeStaticOutput` the same way: what it emits and serves, its marker, turning it off, the files and options it refuses, and restoring the old output after a failure. Regression tests cover conditional header rules, conditional routes with `dest`, the end of the `hit` phase, and routes the overlay cannot read. Both functions also run from npm and pnpm `node_modules` layouts.
 

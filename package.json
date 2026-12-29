@@ -1,9 +1,27 @@
 {
-  "name": "marque",
-  "version": "0.6.0",
-  "private": true,
+  "name": "@komodoinsure/marque",
+  "version": "0.6.1",
   "license": "AGPL-3.0-only",
   "description": "Portable optimizer that removes page weight from approved public HTML pages for user-initiated AI readers.",
+  "keywords": [
+    "marque",
+    "ai",
+    "agents",
+    "html",
+    "markdown",
+    "optimizer"
+  ],
+  "homepage": "https://github.com/KomodoInsure/marque#readme",
+  "bugs": {
+    "url": "https://github.com/KomodoInsure/marque/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KomodoInsure/marque.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.0.0"

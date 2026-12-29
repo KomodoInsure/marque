@@ -540,7 +540,7 @@ describe("the setup configurator", () => {
   test("every command's path resolves from the folder the plan names", async () => {
     // Each plan's folder as it describes it, with this checkout as the Marque in it.
     const inside = name => async dir => { await mkdir(dirname(join(dir, name)), { recursive: true }); await symlink(REPO, join(dir, name)); };
-    const layouts = { nginx: inside("marque"), caddy: inside("marque"), node: inside("marque"), nextjs: inside("../marque"), vercel: inside("node_modules/marque"), custom: inside("node_modules/marque") };
+    const layouts = { nginx: inside("marque"), caddy: inside("marque"), node: inside("marque"), nextjs: inside("../marque"), vercel: inside("node_modules/@komodoinsure/marque"), custom: inside("node_modules/@komodoinsure/marque") };
     const folders = {};
     for (const { id: host } of HOSTS) {
       if (!layouts[host]) { folders[host] = REPO; continue; }
@@ -560,12 +560,12 @@ describe("the setup configurator", () => {
         for (const line of step.code.replaceAll("\\\n", " ").split("\n")) {
           const into = line.match(/^cd (\S+)$/);
           if (into) { dir = join(dir, into[1]); assert.ok(existsSync(dir), `${label(plan)}: ${line}`); continue; }
-          for (const [, path] of line.matchAll(/(?:^|\s)(?:node|cp|cp -R) (?:--\S+ )*((?:\.\.\/)?[\w.-]+(?:\/[\w.-]+)*)/g)) {
+          for (const [, path] of line.matchAll(/(?:^|\s)(?:node|cp|cp -R) (?:--\S+ )*((?:\.\.\/)?[\w@.-]+(?:\/[\w@.-]+)*)/g)) {
             if (path.startsWith("-") || made.includes(path)) continue;
             assert.ok(existsSync(join(dir, path)), `${label(plan)}: ${path} from ${plan.folder}`);
             looked++;
           }
-          if (line.startsWith("npx marque ")) { assert.ok(existsSync(join(dir, "node_modules/marque", bin.marque)), label(plan)); looked++; }
+          if (line.startsWith("npx marque ")) { assert.ok(existsSync(join(dir, "node_modules/@komodoinsure/marque", bin.marque)), label(plan)); looked++; }
         }
       }
       const listed = plan.verify[0].code.match(/--actions (\S+)/)?.[1];
@@ -579,7 +579,7 @@ describe("the setup configurator", () => {
     const { exports: published } = JSON.parse(await read("package.json"));
     const external = new Set(["next/server", "redis", "pg", "cloudflare:workers"]);
     const resolved = name => {
-      if (name === "marque" || name.startsWith("marque/")) return published[name.replace(/^marque/, ".")];
+      if (name === "@komodoinsure/marque" || name.startsWith("@komodoinsure/marque/")) return published[name.replace(/^@komodoinsure\/marque/, ".")];
       if (name.includes("lib/marque/")) return name.split("lib/marque/")[1];
       if (name.startsWith("./marque/")) return name.slice("./marque/".length);
       return name.startsWith("../../analytics/") ? name.slice("../../".length) : undefined;
@@ -668,7 +668,10 @@ describe("the setup configurator", () => {
       await put("node_modules/pg/package.json", '{"name":"pg","type":"module","exports":"./index.js"}');
       await put("node_modules/pg/index.js", "export default { Pool: class { on() {} async query() { return { rows: [], rowCount: 0 }; } async end() {} } };");
       // The Node.js plan only says ./marque, so nothing there may count on an installed package.
-      if (host !== "node") await symlink(REPO, join(dir, "node_modules/marque"));
+      if (host !== "node") {
+        await mkdir(join(dir, "node_modules/@komodoinsure"), { recursive: true });
+        await symlink(REPO, join(dir, "node_modules/@komodoinsure/marque"));
+      }
       for (const { name, code } of plan.files) await put(name, code);
 
       let handle;

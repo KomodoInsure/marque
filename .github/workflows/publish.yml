@@ -1,0 +1,73 @@
+name: publish
+
+# Publishes @komodoinsure/marque to npm with provenance using npm Trusted Publishing (OIDC).
+# One-time setup on npmjs.com: under the @komodoinsure/marque package settings, add a Trusted
+# Publisher for GitHub Actions with owner KomodoInsure, repository marque, workflow publish.yml.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run npm publish --dry-run without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'KomodoInsure/marque'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify tag matches package.json version
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          expected="v$version"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $version" >&2
+            exit 1
+          fi
+
+      - name: Install (offline, no scripts)
+        run: npm ci --offline --ignore-scripts --no-audit --no-fund
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Check reproducible release manifests
+        run: |
+          npm run release:package -- --check
+          npm run release:source -- --check
+
+      - name: Ensure npm supports OIDC trusted publishing (>=11.5.1)
+        run: |
+          set -euo pipefail
+          npm install -g npm@latest
+          npm --version
+
+      - name: Publish @komodoinsure/marque to npm
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
+            npm publish --dry-run --ignore-scripts --access public
+          else
+            npm publish --provenance --ignore-scripts --access public
+          fi

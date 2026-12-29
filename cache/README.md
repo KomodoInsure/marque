@@ -1,6 +1,6 @@
 # Marque cache
 
-`marque/cache` caches compact pages so repeat visits from an AI reader skip both the
+`@komodoinsure/marque/cache` caches compact pages so repeat visits from an AI reader skip both the
 origin fetch and another `optimize()` run. It uses standard Web APIs only, has no
 dependencies, and isn't tied to a host. Pages stay in per-instance memory unless you pass
 a shared store.
@@ -12,10 +12,10 @@ errors reach the reader.
 
 | Import | What it is |
 |---|---|
-| `marque/cache` | The cache, its memory store and the front cache |
-| `marque/cache/redis` | A store for Redis 6.2+ and Valkey. You pass in the client |
+| `@komodoinsure/marque/cache` | The cache, its memory store and the front cache |
+| `@komodoinsure/marque/cache/redis` | A store for Redis 6.2+ and Valkey. You pass in the client |
 
-`marque/cache` never imports the Redis store. On Vercel and Next.js, turn the cache on with
+`@komodoinsure/marque/cache` never imports the Redis store. On Vercel and Next.js, turn the cache on with
 the `cache` option of `createHandler`. The [Vercel cache guide](../adapters/vercel/CACHE.md)
 in the [source archive](../README.md#package-and-source-guides) covers the caching rules
 and every option of `createCompactHtmlCache()`.
@@ -26,8 +26,8 @@ Create one cache per server instance, at module scope. `upstream` is your existi
 that returns the original page:
 
 ```js
-import { optimize, shouldOptimize } from "marque";
-import { createCompactHtmlCache } from "marque/cache";
+import { optimize, shouldOptimize } from "@komodoinsure/marque";
+import { createCompactHtmlCache } from "@komodoinsure/marque/cache";
 
 const paths = ["/pricing"];
 const cache = createCompactHtmlCache({ maxTtlMs: 60_000 });
@@ -77,7 +77,7 @@ If your `transform` calls `optimize()` with `markdown: true`, create the cache w
 To keep Markdown as well, use two caches that each hold exactly one format:
 
 ```js
-import { prefersMarkdown } from "marque";
+import { prefersMarkdown } from "@komodoinsure/marque";
 
 const version = process.env.DEPLOYMENT_ID;
 const htmlCache = createCompactHtmlCache({ representation: "html", namespace: "html", version });
@@ -212,8 +212,8 @@ const { imported, skipped, reason } = await cache.importPreload(JSON.parse(await
 
 ```js
 import { createClient } from "redis";
-import { createCompactHtmlCache } from "marque/cache";
-import { createRedisCacheStore } from "marque/cache/redis";
+import { createCompactHtmlCache } from "@komodoinsure/marque/cache";
+import { createRedisCacheStore } from "@komodoinsure/marque/cache/redis";
 
 const client = createClient({ url: process.env.MARQUE_CACHE_REDIS_URL, disableOfflineQueue: true });
 client.on("error", () => console.warn("marque cache: Redis connection failed")); // without this, Node exits
@@ -303,7 +303,7 @@ const queueClient = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disa
 // Connect both and handle their "error" events, as above.
 
 const store = createRedisCacheStore({ client: cacheClient });
-const queue = createRedisQueue({ client: queueClient }); // from marque/analytics/redis
+const queue = createRedisQueue({ client: queueClient }); // from @komodoinsure/marque/analytics/redis
 ```
 
 ### Redis Cluster

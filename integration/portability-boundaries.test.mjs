@@ -21,10 +21,10 @@ const ROOT_URL = pathToFileURL(ROOT).href;
 const readText = (rel) => readFileSync(path.join(ROOT, rel), "utf8");
 const pkg = JSON.parse(readText("package.json"));
 
-/** [specifier, repo path] for each package export, such as ["marque/core", "core/index.mjs"]. */
+/** [specifier, repo path] for each package export, such as ["@komodoinsure/marque/core", "core/index.mjs"]. */
 const EXPORTS = Object.entries(pkg.exports)
   .filter(([subpath]) => subpath !== "./package.json")
-  .map(([subpath, target]) => [path.posix.join("marque", subpath), target.replace(/^\.\//, "")]);
+  .map(([subpath, target]) => [path.posix.join(pkg.name, subpath), target.replace(/^\.\//, "")]);
 
 test("npm test covers core, cache, analytics, adapters and integration", () => {
   assert.deepEqual(TEST_ROOTS, ["core", "cache", "analytics", "adapters", "integration"]);
@@ -45,7 +45,7 @@ function isPacked(rel) {
 }
 
 /** Exports a site's build runs, never its server. The only ones that may live under adapters/, each at exactly this file. */
-const BUILD_ONLY_EXPORTS = Object.freeze({ "marque/vercel/overlay": "adapters/vercel/overlay.mjs" });
+const BUILD_ONLY_EXPORTS = Object.freeze({ "@komodoinsure/marque/vercel/overlay": "adapters/vercel/overlay.mjs" });
 
 test("every package export is a packed runtime module", () => {
   assert.ok(EXPORTS.length > 0);
@@ -138,19 +138,19 @@ function linkedBy(target) {
 
 /** The only modules each package export may link. A new export needs a rule here. */
 const MAY_LINK = {
-  "marque": /^core\/[\w-]+\.mjs$/,
-  "marque/core": /^core\/[\w-]+\.mjs$/,
-  "marque/cache": /^(core\/|cache\/(?!redis\.mjs$))/,
-  "marque/cache/redis": /^(core|cache)\//,
-  "marque/analytics": /^(core\/|analytics\/(?!(http|queue|redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
-  "marque/analytics/http": /^(core\/|analytics\/(?!(queue|redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
-  "marque/analytics/queue": /^(core\/|analytics\/(?!(redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
-  "marque/analytics/redis": /^(core\/|analytics\/(?!(aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
-  "marque/analytics/aws": /^(node:|core\/|analytics\/(?!(redis|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
-  "marque/analytics/postgres": /^(core\/|analytics\/(?:schema|queue|postgres)\.mjs$)/,
-  "marque/analytics/ingress": /^(core\/|analytics\/(?:schema|http|ingress)\.mjs$)/,
-  "marque/analytics/posthog": /^(core\/|analytics\/(?:schema|http|posthog)\.mjs$)/,
-  "marque/vercel/overlay": /^(?:node:|core\/[\w-]+\.mjs$|analytics\/schema\.mjs$|adapters\/vercel\/(?:overlay|prebuilt-bundle|prebuilt-runtime|rewrites|contracts)\.mjs$)/,
+  "@komodoinsure/marque": /^core\/[\w-]+\.mjs$/,
+  "@komodoinsure/marque/core": /^core\/[\w-]+\.mjs$/,
+  "@komodoinsure/marque/cache": /^(core\/|cache\/(?!redis\.mjs$))/,
+  "@komodoinsure/marque/cache/redis": /^(core|cache)\//,
+  "@komodoinsure/marque/analytics": /^(core\/|analytics\/(?!(http|queue|redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "@komodoinsure/marque/analytics/http": /^(core\/|analytics\/(?!(queue|redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "@komodoinsure/marque/analytics/queue": /^(core\/|analytics\/(?!(redis|aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "@komodoinsure/marque/analytics/redis": /^(core\/|analytics\/(?!(aws|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "@komodoinsure/marque/analytics/aws": /^(node:|core\/|analytics\/(?!(redis|postgres|ingress|posthog|posthog-dashboard)\.mjs$))/,
+  "@komodoinsure/marque/analytics/postgres": /^(core\/|analytics\/(?:schema|queue|postgres)\.mjs$)/,
+  "@komodoinsure/marque/analytics/ingress": /^(core\/|analytics\/(?:schema|http|ingress)\.mjs$)/,
+  "@komodoinsure/marque/analytics/posthog": /^(core\/|analytics\/(?:schema|http|posthog)\.mjs$)/,
+  "@komodoinsure/marque/vercel/overlay": /^(?:node:|core\/[\w-]+\.mjs$|analytics\/schema\.mjs$|adapters\/vercel\/(?:overlay|prebuilt-bundle|prebuilt-runtime|rewrites|contracts)\.mjs$)/,
 };
 
 for (const [name, file] of EXPORTS) {

@@ -1,15 +1,14 @@
 # Releasing Marque
 
-Marque isn't published to the public npm registry, and `package.json` stays
-`"private": true` to prevent it. A release is a set of files that you build locally
-and hand to the operator. These are the files for `0.6.0`, licensed under
-`AGPL-3.0-only`:
+Marque is published to npm as `@komodoinsure/marque`, and you can also build
+reproducible offline release artifacts locally. These are the files for `0.6.1`,
+licensed under `AGPL-3.0-only`:
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.6.0.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, Marque logos, host icons, CI |
-| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/marque-0.6.0.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository, then `npx marque check`, `npx marque audit`, `npx marque report` or `marque/vercel/overlay` in its build script |
-| The same files, packed by npm | `npm pack` | `marque-0.6.0.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.6.1.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, Marque logos, host icons, CI |
+| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/komodoinsure-marque-0.6.1.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository (or verify alongside npm), then `npx marque check`, `npx marque audit`, `npx marque report` or `@komodoinsure/marque/vercel/overlay` in its build script |
+| The same files, packed by npm | `npm pack` | `komodoinsure-marque-0.6.1.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
 The builds read the working tree and need no network access, dependencies or
 credentials. `release/dist/` and `*.tgz` are git-ignored.
@@ -20,8 +19,8 @@ credentials. `release/dist/` and `*.tgz` are git-ignored.
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run release:source            # fails closed, writing nothing, if any curated file is missing
-npm run release:package           # release/dist/marque-0.6.0.tgz, fails closed the same way
-npm pack                          # optional: marque-0.6.0.tgz in the current directory, packed by npm
+npm run release:package           # release/dist/komodoinsure-marque-0.6.1.tgz, fails closed the same way
+npm pack                          # optional: komodoinsure-marque-0.6.1.tgz in the current directory, packed by npm
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`, `audit.mjs`,
@@ -107,7 +106,7 @@ without writing anything. `--out <dir>` writes somewhere else, with these limits
 - a symlinked `--out` is refused, and so is a path whose existing ancestor is a
   symlink that resolves into one of those directories
 - an existing symlink (or directory) at `marque-source-<version>.tar.gz`,
-  `marque-<version>.tgz` or their `.sha256` is refused and left untouched; the files are written through a fresh
+  `komodoinsure-marque-<version>.tgz` or their `.sha256` is refused and left untouched; the files are written through a fresh
   temp file and a rename, never through a link
 - unrelated files already in `--out` are left untouched
 
@@ -133,11 +132,11 @@ What that guarantees:
 
 ```sh
 cd release/dist
-shasum -a 256 -c marque-source-0.6.0.tar.gz.sha256 marque-0.6.0.tgz.sha256     # macOS
-sha256sum -c marque-source-0.6.0.tar.gz.sha256 marque-0.6.0.tgz.sha256         # Linux
+shasum -a 256 -c marque-source-0.6.1.tar.gz.sha256 komodoinsure-marque-0.6.1.tgz.sha256     # macOS
+sha256sum -c marque-source-0.6.1.tar.gz.sha256 komodoinsure-marque-0.6.1.tgz.sha256         # Linux
 
-mkdir -p /tmp/marque-check && tar -xzf marque-source-0.6.0.tar.gz -C /tmp/marque-check
-cd /tmp/marque-check/marque-source-0.6.0
+mkdir -p /tmp/marque-check && tar -xzf marque-source-0.6.1.tar.gz -C /tmp/marque-check
+cd /tmp/marque-check/marque-source-0.6.1
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run demo
@@ -176,22 +175,22 @@ and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package.
 
 ```sh
 mkdir site && cd site && npm init -y
-npm install --offline --ignore-scripts --no-audit --no-fund /path/to/marque-0.6.0.tgz
-node -e 'import("marque").then((m) => console.log(Object.keys(m)))'
-node -e 'import("marque/cache").then((m) => console.log(typeof m.createCompactHtmlCache))'     # function
-node -e 'import("marque/cache/redis").then((m) => console.log(typeof m.createRedisCacheStore))' # function
-node -e 'import("marque/analytics/http").then((m) => console.log(typeof m.createHttpSink))'   # function
-node -e 'import("marque/analytics/queue").then((m) => console.log(typeof m.createQueueSink))' # function
-node -e 'import("marque/analytics/redis").then((m) => console.log(typeof m.createRedisQueue))' # function
-node -e 'import("marque/analytics/aws").then((m) => console.log(typeof m.createSqsQueue))'    # function
-node -e 'import("marque/analytics/postgres").then((m) => console.log(typeof m.createPostgresQueue))' # function
-node -e 'import("marque/analytics/ingress").then((m) => console.log(typeof m.createAnalyticsIngressHandler))' # function
-node -e 'import("marque/analytics/posthog").then((m) => console.log(typeof m.createPostHogSink))' # function
-node -e 'import("marque/vercel/overlay").then((m) => console.log(typeof m.overlayBuildOutput))' # function
+npm install --offline --ignore-scripts --no-audit --no-fund /path/to/komodoinsure-marque-0.6.1.tgz
+node -e 'import("@komodoinsure/marque").then((m) => console.log(Object.keys(m)))'
+node -e 'import("@komodoinsure/marque/cache").then((m) => console.log(typeof m.createCompactHtmlCache))'     # function
+node -e 'import("@komodoinsure/marque/cache/redis").then((m) => console.log(typeof m.createRedisCacheStore))' # function
+node -e 'import("@komodoinsure/marque/analytics/http").then((m) => console.log(typeof m.createHttpSink))'   # function
+node -e 'import("@komodoinsure/marque/analytics/queue").then((m) => console.log(typeof m.createQueueSink))' # function
+node -e 'import("@komodoinsure/marque/analytics/redis").then((m) => console.log(typeof m.createRedisQueue))' # function
+node -e 'import("@komodoinsure/marque/analytics/aws").then((m) => console.log(typeof m.createSqsQueue))'    # function
+node -e 'import("@komodoinsure/marque/analytics/postgres").then((m) => console.log(typeof m.createPostgresQueue))' # function
+node -e 'import("@komodoinsure/marque/analytics/ingress").then((m) => console.log(typeof m.createAnalyticsIngressHandler))' # function
+node -e 'import("@komodoinsure/marque/analytics/posthog").then((m) => console.log(typeof m.createPostHogSink))' # function
+node -e 'import("@komodoinsure/marque/vercel/overlay").then((m) => console.log(typeof m.overlayBuildOutput))' # function
 npx marque --help
 npx marque check --file page.html --public    # exit 0 pass, 1 blocked, 2 review, 3 bypass
 # products.html: a saved HTML copy of your page. actions.json: copy the JSON example under
-# "Configured actions" in node_modules/marque/README.md (examples are not in the npm tarball).
+# "Configured actions" in node_modules/@komodoinsure/marque/README.md (examples are not in the npm tarball).
 npx marque check --file products.html --public --url https://example.com/products --actions actions.json --expect-action GET:/api/availability --preview
 npx marque audit --dir dist --public --emit-paths # the paths in a static build that pass
 npx marque report events.jsonl               # summarize recorded events
@@ -212,27 +211,27 @@ The tarball contains only `package.json`, `README.md`, `CONTRIBUTING.md`, `LICEN
 `adapters/vercel/contracts.mjs`) and their guide `adapters/vercel/PREBUILT-ACTIONS.md`, and the Marque logos, host icons and icon credits, listed by exact name in
 `package.json` (`assets/marque-logo.svg`, `assets/marque-logo-dark.svg`, `assets/marque-mark.svg`, `assets/hosts/README.md` and `aws.svg`, `caddy.svg`,
 `cloudflare.svg`, `nextjs.svg`, `nginx.svg`, `nodejs.svg`, `vercel.svg`): no tests, store conformance or live-service harnesses, other adapter files, examples, integration suite or release
-tooling. The only `bin` is `marque`; `cli/audit.mjs`, `cli/report.mjs` and `cli/measure.mjs` are packed as executables but are not `bin` entries. `import "marque"` and `import "marque/core"` load the Web-API-only core
-and never import `cache/`, `analytics/` or `cli/`. `import "marque/cache"` loads the
+tooling. The only `bin` is `marque`; `cli/audit.mjs`, `cli/report.mjs` and `cli/measure.mjs` are packed as executables but are not `bin` entries. `import "@komodoinsure/marque"` and `import "@komodoinsure/marque/core"` load the Web-API-only core
+and never import `cache/`, `analytics/` or `cli/`. `import "@komodoinsure/marque/cache"` loads the
 optional compact-page cache and never imports `cache/redis.mjs`, `analytics/` or `cli/`.
-`import "marque/cache/redis"` loads the Redis and Valkey store, which uses the client you pass in.
+`import "@komodoinsure/marque/cache/redis"` loads the Redis and Valkey store, which uses the client you pass in.
 The store conformance suite `cache/conformance.mjs`, the live suite `cache/redis-live.mjs` and the PostHog
 dashboard blueprint `analytics/posthog-dashboard.mjs`, which has no package export, are only in
 the source archive.
-`import "marque/analytics"` adds the optional event collector, and `createActionEvent` and
+`import "@komodoinsure/marque/analytics"` adds the optional event collector, and `createActionEvent` and
 `createActionPublisher` for `marque.action.v1` events. It never imports `cache/` or
 `cli/`, and neither imports nor re-exports the opt-in delivery modules:
 
-- `marque/analytics/http`: the HTTP sink, `createHttpSink`
-- `marque/analytics/queue`: the durable queue sink and worker, for any driver
-- `marque/analytics/redis`: the Redis or Valkey Streams driver, which uses the client you pass in
-- `marque/analytics/aws`: the SQS and SNS drivers and the SQS batch handler, with no AWS SDK dependency
-- `marque/analytics/postgres`: the Postgres outbox and its scheduled forwarder, which use the client you pass in
-- `marque/analytics/ingress`: the authenticated HTTP ingress, for Web and Node handlers
-- `marque/analytics/posthog`: the PostHog sink, with no PostHog SDK dependency
+- `@komodoinsure/marque/analytics/http`: the HTTP sink, `createHttpSink`
+- `@komodoinsure/marque/analytics/queue`: the durable queue sink and worker, for any driver
+- `@komodoinsure/marque/analytics/redis`: the Redis or Valkey Streams driver, which uses the client you pass in
+- `@komodoinsure/marque/analytics/aws`: the SQS and SNS drivers and the SQS batch handler, with no AWS SDK dependency
+- `@komodoinsure/marque/analytics/postgres`: the Postgres outbox and its scheduled forwarder, which use the client you pass in
+- `@komodoinsure/marque/analytics/ingress`: the authenticated HTTP ingress, for Web and Node handlers
+- `@komodoinsure/marque/analytics/posthog`: the PostHog sink, with no PostHog SDK dependency
 
-`marque/vercel/overlay` is **build-only**. It is for a site's build script on Node 22 or later, and `marque`,
-`marque/core`, `marque/cache*` and `marque/analytics*` never import it:
+`@komodoinsure/marque/vercel/overlay` is **build-only**. It is for a site's build script on Node 22 or later, and `@komodoinsure/marque`,
+`@komodoinsure/marque/core`, `@komodoinsure/marque/cache*` and `@komodoinsure/marque/analytics*` never import it:
 
 - `overlayBuildOutput` adds Marque to an existing Build Output API v3 folder, or takes it out again
 - `buildNativeStaticOutput` builds that folder from a site's plain static files, with Marque added
@@ -241,13 +240,13 @@ the source archive.
 ## Vendor and pin the package in a separate site repository
 
 A site repository can carry the package file itself and install it without a registry.
-Copy `marque-0.6.0.tgz` and `marque-0.6.0.tgz.sha256` from `release/dist/` into its `vendor/`
+Copy `komodoinsure-marque-0.6.1.tgz` and `komodoinsure-marque-0.6.1.tgz.sha256` from `release/dist/` into its `vendor/`
 directory and verify them there:
 
 ```sh
 cd vendor
-shasum -a 256 -c marque-0.6.0.tgz.sha256     # macOS
-sha256sum -c marque-0.6.0.tgz.sha256         # Linux
+shasum -a 256 -c komodoinsure-marque-0.6.1.tgz.sha256     # macOS
+sha256sum -c komodoinsure-marque-0.6.1.tgz.sha256         # Linux
 cd ..
 ```
 
@@ -256,7 +255,7 @@ Pin the file by path in the site's `package.json`:
 ```json
 {
   "dependencies": {
-    "marque": "file:./vendor/marque-0.6.0.tgz"
+    "@komodoinsure/marque": "file:./vendor/komodoinsure-marque-0.6.1.tgz"
   }
 }
 ```
@@ -280,8 +279,19 @@ The lockfile records the package's SHA-512, so `npm ci` fails with `EINTEGRITY` 
 changes. To upgrade, add the new version's two files, change the path in `package.json` and run
 `npm install` again.
 
-The pinned package has everything `marque/vercel/overlay` needs, so a Vercel site's build script can
+The pinned package has everything `@komodoinsure/marque/vercel/overlay` needs, so a Vercel site's build script can
 [call it](../adapters/vercel/README.md#calling-it-from-a-build-script) with no Marque checkout.
+
+### Upgrading from 0.6.0 to 0.6.1
+
+Marque is now published to npm under the scoped package name `@komodoinsure/marque`.
+Update imports from `"marque"` and `"marque/..."` to `"@komodoinsure/marque"` and
+`"@komodoinsure/marque/..."`, and update any `node_modules/marque/...` paths to
+`node_modules/@komodoinsure/marque/...`. The `marque` CLI binary name is unchanged.
+
+For offline vendoring, replace `marque-0.6.0.tgz` with `komodoinsure-marque-0.6.1.tgz`
+and its `.sha256`, update the dependency key to `"@komodoinsure/marque"`, and refresh
+the lockfile.
 
 ### Upgrading from 0.5.0 to 0.6.0
 
@@ -414,7 +424,7 @@ flags, or the `analyticsPostHog` option. `0.2.0` does not know them.
 
 Marque is licensed under `AGPL-3.0-only`. The package includes the full text in `LICENSE` and the host
 icon credits in `assets/hosts/README.md`. The matching source is
-`marque-source-0.6.0.tar.gz` with its `.sha256`, built from the same tree by
+`marque-source-0.6.1.tar.gz` with its `.sha256`, built from the same tree by
 `npm run release:source`. Keep it with the package it matches.
 
 ## What the source archive contains
@@ -461,15 +471,15 @@ Never included: `.git`, `node_modules`, any `dist/`, `coverage/`, `data/`, `stat
 `tmp/`, `temp/`, `scratch/` or `.cache/` directory, pilot outputs under `results/`, `adapters/aws/parameters.json`, `.env*`, `*.tgz`, `*.zip`, `*.log`,
 stored events and databases (`*.jsonl`, `*.ndjson`, `*.sqlite`, `*.db`), Redis/Valkey persistence files (`*.rdb`, `*.aof`),
 `.DS_Store`, key material, other `examples/` prototypes, any other
-file under `assets/`, `.github/pull_request_template.md`, and any untracked file
+file under `assets/`, `.github/pull_request_template.md`, `.github/workflows/publish.yml`, and any untracked file
 outside the allowlist. A symlink that would be released fails the build. Both scripts
-also fail closed if `package.json` is not `AGPL-3.0-only` and `private`, if
-`package-lock.json` disagrees on the version, or if `LICENSE` is not the AGPL v3 text.
+also fail closed if `package.json` is not `AGPL-3.0-only`, if `package-lock.json`
+disagrees on the version, or if `LICENSE` is not the AGPL v3 text. `release:package`
+also refuses `"private": true` or a missing `"publishConfig": { "access": "public" }`.
 
 ## Release checklist
 
 1. Bump `version` in `package.json` and run `npm install --package-lock-only --offline`.
 2. `npm test` and the extract-and-verify commands above pass on a current Node 22 patch release.
 3. `npm run release:source` and `npm run release:package`, each run twice (same Node), give the same SHA-256.
-4. Build both from the same tree. Hand over `marque-source-<version>.tar.gz`, `marque-<version>.tgz`
-   and their `.sha256` files together. Do not run `npm publish`.
+4. Push a matching `v<version>` tag to trigger `.github/workflows/publish.yml` (npm Trusted Publishing with OIDC provenance), or run `npm publish --dry-run --ignore-scripts --access public` locally to inspect before publishing. Hand over `marque-source-<version>.tar.gz`, `komodoinsure-marque-<version>.tgz` and their `.sha256` files together for offline operators.

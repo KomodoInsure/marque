@@ -3,7 +3,7 @@
 // overlap. It repeats a few helpers of ingress-handler.mjs, so that each function can be copied alone.
 //
 // Copy it to a Vercel project as api/marque-forward.mjs, install `pg`, and import from
-// "marque/analytics/..." instead of the relative paths. Vercel Cron calls it with CRON_SECRET.
+// "@komodoinsure/marque/analytics/..." instead of the relative paths. Vercel Cron calls it with CRON_SECRET.
 //
 // Environment, all of it separate for Production and Preview:
 //   CRON_SECRET                      at least 16 characters, and not an ingress token

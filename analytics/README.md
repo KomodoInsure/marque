@@ -60,8 +60,8 @@ Create one collector per deployment and one tracker per request. `upstream` is
 your existing function that returns the original page:
 
 ```js
-import { optimize } from "marque";
-import { createAnalyticsCollector } from "marque/analytics";
+import { optimize } from "@komodoinsure/marque";
+import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";
 
 const paths = ["/pricing"];
 const collector = createAnalyticsCollector({
@@ -415,7 +415,7 @@ personal data. An event with any other key is invalid.
 Create one per deployment. It uses standard Web APIs only, so it works on any host:
 
 ```js
-import { createActionPublisher } from "marque/analytics";
+import { createActionPublisher } from "@komodoinsure/marque/analytics";
 
 const paths = ["/pricing"];
 const publisher = createActionPublisher({
@@ -444,8 +444,8 @@ An exposure is the only stage Marque can see. Pass a delivery callback to `optim
 is what [`prepareActions`](../core/README.md#declared-actions-actions) returned:
 
 ```js
-import { optimize } from "marque";
-import { readerFamily } from "marque/analytics";
+import { optimize } from "@komodoinsure/marque";
+import { readerFamily } from "@komodoinsure/marque/analytics";
 
 async function servePage(request, { waitUntil } = {}) {
   const { pathname } = new URL(request.url);
@@ -560,13 +560,13 @@ with bounded retries and no durable local queue. Use it when you do not want you
 counts to depend on a host's runtime logs. It is opt-in, works with any vendor or
 none, and never fails a served response or makes it wait for the collector.
 
-Import it from its own package path, `marque/analytics/http`. In a source checkout
-that is `./analytics/http.mjs` from the repository root. `marque/analytics` never
+Import it from its own package path, `@komodoinsure/marque/analytics/http`. In a source checkout
+that is `./analytics/http.mjs` from the repository root. `@komodoinsure/marque/analytics` never
 imports it, so adapters stay lean when HTTP delivery is off.
 
 ```js
-import { createAnalyticsCollector } from "marque/analytics";
-import { createHttpSink } from "marque/analytics/http";
+import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";
+import { createHttpSink } from "@komodoinsure/marque/analytics/http";
 
 const sink = createHttpSink({
   url: () => process.env.MARQUE_ANALYTICS_URL,
@@ -643,16 +643,16 @@ delivery instead of being ignored.
 ### Using a durable queue
 
 To survive collector outages, put a queue you run between the site and the collector.
-`marque/analytics/queue` holds the producer and the worker, and `marque/analytics/redis`
+`@komodoinsure/marque/analytics/queue` holds the producer and the worker, and `@komodoinsure/marque/analytics/redis`
 connects them to Redis 6.2+ or Valkey. You bring the client, here `redis` 5 or later.
 
 On the site, enqueue each event instead of POSTing it:
 
 ```js
 import { createClient } from "redis";
-import { createAnalyticsCollector } from "marque/analytics";
-import { createQueueSink } from "marque/analytics/queue";
-import { createRedisQueue } from "marque/analytics/redis";
+import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";
+import { createQueueSink } from "@komodoinsure/marque/analytics/queue";
+import { createRedisQueue } from "@komodoinsure/marque/analytics/redis";
 
 const client = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disableOfflineQueue: true });
 client.on("error", () => console.warn("marque queue: Redis connection failed")); // without this, Node exits
@@ -672,9 +672,9 @@ In a separate process, deliver them:
 
 ```js
 import { createClient } from "redis";
-import { createHttpSink } from "marque/analytics/http";
-import { createQueueWorker } from "marque/analytics/queue";
-import { createRedisQueue } from "marque/analytics/redis";
+import { createHttpSink } from "@komodoinsure/marque/analytics/http";
+import { createQueueWorker } from "@komodoinsure/marque/analytics/queue";
+import { createRedisQueue } from "@komodoinsure/marque/analytics/redis";
 
 const client = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disableOfflineQueue: true });
 client.on("error", () => console.warn("marque queue: Redis connection failed"));
@@ -716,10 +716,10 @@ Other setups:
   HTTP-to-queue ingress in
   [`examples/analytics-queue/`](../examples/analytics-queue/). The same folder has the
   worker as a command. The hop from the site to the ingress is still best effort.
-- **AWS:** `marque/analytics/aws` sends to SQS or SNS and handles SQS batches in Lambda.
+- **AWS:** `@komodoinsure/marque/analytics/aws` sends to SQS or SNS and handles SQS batches in Lambda.
   See [AWS SQS and SNS](./QUEUE.md#aws-sqs-and-sns).
-- **Postgres:** `marque/analytics/postgres` keeps events in a private table until they are
-  delivered, and a cron job can forward them. `marque/analytics/ingress` is an authenticated HTTP
+- **Postgres:** `@komodoinsure/marque/analytics/postgres` keeps events in a private table until they are
+  delivered, and a cron job can forward them. `@komodoinsure/marque/analytics/ingress` is an authenticated HTTP
   endpoint that stores what `createHttpSink` sends, for Edge hosts that cannot reach a
   database. See
   [Postgres outbox and authenticated ingress](./QUEUE.md#postgres-outbox-and-authenticated-ingress),
@@ -755,7 +755,7 @@ With `--include-actions` (`includeActions`, off by default) it also takes
 
 ### Send events to PostHog
 
-If you already have a PostHog project, `createPostHogSink` from `marque/analytics/posthog`
+If you already have a PostHog project, `createPostHogSink` from `@komodoinsure/marque/analytics/posthog`
 can replace `createHttpSink`, on the site or in a queue worker. It is opt-in and needs no
 PostHog SDK. [`POSTHOG.md`](./POSTHOG.md) covers setup, the properties it sends and privacy.
 [`examples/analytics-posthog/`](../examples/analytics-posthog/README.md) in the source checkout
