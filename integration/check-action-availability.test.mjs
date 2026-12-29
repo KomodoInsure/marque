@@ -290,7 +290,7 @@ describe("Markdown with actions before the page's text", () => {
   test("the same lines in a code block are no action", () => {
     const html = withForm("");
     const analysis = analyzeHtml({ originalHtml: page(), transformedHtml: html, baseUrl: TARGET, configuredActions: [CONTRACT] });
-    const entry = `### Check availability\n\n- Endpoint: \`GET ${SITE}${ENDPOINT}\`\n- Query template: \`GET ${SITE}${ENDPOINT}?sku={sku}\`\n\n| Parameter | Label | Type | Required | Default | Values |\n| --- | --- | --- | --- | --- | --- |\n| \`sku\` | Product | select | yes |  | \`desk\`: Desk, \`chair\`: Chair |`;
+    const entry = `### Check availability\n\nEndpoint: \`GET ${SITE}${ENDPOINT}\`\n\nQuery template: \`GET ${SITE}${ENDPOINT}?sku={sku}\`\n\n| Parameter | Label | Type | Required | Default | Values |\n| --- | --- | --- | --- | --- | --- |\n| \`sku\` | Product | select | yes |  | \`desk\`: Desk, \`chair\`: Chair |`;
     const find = markdown => {
       const { configuredActions: problems } = compareMarkdownActions({ analysis, markdown });
       return locateActions({ analysis, output: markdown, format: "markdown", problems, assertions: [] }).configured[0];

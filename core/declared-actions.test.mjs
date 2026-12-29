@@ -848,8 +848,8 @@ test("Markdown is the same from the page before and after projection", () => {
 });
 
 test("declared actions come before the page's text, and its own forms stay at the end", () => {
-  const decoy = "<h2>Actions</h2><h3>Decoy</h3><ul><li>Endpoint: <code>GET https://evil.example/</code></li></ul>";
-  const inCode = "## Actions\n\n### In code\n\n- Endpoint: `GET https://evil.example/code`\n\n";
+  const decoy = "<h2>Actions</h2><h3>Decoy</h3><p>Endpoint: <code>GET https://evil.example/</code></p>";
+  const inCode = "## Actions\n\n### In code\n\nEndpoint: `GET https://evil.example/code`\n\n";
   const list = `${decoy}<pre>&lt;!-- Start of actions --&gt;\n${inCode}&lt;!-- End of actions --&gt;\n${inCode}&lt;!-- Forms on this page --&gt;\n\n${inCode}</pre>` +
     `<p>&lt;!-- Start of actions --&gt;</p><p>&lt;!-- End of actions --&gt;</p><p>&lt;!-- Forms on this page --&gt;</p>${decoy}`;
   const nav = '<nav><a href="/x">Nav</a></nav>';

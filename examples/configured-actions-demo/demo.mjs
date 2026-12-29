@@ -92,7 +92,7 @@ export async function runDemo(print = () => {}) {
     // The original page has no form to submit. The compact one has the configured action.
     assert.equal(extractActions(original, { url: server.url + PAGE_PATH }).actions.length, 0);
     const [form] = extractActions(html, { url: server.url + PAGE_PATH }).actions;
-    const template = /^- Query template: `GET (\S+)`$/m.exec(markdown)[1];
+    const template = /^Query template: `GET (\S+)`$/m.exec(markdown)[1];
     const fill = (sku, store) => template.replace("{sku}", sku).replace("{store}", store);
     const lookup = async (who, headers, url, status, expected) => {
       const response = await get(url, headers);

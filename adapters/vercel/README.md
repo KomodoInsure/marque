@@ -274,7 +274,7 @@ Every rewritten page must be smaller than the original, action included. The two
 ```sh
 PAGE=https://example.com/products
 curl -s -A 'Claude-User/1.0' -H 'Accept: text/html' "$PAGE" | grep -c '/api/availability'
-curl -s -A 'Claude-User/1.0' -H 'Accept: text/markdown' "$PAGE" | grep '^- Endpoint:.*/api/availability' # needs markdown: true
+curl -s -A 'Claude-User/1.0' -H 'Accept: text/markdown' "$PAGE" | grep '^Endpoint:.*/api/availability' # needs markdown: true
 ```
 
 The first command must print at least `1`, and the second must print the endpoint on `https://example.com`. If your page already mentions the endpoint, search for the action's title instead. If the action is missing, shorten its labels and options. If only the first prints `0`, compact HTML could not carry the action, and only readers that prefer Markdown get it. If only the second prints nothing, the reader got compact HTML with the action instead, because the Markdown could not carry it or was no smaller.

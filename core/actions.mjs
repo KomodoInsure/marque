@@ -1431,7 +1431,7 @@ export const MARKDOWN_ACTION_MARKERS = Object.freeze({ start: START_OF_SECTION, 
 const COLUMNS = ["Parameter", "Label", "Type", "Required", "Default", "Values"];
 const TABLE_HEADER = `| ${COLUMNS.join(" | ")} |`;
 const TABLE_RULE = `|${" --- |".repeat(COLUMNS.length)}`;
-const CHECKBOX_NOTE = "- Leave out unchecked checkboxes.";
+const CHECKBOX_NOTE = "Leave out unchecked checkboxes.";
 const ESCAPED = /[`|\u007f-\u00a0\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
 const NEEDS_JSON = new RegExp(`^$|^["\\s]|\\s$|[\\u0000-\\u001f\\\\\\p{Surrogate}]|${ESCAPED.source}`, "u");
 
@@ -1479,14 +1479,14 @@ function fieldRow(field) {
 }
 
 function renderAction(action) {
-  const lines = [`### ${escapeInline(action.title)}${action.toolname ? ` (${code(action.toolname)})` : ""}`, ""];
-  if (action.description) lines.push(`- Description: ${escapeInline(action.description)}`);
-  lines.push(`- Endpoint: \`${action.method} ${action.endpoint}\``);
-  if (action.fields.length === 0) return lines.join("\n");
-  lines.push(`- Query template: \`${action.method} ${action.uriTemplate}\``);
-  if (action.fields.some(field => field.type === "checkbox")) lines.push(CHECKBOX_NOTE);
-  lines.push("", TABLE_HEADER, TABLE_RULE, ...action.fields.map(fieldRow));
-  return lines.join("\n");
+  const blocks = [`### ${escapeInline(action.title)}${action.toolname ? ` (${code(action.toolname)})` : ""}`];
+  if (action.description) blocks.push(`Description: ${escapeInline(action.description)}`);
+  blocks.push(`Endpoint: \`${action.method} ${action.endpoint}\``);
+  if (action.fields.length === 0) return blocks.join("\n\n");
+  blocks.push(`Query template: \`${action.method} ${action.uriTemplate}\``);
+  if (action.fields.some(field => field.type === "checkbox")) blocks.push(CHECKBOX_NOTE);
+  blocks.push([TABLE_HEADER, TABLE_RULE, ...action.fields.map(fieldRow)].join("\n"));
+  return blocks.join("\n\n");
 }
 
 /** Actions as a Markdown section, without a final line break. The same action twice is written once. */
@@ -1599,22 +1599,22 @@ export function parseMarkdownActions(markdown, options) {
     try {
       const [heading, ...rest] = markdown.slice(place.start + "### ".length, place.end).split("\n");
       const [, title, tool] = /^(.*?)(?: \(`([^`]*)`\))?$/.exec(heading);
-      const bullets = new Map();
+      const metadata = new Map();
       const table = [];
       for (const line of rest) {
-        const [, name, value] = /^- (Description|Endpoint|Query template): (.*)$/.exec(line) ?? [];
-        if (name !== undefined && !bullets.has(name)) bullets.set(name, value);
+        const [, name, value] = /^(Description|Endpoint|Query template): (.*)$/.exec(line) ?? [];
+        if (name !== undefined && !metadata.has(name)) metadata.set(name, value);
         else if (line.startsWith("| ")) table.push(line);
         else if (line !== "" && line !== CHECKBOX_NOTE) throw new Error("unexpected line");
       }
-      const [, method, endpoint] = /^`([A-Z]+) (\S+)`$/.exec(bullets.get("Endpoint"));
-      const template = /^`([A-Z]+) (\S+)`$/.exec(bullets.get("Query template") ?? "");
-      const description = bullets.get("Description");
+      const [, method, endpoint] = /^`([A-Z]+) (\S+)`$/.exec(metadata.get("Endpoint"));
+      const template = /^`([A-Z]+) (\S+)`$/.exec(metadata.get("Query template") ?? "");
+      const description = metadata.get("Description");
       const [header, rule, ...rows] = table;
       if (header !== undefined && (header !== TABLE_HEADER || rule !== TABLE_RULE)) throw new Error("unexpected table");
       let uriTemplate = null;
       if (template) uriTemplate = template[1] === method ? template[2] : null;
-      else if (rows.length === 0 && !bullets.has("Query template")) uriTemplate = endpoint; // nothing to fill in
+      else if (rows.length === 0 && !metadata.has("Query template")) uriTemplate = endpoint; // nothing to fill in
       const action = {
         title: unescapeInline(title),
         toolname: tool === undefined ? null : uncode(tool),

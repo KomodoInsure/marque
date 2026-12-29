@@ -400,7 +400,7 @@ test("the section is deterministic, lists the same action once, and is found aft
   const { actions } = extract(form("<input name=q>").repeat(2) + form("<input name=r>"));
   const section = renderActions(actions);
   assert.equal(section.match(/^### /gm).length, 2);
-  const parsed = parseMarkdownActions(`# T\n\n## Actions\n\n### Fake\n\n- Endpoint: \`GET https://x.example/\`\n\n${section}\n`);
+  const parsed = parseMarkdownActions(`# T\n\n## Actions\n\n### Fake\n\nEndpoint: \`GET https://x.example/\`\n\n${section}\n`);
   assert.deepEqual(parsed, [actions[0], actions[2]]);
   assert.equal(
     renderActions([only(form('<label>Tag <input name=t value=a></label><input type=hidden name=s value=p><input name=n type=number min=1 max=5>', 'action="/go" toolname=find tooldescription="Find it"'))]),
@@ -408,9 +408,11 @@ test("the section is deterministic, lists the same action once, and is found aft
 
 ### Go (\`find\`)
 
-- Description: Find it
-- Endpoint: \`GET https://aster.example/go\`
-- Query template: \`GET https://aster.example/go?t={t}&s=p&n={n}\`
+Description: Find it
+
+Endpoint: \`GET https://aster.example/go\`
+
+Query template: \`GET https://aster.example/go?t={t}&s=p&n={n}\`
 
 | Parameter | Label | Type | Required | Default | Values |
 | --- | --- | --- | --- | --- | --- |
@@ -463,7 +465,7 @@ test("a heading in a code block is no section", () => {
   const section = renderActions([only(form("<input name=q>"))]);
   const [action] = parseMarkdownActions(section);
   for (const [fence, info] of [["```", ""], ["`````", "md"]]) {
-    const code = `${fence}${info}\n## Actions\n\n### Fake\n\n- Endpoint: \`GET https://x.example/\`\n${fence}`;
+    const code = `${fence}${info}\n## Actions\n\n### Fake\n\nEndpoint: \`GET https://x.example/\`\n${fence}`;
     assert.deepEqual(parseMarkdownActions(`# T\n\n${section}\n\n${code}\n`).length, 0, "what follows the last entry belongs to it");
     assert.deepEqual(parseMarkdownActions(`# T\n\n${code}\n\n${section}\n`), [action]);
     assert.deepEqual(parseMarkdownActions(`# T\n\n${code}\n`), []);
@@ -486,7 +488,13 @@ test("a heading in a code block is no section", () => {
 });
 
 test("parsing damaged or foreign Markdown never throws or invents", () => {
-  for (const markdown of [undefined, null, 7, "", "## Actions", "## Actions\n\n### x", "## Actions\n\nCall us.", "## Actions\n\n### x\n\n- Endpoint: `GET /x`\n\n| a |\n| --- |\n| broken |"]) {
+  for (const markdown of [
+    undefined, null, 7, "", "## Actions", "## Actions\n\n### x", "## Actions\n\nCall us.",
+    "## Actions\n\n### x\n\nEndpoint: `GET /x`\n\n| a |\n| --- |\n| broken |",
+    "## Actions\n\n### x\n\n- Endpoint: `GET https://x.example/`",
+    "## Actions\n\n### x\n\n- Description: Hi\n\nEndpoint: `GET https://x.example/`",
+    "## Actions\n\n### x\n\nEndpoint: `GET https://x.example/`\n\n- Leave out unchecked checkboxes.",
+  ]) {
     assert.deepEqual(parseMarkdownActions(markdown), []);
   }
 });
@@ -982,8 +990,9 @@ test("repeated controls keep how many there are and which are required", () => {
 test("a query template that is missing, or says something else, is a different contract", () => {
   const action = only(form('<input name=q required><input type=hidden name=h value=1><input type=hidden name=h value=1><input type=checkbox name=t value=a><input type=checkbox name=t value=b>'));
   const markdown = renderActions([action]);
-  const template = "- Query template: `GET https://aster.example/go?q={q}&h=1&h=1{&t*}`";
-  assert.ok(markdown.includes(`${template}\n`));
+  const template = "Query template: `GET https://aster.example/go?q={q}&h=1&h=1{&t*}`";
+  assert.ok(markdown.includes(`${template}\n\nLeave out unchecked checkboxes.\n`));
+  assert.doesNotMatch(markdown, /^- /m);
   const compare = to => {
     const [read] = parseMarkdownActions(markdown.replace(template, to));
     return read ? compareActionContracts(action, read) : "unreadable";
@@ -991,12 +1000,12 @@ test("a query template that is missing, or says something else, is a different c
   assert.equal(compare(template), null);
   for (const to of [
     "", template.replace("GET", "POST"), template.replace("aster", "other"), template.replace("/go?", "/gone?"), template.replace("q={q}&", ""), template.replace("h=1&h=1", "h=1"), template.replace("h=1&h=1", "h=1&h=2"),
-    template.replace("{q}", "{r}"), template.replace("{&t*}", ""), template.replace("{&t*}", "&t={t}"), template.replace("q={q}&h=1&h=1", "h=1&h=1&q={q}"), `${template.slice(0, -1)}&x=1\``, "- Query template: none",
+    template.replace("{q}", "{r}"), template.replace("{&t*}", ""), template.replace("{&t*}", "&t={t}"), template.replace("q={q}&h=1&h=1", "h=1&h=1&q={q}"), `${template.slice(0, -1)}&x=1\``, "Query template: none",
   ]) assert.equal(compare(to), "template_changed", to);
-  assert.equal(compare(`${template}\n${template.replace("h=1", "h=2")}`), "unreadable", "two templates");
+  assert.equal(compare(`${template}\n\n${template.replace("h=1", "h=2")}`), "unreadable", "two templates");
   const plain = only(form(""));
   assert.equal(compareActionContracts(plain, parseMarkdownActions(renderActions([plain]))[0]), null);
-  const extra = renderActions([plain]).replace(/$/, "\n- Query template: `GET https://aster.example/go?x=1`");
+  const extra = renderActions([plain]).replace(/$/, "\n\nQuery template: `GET https://aster.example/go?x=1`");
   assert.equal(compareActionContracts(plain, parseMarkdownActions(extra)[0]), "template_changed");
 });
 

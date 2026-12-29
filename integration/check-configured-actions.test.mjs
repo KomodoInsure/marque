@@ -428,7 +428,7 @@ describe("configured actions in compact HTML and Markdown", () => {
     });
     for (const [from, to, reason] of [
       ["## Actions", "## Other", "markdown_action_missing"],
-      [`- Endpoint: \`GET ${SITE}${ENDPOINT}\``, `- Endpoint: \`GET ${SITE}/api/other\``, "markdown_action_missing"],
+      [`Endpoint: \`GET ${SITE}${ENDPOINT}\``, `Endpoint: \`GET ${SITE}/api/other\``, "markdown_action_missing"],
       ["| `sku` |", "| `skus` |", "markdown_field_dropped"],
       [", `chair`: Chair", "", "markdown_values_changed"],
       ["| select | yes |", "| select | no |", "markdown_required_changed"],

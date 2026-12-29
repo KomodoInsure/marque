@@ -112,8 +112,8 @@ test("wordings change only the action's section, and the example is never the ta
   // Marque puts the section first by itself, so nothing is left to move.
   for (const [name, page] of Object.entries(pages)) assert.ok(page.indexOf("## Actions") < page.indexOf("# Plans"), name);
   assert.equal(pages.top, pages.described);
-  assert.equal(pages.example.replace(/^- Example: .*\n/m, ""), pages.described);
-  assert.match(pages.example, /- Example: `GET \/api\/compatibility\?/);
+  assert.equal(pages.example.replace(/\n\nExample: .*$/m, ""), pages.described);
+  assert.match(pages.example, /^Example: `GET \/api\/compatibility\?/m);
   for (const site of Object.values(SITES)) {
     const example = new URLSearchParams(exampleQuery(site));
     for (const [key, value] of Object.entries(site.task.expectedParams)) assert.notEqual(example.get(key), String(value));
@@ -121,10 +121,10 @@ test("wordings change only the action's section, and the example is never the ta
 });
 
 test("an Actions section at the end, as in the published run, is moved in front of the heading", () => {
-  const page = "Menu\n\n# Plans\n\nText\n\n## Actions\n\n### Finder\n\n- Query template: `GET /q?a={a}`\n";
+  const page = "Menu\n\n# Plans\n\nText\n\n## Actions\n\n### Finder\n\nQuery template: `GET /q?a={a}`\n";
   assert.equal(rearrange(page, WORDINGS.described, "/q?a=1"), page);
-  assert.equal(rearrange(page, WORDINGS.top, "/q?a=1"), "Menu\n\n## Actions\n\n### Finder\n\n- Query template: `GET /q?a={a}`\n\n# Plans\n\nText\n");
-  assert.match(rearrange(page, WORDINGS.example, "/q?a=1"), /\{a\}`\n- Example: `GET \/q\?a=1`\n\n# Plans/);
+  assert.equal(rearrange(page, WORDINGS.top, "/q?a=1"), "Menu\n\n## Actions\n\n### Finder\n\nQuery template: `GET /q?a={a}`\n\n# Plans\n\nText\n");
+  assert.match(rearrange(page, WORDINGS.example, "/q?a=1"), /\{a\}`\n\nExample: `GET \/q\?a=1`\n\n# Plans/);
 });
 
 test("prompts give nothing away and the plan is balanced and repeatable", () => {
