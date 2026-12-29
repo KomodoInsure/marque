@@ -30,7 +30,7 @@ curl http://127.0.0.1:4173/pricing-demo -H 'User-Agent: Claude-User/1.0' -H 'Acc
 curl 'http://127.0.0.1:4173/api/plan-estimate?plan=team&seats=10'
 ```
 
-`markdown` and `markdownByAccept` are on. `/` and `/pricing-demo` also carry the configured action. `/setup` has none, because pricing Kestrel has nothing to do with it. Analytics is off. The enrolled paths are in `lib/render.mjs`, and `app.mjs` passes them to `optimize()`.
+`markdown`, `markdownForReaders`, and `markdownByAccept` are on, so `ChatGPT-User`, `Claude-User`, and `Perplexity-User` receive Markdown directly (unless they send `Accept: text/markdown;q=0`, in which case they get compact HTML). `/` and `/pricing-demo` also carry the configured action. `/setup` has none, because pricing Kestrel has nothing to do with it. Analytics is off locally and can be enabled on Vercel builds with `--analytics-posthog`. The enrolled paths are in `lib/render.mjs`, and `app.mjs` passes them to `optimize()`.
 
 ## Deploy it
 
@@ -60,6 +60,12 @@ vercel deploy --prebuilt --prod
 `vercel link` picks the project, here called `marque-site`, and `vercel domains add` gives it the host from `--site-origin`: the pages and the action name that host, whatever address they are served at. Without `--prod`, the deployment is a preview and the domain keeps its old deployment.
 
 In this repository, [`.github/workflows/deploy-site.yml`](../.github/workflows/deploy-site.yml) automates the Vercel prebuilt deployment on every push to `main` (and via manual dispatch) using the `SITE_ORIGIN` repository variable and the `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` repository secrets.
+
+To enable live PostHog telemetry (`marque.response.v1`, `observeAgents`, `metrics`, and `marque.action.v1` `exposure`/`invocation`/`outcome` events for `/api/plan-estimate`) on Vercel deployments:
+
+1. Add `POSTHOG_PROJECT_TOKEN` (your PostHog `phc_...` project token) as a Production environment variable in the Vercel project. The build never reads the token.
+2. Set the `POSTHOG_SITE_ID` repository variable in GitHub (e.g. `komodo-marque.vercel.app`), plus optional `POSTHOG_HOST` (`us` or `eu`, default `us`) and `POSTHOG_TOKEN_ENV` (default `POSTHOG_PROJECT_TOKEN`).
+3. Optionally provision the dashboard with `node examples/analytics-posthog/provision-dashboard.mjs`.
 
 **A plain file host.** `site/dist/public` works for browsers, with `/playground` mapped to `playground.html` and `.mjs` sent as JavaScript. Nobody gets a compact copy there, and there is no `/api/plan-estimate`, so the home page's claims about itself would be false. Use it for a preview only.
 

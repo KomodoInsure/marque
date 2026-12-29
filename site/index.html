@@ -50,7 +50,7 @@ Compact HTML  {{self.compact}}</pre>
 </div>
 </div>
 <div class="proof wrap">
-<p>This site runs Marque itself with Markdown and the sample Kestrel lookup enabled (with compact HTML as fallback when a client does not ask for Markdown). The square shows how much of the original size remains.</p>
+<p>This site runs Marque itself with Markdown enabled by default for named readers (<code>markdownForReaders</code>) and the sample Kestrel lookup (with compact HTML fallback when Markdown is refused). The square shows how much of the original size remains.</p>
 <a href="#verify">Verify these numbers ↓</a>
 </div>
 </header>
@@ -176,7 +176,7 @@ Compact HTML  {{self.compact}}</pre>
   cache: true,
 });</pre></div>
 <div class="panel rise"><h2>Reporting</h2>
-<p>Reporting is off by default. This site leaves it off. A <code>marque.response.v1</code> event records the page, reader and result. Enable <code>metrics: true</code> on supported hosts to include <code>marque.metrics.v1</code> with format, processing time and, when known, region and compressed sizes.</p>
+<p>Reporting is off by default in Marque, and optional on deploys of this site via direct PostHog delivery. A <code>marque.response.v1</code> event records the page, reader and result. Enable <code>metrics: true</code> on supported hosts to include <code>marque.metrics.v1</code> with format, processing time and, when known, region and compressed sizes.</p>
 <dl><div><dt>JSON lines</dt><dd>One line per visit in your host's log. <code>marque report</code> adds them up.</dd></div>
 <div><dt>A collector or PostHog</dt><dd>Best effort, with a few retries.</dd></div>
 <div><dt>A queue</dt><dd>Redis, Valkey, Postgres, SQS or SNS, for events that must survive an outage.</dd></div></dl>
@@ -187,7 +187,7 @@ Compact HTML  {{self.compact}}</pre>
 <section class="block wrap" id="extras">
 <div class="intro">
 <h2 class="rise">Formats and observation</h2>
-<p class="rise">Markdown carries most of the compressed size and input token reduction over compact HTML alone, so <a href="/setup">Setup</a> enables it by default alongside compact HTML fallback. This site also enables <code>markdownByAccept</code> and a read-only pricing action; agent observation is off.</p>
+<p class="rise">Markdown carries most of the compressed size and input token reduction over compact HTML alone, so <a href="/setup">Setup</a> enables it by default alongside compact HTML fallback. This site enables <code>markdownForReaders</code>, <code>markdownByAccept</code>, and a read-only pricing action, with optional PostHog reporting and <code>observeAgents</code> on deployment.</p>
 </div>
 <div class="extras">
 <div class="extra rise"><div><h3>Markdown, for clients that ask</h3>
