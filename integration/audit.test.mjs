@@ -570,9 +570,21 @@ describe("exit codes and usage", () => {
     let out = "";
     assert.equal(await runCli(["audit", "--help"], { stdout: { write: s => (out += s) } }), 0);
     assert.equal(out, AUDIT_HELP);
-    for (const option of ["--urls", "--sitemap", "--dir", "--public", "--url-origin", "--markdown", "--markdown-for-readers", "--markdown-by-accept", "--actions", "--user-agent", "--concurrency", "--max-urls", "--timeout-ms", "--max-bytes", "--json", "--emit-paths"]) {
+    for (const option of ["--urls", "--sitemap", "--dir", "--public", "--url-origin", "--markdown", "--markdown-for-readers", "--markdown-by-accept", "--actions", "--no-prune-responsive-hidden", "--user-agent", "--concurrency", "--max-urls", "--timeout-ms", "--max-bytes", "--json", "--emit-paths"]) {
       assert.match(out, new RegExp(`^ {2}${option}\\b`, "m"));
     }
+  });
+
+  test("--no-prune-responsive-hidden disables desktop responsive pruning across audited pages", async () => {
+    const framer =
+      '<!doctype html><html><head><title>Pricing</title><style>@media(min-width:1200px){.hidden-d{display:none!important}}@media(max-width:1199px){.hidden-m{display:none!important}}</style></head>' +
+      '<body><div class="hidden-m"><h1>Plans for growing teams</h1><p>Starter costs $19 per seat, per month.</p></div>' +
+      '<div class="hidden-d"><h1>Plans for growing teams</h1><p>Starter costs $19 per seat, per month.</p></div></body></html>';
+    const root = await site({ "pricing.html": framer });
+    const pruned = await audit(["--dir", root, "--public", "--json"]);
+    assert.deepEqual([pruned.code, pruned.report.verdict, pruned.report.recommendedPaths], [0, "pass", ["/pricing"]]);
+    const unpruned = await audit(["--dir", root, "--public", "--no-prune-responsive-hidden", "--json"]);
+    assert.deepEqual([unpruned.code, unpruned.report.verdict, unpruned.report.recommendedPaths], [2, "review", []]);
   });
 });
 

@@ -188,8 +188,8 @@ export const PRESETS = Object.freeze([
   },
   {
     id: "framer-landing", name: "Framer landing page", path: "/", html: framerLanding, actions: estimateAction("/"),
-    note: "The same section is on the page twice, once per screen size, and a counter that starts at 0K. Marque never deletes page text, so both survive. Check the findings.",
-    expect: { reason: "optimized", outcome: "optimized", finding: "responsive_duplicate_content" },
+    note: "Desktop-hidden @media duplicates are pruned at 1440px, while the animated counter still starts at 0K in the initial HTML. Check the findings.",
+    expect: { reason: "optimized", outcome: "optimized", finding: "possible_counter_placeholder" },
   },
   {
     id: "docs-form", name: "Docs page with a search form", path: "/docs/import", html: docsPage, actions: [],

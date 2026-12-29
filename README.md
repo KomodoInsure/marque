@@ -306,7 +306,7 @@ Keep these differences in mind when you compare numbers:
 
 - Only anonymous `GET` requests from `ChatGPT-User`, `Claude-User`, or `Perplexity-User` qualify, unless you turn on [`markdownByAccept`](#optional-support-for-other-agents). `HEAD`, `POST`, and requests with cookies, authorization, or query parameters get the original.
 - List exact, public paths. Runtime adapters require `Cache-Control: public` or a positive `s-maxage`, while static prebuilds approve files at build time.
-- No JavaScript or CSS runs. Facts must appear in the initial HTML, and CSS-hidden text can surface.
+- No JavaScript or general CSS layout runs. Facts must appear in the initial HTML, and text hidden by unconditional CSS rules can surface (Marque only prunes unambiguous viewport-width `@media` `display: none` responsive copies at `1440px`, opt-out via `pruneResponsiveHidden: false` / `--no-prune-responsive-hidden`).
 - `User-Agent` is an unverified hint anyone can fake.
 - `npm test` runs offline. `npm run test:cache:redis` and `npm run test:analytics:redis` are optional checks against a real server, set with `MARQUE_REDIS_BIN` and `MARQUE_NODE_REDIS_MODULE`. Both have passed on Redis 6, 7, and 8 and Valkey 7 and 9. Check Redis or Valkey clusters, CDN caching, and AWS permissions on your own deployment.
 

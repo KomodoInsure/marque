@@ -40,6 +40,7 @@ export const CASES = {
   // Inline styles.
   "one style attribute": [html, () => fill("color:red;", `${TEXT}<p style="`, '">x</p>')],
   "many style attributes": [html, () => fill('<b style="color:red">x</b>', TEXT)],
+  "width @media hiding rules": [html, () => styled(fill("@media(min-width:1200px){.a1{display:none!important}}", "", "", 35_000), '<div class="a1"><p>Mobile duplicate copy.</p></div>')],
   // Style sheets, read to find hidden forms.
   "hiding rules": [actions, () => styled(fill(".a1{display:none}", "", "", 50_000))],
   "other rules": [actions, () => styled(fill(".btn .x{color:red}", "", "", 50_000))],

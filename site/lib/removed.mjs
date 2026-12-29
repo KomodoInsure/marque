@@ -12,6 +12,7 @@ export const KINDS = Object.freeze({
   attribute: "Inline style attributes",
   link: "Stylesheet and preload links",
   comment: "HTML comments",
+  responsive: "Responsive hidden copies",
 });
 
 const encoder = new TextEncoder();
@@ -29,9 +30,11 @@ const STYLE_ATTRIBUTE = /(?<![\s/])[\s/]+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)
 export function describeRemoval(html) {
   const spans = [];
   const drops = { script: [], style: [], link: [], comment: [] };
+  let prunedRanges = [];
   const result = inspectHtml(html, {
     onSpan: span => spans.push(span),
     onToken: token => drops[token.kind]?.push(token.dropped),
+    onResponsivePrune: list => { prunedRanges = list; },
   });
   const removed = Object.fromEntries(Object.keys(KINDS).map(kind => [kind, { count: 0, bytes: 0 }]));
   const bytesBefore = byteLength(html);
@@ -60,6 +63,10 @@ export function describeRemoval(html) {
     at = next;
   }
   comments(at, html.length);
+  if (prunedRanges.length > 0) {
+    for (const { start, end } of prunedRanges) ranges.push({ kind: "responsive", from: start, to: end, known: true });
+    ranges.sort((a, b) => a.from - b.from || b.to - a.to);
+  }
 
   const compact = result.html;
   const segments = [];

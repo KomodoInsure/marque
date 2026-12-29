@@ -215,6 +215,7 @@ const keptItems = a => [
 const removedItems = x => counted([
   [x.scripts?.length, "script"], [x.stylesCount, "style block"], [x.inlineStyleAttrsCount, "style attribute"],
   [x.stylesheetLinks?.length, "stylesheet link"], [x.preloadLinksCount, "preload"],
+  [x.responsiveHiddenCount, "responsive hidden element"],
 ]);
 
 const isRewritten = d => d?.outcome === "optimized" && d.reason !== "not_smaller";
@@ -435,6 +436,7 @@ function reviewNext(r) {
   const has = (...names) => names.some(name => codes.has(name));
   const actions = joinActions([
     has("responsive_duplicate_content") && "render each section once",
+    has("responsive_pruned_unique_content") && "confirm nothing important is mobile-only or re-run with --no-prune-responsive-hidden",
     has("possible_counter_placeholder") && "put final counts in the initial HTML",
     has("css_hidden_content_revealed", "unparsed_inline_hiding_css") && "guard retired copy with --forbid-text",
     has("partial_hydration_empty_mount", "empty_app_mount") && "confirm key text with --expect-text",

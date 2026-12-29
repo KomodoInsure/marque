@@ -1349,8 +1349,8 @@ describe("inline style attribute reporting", () => {
     assert.equal(piped.out.trimEnd(), html.trimEnd());
   });
 
-  test("CLI still asks for review when a removed @media rule hid content", async () => {
-    const head = "<style>@media (min-width: 600px) { .mobile-only { display: none } }</style>";
+  test("CLI still asks for review when a removed non-width @media rule hid content", async () => {
+    const head = "<style>@media (prefers-color-scheme: dark) { .mobile-only { display: none } }</style>";
     const file = await fixtureFile(page(`${PRICE}<p class="mobile-only">Tap to compare plans.</p>`, head), "summary-risk");
     const r = await cli(["check", "--file", file, "--public"]);
     assert.equal(r.code, EXIT_CODES.review, r.out + r.err);
@@ -1361,6 +1361,21 @@ describe("inline style attribute reporting", () => {
     const verbose = await cli(["check", "--file", file, "--public", "--verbose"]);
     assert.match(verbose.out, /^ {2}\[review\] unparsed_inline_hiding_css$/m);
     assertNoLeak(r.out, r.err, verbose.out, verbose.err);
+  });
+
+  test("CLI prunes pure width @media display:none by default and keeps it under --no-prune-responsive-hidden", async () => {
+    const head = "<style>@media (min-width: 600px) { .mobile-only { display: none } }</style>";
+    const file = await fixtureFile(page(`${PRICE}<p class="mobile-only">Pro costs $49 per month.</p>`, head), "summary-width-media");
+    const pruned = await cli(["check", "--file", file, "--public"]);
+    assert.equal(pruned.code, EXIT_CODES.pass, pruned.out + pruned.err);
+    assert.match(pruned.out, /1 responsive hidden element/);
+
+    const optOut = await cli(["check", "--file", file, "--public", "--no-prune-responsive-hidden"]);
+    assert.equal(optOut.code, EXIT_CODES.review, optOut.out + optOut.err);
+    assert.match(optOut.out, /^marque check: REVIEW \(exit 2\)/);
+    assert.doesNotMatch(optOut.out, /responsive hidden element/);
+    const verbose = await cli(["check", "--file", file, "--public", "--no-prune-responsive-hidden", "--verbose"]);
+    assert.match(verbose.out, /^ {2}\[review\] unparsed_inline_hiding_css$/m);
   });
 });
 

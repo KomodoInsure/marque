@@ -50,7 +50,7 @@ const pagesProduct = {
   facts: ["Live positions for 214 ports.", "Every 15 minutes", "24 months", "€120 per vessel, per month", "Setup takes two days."],
   lines: ["- **Price:** €120 per vessel, per month"],
   links: ["/docs/tracker"],
-  findings: ["css_hidden_content_revealed", "responsive_duplicate_content", "unparsed_inline_hiding_css"],
+  findings: ["css_hidden_content_revealed"],
 };
 
 const suspense = {

@@ -1663,6 +1663,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     const minText = positiveInt(options?.minTextLength, DEFAULT_MIN_TEXT_LENGTH);
     const sourceUrl = sourceUrlOf(options?.url);
 
+    const pruneResponsiveHidden = options?.pruneResponsiveHidden;
     let page = compactHtml;
     let selection = null;
     if (options?.actions !== undefined && options.actions !== null) {
@@ -1670,7 +1671,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
         selection = selectDeclaredActions({ actions: options.actions, path: options.path, url: options.url });
         const configured = selection.declared.length;
         declaredActions = declaredStatus(selection.reason ?? "page_fallback", { configured });
-        if (selection.reason === null) page = withoutProjectedActions(compactHtml, selection, options.originalHtml, maxBytes);
+        if (selection.reason === null) page = withoutProjectedActions(compactHtml, selection, options.originalHtml, maxBytes, pruneResponsiveHidden);
       };
       if (timer === null) selectActions();
       else timer.run("actions", selectActions);
@@ -1682,6 +1683,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     const res = inspectHtml(page, {
       maxBytes,
       minTextLength: minText,
+      pruneResponsiveHidden,
       onToken(t) {
         if (t.kind === "comment") return;
         if (tokens.length < MAX_TOKENS) tokens.push(t);
@@ -1691,7 +1693,28 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     if (res.html === null) return result(null, res.reason);
     if (overflow) return result(null, "too_many_tokens");
 
-    const doc = buildTree(tokens, stats);
+    // When called directly on raw HTML with width-@media responsive pruning active,
+    // build the Markdown tree from the pruned HTML while keeping `tokens` intact for
+    // form visibility checks against the original <style> blocks.
+    let mdTokens = tokens;
+    if (res.stats.droppedResponsiveHidden > 0) {
+      mdTokens = [];
+      let mdOverflow = false;
+      const prunedRes = inspectHtml(res.html, {
+        maxBytes,
+        minTextLength: minText,
+        pruneResponsiveHidden: false,
+        onToken(t) {
+          if (t.kind === "comment") return;
+          if (mdTokens.length < MAX_TOKENS) mdTokens.push(t);
+          else mdOverflow = true;
+        },
+      });
+      if (prunedRes.html === null) return result(null, prunedRes.reason);
+      if (mdOverflow) return result(null, "too_many_tokens");
+    }
+
+    const doc = buildTree(mdTokens, stats);
     const labels = new Map();
     for (const button of doc.buttons) {
       const label = textOf(button);
@@ -1730,7 +1753,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
     // Visible button text stays in place. Plain GET contracts go after the
     // article. Announce other forms early so the reader needn't guess a target.
     const actionOptions = { url: sourceUrl, allowedOrigins: options?.allowedOrigins, maxBytes };
-    const hasForm = tokens.some(t => t.kind === "tag" && t.name === "form");
+    const hasForm = mdTokens.some(t => t.kind === "tag" && t.name === "form");
     if (!hasForm && selection?.reason !== null) {
       const markdown = plain();
       return utf8Exceeds(markdown, maxBytes) ? result(null, "output_too_large") : result(markdown, "ok");
@@ -1830,7 +1853,7 @@ export function convertPage(compactHtml, options, readNative, timer = null) {
  * The path is by default that of `options.url`, which must then be the page's public URL. When they cannot be
  * added, the Markdown is what it is without them; inspectMarkdown() says why.
  * @param {string} compactHtml output of optimizeHtml(), or the original page
- * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, allowedOrigins?: string[], originalHtml?: string, actions?: object[] | object | null, path?: string }} [options]
+ * @param {{ url?: string | URL, maxBytes?: number, minTextLength?: number, pruneResponsiveHidden?: boolean, allowedOrigins?: string[], originalHtml?: string, actions?: object[] | object | null, path?: string }} [options]
  * @returns {string | null}
  */
 export function htmlToMarkdown(compactHtml, options) {

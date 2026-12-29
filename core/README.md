@@ -31,7 +31,7 @@ npm install /path/to/marque/marque-0.6.0.tgz
 
 The `marque-0.6.0.tgz` tarball ships five things.
 
-- The portable core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
+- The portable core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `responsive`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
 - The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
 - Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
 - The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
@@ -175,7 +175,7 @@ Marque transforms raw HTML bytes and executes zero JavaScript or CSS. Before add
 - **Unresolved streamed React Suspense boundaries fall back at runtime (OPT-03).** When React 18 or 19 flushes a `Loading…` placeholder and sends the resolved block later in `<div hidden id="S:0">` swapped in by `<script>$RC("B:0","S:0")</script>`, removing the script would leave the placeholder in place. Marque falls back (`streamed_suspense`) whenever a removed script calls `$RC`, `$RS`, or `$RX` with a string id that matches a `<template id>` or a hidden element's `id` on the page. Mentions of `$RC(...)` in text, JSON-LD, or kept markup do not count.
 - **Some cases remain outside runtime detection.** Marque runs no JavaScript and no CSS cascade, and it keeps no per-page script allowlist, so these need operator preflight checks and route exclusion instead:
   - Mixed SSR/CSR pages. If `<main>` already has at least 20 visible characters (headings, base tiers, copy) while a single add-on price, regional currency, or billing caveat arrives in `useEffect`, Marque rewrites the page and the JS-only fact disappears silently.
-  - CSS-hidden prices and caveats. Stripping `<style>` blocks and stylesheet links removes rules like `.hidden` and `display: none`, so retired tiers or monthly/annual prices hidden with CSS appear side by side in document order. An inline `style` attribute that could affect visibility, such as `style="display:none"`, stays on its element. Marque never deletes responsive duplicate copies or CSS-hidden elements, so that copy stays in the HTML source, and Marque does not promise rendered visibility.
+  - CSS-hidden prices and caveats. Stripping `<style>` blocks and stylesheet links removes unconditional rules like `.hidden { display: none }`, so retired tiers or monthly/annual prices hidden with unconditional CSS appear side by side in document order. An inline `style` attribute that could affect visibility, such as `style="display:none"`, stays on its element. By default (`pruneResponsiveHidden: true`), Marque prunes elements unambiguously hidden at canonical desktop width (`1440px`) by pure viewport-width `@media` `display: none` rules with simple single selectors (`.class`, `#id`, `tag`) in inline `<style>` blocks, and fails closed on unconditional rules, non-width `@media`, complex selectors, and ambiguous cascades. Pass `pruneResponsiveHidden: false` to disable responsive pruning.
   - Mandatory JavaScript actions. Calculators, configurators, checkout steps, and buttons that only work with script lose that behavior. Ordinary `<a href>` links and `<form action>` submissions keep working.
 
 ### Local preview check
@@ -620,7 +620,8 @@ Core modules import only these siblings.
 | `reader.mjs`, `negotiation.mjs` | None |
 | `agents.mjs` | `reader.mjs`, `negotiation.mjs` |
 | `policy.mjs` | `reader.mjs`, `agents.mjs`, `negotiation.mjs` |
-| `html.mjs` | `policy.mjs` |
+| `html.mjs` | `policy.mjs`, `responsive.mjs` |
+| `responsive.mjs` | `html.mjs` |
 | `actions.mjs` | `html.mjs`, `policy.mjs` |
 | `markdown.mjs` | `actions.mjs`, `html.mjs`, `policy.mjs` |
 | `optimize.mjs` | `policy.mjs`, `html.mjs`, `actions.mjs`, `markdown.mjs`, `negotiation.mjs` |
@@ -711,15 +712,16 @@ After building the rewrite, `optimize` cancels the original response body to rel
 
 The transform uses a small deterministic tokenizer implementing the WHATWG tokenizer states required for safe stripping (data, tags with quoted attributes where `>` inside quotes stays inside the tag, comments including `<!-->`, `<!--->` and `--!>`, RCDATA `title`/`textarea`, RAWTEXT `style`/`xmp`/`iframe`/`noembed`/`noframes`, `plaintext`, and script data including escaped and double-escaped states).
 
-It removes five kinds of markup.
+It removes six kinds of markup.
 
 - `<script>` elements, except when `type` is `application/ld+json` (matched case-insensitively, trimmed, allowing `;` parameters). JSON-LD stays byte for byte even if its strings contain `<!--`, `<style>`, or `</style>`.
 - `<style>` elements.
-- Inline `style` attributes that contain only allowlisted presentation rules. Marque keeps the whole attribute if a rule is unknown or could affect meaning, such as `display:none` or `color:var(--ink)`. If a retained rule may use a CSS variable, Marque keeps inline variable definitions across the page. It leaves inline styles on and inside SVG, MathML and inert templates alone. It does not run the CSS cascade.
+- Inline `style` attributes that contain only allowlisted presentation rules. Marque keeps the whole attribute if a rule is unknown or could affect meaning, such as `display:none` or `color:var(--ink)`. If a retained rule may use a CSS variable, Marque keeps inline variable definitions across the page. It leaves inline styles on and inside SVG, MathML and inert templates alone. It does not run a general CSS cascade.
 - `<link>` elements whose whitespace-separated `rel` token list contains `stylesheet`, `preload`, or `modulepreload` (including `rel="alternate stylesheet"`).
 - HTML comments in normal content. Comment-like text inside `<title>`, `<textarea>`, RAWTEXT elements, JSON-LD, and attribute values stays untouched.
+- Responsive copies hidden at desktop width (`1440px`) by unambiguous pure viewport-width `@media` `display: none` rules on simple single selectors (`.class`, `#id`, or `tag`) from inline `<style>` blocks (such as Framer breakpoint duplicates and Tailwind `md:hidden`/`lg:hidden`). Unconditional hiding rules (like `.retired-plan { display: none }`), non-width `@media` (`prefers-color-scheme`, `hover`, `orientation`, `not`, `only`), complex selectors, `@supports`/`@layer`/nested rules, and any ambiguous cascade override fail closed and are never pruned. Pass `pruneResponsiveHidden: false` to keep these copies untouched.
 
-All other markup and attributes stay intact, including the doctype, `<title>`, `<meta>`, `<link rel="canonical">`, headings, tables, lists, `<details>`, `<small>`, `<noscript>`, and `class`, `id`, `data-*`, `href`, `alt`, `aria-*`, `hidden`, and semantic attributes. Marque never deletes responsive duplicate copies. A literal `<` or `>` in text (`< 5 seats`, `> $100`) stays as text.
+All other markup and attributes stay intact, including the doctype, `<title>`, `<meta>`, `<link rel="canonical">`, headings, tables, lists, `<details>`, `<small>`, `<noscript>`, and `class`, `id`, `data-*`, `href`, `alt`, `aria-*`, `hidden`, and semantic attributes. A literal `<` or `>` in text (`< 5 seats`, `> $100`) stays as text.
 
 The transform returns the input unchanged in five cases.
 

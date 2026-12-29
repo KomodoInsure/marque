@@ -2463,9 +2463,9 @@ function readSection(html, at, renderings) {
  * of actions, and check both insertion points against the remaining page.
  * With an original, require that we recover it (or its compact copy) exactly.
  */
-export function projectedParts(html, { declared, url }, originalHtml, maxBytes) {
+export function projectedParts(html, { declared, url }, originalHtml, maxBytes, pruneResponsiveHidden) {
   if (url === null || typeof html !== "string" || !html.includes(SECTION_START)) return null;
-  const original = typeof originalHtml === "string" ? (inspectHtml(originalHtml, { maxBytes, minTextLength: 1 }).html ?? originalHtml) : null;
+  const original = typeof originalHtml === "string" ? (inspectHtml(originalHtml, { maxBytes, minTextLength: 1, pruneResponsiveHidden }).html ?? originalHtml) : null;
   if (html === original || html === originalHtml) return null;
   const layouts = LAYOUTS.filter(layout => html.includes(`<p data-marque-${layout}>`));
   const renderings = layouts.flatMap(layout => [false, true].map(asciiOnly => declared.map(action => ({
@@ -2492,6 +2492,6 @@ export function projectedParts(html, { declared, url }, originalHtml, maxBytes) 
   return null;
 }
 
-export function withoutProjectedActions(html, selection, originalHtml, maxBytes) {
-  return projectedParts(html, selection, originalHtml, maxBytes)?.page ?? html;
+export function withoutProjectedActions(html, selection, originalHtml, maxBytes, pruneResponsiveHidden) {
+  return projectedParts(html, selection, originalHtml, maxBytes, pruneResponsiveHidden)?.page ?? html;
 }

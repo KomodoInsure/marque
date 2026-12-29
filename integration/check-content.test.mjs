@@ -22,12 +22,14 @@ const JSON_LD = '<script type="application/ld+json">{"@type":"Thing"}</script>';
 const page = ({ css = "", body = "", js = "" }) =>
   `<!DOCTYPE html><html><head><title>Juniper</title>${css && `<style>${css}</style>`}</head><body>${FILLER}${body}${js}</body></html>`;
 
-/** Findings after the real core transform. */
-function analyze(html, assertions) {
-  const { html: out } = inspectHtml(html);
+/** Findings after the real core transform (default or unpruned). */
+function analyze(html, assertions, options = {}) {
+  const pruneResponsiveHidden = options.pruneResponsiveHidden;
+  const { html: out } = inspectHtml(html, { pruneResponsiveHidden });
   assert.equal(typeof out, "string", "core must accept the fixture");
-  return analyzeHtml({ originalHtml: html, transformedHtml: out, assertions });
+  return analyzeHtml({ originalHtml: html, transformedHtml: out, assertions, pruneResponsiveHidden });
 }
+const analyzeUnpruned = (html, assertions) => analyze(html, assertions, { pruneResponsiveHidden: false });
 const all = (r, code) => r.findings.filter((f) => f.code === code);
 function one(r, code) {
   const found = all(r, code);
@@ -50,16 +52,16 @@ const H = "<h2>Marigold lanterns glow</h2>";
 const LONG = "<p>Every evening the harbour crew lights forty paper lanterns along the old pier.</p>";
 
 describe(DUP, () => {
-  test("two variants: counts distinct heading groups and keeps the unparsed CSS finding", () => {
+  test("two variants: counts distinct heading groups and keeps the unparsed CSS finding when unpruned", () => {
     const inner = "<h1>Marigold lanterns glow</h1><h2>Copper kettles</h2><h3>Velvet otters nap</h3>";
-    const r = analyze(page({ css: TWO, body: two(inner) }));
+    const r = analyzeUnpruned(page({ css: TWO, body: two(inner) }));
     const msg = one(r, DUP);
     assert.equal(msg, "3 headings may repeat across screen sizes without CSS (3 extra copies).");
     one(r, UNPARSED);
     noLeak(msg, ["marigold", "copper", "velvet", "zq-", "max-width", "<"]);
   });
 
-  test("three variants with combined wrapper classes; copies differ in case, spacing and markup", () => {
+  test("three variants with combined wrapper classes; copies differ in case, spacing and markup (unpruned)", () => {
     const css =
       "@media (min-width: 1200px) { .zq-a { display: none } }" +
       "@media (min-width: 800px) and (max-width: 1199px) { .zq-b { visibility: hidden } }" +
@@ -68,20 +70,20 @@ describe(DUP, () => {
       '<div class="zq-b zq-c"><h2>Marigold lanterns glow</h2></div>' +
       '<div class="zq-a zq-c"><h2>Marigold  <em>Lanterns</em>\n glow</h2></div>' +
       '<div class="zq-a zq-b"><h3>Marigold lanterns&nbsp;glow</h3></div>';
-    assert.equal(one(analyze(page({ css, body })), DUP), "1 heading may repeat across screen sizes without CSS (2 extra copies).");
+    assert.equal(one(analyzeUnpruned(page({ css, body })), DUP), "1 heading may repeat across screen sizes without CSS (2 extra copies).");
   });
 
-  test("escaped class selectors", () => {
+  test("escaped class selectors (unpruned)", () => {
     const css =
       "@media (min-width: 768px) { .md\\:hidden { display: none } } @media (max-width: 767px) { .sm\\:hidden { display: none } }";
-    const msg = one(analyze(page({ css, body: `<div class="md:hidden">${H}</div><div class="sm:hidden">${H}</div>` })), DUP);
+    const msg = one(analyzeUnpruned(page({ css, body: `<div class="md:hidden">${H}</div><div class="sm:hidden">${H}</div>` })), DUP);
     assert.equal(msg, "1 heading may repeat across screen sizes without CSS (1 extra copy).");
     noLeak(msg, ["md:hidden", "sm:hidden"]);
   });
 
-  test("escaped selectors: numeric escapes match, long escape runs stay fast", () => {
+  test("escaped selectors: numeric escapes match, long escape runs stay fast (unpruned)", () => {
     const css = "@media (min-width: 768px) { .\\32 xl-off { display: none } } @media (max-width: 767px) { #zq-one { display: none } }";
-    one(analyze(page({ css, body: `<div class="2xl-off">${H}</div><div id="zq-one">${H}</div>` })), DUP);
+    one(analyzeUnpruned(page({ css, body: `<div class="2xl-off">${H}</div><div id="zq-one">${H}</div>` })), DUP);
     const hostile = `@media screen { .${"\\abcdef".repeat(20_000)}! { display: none } }`;
     const started = performance.now();
     none(page({ css: hostile, body: two(H) }), DUP);
@@ -93,24 +95,24 @@ describe(DUP, () => {
     one(analyze(page({ css, body: `<div>${H}</div><div class="zq-pocket">${H}</div>` })), DUP);
   });
 
-  test("hidden by one class, shown at a breakpoint by another", () => {
+  test("hidden by one class, shown at a breakpoint by another (unpruned)", () => {
     const css = ".hidden{display:none} @media (min-width: 768px) { .md\\:hidden { display: none } .md\\:block { display: block } }";
     const wide = `<div class="hidden md:block">${H}</div>`;
     const msg = "1 heading may repeat across screen sizes without CSS (1 extra copy).";
-    assert.equal(one(analyze(page({ css, body: `<div class="md:hidden">${H}</div>${wide}` })), DUP), msg);
-    assert.equal(one(analyze(page({ css, body: `<div>${H}</div>${wide}` })), DUP), msg);
+    assert.equal(one(analyzeUnpruned(page({ css, body: `<div class="md:hidden">${H}</div>${wide}` })), DUP), msg);
+    assert.equal(one(analyzeUnpruned(page({ css, body: `<div>${H}</div>${wide}` })), DUP), msg);
     // A showing rule means nothing on an element that is visible by default.
     none(page({ css, body: `<div>${H}</div><div class="md:block">${H}</div>` }), DUP);
   });
 
-  test("falls back to repeated text blocks, counting nested blocks once", () => {
-    const msg = one(analyze(page({ css: TWO, body: two(`<ul><li>${LONG}</li></ul>`) })), DUP);
+  test("falls back to repeated text blocks, counting nested blocks once (unpruned)", () => {
+    const msg = one(analyzeUnpruned(page({ css: TWO, body: two(`<ul><li>${LONG}</li></ul>`) })), DUP);
     assert.equal(msg, "1 text block may repeat across screen sizes without CSS (1 extra copy).");
     noLeak(msg, ["harbour", "lanterns", "zq-"]);
-    const plural = analyze(page({ css: TWO, body: two(LONG + LONG.replace("forty", "fifty")) }));
+    const plural = analyzeUnpruned(page({ css: TWO, body: two(LONG + LONG.replace("forty", "fifty")) }));
     assert.equal(one(plural, DUP), "2 text blocks may repeat across screen sizes without CSS (2 extra copies).");
     // With a repeated heading, only headings are reported.
-    assert.match(one(analyze(page({ css: TWO, body: two(H + LONG) })), DUP), /^1 heading may repeat /);
+    assert.match(one(analyzeUnpruned(page({ css: TWO, body: two(H + LONG) })), DUP), /^1 heading may repeat /);
   });
 
   test("a later rule in the same @media block wins", () => {
@@ -168,7 +170,7 @@ describe(DUP, () => {
       expectText: ["Marigold lanterns glow", "0K"],
       forbidText: ["Rustier copper kettles", "Velvet otters"],
     });
-    assert.deepEqual(r.findings.map((f) => f.code), ["css_hidden_content_revealed", UNPARSED, ZERO]);
+    assert.deepEqual(r.findings.map((f) => f.code), ["css_hidden_content_revealed", ZERO]);
     assert.match(r.findings[0].message, /\(\.zq-old \(40 chars\)\)/);
     assert.equal(r.stats.visibleCharsAfter - r.stats.visibleCharsBefore, 40);
     assert.deepEqual(r.assertions.map((x) => x.reason), [
@@ -275,11 +277,13 @@ describe(UNPARSED, () => {
 
   for (const [name, css] of Object.entries({
     "a descendant of an absent class": "body.dark .note { display: none }",
-    "a class of the page in an at-rule": "@media (max-width: 9px) { .drawer { display: none } .note { display: none } }",
+    "a class of the page in a non-width at-rule": "@media (hover: hover) { .drawer { display: none } .note { display: none } }",
+    "a complex selector inside a width at-rule": "@media (max-width: 9px) { .card .note { display: none } }",
+    "visibility:hidden inside a width at-rule": "@media (max-width: 9px) { .note { visibility: hidden } }",
     "a nested at-rule": "@layer base { @supports (gap: 1px) { .card { visibility: hidden } } }",
     "a nested rule": ".card { & > p { display: none } }",
     "the declarations of a nested block": "@layer a { .card { @media (min-width: 9px) { display: none } } }",
-    "a type selector": "@media (max-width: 9px) { p { display: none } }",
+    "a type selector in a non-width at-rule": "@media (prefers-color-scheme: dark) { p { display: none } }",
     "an alternative in parentheses": "div :is(.absent, .note) { display: none }",
     "a negation": ".card > :not(.absent) { display: none }",
     "a class next to a matching one": ".card .note.is-closed { display: none }",
@@ -426,8 +430,8 @@ describe("marque check --file", () => {
       env: { ...process.env, NO_COLOR: "1" },
     });
 
-  test("--json reports both findings and exits 2", () => {
-    const { status, stdout } = run("--json");
+  test("--json with --no-prune-responsive-hidden reports all three findings and exits 2", () => {
+    const { status, stdout } = run("--json", "--no-prune-responsive-hidden");
     assert.equal(status, 2);
     const report = JSON.parse(stdout);
     assert.equal(report.verdict, "review");
@@ -435,12 +439,57 @@ describe("marque check --file", () => {
     for (const code of [DUP, ZERO]) noLeak(all(report, code)[0].message, ["marigold", "zebra", "counting", "zq-"]);
   });
 
-  test("human output reports both findings and exits 2", () => {
-    const { status, stdout } = run();
+  test("human output with --no-prune-responsive-hidden reports both findings and exits 2", () => {
+    const { status, stdout } = run("--no-prune-responsive-hidden");
     assert.equal(status, 2);
     const text = stdout.replace(/\s+/g, " ");
     assert.ok(text.includes("1 heading may repeat across screen sizes without CSS (1 extra copy)."));
     assert.ok(text.includes("An animated counter may read 0K without JavaScript."));
     noLeak(text, ["marigold", "zebra", "zq-"]);
+  });
+
+  test("default pruning removes pure width @media duplicates and reports responsiveHiddenCount", () => {
+    const { status, stdout } = run("--json");
+    assert.equal(status, 2);
+    const report = JSON.parse(stdout);
+    assert.equal(report.removedAssets.responsiveHiddenCount, 1);
+    assert.deepEqual(report.findings.map((f) => f.code), [ZERO]);
+  });
+
+  test("responsive_pruned_unique_content warns when pruned mobile block has unique price, link, or substantial prose", async () => {
+    const uniquePrice = page({
+      css: TWO,
+      body: `<div class="zq-wide">${H}<p>Standard plan is $49/mo.</p></div><div class="zq-slim">${H}<p>Mobile-only promo is $15/mo.</p></div>`,
+    });
+    const rPrice = analyze(uniquePrice);
+    const msgPrice = one(rPrice, "responsive_pruned_unique_content");
+    assert.match(msgPrice, /1 price\/figure/);
+    noLeak(msgPrice, ["$15", "promo", "zq-"]);
+
+    const uniqueLink = page({
+      css: TWO,
+      body: `<div class="zq-wide">${H}<a href="/pricing">Pricing</a></div><div class="zq-slim">${H}<a href="/mobile-offer">Mobile deal</a></div>`,
+    });
+    const msgLink = one(analyze(uniqueLink), "responsive_pruned_unique_content");
+    assert.match(msgLink, /1 link/);
+    noLeak(msgLink, ["/mobile-offer", "Mobile deal"]);
+
+    const uniqueProse = page({
+      css: TWO,
+      body: `<div class="zq-wide">${H}</div><div class="zq-slim">${H}<p>Mobile customers also receive complimentary onboarding and dedicated phone support every weekday.</p></div>`,
+    });
+    const msgProse = one(analyze(uniqueProse), "responsive_pruned_unique_content");
+    assert.match(msgProse, /chars of text/);
+    noLeak(msgProse, ["onboarding", "weekday"]);
+
+    // Pure duplicate + mobile nav "Menu" label stays clean (pass).
+    const cleanFramer = page({
+      css: TWO,
+      body: `<div class="zq-wide"><nav><a href="/pricing">Pricing</a></nav>${H}${LONG}</div><div class="zq-slim"><nav><span>Menu</span><a href="/pricing">Pricing</a></nav>${H}${LONG}</div>`,
+    });
+    const rClean = analyze(cleanFramer);
+    assert.equal(rClean.status, "pass");
+    assert.equal(rClean.removedAssets.responsiveHiddenCount, 1);
+    assert.deepEqual(rClean.findings, []);
   });
 });

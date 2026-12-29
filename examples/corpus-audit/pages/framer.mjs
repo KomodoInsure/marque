@@ -35,7 +35,6 @@ const pricing = {
   facts: ["Simple monthly pricing", "10 contractors", "Unlimited contractors", "Per month, billed annually. Local taxes may apply."],
   lines: ["$29[1]", "~~$39~~", "$79[1]", "~~$99~~"],
   links: ["/signup"],
-  findings: ["responsive_duplicate_content", "unparsed_inline_hiding_css"],
 };
 
 export default [home, pricing];

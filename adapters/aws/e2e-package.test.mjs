@@ -100,7 +100,7 @@ const SPDX = "AGPL-3.0-only";
 const EXPECTED_BUNDLE = [
   "LICENSE", "analytics/aws.mjs", "analytics/index.mjs", "analytics/queue.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
   "cache/front.mjs", "cache/index.mjs", "cache/memory.mjs", "cache/policy.mjs",
-  "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+  "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", "core/responsive.mjs",
   "handler.mjs", "package.json",
 ];
 /** The consumer never sees HTML, so it has no page optimizer. */
@@ -1749,7 +1749,7 @@ describe("4. marque-lambda.zip extracted into a fresh temp dir outside the check
     return { statusCode, sent };`;
 
   test("the reader loads the queue modules only with durable analytics on, and then from inside the zip", () => {
-    assert.equal(READER_COLD_START.length, 13);
+    assert.equal(READER_COLD_START.length, 14);
     const off = runExtracted(extractDir, serve("undefined"));
     assert.deepEqual([off.result, off.files], [{ statusCode: 200, sent: [] }, READER_COLD_START]);
 

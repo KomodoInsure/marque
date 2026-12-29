@@ -64,6 +64,9 @@ Options:
                        without Accept: text/markdown
   --markdown-by-accept With --markdown, also for clients that are not named readers
   --actions <file>     JSON array of the site's configured actions
+  --no-prune-responsive-hidden
+                       Keep responsive copies hidden by width @media
+                       display:none rules (disable desktop pruning)
   --user-agent <ua>    Reader User-Agent (default "${DEFAULT_USER_AGENT}")
   --concurrency <n>    Pages checked at once, 1..${MAX_CONCURRENCY} (default ${DEFAULT_CONCURRENCY})
   --max-urls <n>       Pages checked in total, 1..${MAX_MAX_URLS} (default ${DEFAULT_MAX_URLS})
@@ -92,7 +95,9 @@ Examples:
 const VALUE_OPTIONS = new Set([
   "urls", "sitemap", "dir", "url-origin", "actions", "user-agent", "concurrency", "max-urls", "timeout-ms", "max-bytes",
 ]);
-const FLAG_OPTIONS = new Set(["public", "markdown", "markdown-for-readers", "markdown-by-accept", "json", "emit-paths", "help"]);
+const FLAG_OPTIONS = new Set([
+  "public", "markdown", "markdown-for-readers", "markdown-by-accept", "no-prune-responsive-hidden", "json", "emit-paths", "help",
+]);
 
 function parseOptions(argv) {
   const values = new Map();
@@ -157,7 +162,7 @@ function buildAuditPlan({ values, flags }) {
   const base = origin ?? new URL("/", DEFAULT_FILE_URL);
   const args = mode === "dir" ? ["--file=page.html", "--public", `--url=${base.href}`] : [base.href];
   for (const name of ["user-agent", "timeout-ms", "max-bytes"]) if (values.has(name)) args.push(`--${name}=${values.get(name)}`);
-  for (const name of ["markdown", "markdown-for-readers", "markdown-by-accept"]) if (flags.has(name)) args.push(`--${name}`);
+  for (const name of ["markdown", "markdown-for-readers", "markdown-by-accept", "no-prune-responsive-hidden"]) if (flags.has(name)) args.push(`--${name}`);
   return {
     mode,
     source: mode === "sitemap" ? parseSitemapSource(values.get("sitemap")) : values.get(mode),

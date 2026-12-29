@@ -487,9 +487,9 @@ describe("cloudflare: Workers runtime portability", () => {
     assert.deepEqual(files, [
       "adapters/cloudflare/index.mjs",
       "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-      "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+      "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", "core/responsive.mjs",
     ]);
-    assert.equal(files.length, 13);
+    assert.equal(files.length, 14);
     for (const file of graph) {
       const source = readFileSync(file, "utf8");
       // A JSDoc line may name a type as import("./x.mjs").T, which loads nothing.

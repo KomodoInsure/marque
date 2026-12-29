@@ -407,7 +407,7 @@ describe("review guidance", () => {
   const RESPONSIVE = "render each section once and adjust its layout with CSS";
   const COUNTER = "put final counts in the initial HTML or omit counters before hydration";
   const media = {
-    css: "@media (max-width:799px){.wide{display:none}}@media (min-width:800px){.narrow{display:none}}",
+    css: "@media (pointer:coarse){.wide{display:none}}@media (pointer:fine){.narrow{display:none}}",
     body: `<div class="wide"><h2>Plans for growing teams</h2></div><div class="narrow"><h2>Plans for growing teams</h2></div>`,
   };
   const counter = { css: "", body: `<div><span data-target="120">0K</span> <span>invoices processed</span></div>` };

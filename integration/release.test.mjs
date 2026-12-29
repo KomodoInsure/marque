@@ -101,7 +101,7 @@ const AGENT_OBSERVATION_EXAMPLE_FILES = ["README.md", "handler.mjs", "observatio
 const CONFIGURED_ACTIONS_EXAMPLE_FILES = ["examples/configured-actions/actions.json"];
 const POSTGRES_EXAMPLE_FILES = ["README.md", "forwarder.mjs", "ingress-handler.mjs", "maintenance.mjs", "postgres.live.mjs", "roles.sql", "schema.sql"].map((name) => `examples/analytics-postgres/${name}`);
 const POSTHOG_EXAMPLE_FILES = ["README.md", "dashboard-template.json", "provision-dashboard.mjs", "queries.sql"].map((name) => `examples/analytics-posthog/${name}`);
-const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader"].map((name) => `core/${name}.mjs`);
+const CORE_FILES = ["index", "actions", "agents", "html", "markdown", "negotiation", "optimize", "policy", "reader", "responsive"].map((name) => `core/${name}.mjs`);
 const CLI_FILES = [
   "cli/check.mjs", "cli/audit.mjs", "cli/report.mjs", "cli/analyze.mjs", "cli/format.mjs",
   "cli/headers.mjs", "cli/measure.mjs", "cli/transport.mjs", "cli/README.md", "cli/MEASURE.md",
@@ -129,11 +129,13 @@ const SHIPPED = [
   "core/agents.test.mjs",
   "core/markdown.mjs",
   "core/negotiation.mjs",
+  "core/responsive.mjs",
   "core/actions.test.mjs",
   "core/declared-actions.test.mjs",
   "core/markdown.test.mjs",
   "core/negotiation.test.mjs",
   "core/optimize-markdown.test.mjs",
+  "core/responsive.test.mjs",
   ...CLI_FILES,
   ...CACHE_FILES,
   ...CACHE_DEV_FILES,

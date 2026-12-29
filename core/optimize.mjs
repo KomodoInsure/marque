@@ -319,7 +319,7 @@ function createStageTimer() {
  * each action added. `options.onActionText` receives those actions together,
  * always with format "html", see optimize().
  * @param {string} html
- * @param {{ maxBytes?: number, minTextLength?: number, actions?: object[] | object | null, url?: string | URL, path?: string, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "html" }) => void, onActionText?: (delivery: { text: string, bytes: number, format: "html" }) => void }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, pruneResponsiveHidden?: boolean, actions?: object[] | object | null, url?: string | URL, path?: string, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "html" }) => void, onActionText?: (delivery: { text: string, bytes: number, format: "html" }) => void }} [options]
  * @returns {string}
  */
 export function optimizeHtml(html, options) {
@@ -329,8 +329,8 @@ export function optimizeHtml(html, options) {
     if (options?.onActions) notify(options.onActions, { ...NOT_CONFIGURED });
     return result;
   }
-  const { maxBytes, minTextLength, url, path, onActions, onActionDelivery, onActionText } = options;
-  const inspected = inspectHtml(html, { maxBytes, minTextLength });
+  const { maxBytes, minTextLength, pruneResponsiveHidden, url, path, onActions, onActionDelivery, onActionText } = options;
+  const inspected = inspectHtml(html, { maxBytes, minTextLength, pruneResponsiveHidden });
   let result = inspected.html ?? html;
   let diagnostic;
   let delivered = null;
@@ -443,7 +443,7 @@ export function optimizeHtml(html, options) {
  * @param {Request} request
  * @param {Response} response
  * @param {string[]} paths exact URL paths
- * @param {{ maxBytes?: number, minTextLength?: number, markdown?: boolean, markdownForReaders?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "markdown" | "html" }) => void, onActionText?: (delivery: { text: string, bytes: number, format: "markdown" | "html" }) => void, onTimings?: (timings: { compactUs: number | null, cssUs: number | null, actionsUs: number | null, markdownUs: number | null }) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null, omittedForms?: number }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, pruneResponsiveHidden?: boolean, markdown?: boolean, markdownForReaders?: boolean, markdownByAccept?: boolean, url?: string | URL | null, onProcessingStart?: () => void, onOriginalHtml?: (html: string) => void, actions?: object[] | object | null, onActions?: (result: object) => void, onActionDelivery?: (delivery: { endpoint: string, format: "markdown" | "html" }) => void, onActionText?: (delivery: { text: string, bytes: number, format: "markdown" | "html" }) => void, onTimings?: (timings: { compactUs: number | null, cssUs: number | null, actionsUs: number | null, markdownUs: number | null }) => void, onDecision?: (decision: { outcome: string, reason: string, bytesBefore: number | null, bytesAfter: number | null, format?: "markdown" | "html" | null, omittedForms?: number }) => void } & { host?: object, verifiedSignature?: object, verifySignature?: (request: Request) => object | null | undefined }} [options]
  * @returns {Promise<Response>}
  */
 export async function optimize(request, response, paths, options = {}) {
@@ -537,13 +537,14 @@ export async function optimize(request, response, paths, options = {}) {
       if (meta === "other" || (meta === "us-ascii" && nonAscii())) return fallback("unsupported_charset");
     }
 
+    const pruneResponsiveHidden = options?.pruneResponsiveHidden;
     if (onTimings) timer = createStageTimer();
     let inspected;
     let compactBytes = null; // when there is nothing to remove, or when this client may not have it
     const compact = () => {
       // Only the transform limits are forwarded: optimize() never passes an
       // onToken observer (or any other option) through to the tokenizer.
-      inspected = inspectHtml(html, { maxBytes, minTextLength: options?.minTextLength });
+      inspected = inspectHtml(html, { maxBytes, minTextLength: options?.minTextLength, pruneResponsiveHidden });
       const isRewritten = inspected.html !== null && inspected.changed && inspected.html !== html;
       if (isRewritten && delivery.allowCompactHtml) compactBytes = utf8(inspected.html);
     };
@@ -611,7 +612,7 @@ export async function optimize(request, response, paths, options = {}) {
     if (markdownEnabled && delivery.allowMarkdown && tryMarkdown) {
       const pageUrl = options?.url;
       const url = pageUrl === undefined ? request.url : (pageUrl ?? undefined);
-      const mdOptions = { url, maxBytes, minTextLength: options?.minTextLength, originalHtml: html };
+      const mdOptions = { url, maxBytes, minTextLength: options?.minTextLength, pruneResponsiveHidden, originalHtml: html };
       const htmlHasActions = declared !== null && declared.applied > 0;
       // Markdown is served only when it is the smallest version that this
       // client may have, and never in place of HTML with actions it lacks.

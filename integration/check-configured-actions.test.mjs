@@ -190,7 +190,7 @@ describe("a form that only works with script", () => {
       "js_action_registration_hint", "css_hidden_content_revealed", "partial_hydration_empty_mount", "responsive_duplicate_content",
       "possible_counter_placeholder", "js_only_form",
     ];
-    const html = `<!doctype html><title>Plans</title><style>.old{display:none}@media (max-width:799px){.wide{display:none}}@media (min-width:800px){.narrow{display:none}}</style>
+    const html = `<!doctype html><title>Plans</title><style>.old{display:none}@media (pointer:coarse){.wide{display:none}}@media (pointer:fine){.narrow{display:none}}</style>
 <header>${"Furniture for small companies. ".repeat(6)}</header><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{"a":1}</script>
 <script>navigator.modelContext.registerTool({})</script><div class="wide"><h2>Plans for growing teams</h2></div><div class="narrow"><h2>Plans for growing teams</h2></div>
 <p class="old">Old offer</p><div><span data-target="120">0K</span> <span>invoices processed</span></div>${scriptForm()}`;
@@ -816,7 +816,7 @@ describe("--actions: whole checks", () => {
   });
 
   test("the advice for an action only Markdown has fits next to all other review advice", async () => {
-    const html = `<!doctype html><title>Plans</title><style>.old{display:none}@media (max-width:799px){.wide{display:none}}@media (min-width:800px){.narrow{display:none}}</style>
+    const html = `<!doctype html><title>Plans</title><style>.old{display:none}@media (pointer:coarse){.wide{display:none}}@media (pointer:fine){.narrow{display:none}}</style>
 <header>${"Furniture for small companies. ".repeat(6)}</header><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{"a":1}</script>
 <script>navigator.modelContext.registerTool({})</script><div class="wide"><h2>Plans for growing teams</h2></div><div class="narrow"><h2>Plans for growing teams</h2></div>
 <p class="old">Old offer</p><div><span data-target="120">0K</span> <span>invoices processed</span></div>${HTML_ONLY_WEIGHT}${scriptForm()}<form action="/newsletter">`;

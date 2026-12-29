@@ -702,7 +702,7 @@ describe("marque measure dispatcher", () => {
     await mkdir(join(copy, "core"));
     await writeFile(join(copy, "package.json"), '{"type":"module"}');
     for (const f of ["check", "analyze", "format", "headers", "transport"]) await copyFile(join(ROOT, `cli/${f}.mjs`), join(copy, `cli/${f}.mjs`));
-    for (const f of ["index", "reader", "agents", "policy", "optimize", "html", "actions", "markdown", "negotiation"]) {
+    for (const f of ["index", "reader", "agents", "policy", "optimize", "html", "responsive", "actions", "markdown", "negotiation"]) {
       await copyFile(join(ROOT, `core/${f}.mjs`), join(copy, `core/${f}.mjs`));
     }
     const html = join(copy, "page.html");

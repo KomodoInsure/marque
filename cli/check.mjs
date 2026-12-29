@@ -84,6 +84,9 @@ Input:
   --actions <file>           JSON array of the site's configured actions: adds those
                              for this path to the page and checks they are kept
                              (with --file also give the page's real --url)
+  --no-prune-responsive-hidden
+                             Keep responsive copies hidden by width @media
+                             display:none rules (disable desktop pruning)
 
 Assertions (repeatable):
   --expect-text <text>       Visible text that must survive the rewrite
@@ -139,7 +142,10 @@ const LIST_OPTIONS = new Map([
   ["expect-action", "expectAction"],
   ["verified-equivalent", "verifiedEquivalent"],
 ]);
-const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-for-readers", "markdown-by-accept"]);
+const FLAG_OPTIONS = new Set([
+  "public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-for-readers", "markdown-by-accept",
+  "no-prune-responsive-hidden",
+]);
 
 export function parseIntStrict(raw, name, min, max) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`--${name} must be an integer`);
@@ -169,6 +175,7 @@ export function parseArgs(argv) {
     markdown: false,
     "markdown-for-readers": false,
     "markdown-by-accept": false,
+    "no-prune-responsive-hidden": false,
     help: false,
     seen: new Set(),
   };
@@ -312,6 +319,7 @@ export function buildPlan(opts) {
     markdown: opts.markdown,
     markdownForReaders: opts["markdown-for-readers"],
     markdownByAccept: opts["markdown-by-accept"],
+    pruneResponsiveHidden: !opts["no-prune-responsive-hidden"],
     accept,
     actionsFile: opts.actions,
   };
@@ -409,6 +417,7 @@ const REVIEW_GUIDANCE = {
   partial_hydration_empty_mount: "the app mount is empty without JS: confirm server HTML with --expect-text",
   visible_text_reduced: "check why visible text shrank",
   responsive_duplicate_content: "render each section once and adjust its layout with CSS",
+  responsive_pruned_unique_content: "check unique text, prices or links in pruned responsive blocks, or pass --no-prune-responsive-hidden",
   // No --forbid-text here: forbidding "0K users" would also block "20K users".
   possible_counter_placeholder: "put final counts in the initial HTML or omit counters before hydration",
   markdown_fallback_to_html: "confirm compact HTML is enough where Markdown was expected",
@@ -621,6 +630,7 @@ const noConfiguredActions = () => ({ total: null, matched: null, deliveredHtml: 
 const pageOptions = (plan, { contracts, actions }) => ({
   url: plan.url.href,
   maxBytes: plan.maxBytes,
+  ...(plan.pruneResponsiveHidden === false && { pruneResponsiveHidden: false }),
   ...(contracts.length > 0 && { actions }),
 });
 
@@ -1048,7 +1058,14 @@ export async function check(plan, io = {}) {
       }));
     }
     const input = { assertions: plan.assertions, baseUrl: plan.url.href };
-    htmlAnalysis = analyzeHtml({ originalHtml, transformedHtml, ...input, configuredActions: configured.contracts, coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined });
+    htmlAnalysis = analyzeHtml({
+      originalHtml,
+      transformedHtml,
+      ...input,
+      configuredActions: configured.contracts,
+      coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined,
+      pruneResponsiveHidden: plan.pruneResponsiveHidden,
+    });
     analysis = htmlAnalysis;
     recordDelivery(report, htmlActions, analysis.configuredActions);
     if (plan.markdown) analysis = withMarkdown(analysis, report, markdownServed ? transformedOutput : null, input);
