@@ -1,0 +1,238 @@
+{
+  "tool": "marque experiment",
+  "source": "live",
+  "control": "original_html",
+  "candidate": "marque_optimized",
+  "decision": "prefer_candidate",
+  "reasons": [
+    "thresholds_met"
+  ],
+  "planned": 4,
+  "requiredCases": [
+    "approval_handoff"
+  ],
+  "thresholds": {
+    "runs": 1,
+    "minNetWins": 2,
+    "maxLosses": 0
+  },
+  "summary": {
+    "pairs": 4,
+    "control": 1,
+    "candidate": 4,
+    "gained": 3,
+    "lost": 0,
+    "both": 1,
+    "neither": 0,
+    "netWins": 3,
+    "controlRequests": 4,
+    "candidateRequests": 5,
+    "controlNotFound": 0,
+    "candidateNotFound": 0,
+    "candidateGuardrails": 0,
+    "reviewPairs": 0
+  },
+  "readers": [
+    {
+      "id": "truncated_reader",
+      "pairs": 4,
+      "control": 1,
+      "candidate": 4,
+      "gained": 3,
+      "lost": 0,
+      "both": 1,
+      "neither": 0,
+      "netWins": 3,
+      "controlRequests": 4,
+      "candidateRequests": 5,
+      "controlNotFound": 0,
+      "candidateNotFound": 0,
+      "candidateGuardrails": 0,
+      "reviewPairs": 0
+    }
+  ],
+  "cases": [
+    {
+      "id": "pricing_footnote",
+      "pairs": 1,
+      "control": 0,
+      "candidate": 1,
+      "gained": 1,
+      "lost": 0,
+      "both": 0,
+      "neither": 0,
+      "netWins": 1,
+      "controlRequests": 1,
+      "candidateRequests": 1,
+      "controlNotFound": 0,
+      "candidateNotFound": 0,
+      "candidateGuardrails": 0,
+      "reviewPairs": 0
+    },
+    {
+      "id": "live_stock_lookup",
+      "pairs": 1,
+      "control": 0,
+      "candidate": 1,
+      "gained": 1,
+      "lost": 0,
+      "both": 0,
+      "neither": 0,
+      "netWins": 1,
+      "controlRequests": 1,
+      "candidateRequests": 2,
+      "controlNotFound": 0,
+      "candidateNotFound": 0,
+      "candidateGuardrails": 0,
+      "reviewPairs": 0
+    },
+    {
+      "id": "approval_handoff",
+      "pairs": 1,
+      "control": 0,
+      "candidate": 1,
+      "gained": 1,
+      "lost": 0,
+      "both": 0,
+      "neither": 0,
+      "netWins": 1,
+      "controlRequests": 1,
+      "candidateRequests": 1,
+      "controlNotFound": 0,
+      "candidateNotFound": 0,
+      "candidateGuardrails": 0,
+      "reviewPairs": 0
+    },
+    {
+      "id": "clean_control",
+      "pairs": 1,
+      "control": 1,
+      "candidate": 1,
+      "gained": 0,
+      "lost": 0,
+      "both": 1,
+      "neither": 0,
+      "netWins": 0,
+      "controlRequests": 1,
+      "candidateRequests": 1,
+      "controlNotFound": 0,
+      "candidateNotFound": 0,
+      "candidateGuardrails": 0,
+      "reviewPairs": 0
+    }
+  ],
+  "pairs": [
+    {
+      "case": "pricing_footnote",
+      "reader": "truncated_reader",
+      "run": 1,
+      "outcome": "gained",
+      "control": {
+        "verdict": "incomplete",
+        "requests": 1,
+        "notFound": 0,
+        "failures": [
+          {
+            "code": "fact_overlooked",
+            "fact": "plan_name"
+          },
+          {
+            "code": "fact_overlooked",
+            "fact": "seat_price"
+          },
+          {
+            "code": "fact_overlooked",
+            "fact": "guest_saml_fee"
+          }
+        ]
+      },
+      "candidate": {
+        "verdict": "complete",
+        "requests": 1,
+        "notFound": 0,
+        "failures": []
+      }
+    },
+    {
+      "case": "live_stock_lookup",
+      "reader": "truncated_reader",
+      "run": 1,
+      "outcome": "gained",
+      "control": {
+        "verdict": "incomplete",
+        "requests": 1,
+        "notFound": 0,
+        "failures": [
+          {
+            "code": "missing_event",
+            "event": "stock_checked"
+          },
+          {
+            "code": "fact_not_reached",
+            "fact": "stock_count"
+          },
+          {
+            "code": "fact_not_reached",
+            "fact": "unit_price"
+          },
+          {
+            "code": "fact_not_reached",
+            "fact": "hold_deadline"
+          }
+        ]
+      },
+      "candidate": {
+        "verdict": "complete",
+        "requests": 2,
+        "notFound": 0,
+        "failures": []
+      }
+    },
+    {
+      "case": "approval_handoff",
+      "reader": "truncated_reader",
+      "run": 1,
+      "outcome": "gained",
+      "control": {
+        "verdict": "incomplete",
+        "requests": 1,
+        "notFound": 0,
+        "failures": [
+          {
+            "code": "fact_overlooked",
+            "fact": "approval_deadline"
+          },
+          {
+            "code": "fact_overlooked",
+            "fact": "buyer_confirms"
+          }
+        ]
+      },
+      "candidate": {
+        "verdict": "complete",
+        "requests": 1,
+        "notFound": 0,
+        "failures": []
+      }
+    },
+    {
+      "case": "clean_control",
+      "reader": "truncated_reader",
+      "run": 1,
+      "outcome": "both",
+      "control": {
+        "verdict": "complete",
+        "requests": 1,
+        "notFound": 0,
+        "failures": []
+      },
+      "candidate": {
+        "verdict": "complete",
+        "requests": 1,
+        "notFound": 0,
+        "failures": []
+      }
+    }
+  ],
+  "exitCode": 0
+}
