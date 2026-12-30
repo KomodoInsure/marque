@@ -46,7 +46,7 @@ Operators can describe read-only `GET` endpoints on their own site, and Marque a
 **Reporting and caching**
 
 - After a successful rewrite, `optimize()` and `optimizeHtml()` call `onActionDelivery({ endpoint, format })` once for each configured action in the page they return, in configured order. `endpoint` is the root-relative path exactly as configured. Native forms, duplicates and skipped actions don't trigger it, its errors never affect serving, and `onActions` is unchanged.
-- A cached page without the action must never replace one that has it. The Vercel adapter handles this by bypassing `marque/cache` on configured paths. A host that does cache them must include the prepared actions in the cache's `version`, and return what `onActionDelivery` reported as `deliveredActions` from `transform`. The cache validates that list, stores it with the page and returns it on every replay. A page with an invalid list is served but not stored.
+- A cached page without the action must never replace one that has it. The Vercel adapter handles this by bypassing `@komodoinsure/marque/cache` on configured paths. A host that does cache them must include the prepared actions in the cache's `version`, and return what `onActionDelivery` reported as `deliveredActions` from `transform`. The cache validates that list, stores it with the page and returns it on every replay. A page with an invalid list is served but not stored.
 - A custom converter must not drop or change the action on a configured path. Use core there, or verify the actual output.
 - The Vercel overlay stays at five modules plus `PREBUILT-ACTIONS.md`. Don't extend `VERCEL_OVERLAY_PACKAGE_FILES` for actions.
 
@@ -66,7 +66,7 @@ Core excludes the search and training crawlers listed by name in `AGENT_FAMILIES
 
 ### Cache
 
-`cache/` holds the HTTP caching policy, an in-memory store, and an optional local cache that stays coherent with a shared store, all on Web APIs. Each shared backend, such as the Redis and Valkey store in `marque/cache/redis`, has its own opt-in entry point and accepts a client the operator passes in. Nothing here depends on a host adapter, an analytics module or an npm package. The Vercel adapter's `cache` option uses these modules.
+`cache/` holds the HTTP caching policy, an in-memory store, and an optional local cache that stays coherent with a shared store, all on Web APIs. Each shared backend, such as the Redis and Valkey store in `@komodoinsure/marque/cache/redis`, has its own opt-in entry point and accepts a client the operator passes in. Nothing here depends on a host adapter, an analytics module or an npm package. The Vercel adapter's `cache` option uses these modules.
 
 [`cache/README.md`](cache/README.md) documents the store contract and the Redis and Valkey setup, and [`adapters/vercel/CACHE.md`](adapters/vercel/CACHE.md) documents the caching rules. The site's own static and origin caching is left alone, and compact responses always carry `Cache-Control: private, no-store` and `User-Agent` in `Vary`.
 
@@ -82,7 +82,7 @@ Three rules cover the opt-in features:
 
 An adapter owns routing, shared-cache isolation, and translation to and from the provider's request and response formats. Eligibility and rewriting stay in the `core/` modules, meaning `core/index.mjs` and the internal helpers next to it. An adapter that builds its pages ahead of time may serve those verified bytes directly.
 
-Adapters may wire in a cache and analytics, but the default serving path must run without Redis, Valkey, Postgres, SQS, SNS or any third-party package. The npm package ships one piece of adapter code, the build-only `marque/vercel/overlay`, limited to an exact list of five files under `adapters/vercel/`. `core/`, `cache/` and `analytics/` never import it.
+Adapters may wire in a cache and analytics, but the default serving path must run without Redis, Valkey, Postgres, SQS, SNS or any third-party package. The npm package ships one piece of adapter code, the build-only `@komodoinsure/marque/vercel/overlay`, limited to an exact list of five files under `adapters/vercel/`. `core/`, `cache/` and `analytics/` never import it.
 
 These options are off by default:
 
@@ -96,7 +96,7 @@ These options are off by default:
 
 `analytics/` stays off until an operator configures a destination, and they can replace that destination at any time. If it throws, rejects or times out, the reader still gets the same response.
 
-HTTP delivery, durable backends and vendor destinations each have their own entry point, so a transport nobody uses is never loaded. The durable backends are Redis or Valkey, Postgres (`marque/analytics/postgres`, with the HTTP intake `marque/analytics/ingress`), and AWS SQS with optional SNS fan-out. PostHog (`marque/analytics/posthog`) is a destination.
+HTTP delivery, durable backends and vendor destinations each have their own entry point, so a transport nobody uses is never loaded. The durable backends are Redis or Valkey, Postgres (`@komodoinsure/marque/analytics/postgres`, with the HTTP intake `@komodoinsure/marque/analytics/ingress`), and AWS SQS with optional SNS fan-out. PostHog (`@komodoinsure/marque/analytics/posthog`) is a destination.
 
 There are three event schemas, and they are never added together. None of them records raw request headers or private data.
 
@@ -154,11 +154,11 @@ Send only the fields in the schema. URLs, query strings, raw `User-Agent` values
 
 ## Adding a cache store or durable analytics backend
 
-**Dependencies.** Marque declares no runtime npm dependencies, and every default serving path runs without third-party packages. Portable cache and analytics modules either accept an injected client, as `marque/analytics/redis` and `marque/analytics/postgres` do, or use standard Web APIs and protocols, as `marque/analytics/ingress` and `marque/analytics/posthog` do. The PostHog sink uses `fetch`, not the PostHog SDK. `node-redis` and `pg` are optional and belong only in `examples/` or the operator's own code.
+**Dependencies.** Marque declares no runtime npm dependencies, and every default serving path runs without third-party packages. Portable cache and analytics modules either accept an injected client, as `@komodoinsure/marque/analytics/redis` and `@komodoinsure/marque/analytics/postgres` do, or use standard Web APIs and protocols, as `@komodoinsure/marque/analytics/ingress` and `@komodoinsure/marque/analytics/posthog` do. The PostHog sink uses `fetch`, not the PostHog SDK. `node-redis` and `pg` are optional and belong only in `examples/` or the operator's own code.
 
 The AWS SDK is the one exception, and it loads lazily. When no client is injected, `adapters/aws/` and `analytics/aws.mjs` may call `import()` for `@aws-sdk/client-sqs`, `@aws-sdk/client-sns` and `@aws-sdk/client-secrets-manager`, so that Lambda can use its preinstalled SDK v3. Never import them statically, and never load them while analytics is off.
 
-**Entry points.** Give the backend its own entry point, which operators import by name. `core/` and the default cache and analytics entry points never import it. Keep it out of the Vercel overlay too: `VERCEL_OVERLAY_PACKAGE_FILES` in `scripts/release-package.mjs` is an exact list of the five modules behind `marque/vercel/overlay` and their guide, `PREBUILT-ACTIONS.md`, and `core/`, `cache/` and `analytics/` must not depend on those modules.
+**Entry points.** Give the backend its own entry point, which operators import by name. `core/` and the default cache and analytics entry points never import it. Keep it out of the Vercel overlay too: `VERCEL_OVERLAY_PACKAGE_FILES` in `scripts/release-package.mjs` is an exact list of the five modules behind `@komodoinsure/marque/vercel/overlay` and their guide, `PREBUILT-ACTIONS.md`, and `core/`, `cache/` and `analytics/` must not depend on those modules.
 
 **Cache failures** fall back to the origin. If the store is slow, down or returns something invalid, fetch the original page and optimize it as if there were no cache. A store never weakens the `Cache-Control`, `Vary`, nonce or coherence rules.
 

@@ -3,7 +3,7 @@
 // stored events on.
 //
 // Copy it to a Vercel project as api/marque-events.mjs, install `pg`, and import from
-// "marque/analytics/ingress" and "marque/analytics/postgres" instead of the relative paths. On a host
+// "@komodoinsure/marque/analytics/ingress" and "@komodoinsure/marque/analytics/postgres" instead of the relative paths. On a host
 // with (req, res) handlers, use createServerlessNodeIngress().
 //
 // Environment, all of it separate for Production and Preview:

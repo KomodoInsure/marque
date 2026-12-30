@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Marque npm package release: a byte-for-byte reproducible marque-<version>.tgz to
-// vendor into a site repository, plus a `sha256sum -c` / `shasum -a 256 -c` file.
+// Marque npm package release: a byte-for-byte reproducible komodoinsure-marque-<version>.tgz to
+// vendor into a site repository (or verify alongside npm), plus a `sha256sum -c` / `shasum -a 256 -c` file.
 //
 //   node scripts/release-package.mjs [--out release/dist] [--check]
 //
@@ -132,7 +132,9 @@ function assertNoDependencies(manifest, label) {
 /** The checks npm consumers rely on, beyond the metadata every release artifact shares. */
 function validatePackageMetadata(rootDir) {
   const { pkg, lock, version } = validateReleaseMetadata(rootDir);
-  if (pkg.name !== "marque") throw new ReleaseError(`package.json name must be "marque", got ${JSON.stringify(pkg.name)}`);
+  if (pkg.name !== "@komodoinsure/marque") throw new ReleaseError(`package.json name must be "@komodoinsure/marque", got ${JSON.stringify(pkg.name)}`);
+  if (pkg.private === true) throw new ReleaseError(`package.json must not set "private": true`);
+  if (pkg.publishConfig?.access !== "public") throw new ReleaseError(`package.json publishConfig.access must be "public", got ${JSON.stringify(pkg.publishConfig?.access)}`);
   if (pkg.type !== "module") throw new ReleaseError(`package.json type must be "module", got ${JSON.stringify(pkg.type)}`);
   if (!SEMVER.test(version)) throw new ReleaseError(`package.json version is not valid semver: ${JSON.stringify(version)}`);
   const node = /^>=\s*(\d+)(?:\.\d+){0,2}$/.exec(pkg.engines?.node ?? "");
@@ -249,11 +251,11 @@ export function collectPackageFiles(rootDir = REPO_ROOT) {
 }
 
 /**
- * Collect, archive and (unless dryRun) write marque-<version>.tgz and its .sha256.
+ * Collect, archive and (unless dryRun) write komodoinsure-marque-<version>.tgz and its .sha256.
  * @param {{ rootDir?: string, outDir?: string, dryRun?: boolean }} [options]
  */
 export function buildPackageRelease(options = {}) {
-  return buildReleaseArtifact(options, collectPackageFiles, ({ version }) => `marque-${version}.tgz`);
+  return buildReleaseArtifact(options, collectPackageFiles, ({ name, version }) => `${name.replace(/^@/, "").replace(/\//g, "-")}-${version}.tgz`);
 }
 
 export function main(argv = process.argv.slice(2), io = { log: console.log, error: console.error }) {

@@ -397,7 +397,7 @@ describe("vercel overlay actions: command line", () => {
 
   test("it works from the files an npm install has", async () => {
     const site = writeOutput();
-    const installed = path.join(site.dir, "node_modules", "marque");
+    const installed = path.join(site.dir, "node_modules", "@komodoinsure", "marque");
     const { files } = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
     const isShipped = (rel) => files.includes(rel) || files.includes(`${path.posix.dirname(rel)}/*.mjs`);
     for (const dir of ["core", "analytics", "adapters/vercel"]) {
@@ -409,7 +409,7 @@ describe("vercel overlay actions: command line", () => {
     assert.equal(existsSync(path.join(installed, "adapters/vercel/prebuilt.mjs")), false, "fixture sanity: only what is shipped");
     const expected = writeOutput();
     await overlay(expected, { actions: ACTIONS, markdown: true, analytics: true, actionIds: { [ENDPOINT]: "check_stock" } });
-    const argv = ["node_modules/marque/adapters/vercel/overlay.mjs", "--output-dir", ".vercel/output", "--paths", `${PAGE},${OTHER}`, "--markdown", "--site-origin", ORIGIN, "--actions", good,
+    const argv = ["node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs", "--output-dir", ".vercel/output", "--paths", `${PAGE},${OTHER}`, "--markdown", "--site-origin", ORIGIN, "--actions", good,
       "--analytics-json", "--action-ids", JSON.stringify({ [ENDPOINT]: "check_stock" })];
     const child = spawnSync(process.execPath, argv, { cwd: site.dir, encoding: "utf8" });
     assert.deepEqual([child.status, child.stderr], [0, ""]);

@@ -67,7 +67,7 @@ jobs:
           consumer="$RUNNER_TEMP/consumer"
           mkdir -p "$pack" "$consumer"
           npm pack --ignore-scripts --pack-destination "$pack"
-          tgz="$pack/marque-$(node -p 'require("./package.json").version').tgz"
+          tgz="$pack/komodoinsure-marque-$(node -p 'require("./package.json").version').tgz"
           tar -tzf "$tgz" | sort > "$pack/files.txt"
           cat "$pack/files.txt"
           # The only files allowed under package/assets/.
@@ -130,7 +130,7 @@ jobs:
           # the modules it must not need renamed away and fetch disabled.
           smoke() {
             local entry="$1" hidden="$2" script="$3" f
-            for f in $hidden; do mv "node_modules/marque/$f" "node_modules/marque/$f.hidden"; done
+            for f in $hidden; do mv "node_modules/@komodoinsure/marque/$f" "node_modules/@komodoinsure/marque/$f.hidden"; done
             node --input-type=module -e "
               globalThis.fetch = () => { throw new Error('network call'); };
               const check = (ok, what) => { if (!ok) throw new Error('$entry: ' + what); };
@@ -139,7 +139,7 @@ jobs:
               $script
               console.log('import ok: $entry');
             "
-            for f in $hidden; do mv "node_modules/marque/$f.hidden" "node_modules/marque/$f"; done
+            for f in $hidden; do mv "node_modules/@komodoinsure/marque/$f.hidden" "node_modules/@komodoinsure/marque/$f"; done
           }
           core='
             const expected = ["AGENT_FAMILIES", "AGENT_KINDS", "AGENT_PATTERN_FLAGS", "AGENT_PATTERN_SOURCE", "AGENT_VERIFICATIONS", "DEFAULT_MAX_BYTES", "DELIVERY_MODES", "READER_PATTERN_FLAGS", "READER_PATTERN_SOURCE", "UNSAFE_REQUEST_HEADERS", "agentKindForFamily", "classifyAgent", "extractActions", "htmlToMarkdown", "inspectRequestDelivery", "isReader", "isValidAgentClassification", "isValidAgentFamily", "isValidAgentKind", "isValidAgentVerification", "optimize", "optimizeHtml", "prefersMarkdown", "prepareActions", "previewActions", "shouldOptimize"];
@@ -161,17 +161,17 @@ jobs:
             try { m.prepareActions(null); } catch (error) { refused = error instanceof TypeError; }
             check(refused, "prepareActions(null) did not throw a TypeError");
           '
-          smoke marque "cli cache analytics adapters" "$core"
-          smoke marque/core "cli cache analytics adapters" "$core"
-          smoke marque/cache "cli analytics adapters cache/redis.mjs" '
+          smoke @komodoinsure/marque "cli cache analytics adapters" "$core"
+          smoke @komodoinsure/marque/core "cli cache analytics adapters" "$core"
+          smoke @komodoinsure/marque/cache "cli analytics adapters cache/redis.mjs" '
             const store = m.createLayeredCacheStore({ backend: m.createMemoryCacheStore() });
             check(m.isCacheStore(store) && typeof m.createCompactHtmlCache({ store }).resolve === "function", "no cache on a layered store");
           '
-          smoke marque/cache/redis "cli analytics adapters" '
+          smoke @komodoinsure/marque/cache/redis "cli analytics adapters" '
             const store = m.createRedisCacheStore({ sendCommand: async () => 1 });
             check(m.isRedisCacheStore(store) && await store.invalidateUrl("https://site.example/pricing") === 1, "no purge through a fake client");
           '
-          smoke marque/analytics "cli cache adapters analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/analytics "cli cache adapters analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             check(typeof m.createAnalyticsCollector === "function" && m.parseEventLine(process.env.EVENT) !== null, "rejected a valid event");
             check(typeof m.parseAnalyticsEventLine === "function" && m.AGENT_OBSERVATION_SCHEMA === "marque.agent_observation.v1", "has no agent observation schema");
             const exposure = m.createActionEvent({ ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/products", action: "check_stock", stage: "exposure", reader: "Claude-User", format: "markdown" });
@@ -180,31 +180,31 @@ jobs:
             check(m.createActionEvent({ ...exposure, action: "/api/availability" }) === null, "accepted an endpoint as an action alias");
             for (const name of ["createHttpSink", "createQueueSink", "createRedisQueue", "createSqsQueue", "createPostgresQueue", "createPostgresForwarder", "createAnalyticsIngressHandler", "createPostHogSink"]) check(!(name in m), "re-exports " + name);
           '
-          smoke marque/analytics/http "cli cache adapters analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/analytics/http "cli cache adapters analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const result = await m.createHttpSink({ url: () => undefined, token: () => undefined })(event);
             check(result.reason === "missing_url", "unexpected result " + result.reason);
           '
-          smoke marque/analytics/queue "cli cache adapters analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/analytics/queue "cli cache adapters analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const queue = { enqueue: async ({ body }) => ({ ok: m.parseQueueEnvelope(body).ok, messageId: "1" }) };
             const result = await m.createQueueSink({ queue })(event);
             check(result.ok, "unexpected result " + result.reason);
           '
-          smoke marque/analytics/redis "cli cache adapters analytics/http.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/analytics/redis "cli cache adapters analytics/http.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const result = await m.createRedisQueue({ sendCommand: async () => [1, "1-0"] }).enqueue({ body: "{}" });
             check(result.ok && result.messageId === "1-0", "unexpected result " + result.reason);
           '
-          smoke marque/analytics/aws "cli cache adapters analytics/http.mjs analytics/redis.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/analytics/aws "cli cache adapters analytics/http.mjs analytics/redis.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             const queueUrl = "https://sqs.us-east-1.amazonaws.com/123456789012/marque";
             const result = await m.createSqsQueue({ queueUrl, sendMessage: async () => ({ MessageId: "1" }) }).enqueue({ body: "{}" });
             check(result.ok && result.messageId === "1", "unexpected result " + result.reason);
           '
-          smoke marque/analytics/postgres "cli cache adapters analytics/http.mjs analytics/redis.mjs analytics/aws.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/analytics/postgres "cli cache adapters analytics/http.mjs analytics/redis.mjs analytics/aws.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             check(m.createPostgresSchemaSql().includes("CREATE TABLE IF NOT EXISTS"), "no schema SQL");
             const result = await m.createPostgresQueue({ query: async () => ({ rows: [{ id: "1" }] }) }).commit("smoke-key-1", null, event);
             check(result.status === "created" && result.id === "1", "unexpected result " + (result.reason ?? result.status));
             check(typeof m.createPostgresForwarder === "function", "does not export createPostgresForwarder");
           '
-          smoke marque/analytics/ingress "cli cache adapters analytics/index.mjs analytics/sinks.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/analytics/ingress "cli cache adapters analytics/index.mjs analytics/sinks.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/posthog.mjs" '
             const token = "offline-test-token";
             const store = { commit: async () => ({ status: "created" }) };
             const handle = m.createAnalyticsIngressHandler({ store, token, allowedEnvironments: ["production"], allowedAdapters: ["custom"], allowedPages: ["/pricing"] });
@@ -213,20 +213,20 @@ jobs:
             check(refused.status === 401, "answered " + refused.status + " without a token");
             check(stored.status === 201 && stored.headers.get("idempotency-key") === "smoke-key-1", "did not store the event: " + stored.status);
           '
-          smoke marque/analytics/posthog "cli cache adapters analytics/index.mjs analytics/sinks.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs" '
+          smoke @komodoinsure/marque/analytics/posthog "cli cache adapters analytics/index.mjs analytics/sinks.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs" '
             const fetch = async () => Response.json({ status: "Ok" });
             const sink = m.createPostHogSink({ host: "https://posthog.example", token: "phc_offline_test_token", siteId: "site.example", fetch });
             const result = await sink(event, { idempotencyKey: "smoke-key-1" });
             check(result.ok && result.eventUuid === await m.derivePostHogEventUuid("smoke-key-1"), "unexpected result " + result.reason);
           '
-          smoke marque/vercel/overlay "cli cache analytics/index.mjs analytics/sinks.mjs analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
+          smoke @komodoinsure/marque/vercel/overlay "cli cache analytics/index.mjs analytics/sinks.mjs analytics/http.mjs analytics/queue.mjs analytics/redis.mjs analytics/aws.mjs analytics/postgres.mjs analytics/ingress.mjs analytics/posthog.mjs" '
             for (const name of ["overlayBuildOutput", "buildNativeStaticOutput", "findOutputStaticSource"]) check(typeof m[name] === "function", "does not export " + name);
           '
 
-          test "$(head -n 1 node_modules/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
-          test "$(head -n 1 node_modules/marque/cli/audit.mjs)" = '#!/usr/bin/env node' || { echo "cli/audit.mjs lost its shebang"; exit 1; }
-          test "$(head -n 1 node_modules/marque/cli/report.mjs)" = '#!/usr/bin/env node' || { echo "cli/report.mjs lost its shebang"; exit 1; }
-          test "$(head -n 1 node_modules/marque/cli/measure.mjs)" = '#!/usr/bin/env node' || { echo "cli/measure.mjs lost its shebang"; exit 1; }
+          test "$(head -n 1 node_modules/@komodoinsure/marque/cli/check.mjs)" = '#!/usr/bin/env node' || { echo "cli/check.mjs lost its shebang"; exit 1; }
+          test "$(head -n 1 node_modules/@komodoinsure/marque/cli/audit.mjs)" = '#!/usr/bin/env node' || { echo "cli/audit.mjs lost its shebang"; exit 1; }
+          test "$(head -n 1 node_modules/@komodoinsure/marque/cli/report.mjs)" = '#!/usr/bin/env node' || { echo "cli/report.mjs lost its shebang"; exit 1; }
+          test "$(head -n 1 node_modules/@komodoinsure/marque/cli/measure.mjs)" = '#!/usr/bin/env node' || { echo "cli/measure.mjs lost its shebang"; exit 1; }
           test -x node_modules/.bin/marque
           ./node_modules/.bin/marque --help | grep -q 'marque check'
           ./node_modules/.bin/marque audit --help | grep -q 'marque audit'
@@ -329,7 +329,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pkg="marque-$(node -p 'require("./package.json").version').tgz"
+          pkg="komodoinsure-marque-$(node -p 'require("./package.json").version').tgz"
           npm run release:package -- --out "$RUNNER_TEMP/pkg-a"
           npm run release:package -- --out "$RUNNER_TEMP/pkg-b"
           (cd "$RUNNER_TEMP/pkg-a" && sha256sum -c "$pkg.sha256")
@@ -346,19 +346,19 @@ jobs:
           cd "$site"
           cp "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/pkg-a/$pkg.sha256" vendor/
           (cd vendor && sha256sum -c "$pkg.sha256")
-          printf '{"name":"vendored-consumer","version":"0.0.0","private":true,"type":"module","dependencies":{"marque":"file:./vendor/%s"}}\n' "$pkg" > package.json
+          printf '{"name":"vendored-consumer","version":"0.0.0","private":true,"type":"module","dependencies":{"@komodoinsure/marque":"file:./vendor/%s"}}\n' "$pkg" > package.json
           npm install --offline --ignore-scripts --no-audit --no-fund
           cp package-lock.json lock-before.json
           rm -rf node_modules
           npm ci --offline --ignore-scripts --no-audit --no-fund
           cmp package-lock.json lock-before.json
-          cmp node_modules/marque/LICENSE "$GITHUB_WORKSPACE/LICENSE"
+          cmp node_modules/@komodoinsure/marque/LICENSE "$GITHUB_WORKSPACE/LICENSE"
           node --input-type=module -e '
             globalThis.fetch = () => { throw new Error("network call"); };
-            const { exports } = (await import("marque/package.json", { with: { type: "json" } })).default;
+            const { exports } = (await import("@komodoinsure/marque/package.json", { with: { type: "json" } })).default;
             for (const subpath of Object.keys(exports)) {
               if (subpath === "./package.json") continue;
-              const entry = "marque" + subpath.slice(1);
+              const entry = "@komodoinsure/marque" + subpath.slice(1);
               if (Object.keys(await import(entry)).length === 0) throw new Error(entry + " exports nothing");
               console.log("import ok: " + entry);
             }
@@ -417,6 +417,6 @@ jobs:
           # The extracted tree must rebuild the archive it came from and the npm package, byte for byte.
           npm run release:source -- --out "$RUNNER_TEMP/rebuilt"
           cmp -s "$RUNNER_TEMP/release-a/$name" "$RUNNER_TEMP/rebuilt/$name" || { echo "extracted tree does not rebuild the same archive"; exit 1; }
-          pkg="marque-$version.tgz"
+          pkg="komodoinsure-marque-$version.tgz"
           npm run release:package -- --out "$RUNNER_TEMP/rebuilt-pkg"
           cmp -s "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/rebuilt-pkg/$pkg" || { echo "extracted tree does not rebuild the same npm package"; exit 1; }

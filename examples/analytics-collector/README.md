@@ -57,7 +57,7 @@ as Marque's prebuilt Vercel output:
 ```js
 // From an installed package. In a source checkout, import ./analytics/http.mjs
 // relative to the repository root.
-import { createHttpSink } from "marque/analytics/http";
+import { createHttpSink } from "@komodoinsure/marque/analytics/http";
 
 const sink = createHttpSink({
   url: () => process.env.MARQUE_ANALYTICS_URL,     // https://collector.example.com/v1/events

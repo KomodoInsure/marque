@@ -27,8 +27,8 @@ The demo runs the normal replay command with the packaged [plan](example-plan.js
 
 ```sh
 mkdir workshop
-cp node_modules/marque/cli/example-plan.json workshop/plan.json
-cp node_modules/marque/cli/example-pairs.json workshop/pairs.json
+cp node_modules/@komodoinsure/marque/cli/example-plan.json workshop/plan.json
+cp node_modules/@komodoinsure/marque/cli/example-pairs.json workshop/pairs.json
 ./node_modules/.bin/marque experiment --plan workshop/plan.json --replay workshop/pairs.json
 ```
 
