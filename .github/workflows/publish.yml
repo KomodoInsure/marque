@@ -99,6 +99,10 @@ jobs:
           set -euo pipefail
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
             npm publish --dry-run --ignore-scripts --access public
+          elif [ "${{ github.event.repository.private }}" = "true" ]; then
+            # npm provenance attestations only support public GitHub repositories;
+            # OIDC trusted publishing still authenticates without a token.
+            NPM_CONFIG_PROVENANCE=false npm publish --provenance=false --ignore-scripts --access public
           else
             npm publish --provenance --ignore-scripts --access public
           fi
