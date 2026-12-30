@@ -32,6 +32,8 @@ The Worker runs only on the exact paths you enroll. When a user-initiated AI ret
 
    Optionally set `MARQUE_MARKDOWN = "true"` to answer readers whose `Accept` prefers Markdown with `Content-Type: text/markdown; charset=utf-8`. It is off by default. Readers that do not ask for Markdown, and pages core cannot safely convert, still get compact HTML. Generated copies in either format carry `Cache-Control: private, no-store` and `Vary: User-Agent, Accept`.
 
+   Optionally add `MARQUE_MARKDOWN_FOR_READERS = "true"` (in code: `markdownForReaders: true`) to serve Markdown directly to the three named readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) even when they send `Accept: text/html...`, `Accept: */*`, or no `Accept` header, unless their `Accept` explicitly refuses Markdown (`text/markdown;q=0`) or is malformed. It is off by default, requires `MARQUE_MARKDOWN = "true"` and a valid `MARQUE_SITE_ORIGIN`, and never applies to browsers, crawlers, or unnamed `MARQUE_MARKDOWN_BY_ACCEPT` clients.
+
    Markdown also needs `MARQUE_SITE_ORIGIN`, your site's exact public origin. Markdown names its source and resolves links with it, never with the request's own host, which can be a `workers.dev` or local address.
 
    ```toml
@@ -181,7 +183,7 @@ Every other request goes out untouched, browsers included. Core still sees the o
 Know the tradeoffs before you turn it on:
 
 - Without `MARQUE_MARKDOWN`, those readers get compact HTML instead of the origin's Markdown.
-- If core cannot rewrite the page, for example because it is over 1 MiB or not public, they get the origin's full HTML, not its Markdown.
+- If core cannot rewrite the page, for example because it is over 2 MiB or not public, they get the origin's full HTML, not its Markdown.
 - Cloudflare's cache does not separate copies by `Accept` by default. If you cache a page whose origin varies on it, one format can be served to everyone, with or without Marque. Check this before adding a Cache Rule.
 
 If you need other conditions, leave the option off and pass your own `upstream`. It runs for **every** request that reaches the Worker, so it has to leave the others alone:
@@ -291,7 +293,7 @@ export default createWorker({
 - Cloudflare features that inject HTML after the Worker runs, such as Web Analytics or Real User Monitoring (RUM), change both the original and the compact bodies and break exact byte and SHA-256 verification. Turn off automatic HTML injection on just the staging hostname or test paths, for example with a Configuration Rule that enables **Disable Real User Monitoring (RUM)** (`disable_rum: true`, [Configuration Rules settings](https://developers.cloudflare.com/rules/configuration-rules/settings/)). Adding `Cache-Control: no-transform` to the source HTML is not a workaround, because Marque's core policy bypasses any response with `no-transform`.
 - If you cannot add a narrowly scoped Configuration Rule, set the Worker variable `MARQUE_READER_NO_TRANSFORM = "true"` instead. It adds `no-transform` to generated reader copies only, HTML or Markdown, so browsers keep automatic analytics (RUM) while Cloudflare does not inject scripts into the reader copy. It is off by default, and the default reader `Cache-Control: private, no-store` is unchanged unless the value is exactly `"true"`. The tradeoff is that `no-transform` may also stop edge compression on that reader response, so compare wire sizes on the reader path before and after enabling it. Never put `no-transform` on the source HTML, because Marque bypasses any source response that carries it. While automatic analytics stay on for browser responses, any post-Worker change to browser HTML, even whitespace left around an injected script, makes the browser copy differ from the origin and can fail the strict byte checks in `verify.mjs`, so run pinned byte checks on a clean staging hostname or with an exact-path RUM exclusion.
 - If your origin serves different HTML by `User-Agent`, those variants mix under the URL cache key. Marque assumes one shared origin HTML per enrolled URL.
-- Workers Free allows roughly 10 ms of CPU time per request. Remove any page that approaches that budget from the route list without widening routes.
+- Workers Free allows roughly 10 ms of CPU time per request, and core's default 2 MiB `maxBytes` cap can exceed that budget on large pages (especially with Markdown conversion). On the Free plan, explicitly lower `maxBytes` when calling `core.optimize()` directly or remove any page that approaches that budget from the route list without widening routes.
 - The Worker calls `ctx.passThroughOnException()` before running any Marque code so an unhandled exception falls back to the origin. Cloudflare does not document whether `passThroughOnException()` covers CPU-limit errors (1102), so drop slow pages from your routes.
 - See [`core/README.md`](../../core/README.md#user-agents) for provider bot documentation and traffic boundaries.
 

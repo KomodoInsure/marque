@@ -25,6 +25,10 @@ routes = [
 # MARQUE_MARKDOWN = "true"
 # MARQUE_SITE_ORIGIN = "https://kestrel.example"
 # MARQUE_METRICS = "true"
+# Optional, default off: serve Markdown directly to the three named readers even
+# when Accept does not ask for text/markdown (unless Accept sets q=0 or is
+# malformed). Does nothing without MARKDOWN and a valid SITE_ORIGIN above.
+# MARQUE_MARKDOWN_FOR_READERS = "true"
 # Optional, default off: also answer other clients whose Accept header prefers
 # Markdown. Does nothing without MARKDOWN and a valid SITE_ORIGIN above.
 # MARQUE_MARKDOWN_BY_ACCEPT = "true"

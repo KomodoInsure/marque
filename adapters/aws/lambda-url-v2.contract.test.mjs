@@ -618,6 +618,7 @@ describe("no object-identity reliance", () => {
   test("isRewrittenResponse is header-based", () => {
     assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store", vary: "User-Agent" } })), true);
     assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "public, max-age=60", vary: "User-Agent" } })), false);
+    assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store, s-maxage=60", vary: "User-Agent" } })), false);
     assert.equal(isRewrittenResponse(new Response("x", { headers: { "cache-control": "private, no-store" } })), false);
     assert.equal(isRewrittenResponse(new Response("x", { status: 500, headers: { "cache-control": "private, no-store", vary: "*" } })), false);
     assert.equal(isRewrittenResponse(null), false);
@@ -634,7 +635,7 @@ describe("response size limits", () => {
   test("defaults: 4 MiB cap stays under the 6 MB buffered limit even base64-encoded", () => {
     assert.equal(DEFAULT_MAX_RESPONSE_BYTES, 4_194_304);
     assert.ok(Math.ceil(DEFAULT_MAX_RESPONSE_BYTES / 3) * 4 < 6_000_000);
-    assert.equal(DEFAULT_MAX_BYTES, 1_048_576);
+    assert.equal(DEFAULT_MAX_BYTES, 2_097_152);
   });
 
   test("declared Content-Length above maxResponseBytes: 502 response-too-large, body cancelled", async () => {
@@ -682,7 +683,7 @@ describe("response size limits", () => {
       assert.equal(res.statusCode, 200);
       assert.equal(res.body.length, big.length);
       assert.equal(res.body, big);
-      assertPrivateFallback(res, "1 MiB+ fallback");
+      assertPrivateFallback(res, "2 MiB+ fallback");
     }
   });
 });
@@ -1426,7 +1427,7 @@ describe("OAC fallbacks never poison the reader cache partition", () => {
     ["throwing core.optimize", {}, { core: spyCore({ optimize: async () => { throw new Error("transient"); } }) }],
     ["private-html origin", {}, { origin: () => createOriginResponse({ preset: "private-html", headers: cdnLoaded }) }],
     ["404 origin", {}, { origin: () => createOriginResponse({ preset: "not-found", headers: cdnLoaded }) }],
-    ["HTML > 1 MiB", {}, { origin: () => createOriginResponse({ body: big, headers: cdnLoaded }) }],
+    ["HTML > 2 MiB", {}, { origin: () => createOriginResponse({ body: big, headers: cdnLoaded }) }],
     ["malformed request Cache-Control", { headers: { "cache-control": 'ext="unclosed, no-transform' } }, { origin: () => createOriginResponse({ headers: cdnLoaded }) }],
     ["non-reader UA", { userAgent: "Mozilla/5.0" }, { origin: () => createOriginResponse({ headers: cdnLoaded }) }],
   ];
@@ -1650,6 +1651,7 @@ describe("inspectOriginResponseEligibility reasons", { skip: corePolicy ? false 
     [null, html({ "content-type": "text/html" })],
     [null, html({ "content-type": "text/html; charset=us-ascii" })],
     [null, html({ "cache-control": 'public, ext="a, private"' })],
+    [null, html({ "cache-control": "s-maxage=1800, stale-while-revalidate" })],
     [null, html({ "content-length": String(DEFAULT_MAX_BYTES) })],
     ["invalid_response", () => null],
     ["status_not_200", () => createOriginResponse({ status: 404 })],
@@ -1659,7 +1661,9 @@ describe("inspectOriginResponseEligibility reasons", { skip: corePolicy ? false 
     ["response_signed", html({ "signature-input": "sig=()" })],
     ["cache_control_malformed", html({ "cache-control": 'public, ext="x, private' })],
     ["cache_control_forbidden", html({ "cache-control": "public, no-transform" })],
+    ["cache_control_forbidden", html({ "cache-control": "s-maxage=60, private" })],
     ["cache_control_not_public", html({ "cache-control": "max-age=60" })],
+    ["cache_control_not_public", html({ "cache-control": "s-maxage=0" })],
     ...CDN_CACHE_HEADERS.flatMap((name) => [
       ["cdn_cache_control_malformed", html({ [name]: 'max-age=60, ext="x, no-store' })],
       ["cdn_cache_control_forbidden", html({ [name]: "private" })],
@@ -1809,7 +1813,7 @@ describe("failures after core.optimize() has already rewritten", () => {
     const { res } = await run(createOacSignedEvent(), { origin: () => createOriginResponse({ body }), core });
     assert.equal(res.statusCode, 200);
     assert.equal(decisions[0].outcome, "optimized");
-    assert.ok(Buffer.byteLength(JSON.stringify(res)) < LAMBDA_URL_MAX_ENVELOPE_BYTES / 2);
+    assert.ok(Buffer.byteLength(JSON.stringify(res)) < LAMBDA_URL_MAX_ENVELOPE_BYTES);
   });
 });
 
@@ -1867,7 +1871,7 @@ describe("response analytics: outcomes", () => {
     ["set-cookie", { origin: () => createOriginResponse({ setCookies: ["a=b"] }) }, oac(), 200, "original", "response_set_cookie", none],
     ["not HTML", { origin: body("{}", { "content-type": "application/json" }) }, oac(), 200, "original", "not_html", none],
     ["redirect", { origin: () => createOriginResponse({ status: 301, headers: { location: "/x" } }) }, oac(), 301, "original", "status_not_200", none],
-    ["HTML over core's 1 MiB, still served", { origin: body(SAMPLE_HTML + "x".repeat(DEFAULT_MAX_BYTES)) }, oac(), 200, "original", "too_large", none],
+    ["HTML over core's 2 MiB, still served", { origin: body(SAMPLE_HTML + "x".repeat(DEFAULT_MAX_BYTES)) }, oac(), 200, "original", "too_large", none],
 
     // Core declined, or failed, after reading the body.
     ["empty body", { origin: body("", { "content-length": null }) }, oac(), 200, "original", "empty_body", [0, 0]],
@@ -2850,7 +2854,7 @@ describe("site-configured actions", () => {
     const body = head + '"'.repeat(DEFAULT_MAX_BYTES - head.length - tail.length) + tail;
     const { res } = await run(ask("text/html"), { ...CONFIG, origin: serves(body), actions: ACTIONS, core: defaultCore });
     assert.equal(res.statusCode, 200);
-    assert.ok(Buffer.byteLength(JSON.stringify(res)) < LAMBDA_URL_MAX_ENVELOPE_BYTES / 2);
+    assert.ok(Buffer.byteLength(JSON.stringify(res)) < LAMBDA_URL_MAX_ENVELOPE_BYTES);
   });
 
   test("real core: events, log lines and queue messages have the same fields and never describe an action", async () => {

@@ -1,4 +1,5 @@
 import { DEFAULT_MAX_BYTES } from "./policy.mjs";
+import { findResponsivePruneRanges } from "./responsive.mjs";
 
 // A small, deterministic HTML tokenizer that follows the WHATWG tokenizer
 // states that matter for this transform: data, tags with quoted attributes,
@@ -562,11 +563,11 @@ function emptyStats() {
  * "streamed_suspense"; for "malformed_html" the drop counters cover the input
  * read before the error and the character counts are 0.
  * @param {string} html
- * @param {{ maxBytes?: number, minTextLength?: number, onToken?: (token: object) => void, onSpan?: (span: object) => void }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, pruneResponsiveHidden?: boolean, onToken?: (token: object) => void, onSpan?: (span: object) => void, onResponsivePrune?: (ranges: { start: number, end: number }[]) => void }} [options]
  */
 export function inspectHtml(html, options = {}) {
   const stats = emptyStats();
-  const result = (out, reason) => ({ html: out, changed: reason === "optimized", reason, stats });
+  const result = (out, reason, st = stats) => ({ html: out, changed: reason === "optimized", reason, stats: st });
   if (typeof html !== "string" || html.length === 0) return result(null, "empty_body");
   const maxBytes = positiveInt(options?.maxBytes, DEFAULT_MAX_BYTES);
   const minText = positiveInt(options?.minTextLength, DEFAULT_MIN_TEXT_LENGTH);
@@ -574,10 +575,43 @@ export function inspectHtml(html, options = {}) {
   if (html.includes("\u0000")) return result(null, "nul_byte");
   const emit = typeof options?.onToken === "function" ? options.onToken : null;
   const emitSpan = typeof options?.onSpan === "function" ? options.onSpan : null;
+  const emitPrune = typeof options?.onResponsivePrune === "function" ? options.onResponsivePrune : null;
+  const prune = options?.pruneResponsiveHidden !== false && /@media/i.test(html);
 
   try {
-    const out = tokenize(html, minText, stats, emit, emitSpan);
-    return out === html ? result(html, "no_change") : result(out, "optimized");
+    if (!prune) {
+      const out = tokenize(html, minText, stats, emit, emitSpan, null, null);
+      return out === html ? result(html, "no_change") : result(out, "optimized");
+    }
+    const collected = { styles: [], spans: [] };
+    const out = tokenize(html, minText, stats, emit, emitSpan, collected, null);
+    const { ranges, limitExceeded } = findResponsivePruneRanges(html, collected.styles, collected.spans);
+    const notifyPrune = (list, meta) => {
+      if (!emitPrune) return;
+      try {
+        emitPrune(list, meta);
+      } catch {
+        // Observer errors never disturb parsing.
+      }
+    };
+    if (ranges.length === 0) {
+      notifyPrune([], { limitExceeded, aborted: false });
+      return out === html ? result(html, "no_change") : result(out, "optimized");
+    }
+    const prunedStats = emptyStats();
+    try {
+      const prunedOut = tokenize(html, minText, prunedStats, null, null, null, ranges);
+      notifyPrune(ranges, { limitExceeded: false, aborted: false });
+      return prunedOut === html ? result(html, "no_change", prunedStats) : result(prunedOut, "optimized", prunedStats);
+    } catch (error) {
+      // Fail closed: if pruning would empty the page below minTextLength or trip a
+      // boundary guard, keep the safe unpruned output from pass 1.
+      if (error instanceof Fallback) {
+        notifyPrune([], { limitExceeded: false, aborted: true });
+        return out === html ? result(html, "no_change") : result(out, "optimized");
+      }
+      throw error;
+    }
   } catch (error) {
     if (error instanceof Fallback) return result(null, error.reason);
     throw error;
@@ -588,14 +622,18 @@ export function inspectHtml(html, options = {}) {
  * Core transform. Returns the rewritten string, or null when the input must be
  * left untouched (malformed, binary, oversized, JavaScript shell...).
  * @param {string} html
- * @param {{ maxBytes?: number, minTextLength?: number }} [options]
+ * @param {{ maxBytes?: number, minTextLength?: number, pruneResponsiveHidden?: boolean }} [options]
  * @returns {string | null}
  */
 export function transformHtml(html, options = {}) {
-  return inspectHtml(html, { maxBytes: options?.maxBytes, minTextLength: options?.minTextLength }).html;
+  return inspectHtml(html, {
+    maxBytes: options?.maxBytes,
+    minTextLength: options?.minTextLength,
+    pruneResponsiveHidden: options?.pruneResponsiveHidden,
+  }).html;
 }
 
-function tokenize(s, minText, stats, emit, emitSpan) {
+function tokenize(s, minText, stats, emit, emitSpan, collected, pruneRanges) {
   const out = [];
   let text = ""; // visible character data, for the shell check
   let nonChromeText = ""; // visible text outside <header>/<nav>/<footer>
@@ -653,6 +691,7 @@ function tokenize(s, minText, stats, emit, emitSpan) {
   let keepCustomProps = false;
   let customDrops = null; // flat [slot in `out`, from, to, ...]
   let otherDrops = false;
+  let pruneIdx = 0;
   let i = 0;
 
   const observer = callback =>
@@ -667,10 +706,13 @@ function tokenize(s, minText, stats, emit, emitSpan) {
   const notify = observer(emit);
   const notifySpan = observer(emitSpan);
   // Observer helpers exist only with an observer; call sites check for them.
-  const attrsOf = notify || notifySpan ? tag => Object.fromEntries(tag.attrs) : null;
-  const span = notifySpan
-    ? (kind, tag, isInert, isHidden, start, next) =>
-        notifySpan({ kind, name: tag.name, end: tag.end, selfClosing: tag.selfClosing, attrs: attrsOf(tag), inert: isInert, hidden: isHidden, start, next })
+  const attrsOf = notify || notifySpan || collected ? tag => Object.fromEntries(tag.attrs) : null;
+  const span = notifySpan || collected
+    ? (kind, tag, isInert, isHidden, start, next) => {
+        const entry = { kind, name: tag.name, end: tag.end, selfClosing: tag.selfClosing, attrs: attrsOf(tag), inert: isInert, hidden: isHidden, start, next };
+        if (collected) collected.spans.push(entry);
+        if (notifySpan) notifySpan(entry);
+      }
     : null;
   const tagToken = attrsOf
     ? (tag, isInert, isHidden, start) => {
@@ -905,6 +947,16 @@ function tokenize(s, minText, stats, emit, emitSpan) {
       if (i > rawNoscriptEnd) throw new Fallback();
       rawNoscriptEnd = -1;
     }
+    if (pruneRanges !== null) {
+      while (pruneIdx < pruneRanges.length && pruneRanges[pruneIdx].start < i) pruneIdx++;
+      if (pruneIdx < pruneRanges.length && i === pruneRanges[pruneIdx].start) {
+        const end = pruneRanges[pruneIdx++].end;
+        dropNode(i, end);
+        stats.droppedResponsiveHidden = (stats.droppedResponsiveHidden ?? 0) + 1;
+        i = end;
+        continue;
+      }
+    }
     const c = s[i + 1];
 
     if (c === "!") {
@@ -1038,7 +1090,10 @@ function tokenize(s, minText, stats, emit, emitSpan) {
         close = findClose(name, tag.next, isForeign);
         next = closeOf(close).next;
       }
-      if (!inert) stats.droppedStyles++;
+      if (!inert) {
+        stats.droppedStyles++;
+        if (collected) collected.styles.push({ content: close === -1 ? "" : s.slice(tag.next, close), attrs: attrsOf(tag), shadow: templates.length > 0 });
+      }
       if (notify) {
         notify({ kind: "style", dropped: !inert, inert: inert > 0, attrs: attrsOf(tag), content: close === -1 ? "" : s.slice(tag.next, close) });
       }

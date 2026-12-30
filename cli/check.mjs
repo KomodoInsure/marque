@@ -8,21 +8,23 @@ import { access, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as core from "../core/index.mjs";
 import { inspectMarkdown } from "../core/markdown.mjs";
-import { responseBlockers } from "../core/policy.mjs";
+import { rejectsMarkdown, responseBlockers } from "../core/policy.mjs";
 import {
   ACTION_WINDOWS, STRUCTURAL_CHECK_ONLY, analyzeHtml, analyzeMarkdownAssertions, compareMarkdownActions, echoTarget, isPlaceholderHost, locateActions,
   readConfiguredActions, redactUrlPath,
 } from "./analyze.mjs";
-import { formatHuman, formatJson, sanitize } from "./format.mjs";
+import { fmtInt, formatHuman, formatJson, sanitize } from "./format.mjs";
 import { extractSafeHeaders } from "./headers.mjs";
 import {
   DEFAULT_FILE_URL,
+  MAX_MAX_BYTES,
   TransportError,
   fetchTarget,
   loadActionsFile,
   loadFileFixture,
   parseHeaderArg,
   parseTargetUrl,
+  suggestMaxBytes,
 } from "./transport.mjs";
 
 export const EXIT_CODES = Object.freeze({
@@ -38,7 +40,6 @@ export const DEFAULT_USER_AGENT = "Claude-User/1.0";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const MIN_TIMEOUT_MS = 100;
 const MAX_TIMEOUT_MS = 60_000;
-const MAX_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_ACCEPT_LENGTH = 1024;
 
 export const HELP = `Usage:
@@ -74,6 +75,8 @@ Input:
   --max-bytes <n>            Max response bytes (default ${core.DEFAULT_MAX_BYTES})
   --markdown                 Check what a reader that asks for Markdown would get
                              (converted locally; the live request is unchanged)
+  --markdown-for-readers     With --markdown, serve Markdown to named readers even
+                             without Accept: text/markdown (unless they refuse it)
   --markdown-by-accept       With --markdown, also check non-reader clients that
                              prefer Markdown (they never get compact HTML)
   --accept <value>           (file) Local Accept header, e.g. "text/html"
@@ -81,6 +84,9 @@ Input:
   --actions <file>           JSON array of the site's configured actions: adds those
                              for this path to the page and checks they are kept
                              (with --file also give the page's real --url)
+  --no-prune-responsive-hidden
+                             Keep responsive copies hidden by width @media
+                             display:none rules (disable desktop pruning)
 
 Assertions (repeatable):
   --expect-text <text>       Visible text that must survive the rewrite
@@ -136,7 +142,10 @@ const LIST_OPTIONS = new Map([
   ["expect-action", "expectAction"],
   ["verified-equivalent", "verifiedEquivalent"],
 ]);
-const FLAG_OPTIONS = new Set(["public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-by-accept"]);
+const FLAG_OPTIONS = new Set([
+  "public", "json", "preview", "force", "verbose", "help", "markdown", "markdown-for-readers", "markdown-by-accept",
+  "no-prune-responsive-hidden",
+]);
 
 export function parseIntStrict(raw, name, min, max) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`--${name} must be an integer`);
@@ -164,7 +173,9 @@ export function parseArgs(argv) {
     force: false,
     verbose: false,
     markdown: false,
+    "markdown-for-readers": false,
     "markdown-by-accept": false,
+    "no-prune-responsive-hidden": false,
     help: false,
     seen: new Set(),
   };
@@ -306,7 +317,9 @@ export function buildPlan(opts) {
     force: opts.force,
     verbose: opts.verbose,
     markdown: opts.markdown,
+    markdownForReaders: opts["markdown-for-readers"],
     markdownByAccept: opts["markdown-by-accept"],
+    pruneResponsiveHidden: !opts["no-prune-responsive-hidden"],
     accept,
     actionsFile: opts.actions,
   };
@@ -374,7 +387,7 @@ const NEXT_ACTIONS = {
   response_signed: `Skipped by policy: signed responses are never rewritten; ${LEAVE}`,
   cache_control_malformed: `Skipped by policy: Cache-Control is malformed; fix the header or ${LEAVE}`,
   cache_control_forbidden: `Skipped by policy: Cache-Control forbids the rewrite (private / no-store / no-transform); ${LEAVE}`,
-  cache_control_not_public: `Skipped by policy: verify Cache-Control: public on this page or ${LEAVE}`,
+  cache_control_not_public: `Skipped by policy: verify Cache-Control: public or a positive s-maxage on this page or ${LEAVE}`,
   cdn_cache_control_malformed: `Skipped by policy: a CDN cache header is malformed; fix it or ${LEAVE}`,
   cdn_cache_control_forbidden: `Skipped by policy: a CDN cache header forbids the rewrite; ${LEAVE}`,
   content_length_invalid: `Skipped by policy: Content-Length is invalid; fix the header or ${LEAVE}`,
@@ -404,6 +417,7 @@ const REVIEW_GUIDANCE = {
   partial_hydration_empty_mount: "the app mount is empty without JS: confirm server HTML with --expect-text",
   visible_text_reduced: "check why visible text shrank",
   responsive_duplicate_content: "render each section once and adjust its layout with CSS",
+  responsive_pruned_unique_content: "check unique text, prices or links in pruned responsive blocks, or pass --no-prune-responsive-hidden",
   // No --forbid-text here: forbidding "0K users" would also block "20K users".
   possible_counter_placeholder: "put final counts in the initial HTML or omit counters before hydration",
   markdown_fallback_to_html: "confirm compact HTML is enough where Markdown was expected",
@@ -469,6 +483,14 @@ function nextActionFor(report, plan) {
     case "review":
       return reviewNextAction(report);
     case "error":
+      if (report.error?.code === "body_too_large" && typeof report.error.maxBytes === "number") {
+        const cap = fmtInt(report.error.maxBytes);
+        const retry =
+          typeof report.error.suggestedMaxBytes === "number"
+            ? `re-run with --max-bytes ${report.error.suggestedMaxBytes} to check it, or leave this path unenrolled.`
+            : `this exceeds the ${fmtInt(MAX_MAX_BYTES)} byte CLI maximum; leave this path unenrolled.`;
+        return `Nothing was evaluated: the page exceeded --max-bytes (${cap} bytes); ${retry}`;
+      }
       return "Nothing was evaluated: fix the error above and re-run; do not enroll on this result.";
     case "bypass":
       return withReasonCode(bypassNextAction(report, plan), report.decision?.reason);
@@ -508,9 +530,35 @@ function bypassNextAction(report, plan) {
     return "Skipped by policy: --markdown-by-accept has no effect without --markdown; add --markdown to check Markdown for clients that are not named readers.";
   }
   if (report.configuredActions?.matched > 0 && ["not_smaller", "no_change", "too_large"].includes(reason)) {
-    const limit = reason === "too_large" ? "within --max-bytes" : "smaller than the original response";
+    const limit =
+      reason === "too_large"
+        ? `within --max-bytes${typeof plan?.maxBytes === "number" ? ` (${fmtInt(plan.maxBytes)} bytes)` : ""}`
+        : "smaller than the original response";
     const only = isMarkdownOnly(report) ? " This client can only get Markdown, never compact HTML." : "";
     return `Kept original: with the configured actions added, the rewrite would not stay ${limit}, so readers get the original HTML without them.${only} Shorten the actions, or remove them from the --actions file and re-run.`;
+  }
+  if (reason === "too_large" && typeof plan?.maxBytes === "number") {
+    const { maxBytes } = plan;
+    const rawLen = report.responseHeaders?.["content-length"];
+    const parsedLen = typeof rawLen === "string" && /^\d+$/.test(rawLen) ? Number(rawLen) : null;
+    const actualBytes = Number.isSafeInteger(parsedLen) && parsedLen > maxBytes ? parsedLen : null;
+    const bytesRead =
+      typeof report.decision?.bytesBefore === "number" && report.decision.bytesBefore > maxBytes
+        ? report.decision.bytesBefore
+        : null;
+    const suggested = suggestMaxBytes(actualBytes ?? bytesRead, maxBytes, { exact: actualBytes !== null });
+    const cap = fmtInt(maxBytes);
+    const size =
+      actualBytes !== null
+        ? `declared Content-Length (${fmtInt(actualBytes)} bytes) exceeds --max-bytes (${cap} bytes)`
+        : bytesRead !== null
+          ? `body exceeded --max-bytes (${cap} bytes) after reading ${fmtInt(bytesRead)} bytes`
+          : `the page exceeds --max-bytes (${cap} bytes)`;
+    const retry =
+      suggested !== null
+        ? `retry with --max-bytes ${suggested} only if the page is really that large, or leave it unenrolled.`
+        : `this exceeds the ${fmtInt(MAX_MAX_BYTES)} byte CLI maximum; leave it unenrolled.`;
+    return `Skipped: ${size}; ${retry}`;
   }
   if (reason === "no_change" && isMarkdownOnly(report)) {
     return "Kept original: Markdown would not shrink this page, and a client that is not a named reader never gets compact HTML.";
@@ -527,18 +575,22 @@ export function withSavings(decision) {
 }
 
 /** Whether a diagnostic option asks for report.agent. */
-const wantsAgent = plan => plan.accept !== undefined || plan.markdownByAccept === true;
+const wantsAgent = plan => plan.accept !== undefined || plan.markdownByAccept === true || plan.markdownForReaders === true;
 
 /** The core options that decide what a request may be served. */
 const deliveryOptions = plan => ({
   ...(plan.markdown && { markdown: true }),
+  ...(plan.markdownForReaders && { markdownForReaders: true }),
   ...(plan.markdownByAccept && { markdownByAccept: true }),
 });
+
+/** Whether --markdown implies a local Accept: text/markdown when none was given. */
+const implyMarkdownAccept = plan => plan.markdown && (!plan.markdownForReaders || plan.markdownByAccept);
 
 /** Where the local request's Accept header comes from. */
 function acceptSource(plan) {
   if (plan.accept !== undefined) return "explicit";
-  return plan.markdown ? "implied_markdown" : "none";
+  return implyMarkdownAccept(plan) ? "implied_markdown" : "none";
 }
 
 /**
@@ -554,6 +606,10 @@ function agentReport(request, paths, plan, headerNames) {
     kind,
     verification,
     prefersMarkdown,
+    ...(plan.markdownForReaders && {
+      markdownForReaders: true,
+      rejectsMarkdown: rejectsMarkdown(request.headers.get("accept")),
+    }),
     deliveryMode: delivery.mode,
     allowCompactHtml: delivery.allowCompactHtml,
     allowMarkdown: delivery.allowMarkdown,
@@ -574,6 +630,7 @@ const noConfiguredActions = () => ({ total: null, matched: null, deliveredHtml: 
 const pageOptions = (plan, { contracts, actions }) => ({
   url: plan.url.href,
   maxBytes: plan.maxBytes,
+  ...(plan.pruneResponsiveHidden === false && { pruneResponsiveHidden: false }),
   ...(contracts.length > 0 && { actions }),
 });
 
@@ -786,9 +843,9 @@ async function serveHtml(report, { plan, paths, response, originalBytes, origina
  * the compact HTML, which is the served page itself unless that is Markdown, and
  * core's account of the configured actions in it.
  */
-async function compareMarkdown(report, { served, output, htmlActions, ...input }) {
+async function compareMarkdown(report, { served, output, htmlActions, request, ...input }) {
   const { decision } = report;
-  const { originalHtml, page } = input;
+  const { originalHtml, page, plan } = input;
   let compactHtml = output;
   let htmlBytesAfter = decision.bytesAfter;
   if (served) ({ html: compactHtml, bytes: htmlBytesAfter, actions: htmlActions } = await serveHtml(report, input));
@@ -796,7 +853,10 @@ async function compareMarkdown(report, { served, output, htmlActions, ...input }
   if (!served) {
     const { markdown, reason, declaredActions } = inspectMarkdown(compactHtml, { ...page, originalHtml });
     // Only --accept can turn Markdown down for a reader; then nothing failed.
-    if (report.agent?.prefersMarkdown === false) fallbackReason = "markdown_not_preferred";
+    const declinedByAccept = plan.markdownForReaders
+      ? rejectsMarkdown(request.headers.get("accept"))
+      : report.agent?.prefersMarkdown === false;
+    if (declinedByAccept) fallbackReason = "markdown_not_preferred";
     else if (markdown === null) fallbackReason = reason;
     else if (Buffer.byteLength(markdown, "utf8") >= htmlBytesAfter) fallbackReason = "not_smaller";
     // Core never serves Markdown in place of HTML with configured actions that the Markdown lacks.
@@ -825,7 +885,7 @@ export async function check(plan, io = {}) {
   const report = baseReport(plan);
   const pathname = plan.url.pathname;
   const paths = [pathname];
-  const accept = plan.accept ?? (plan.markdown ? "text/markdown" : null);
+  const accept = plan.accept ?? (implyMarkdownAccept(plan) ? "text/markdown" : null);
   // Read by core only: fetchTarget() still sends just the User-Agent.
   const localHeaders = { "user-agent": plan.userAgent, ...(accept !== null && { accept }) };
   const request = new Request(plan.url.href, { method: "GET", headers: localHeaders });
@@ -877,7 +937,14 @@ export async function check(plan, io = {}) {
   } catch (err) {
     report.error =
       err instanceof TransportError
-        ? { code: err.code, message: err.message }
+        ? {
+            code: err.code,
+            message: err.message,
+            ...(typeof err.maxBytes === "number" && { maxBytes: err.maxBytes }),
+            ...(typeof err.actualBytes === "number" && { actualBytes: err.actualBytes }),
+            ...(typeof err.bytesRead === "number" && { bytesRead: err.bytesRead }),
+            ...(typeof err.suggestedMaxBytes === "number" && { suggestedMaxBytes: err.suggestedMaxBytes }),
+          }
         : { code: "io_error", message: "unexpected input error" };
     if (err instanceof TransportError) {
       // Set only when the failure came after the response headers arrived.
@@ -931,10 +998,12 @@ export async function check(plan, io = {}) {
   let decision;
   if (coreDecision) {
     // Core's exact snapshot.
+    const isTooLarge = coreDecision.reason === "too_large" || coreDecision.blockers?.includes("too_large");
     decision = {
       outcome: String(coreDecision.outcome ?? "unknown"),
       reason: String(coreDecision.reason ?? "unspecified"),
       ...(coreDecision.blockers && { blockers: coreDecision.blockers }),
+      ...(isTooLarge && { maxBytes: plan.maxBytes }),
       bytesBefore: typeof coreDecision.bytesBefore === "number" ? coreDecision.bytesBefore : null,
       bytesAfter: typeof coreDecision.bytesAfter === "number" ? coreDecision.bytesAfter : null,
       ...(coreDecision.format === "markdown" && coreDecision.omittedForms > 0 && { omittedForms: coreDecision.omittedForms }),
@@ -985,11 +1054,18 @@ export async function check(plan, io = {}) {
     if (plan.markdown) {
       report.decision.format = markdownServed ? "markdown" : "html";
       ({ compactHtml: transformedHtml, htmlActions } = await compareMarkdown(report, {
-        served: markdownServed, output: transformedOutput, htmlActions, plan, paths, response, originalBytes, originalHtml, page,
+        served: markdownServed, output: transformedOutput, htmlActions, request, plan, paths, response, originalBytes, originalHtml, page,
       }));
     }
     const input = { assertions: plan.assertions, baseUrl: plan.url.href };
-    htmlAnalysis = analyzeHtml({ originalHtml, transformedHtml, ...input, configuredActions: configured.contracts, coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined });
+    htmlAnalysis = analyzeHtml({
+      originalHtml,
+      transformedHtml,
+      ...input,
+      configuredActions: configured.contracts,
+      coreAppliedHtml: htmlActions ? htmlActions.applied > 0 : undefined,
+      pruneResponsiveHidden: plan.pruneResponsiveHidden,
+    });
     analysis = htmlAnalysis;
     recordDelivery(report, htmlActions, analysis.configuredActions);
     if (plan.markdown) analysis = withMarkdown(analysis, report, markdownServed ? transformedOutput : null, input);
@@ -1070,7 +1146,9 @@ function withMarkdown(analysis, report, markdown, input) {
       severity: "review",
       message:
         (report.markdown.fallbackReason === "markdown_not_preferred"
-          ? "The reader's Accept does not prefer Markdown, so it gets compact HTML."
+          ? report.agent?.markdownForReaders
+            ? "The reader's Accept refuses Markdown or is malformed, so it gets compact HTML."
+            : "The reader's Accept does not prefer Markdown, so it gets compact HTML."
           : `Markdown conversion fell back to compact HTML (${report.markdown.fallbackReason}).`) + configured,
     });
     return { ...analysis, findings };

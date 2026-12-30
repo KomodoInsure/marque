@@ -302,7 +302,9 @@ describe("cache: freshness", () => {
   // Each has an ETag, so anything storable would come back with If-None-Match.
   const NOT_STORED = [
     ["max-age without public", { "cache-control": "max-age=300" }],
-    ["s-maxage without public", { "cache-control": "s-maxage=31536000" }],
+    ["s-maxage=0 without public", { "cache-control": "s-maxage=0" }],
+    ["quoted s-maxage without public", { "cache-control": 's-maxage="60"' }],
+    ["conflicting s-maxage without public", { "cache-control": "s-maxage=300, s-maxage=60" }],
     ["no Cache-Control", { "cache-control": null }],
     ["empty Cache-Control", { "cache-control": "" }],
     ["private", { "cache-control": "public, max-age=60, private" }],
@@ -366,6 +368,8 @@ describe("cache: freshness", () => {
     ["Date in the future", { date: httpDate(T0 + 20 * SECOND) }, 60],
     ["max-age capped by the default maxTtlMs", { "cache-control": "public, max-age=86400" }, 300],
     ["s-maxage capped by the default maxTtlMs", { "cache-control": "public, s-maxage=86400" }, 300],
+    ["positive s-maxage without public", { "cache-control": "s-maxage=120, stale-while-revalidate" }, 120],
+    ["s-maxage without public capped by maxTtlMs", { "cache-control": "s-maxage=31536000" }, 300],
     ["overflowing max-age", { "cache-control": "public, max-age=99999999999999999999" }, 300],
     ["maxTtlMs option", {}, 10, { options: { maxTtlMs: 10 * SECOND } }],
     ["the cap applies to what remains after Age", { "cache-control": "public, max-age=400", age: "150" }, 250],

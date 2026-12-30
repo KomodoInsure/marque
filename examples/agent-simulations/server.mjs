@@ -42,7 +42,7 @@ const END_OF_SECTION = "\n<!-- End of actions -->\n"; // only when Marque put th
 /** Move the Actions section in front of the page's first heading unless it is there already, and optionally add a filled-in URL. */
 export function rearrange(markdown, { top, example }, exampleUrl) {
   if (!top) return markdown;
-  const addExample = section => example ? section.replace(/^- Query template: .*$/m, line => `${line}\n- Example: \`GET ${exampleUrl}\``) : section;
+  const addExample = section => example ? section.replace(/^Query template: .*$/m, line => `${line}\n\nExample: \`GET ${exampleUrl}\``) : section;
   const end = markdown.indexOf(END_OF_SECTION);
   if (end !== -1) return addExample(markdown.slice(0, end)) + markdown.slice(end);
   const at = markdown.lastIndexOf(HEADING);

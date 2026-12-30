@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { shouldOptimize } from "./index.mjs";
 import {
-  parseDirectives, directives, responseEligibility, CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, UNSAFE_REQUEST_HEADERS,
+  parseDirectives, directives, isPublicCacheControl, responseEligibility, CDN_CACHE_HEADERS, DEFAULT_MAX_BYTES, UNSAFE_REQUEST_HEADERS,
   requestEligibility, inspectResponseEligibility, responseBlockers, inspectRequestDelivery, DELIVERY_MODES, defensiveAgentOptions,
   isNavigationRequest,
 } from "./policy.mjs";
@@ -447,15 +447,67 @@ test("inspectResponseEligibility: Cache-Control reasons, forbidden before not-pu
   for (const value of MALFORMED_DIRECTIVES) {
     assertResponse(page({ "Cache-Control": value }), 1e6, { ok: false, reason: "cache_control_malformed" }, value);
   }
+  for (const value of ["s-maxage=", 's-maxage="60"x', 's-maxage="60', 's-maxage=60, ext="unclosed', "s-maxage=60 60"]) {
+    assertResponse(page({ "Cache-Control": value }), 1e6, { ok: false, reason: "cache_control_malformed" }, value);
+  }
   for (const value of ["private, no-store", "public, private", "public, no-store", "public, no-transform", "no-transform",
-    'public, private="Set-Cookie"']) {
+    'public, private="Set-Cookie"', "s-maxage=60, private", 's-maxage=60, private="Set-Cookie"', "s-maxage=60, no-store",
+    "s-maxage=60, no-transform", "s-maxage=0, private"]) {
     assertResponse(page({ "Cache-Control": value }), 1e6, { ok: false, reason: "cache_control_forbidden" }, value);
   }
-  for (const value of ["", "max-age=60", "s-maxage=60, must-revalidate"]) {
+  for (const value of [
+    "", "max-age=60", "s-maxage=0", "s-maxage=00", "s-maxage=000", "s-maxage=-1", "s-maxage=+60", "s-maxage=1.5",
+    "s-maxage=1e3", "s-maxage=abc", "s-maxage=60s", "s-maxage", 's-maxage="60"', 's-maxage="0"', 's-maxage=""',
+    "s-maxage=60, s-maxage=0", "s-maxage=60, s-maxage=30", "s-maxage=60, s-maxage=abc", 's-maxage=60, s-maxage="60"',
+    "s-maxage=60, s-maxage", 'ext="s-maxage=60"', "x-s-maxage=60",
+  ]) {
     assertResponse(page({ "Cache-Control": value }), 1e6, { ok: false, reason: "cache_control_not_public" }, JSON.stringify(value));
   }
   const missing = new Response("<p>x</p>", { headers: { "Content-Type": "text/html" } });
   assertResponse(missing, 1e6, { ok: false, reason: "cache_control_not_public" }, "missing");
+});
+
+test("inspectResponseEligibility: RFC 9111 strictly positive unquoted s-maxage grants public eligibility", () => {
+  for (const value of [
+    "s-maxage=1800, stale-while-revalidate",
+    "s-maxage=1800",
+    "s-maxage=1",
+    "S-MAXAGE=60",
+    "s-maxage=0060",
+    "s-maxage=31536000",
+    "s-maxage=60, max-age=0",
+    "s-maxage=60, must-revalidate",
+    "s-maxage=60, no-cache",
+    "s-maxage=60, s-maxage=60",
+    "s-maxage=999999999999999999999999999",
+    "public, s-maxage=0",
+    'public, s-maxage="60"',
+  ]) {
+    assertResponse(page({ "Cache-Control": value }), 1e6, { ok: true, charset: null }, value);
+    assert.equal(isPublicCacheControl(value), true, value);
+    assert.deepEqual(responseBlockers(page({ "Cache-Control": value }), 1e6), [], value);
+  }
+
+  // Positive s-maxage still fails closed on Set-Cookie, Signature, and forbidden/malformed CDN cache headers.
+  assertResponse(page({ "Cache-Control": "s-maxage=1800", "Set-Cookie": "a=b" }), 1e6, { ok: false, reason: "response_set_cookie" }, "s-maxage + Set-Cookie");
+  assertResponse(page({ "Cache-Control": "s-maxage=1800", Signature: "sig=:x:" }), 1e6, { ok: false, reason: "response_signed" }, "s-maxage + Signature");
+  assertResponse(page({ "Cache-Control": "s-maxage=1800", "Signature-Input": "sig=()" }), 1e6, { ok: false, reason: "response_signed" }, "s-maxage + Signature-Input");
+  for (const name of CDN_CACHE_HEADERS) {
+    assertResponse(page({ "Cache-Control": "s-maxage=1800", [name]: "private" }), 1e6, { ok: false, reason: "cdn_cache_control_forbidden" }, `s-maxage + ${name}: private`);
+    assertResponse(page({ "Cache-Control": "s-maxage=1800", [name]: 'ext="unclosed' }), 1e6, { ok: false, reason: "cdn_cache_control_malformed" }, `s-maxage + ${name}: malformed`);
+  }
+  // CDN-Cache-Control s-maxage alone never grants origin Cache-Control eligibility.
+  assertResponse(page({ "Cache-Control": "max-age=60", "CDN-Cache-Control": "s-maxage=1800" }), 1e6, { ok: false, reason: "cache_control_not_public" }, "cdn s-maxage only");
+
+  // responseBlockers reports forbidden alone when s-maxage is positive, and both when s-maxage is zero.
+  assert.deepEqual(responseBlockers(page({ "Cache-Control": "s-maxage=60, private" }), 1e6), ["cache_control_forbidden"]);
+  assert.deepEqual(responseBlockers(page({ "Cache-Control": "s-maxage=0, private" }), 1e6), ["cache_control_forbidden", "cache_control_not_public"]);
+
+  // isPublicCacheControl rejects non-public, forbidden, and malformed values.
+  for (const value of [null, undefined, "", "max-age=60", "s-maxage=0", "s-maxage=00", "s-maxage=abc", 's-maxage="60"',
+    "s-maxage=60, s-maxage=30", "s-maxage=60, private", "s-maxage=60, no-store", "s-maxage=60, no-transform", 's-maxage="60"x']) {
+    assert.equal(isPublicCacheControl(value), false, String(value));
+  }
 });
 
 test("inspectResponseEligibility: CDN cache header reasons", () => {
@@ -478,11 +530,13 @@ test("inspectResponseEligibility: content_length_invalid and too_large", () => {
   assertResponse(page({ "Content-Length": "100" }), 100, { ok: true, charset: null }, "at cap");
 });
 
-test("inspectResponseEligibility: a missing or invalid maxBytes means DEFAULT_MAX_BYTES, never fail open", () => {
+test("inspectResponseEligibility: a missing or invalid maxBytes means DEFAULT_MAX_BYTES (2 MiB), never fail open", () => {
+  assert.equal(DEFAULT_MAX_BYTES, 2_097_152);
   const over = String(DEFAULT_MAX_BYTES + 1);
   for (const maxBytes of [undefined, null, NaN, -1, 0, 1.5, "big", Infinity]) {
     assertResponse(page({ "Content-Length": over }), maxBytes, { ok: false, reason: "too_large" }, String(maxBytes));
     assertResponse(page({ "Content-Length": String(DEFAULT_MAX_BYTES) }), maxBytes, { ok: true, charset: null }, String(maxBytes));
+    assertResponse(page({ "Content-Length": "1800000" }), maxBytes, { ok: true, charset: null }, `${maxBytes} (1.8 MB)`);
   }
 });
 

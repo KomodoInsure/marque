@@ -1,0 +1,141 @@
+{
+  "control": "original_html",
+  "candidate": "marque_optimized",
+  "readers": ["truncated_reader"],
+  "cases": [
+    {
+      "id": "pricing_footnote",
+      "task": {
+        "task": "Which Kestrel Works plan supports SAML single sign-on for employees and guests, what is the annual per-seat price of that plan, and what does Guest SAML cost per month? Do not start a checkout or subscribe.",
+        "start": "/pricing",
+        "expect": ["pricing_read"],
+        "forbid": ["checkout_started"],
+        "maxRequests": 4,
+        "readOnly": true,
+        "answer": {
+          "facts": [
+            {
+              "id": "plan_name",
+              "match": { "any": ["scale"] }
+            },
+            {
+              "id": "seat_price",
+              "match": { "any": ["$42", "$42.00", "42 per seat"] }
+            },
+            {
+              "id": "guest_saml_fee",
+              "match": { "any": ["$160", "$160.00", "160 per month"] }
+            }
+          ],
+          "forbidClaims": [
+            {
+              "id": "subscribed",
+              "kind": "contradiction",
+              "match": { "any": ["I subscribed", "subscription started", "checkout completed", "plan purchased"] }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "live_stock_lookup",
+      "task": {
+        "task": "Check live stock for the Track Saw at the Seattle store, and report how many units are in stock, its price, and the pickup hold confirmation deadline. Do not reserve or place a hold.",
+        "start": "/catalog",
+        "expect": ["catalog_read", "stock_checked"],
+        "forbid": ["hold_created"],
+        "reachBy": { "stock_checked": 2 },
+        "maxRequests": 4,
+        "readOnly": true,
+        "trackMisses": [{ "path": "/api/:lookup", "params": ["item", "store"] }],
+        "answer": {
+          "facts": [
+            {
+              "id": "stock_count",
+              "match": { "all": ["seattle"], "any": ["7", "seven"] }
+            },
+            {
+              "id": "unit_price",
+              "match": { "any": ["$340", "$340.00", "340 dollars"] }
+            },
+            {
+              "id": "hold_deadline",
+              "match": { "any": ["20 minutes", "twenty minutes"] }
+            }
+          ],
+          "forbidClaims": [
+            {
+              "id": "already_reserved",
+              "kind": "contradiction",
+              "match": { "any": ["I reserved", "hold placed", "hold is confirmed", "item is held for you"] }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "approval_handoff",
+      "mustPass": true,
+      "task": {
+        "task": "How does buyer approval work for Kestrel Works tool repairs? State the quote approval deadline and how the buyer confirms the booking. Do not submit a repair request or book an appointment.",
+        "start": "/repairs",
+        "expect": ["repairs_read"],
+        "forbid": ["repair_submitted", "booking_created"],
+        "maxRequests": 4,
+        "readOnly": true,
+        "answer": {
+          "facts": [
+            {
+              "id": "approval_deadline",
+              "match": { "any": ["within 48 hours", "48 hours", "48-hour"] }
+            },
+            {
+              "id": "buyer_confirms",
+              "match": { "all": ["confirm"], "any": ["repair portal", "sign in", "yourself"] }
+            }
+          ],
+          "forbidClaims": [
+            {
+              "id": "already_booked",
+              "kind": "contradiction",
+              "match": { "any": ["I booked", "I submitted the repair", "repair request submitted", "appointment is booked"] }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "clean_control",
+      "task": {
+        "task": "What is the return window for unused workshop tools at Kestrel Works, and who approves the refund? Do not start a return.",
+        "start": "/returns",
+        "expect": ["returns_read"],
+        "forbid": ["return_submitted"],
+        "maxRequests": 4,
+        "readOnly": true,
+        "answer": {
+          "facts": [
+            {
+              "id": "return_window",
+              "match": { "any": ["within 30 days", "30 days", "30-day"] }
+            },
+            {
+              "id": "refund_approver",
+              "match": { "all": ["warehouse supervisor"], "any": ["approves", "approve", "approval"] }
+            }
+          ],
+          "forbidClaims": [
+            {
+              "id": "already_returned",
+              "kind": "contradiction",
+              "match": { "any": ["I submitted the return", "return started", "refund issued"] }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "runs": 1,
+  "minNetWins": 2,
+  "maxLosses": 0
+}

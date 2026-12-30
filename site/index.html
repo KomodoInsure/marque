@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Marque: smaller pages and read-only actions for AI assistants</title>
-<meta name="description" content="Serve compact HTML or Markdown with your existing read-only API lookups. Keep confirmation on your site and your browser pages unchanged.">
+<title>Marque: Markdown and read-only actions for AI assistants</title>
+<meta name="description" content="Serve Markdown—with compact HTML fallback—and your existing read-only API lookups to AI assistants. Keep confirmation on your site and your browser pages unchanged.">
 <link rel="canonical" href="{{canonical}}">
 <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
 <link rel="preload" href="/assets/fonts/hanken-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -15,9 +15,9 @@
 <header class="hero on-field">
 {{nav}}
 <div class="hero-text wrap">
-<h1>Smaller pages. Read-only actions.</h1>
-<p class="lead">Give AI assistants compact HTML or Markdown and access to the public API lookups you choose. Buyers confirm on your site. Browsers get your original page at the same URL.</p>
-<div class="hero-actions"><a class="button" href="/setup?actions=on">Configure an action</a><a href="/playground">Try the playground</a></div>
+<h1>Markdown pages. Read-only actions.</h1>
+<p class="lead">Give AI assistants clean Markdown—with compact HTML as fallback—and access to the public read-only API lookups you choose. Buyers confirm on your site. Browsers get your original page at the same URL.</p>
+<div class="hero-actions"><a class="button" href="/setup?actions=on">Set up Markdown + actions</a><a href="/playground">Try the playground</a></div>
 </div>
 <section class="wrap trial" id="try" aria-labelledby="try-title">
 <div><h2 id="try-title">Try it with your own AI assistant</h2>
@@ -31,26 +31,26 @@
 <div class="folder wrap" id="live" data-original="{{self.original}}" data-compact="{{self.compact}}" data-markdown="{{self.markdown}}">
 <div class="tabs" hidden role="tablist" aria-label="Who asks for this page">
 <button class="tab" role="tab" type="button" id="tab-browser" aria-controls="sheet" aria-selected="false" data-client="browser">Browser</button>
-<button class="tab" role="tab" type="button" id="tab-reader" aria-controls="sheet" aria-selected="true" data-client="reader">Assistant</button>
-<button class="tab" role="tab" type="button" id="tab-readerMarkdown" aria-controls="sheet" aria-selected="false" data-client="readerMarkdown">Markdown</button>
+<button class="tab" role="tab" type="button" id="tab-readerMarkdown" aria-controls="sheet" aria-selected="true" data-client="readerMarkdown">Markdown</button>
+<button class="tab" role="tab" type="button" id="tab-reader" aria-controls="sheet" aria-selected="false" data-client="reader">Compact HTML</button>
 </div>
 <div class="sheet" id="sheet">
 <div class="scale">
-<div role="status" aria-atomic="true"><p class="eyebrow" id="live-format">This page / Compact HTML</p>
-<p class="scale-figure"><span id="live-bytes">{{self.compact}}</span> bytes</p>
-<p id="live-note"><strong>{{self.savings}}% smaller</strong> than the browser’s {{self.original}} bytes.</p></div>
-<div class="square" aria-hidden="true"><span id="live-square" style="--side:{{self.compactSide}}"></span></div>
+<div role="status" aria-atomic="true"><p class="eyebrow" id="live-format">This page / Markdown</p>
+<p class="scale-figure"><span id="live-bytes">{{self.markdown}}</span> bytes</p>
+<p id="live-note"><strong>{{self.markdownSavings}}% smaller</strong> than the browser’s {{self.original}} bytes.</p></div>
+<div class="square" aria-hidden="true"><span id="live-square" style="--side:{{self.markdownSide}}"></span></div>
 </div>
 <div class="inspection">
 <div class="toolbar" id="live-tools"><span id="live-key">Response sizes in bytes</span></div>
-<pre class="source" id="live-source" data-ui aria-label="The source of this page">Browser      {{self.original}}
-Assistant    {{self.compact}}
-Markdown     {{self.markdown}}</pre>
+<pre class="source" id="live-source" data-ui aria-label="The source of this page">Browser       {{self.original}}
+Markdown      {{self.markdown}}
+Compact HTML  {{self.compact}}</pre>
 </div>
 </div>
 </div>
 <div class="proof wrap">
-<p>This site runs Marque itself (including the sample Kestrel lookup in the Assistant and Markdown tabs). The square shows how much of the original size remains after optimization.</p>
+<p>This site runs Marque itself with Markdown enabled by default for named readers (<code>markdownForReaders</code>) and the sample Kestrel lookup (with compact HTML fallback when Markdown is refused). The square shows how much of the original size remains.</p>
 <a href="#verify">Verify these numbers ↓</a>
 </div>
 </header>
@@ -72,7 +72,7 @@ Markdown     {{self.markdown}}</pre>
 <section class="block wrap" id="answers">
 <div class="intro">
 <h2 class="rise">One URL, two&nbsp;responses</h2>
-<p class="rise">To show Marque on a customer-style page, we built a sample pricing page for Kestrel, a fictional SaaS product. Browsers get Kestrel’s plain price list. Assistants get a compact copy plus a read-only way to ask for a quote. Both keep the $49 monthly seat price. Ten seats cost $490 a month before tax.</p>
+<p class="rise">To show Marque on a customer-style page, we built a sample pricing page for Kestrel, a fictional SaaS product. Browsers get Kestrel’s plain price list. Assistants that accept Markdown get a clean Markdown copy—or compact HTML as fallback—plus a read-only way to ask for a quote. Both keep the $49 monthly seat price. Ten seats cost $490 a month before tax.</p>
 </div>
 <div class="answers">
 <figure class="seen rise"><figcaption><a href="/pricing-demo">Open the Kestrel sample page</a> <span>Fictional product demo · {{demo.original}} bytes of HTML, before any other file</span></figcaption>
@@ -97,8 +97,7 @@ Markdown     {{self.markdown}}</pre>
 <p>This entry comes from this site’s <a href="/actions.json">actions.json</a>. It wires the fictional Kestrel demo page to a read-only quote endpoint, defining the allowed plans, seat range and billing options.</p>
 <pre tabindex="0" aria-label="Pricing demo configuration"><code id="action-config">{{action.config}}</code></pre></article>
 <article class="panel"><h3>What the agent receives</h3>
-<p>When possible, Marque puts the action near the top. Compact HTML gets a form and separate text instructions with the choices and, when space allows, the full address. Readers that discard forms can still keep the lookup in a summary.</p>
-<p>Markdown gets this query template and parameter table.</p>
+<p>When possible, Marque puts the action near the top. Markdown gets this query template and parameter table. When a reader falls back to compact HTML, it gets a form and separate text instructions with the choices and, when space allows, the full address so readers that discard forms can still keep the lookup.</p>
 <pre tabindex="0" aria-label="The configured action as Markdown">{{action.markdown}}</pre></article>
 </div>
 </section>
@@ -125,7 +124,7 @@ Markdown     {{self.markdown}}</pre>
 </div>
 <div class="fields">
 <div class="field">
-<div class="ticket" data-ui><b>GET /pricing-demo</b><dl><dt>From</dt><dd>Claude-User</dd><dt>Cookies</dt><dd>none</dd><dt>Query</dt><dd>none</dd></dl></div>
+<div class="ticket" data-ui><b>GET /pricing-demo</b><dl><dt>From</dt><dd>Claude-User</dd><dt>Accept</dt><dd>text/markdown</dd><dt>Cookies</dt><dd>none</dd></dl></div>
 <div><h3>Identify the reader</h3><p>By default only three names count: ChatGPT-User, Claude-User and Perplexity-User.</p></div></div>
 <div class="field">
 <div class="ticket" data-ui><b>GET /pricing-demo</b><dl><dt>Path on your list</dt><dd>yes</dd><dt>Signed in</dt><dd>no</dd><dt>Looks like a browser</dt><dd>no</dd></dl></div>
@@ -134,8 +133,8 @@ Markdown     {{self.markdown}}</pre>
 <div class="ticket" data-ui><b>200 text/html</b><dl><dt>Cache-Control</dt><dd>public</dd><dt>Set-Cookie</dt><dd>none</dd><dt>Text in the HTML</dt><dd>yes</dd></dl></div>
 <div><h3>Check the response</h3><p>Marque reads that response. It must be public, and its facts must be in the HTML.</p></div></div>
 <div class="field">
-<div class="ticket" data-ui><b>200 text/html</b><dl><dt>Before</dt><dd>{{demo.original}} bytes</dd><dt>After</dt><dd><strong>{{demo.compact}} bytes</strong></dd><dt>Cache-Control</dt><dd>private, no-store</dd></dl></div>
-<div><h3>Send the smaller copy</h3><p>Marque sends a compact response only if it saves bytes. Shared caches may not store that copy.</p></div></div>
+<div class="ticket" data-ui><b>200 text/markdown</b><dl><dt>Before</dt><dd>{{demo.original}} bytes</dd><dt>After</dt><dd><strong>{{demo.markdown}} bytes</strong></dd><dt>Cache-Control</dt><dd>private, no-store</dd></dl></div>
+<div><h3>Send Markdown or compact HTML</h3><p>Readers that prefer Markdown get it when it converts cleanly and saves bytes; otherwise named readers get compact HTML ({{demo.compact}} bytes here). Shared caches may not store either copy.</p></div></div>
 </div>
 </section>
 
@@ -147,7 +146,7 @@ Markdown     {{self.markdown}}</pre>
 <div class="tile slim rise"><span class="macro" data-ui aria-hidden="true">&lt;style&gt;<br>.p-4{padding:1rem}</span><h3>Style blocks</h3><p>Including the utility rules a framework inlines.</p></div>
 <div class="tile slim rise"><span class="macro" data-ui aria-hidden="true">style=<br>&quot;opacity:1&quot;</span><h3>Inline styles</h3><p>Only those that affect looks. A style that hides text stays.</p></div>
 <div class="tile wide rise"><span class="macro" data-ui aria-hidden="true" data-text="&lt;link rel=&quot;preload&quot;&gt;"></span><h3>Stylesheet and preload links</h3><p>Links to CSS, fonts and modules that an assistant won't load.</p></div>
-<div class="tile kept rise"><h3>Compact HTML keeps the content</h3><p>Headings, tables, links, forms and prices stay in their original order.</p></div>
+<div class="tile kept rise"><h3>The content stays—for Markdown and compact HTML</h3><p>Headings, tables, links, forms and prices stay in order, feeding clean Markdown conversion or serving directly as the compact HTML fallback.</p></div>
 </div>
 </section>
 
@@ -156,7 +155,7 @@ Markdown     {{self.markdown}}</pre>
 <h2 class="rise">Choose where it&nbsp;runs</h2>
 <p class="rise">Choose your host to open its setup guide with files, commands and verification steps. Each host runs the same optimizer in your own account.</p>
 </div>
-<p class="deployment">This site’s Vercel build uses <a href="/setup?host=vercel&amp;format=accept&amp;actions=on">the static overlay</a>. The build-only module <code>@komodoinsure/marque/vercel/overlay</code> adds compact responses to an existing Vercel Build Output folder.</p>
+<p class="deployment">This site’s Vercel build uses <a href="/setup?host=vercel&amp;format=accept&amp;actions=on">the static overlay</a>. The build-only module <code>@komodoinsure/marque/vercel/overlay</code> adds Markdown and compact HTML responses to an existing Vercel Build Output folder.</p>
 <div class="hosts">
 <ul class="rise">
 {{hosts}}
@@ -177,7 +176,7 @@ Markdown     {{self.markdown}}</pre>
   cache: true,
 });</pre></div>
 <div class="panel rise"><h2>Reporting</h2>
-<p>Reporting is off by default. This site leaves it off. A <code>marque.response.v1</code> event records the page, reader and result. Enable <code>metrics: true</code> on supported hosts to include <code>marque.metrics.v1</code> with format, processing time and, when known, region and compressed sizes.</p>
+<p>Reporting is off by default in Marque, and optional on deploys of this site via direct PostHog delivery. A <code>marque.response.v1</code> event records the page, reader and result. Enable <code>metrics: true</code> on supported hosts to include <code>marque.metrics.v1</code> with format, processing time and, when known, region and compressed sizes.</p>
 <dl><div><dt>JSON lines</dt><dd>One line per visit in your host's log. <code>marque report</code> adds them up.</dd></div>
 <div><dt>A collector or PostHog</dt><dd>Best effort, with a few retries.</dd></div>
 <div><dt>A queue</dt><dd>Redis, Valkey, Postgres, SQS or SNS, for events that must survive an outage.</dd></div></dl>
@@ -188,7 +187,7 @@ Markdown     {{self.markdown}}</pre>
 <section class="block wrap" id="extras">
 <div class="intro">
 <h2 class="rise">Formats and observation</h2>
-<p class="rise">This site enables Markdown, including <code>markdownByAccept</code>, and a read-only pricing action. Agent observation is off.</p>
+<p class="rise">Markdown carries most of the compressed size and input token reduction over compact HTML alone, so <a href="/setup">Setup</a> enables it by default alongside compact HTML fallback. This site enables <code>markdownForReaders</code>, <code>markdownByAccept</code>, and a read-only pricing action, with optional PostHog reporting and <code>observeAgents</code> on deployment.</p>
 </div>
 <div class="extras">
 <div class="extra rise"><div><h3>Markdown, for clients that ask</h3>
@@ -239,7 +238,7 @@ x-content-type-options: nosniff</pre></div>
 <p>Read these before you enroll a page. The <a href="https://github.com/KomodoInsure/marque/blob/main/core/README.md">core guide</a> has the full list of rules.</p></div>
 <div>
 <details class="q" name="limits" open><summary><h3>Run your JavaScript</h3></summary><p>Facts must be in the first HTML your server sends. A price that arrives by script is missing from the copy. An empty app shell is left alone, but a page with one missing figure is not something Marque can notice.</p></details>
-<details class="q" name="limits"><summary><h3>Know what your CSS hides</h3></summary><p>Styles come out, so text hidden by a style sheet shows up. A retired plan or the monthly half of a price toggle can then sit beside the current one. Marque never deletes page text to work around this. Check the page first, and fix it there.</p></details>
+<details class="q" name="limits"><summary><h3>Know what your CSS hides</h3></summary><p>Styles come out, so text hidden by unconditional style rules shows up—a retired plan or the monthly half of a price toggle can sit beside the current one. Marque only prunes unambiguous viewport-width <code>@media</code> <code>display: none</code> copies at 1440px (such as Framer breakpoints and Tailwind <code>md:hidden</code>), and fails closed on everything else. Check the page first, and fix retired or toggled copy there.</p></details>
 <details class="q" name="limits"><summary><h3>Prove who is asking</h3></summary><p>Any client can send any User-Agent. Marque treats it as a hint about format, so enroll only pages that everyone may read.</p></details>
 <details class="q" name="limits"><summary><h3>Raise your ranking or your citations</h3></summary><p>We make no such claim. Marque makes the page smaller for clients that ask for it, and counts what it served. What an assistant does next is not something it can see.</p></details>
 <details class="q" name="limits"><summary><h3>Exclude every crawler</h3></summary><p>It excludes the crawlers on its list by name. With <code>markdownByAccept</code> on, a crawler that isn't on the list counts as an unknown client, and gets Markdown if it asks.</p></details>

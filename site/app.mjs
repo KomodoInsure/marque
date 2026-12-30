@@ -2,8 +2,8 @@
 // APIs, so Node (server.mjs) and Cloudflare (worker.mjs) run the same code.
 //
 // The site is its own example. ENROLLED_PATHS go through core.optimize(), with Markdown,
-// markdownByAccept and the configured action in actions.json. Everything else is served
-// as it is.
+// markdownForReaders, markdownByAccept and the configured action in actions.json.
+// Everything else is served as it is.
 import { optimize, prepareActions } from "../core/index.mjs";
 import { ESTIMATE_PATH, planEstimateResponse } from "./lib/plan-estimate.mjs";
 import { ENROLLED_PATHS, PAGES } from "./lib/render.mjs";
@@ -54,6 +54,7 @@ export function createSiteHandler({ origin, actions, loadPage, loadAsset, onDeci
       return optimize(request, page, [...ENROLLED_PATHS], {
         url: `${origin}${pathname}`,
         markdown: true,
+        markdownForReaders: true,
         markdownByAccept: true,
         actions: prepared,
         onDecision: decision => onDecision?.(decision, pathname),

@@ -3,7 +3,7 @@
 import { htmlToMarkdown, optimizeHtml, prepareActions, previewActions } from "../../core/index.mjs";
 import { DEFAULTS, HOSTS, buildPlan } from "./setup-plan.mjs";
 import { byteLength } from "./removed.mjs";
-import { renderPlan, renderSwitches } from "./setup-view.mjs";
+import { planTitle, renderPlan, renderSwitches } from "./setup-view.mjs";
 
 /** Every page, by its public path. `enrolled` pages go through core.optimize(). */
 export const PAGES = Object.freeze({
@@ -61,6 +61,7 @@ const sizeSlots = (prefix, bytes) => ({
   [`${prefix}.compact`]: number(bytes.compact),
   [`${prefix}.markdown`]: bytes.markdown === null ? "no Markdown" : number(bytes.markdown),
   [`${prefix}.compactSide`]: Math.sqrt(bytes.compact / bytes.original).toFixed(3),
+  [`${prefix}.markdownSide`]: bytes.markdown === null ? null : Math.sqrt(bytes.markdown / bytes.original).toFixed(3),
   [`${prefix}.savings`]: Math.round(100 * (1 - bytes.compact / bytes.original)),
   [`${prefix}.markdownSavings`]: bytes.markdown === null ? null : Math.round(100 * (1 - bytes.markdown / bytes.original)),
 });
@@ -82,7 +83,7 @@ export function renderPage(path, site) {
   const source = site.templates[template];
   if (path === "/setup") {
     const plan = buildPlan(DEFAULTS);
-    return fill(source, { ...values, plan: renderPlan(plan), switches: renderSwitches() });
+    return fill(source, { ...values, planTitle: escapeHtml(planTitle(plan)), plan: renderPlan(plan), switches: renderSwitches() });
   }
   if (path !== "/") return fill(source, values);
 

@@ -882,8 +882,9 @@ ${FILLER}
 
 ### Search
 
-- Endpoint: \`GET https://aster.example/search\`
-- Query template: \`GET https://aster.example/search?q={q}&in={in}\`
+Endpoint: \`GET https://aster.example/search\`
+
+Query template: \`GET https://aster.example/search?q={q}&in={in}\`
 
 | Parameter | Label | Type | Required | Default | Values |
 | --- | --- | --- | --- | --- | --- |

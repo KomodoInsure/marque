@@ -29,6 +29,7 @@ import {
   inconsistentInstructions, submitProblem,
 } from "../core/actions.mjs";
 import { NO_METADATA, OpenElements, decodeAttribute, decodeText, hasUnknownReference, inspectHtml } from "../core/html.mjs";
+import { DESKTOP_VIEWPORT_PX, isEvaluatedWidthMediaBlock } from "../core/responsive.mjs";
 
 const DEFAULT_BASE = "https://example.invalid/";
 
@@ -511,7 +512,7 @@ function splitSelectors(prelude) {
  * non-print @media blocks hide or show to the normalized conditions doing so.
  * They only feed responsive_duplicate_content; the blocks stay in `unparsed`.
  */
-function scanHidingRules(css, features = new Set()) {
+function scanHidingRules(css, features = new Set(), { evaluateWidthMedia = false } = {}) {
   // display and visibility cascade independently: `visibility: visible` never
   // un-hides `display: none`, and `display: block` never un-hides `visibility: hidden`.
   const rules = new Map(); // selector key -> { display, vis }, each { value, important, specificity, order } or null
@@ -543,7 +544,12 @@ function scanHidingRules(css, features = new Set()) {
         const cond = normalizeMedia(prelude);
         if (cond.length <= MAX_MEDIA_CONDITION) scanMediaBody(body, cond, mediaHide, mediaShow);
       }
-      if (HIDING_DECL.test(body) && !PRINT_ONLY.test(prelude.replace(/\s+/g, " ")) && mayHide(body, prelude, features)) {
+      if (
+        HIDING_DECL.test(body) &&
+        !PRINT_ONLY.test(prelude.replace(/\s+/g, " ")) &&
+        !(evaluateWidthMedia && isEvaluatedWidthMediaBlock(prelude, body, DESKTOP_VIEWPORT_PX, (sel) => isHarmless(sel, features))) &&
+        mayHide(body, prelude, features)
+      ) {
         note(prelude.startsWith("@") ? prelude : `nested rules in ${prelude}`);
       }
       continue;
@@ -647,15 +653,22 @@ function displayLabel(key) {
 
 const CORE_FAILURES = new Set(["malformed_html", "empty_body", "nul_byte", "too_large"]);
 
-function tokenizeWithCore(html) {
+function tokenizeWithCore(html, { pruneResponsiveHidden = false } = {}) {
   const tokens = [];
+  let pruneRanges = [];
+  let pruneMeta = { limitExceeded: false, aborted: false };
   const res = inspectHtml(html, {
     maxBytes: Number.MAX_SAFE_INTEGER, // size limits belong to the caller, not the analysis
     minTextLength: 1,
+    pruneResponsiveHidden,
     onToken: (t) => tokens.push(t),
+    onResponsivePrune: (ranges, meta) => {
+      pruneRanges = ranges;
+      if (meta) pruneMeta = meta;
+    },
   });
   if (CORE_FAILURES.has(res.reason)) throw new ParseError(res.reason);
-  return { tokens, reason: res.reason };
+  return { tokens, reason: res.reason, pruneRanges, pruneMeta };
 }
 
 function scriptType(attrs) {
@@ -1186,16 +1199,21 @@ export function extractDocument(html, options) {
 }
 
 /** extractDocument() with the token stream it read, to read the page's forms from. */
-function readDocument(html, { hiddenClasses, hidingRules, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map() } = {}) {
+function readDocument(
+  html,
+  { hiddenClasses, hidingRules, baseUrl = DEFAULT_BASE, responsiveHide = new Map(), responsiveShow = new Map(), pruneResponsiveHidden = false } = {},
+) {
   if (typeof html !== "string") throw new TypeError("html must be a string");
   const base = validBase(baseUrl);
-  const { tokens, reason } = tokenizeWithCore(html);
-  const { rules: own, unparsed, mediaHide, mediaShow } = scanHidingRules(styleTextOf(tokens), pageFeatures(tokens));
+  const { tokens, reason, pruneRanges, pruneMeta } = tokenizeWithCore(html, { pruneResponsiveHidden });
+  const evaluateWidthMedia = pruneResponsiveHidden && !pruneMeta.limitExceeded && !pruneMeta.aborted;
+  const { rules: own, unparsed, mediaHide, mediaShow } = scanHidingRules(styleTextOf(tokens), pageFeatures(tokens), { evaluateWidthMedia });
+  const resolvedBase = documentBase(tokens, base);
   const doc = walk(tokens, {
     own,
     ext: hidingRules ?? rulesHiding(hiddenClasses),
     documentUrl: base,
-    baseUrl: documentBase(tokens, base),
+    baseUrl: resolvedBase,
     responsiveHide: removedConditions(responsiveHide, mediaHide),
     responsiveShow: removedConditions(responsiveShow, mediaShow),
   });
@@ -1231,7 +1249,196 @@ function readDocument(html, { hiddenClasses, hidingRules, baseUrl = DEFAULT_BASE
     hasAgentSearchMeta: doc.hasAgentSearchMeta,
     suspenseMarkers: doc.suspenseMarkers,
   };
-  return { doc: summary, tokens };
+  return { doc: summary, tokens, pruneRanges, pruneMeta, resolvedBase };
+}
+
+const PRICE_FIGURE_RE = /(?:\p{Sc}\s?\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*\s?(?:\p{Sc}|usd\b|eur\b|gbp\b|cad\b|aud\b)|\b\d+(?:[.,]\d+)*\s*%)/giu;
+const NAV_LABEL_RE = /\b(?:menu|navigation|nav)\b/i;
+
+function normalizeCompare(s) {
+  return normalizeText(s)
+    .toLowerCase()
+    .replace(/[\u2010-\u2015-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function priceTokensOf(text) {
+  const out = new Set();
+  for (const m of text.matchAll(PRICE_FIGURE_RE)) out.add(m[0].toLowerCase().replace(/\s+/g, ""));
+  return out;
+}
+
+/**
+ * Inspect pruned responsive-hidden subtrees to measure how many visible chars
+ * they held at raw HTML level and whether they contained unique prices/figures,
+ * links, or substantial prose absent from the kept desktop page.
+ */
+function inspectPrunedRanges(originalHtml, ranges, ownRules, resolvedBase, keptText, usableLinks) {
+  let prunedVisibleChars = 0;
+  const prunedPrices = new Set();
+  const prunedLinks = new Set();
+  const prunedSegments = new Set();
+
+  for (const { start, end } of ranges) {
+    const chunk = originalHtml.slice(start, end);
+    const tokens = [];
+    const res = inspectHtml(chunk, {
+      maxBytes: Number.MAX_SAFE_INTEGER,
+      minTextLength: 1,
+      pruneResponsiveHidden: false,
+      onToken: (t) => tokens.push(t),
+    });
+    if (CORE_FAILURES.has(res.reason)) continue;
+
+    const stack = [];
+    const templates = [];
+    let inert = 0;
+    let hide = 0;
+    let chrome = 0;
+    let quiet = 0;
+    let foreign = 0;
+    let segBuf = "";
+    let priceBuf = "";
+    const flush = () => {
+      const text = normalizeText(segBuf);
+      segBuf = "";
+      if (text) prunedSegments.add(text);
+      const pText = normalizeText(priceBuf);
+      priceBuf = "";
+      if (pText) for (const p of priceTokensOf(pText)) prunedPrices.add(p);
+    };
+    const popTo = (idx) => {
+      while (stack.length > idx) {
+        const el = stack.pop();
+        if (BLOCK.has(el.name)) flush();
+        if (el.hide) hide--;
+        if (el.chrome) chrome--;
+        if (el.quiet) quiet--;
+        if (el.foreign) foreign--;
+      }
+    };
+
+    for (const t of tokens) {
+      if (t.kind === "text") {
+        if (!t.text || inert || quiet) continue;
+        const text = decodeText(t.text);
+        if (hide) continue;
+        prunedVisibleChars += countChars(text);
+        priceBuf += text;
+        if (!chrome && !foreign) segBuf += text;
+      } else if (t.kind === "tag") {
+        const { name } = t;
+        if (t.end) {
+          if (name === "template" && !foreign) {
+            if (!templates.length) continue;
+            if (templates.pop()) inert--;
+            if (inert) continue;
+            for (let k = stack.length - 1; k >= 0; k--) {
+              if (stack[k].name === "template") {
+                popTo(k);
+                break;
+              }
+            }
+            continue;
+          }
+          if (inert) continue;
+          if (name === "br") {
+            flush();
+            continue;
+          }
+          for (let k = stack.length - 1; k >= 0; k--) {
+            if (stack[k].name === name) {
+              popTo(k);
+              break;
+            }
+            if (!foreign && stack[k].name === "template") break;
+          }
+          continue;
+        }
+        const attrs = new Map(Object.entries(t.attrs ?? {}));
+        if (name === "template" && !foreign) {
+          const wasInert = inert > 0;
+          templates.push(Boolean(t.inert));
+          if (t.inert) inert++;
+          if (wasInert) continue;
+          stack.push({ name, hide: false, chrome: false, quiet: false, foreign: false });
+          continue;
+        }
+        if (inert) continue;
+        if (!foreign) {
+          if (P_CLOSERS.has(name)) {
+            for (let k = stack.length - 1; k >= 0; k--) {
+              if (stack[k].name === "p") { popTo(k); break; }
+              if (BUTTON_SCOPE.has(stack[k].name)) break;
+            }
+          }
+          const rule = IMPLIED.get(name);
+          if (rule) {
+            for (let k = stack.length - 1; k >= 0; k--) {
+              if (rule[0].has(stack[k].name)) { popTo(k); break; }
+              if (rule[1].has(stack[k].name)) break;
+            }
+          }
+        }
+        const isHtml = !foreign && name !== "svg" && name !== "math";
+        const elHide = selfHidden(name, attrs, isHtml) || Boolean(matchRule(ownRules, name, attrs));
+        const role = (attrs.get("role") ?? "").trim().toLowerCase();
+        const ariaLabel = attrs.get("aria-label") ?? "";
+        const dataName = attrs.get("data-framer-name") ?? attrs.get("name") ?? "";
+        const elChrome = CHROME.has(name) || role === "navigation" || NAV_LABEL_RE.test(ariaLabel) || NAV_LABEL_RE.test(dataName);
+        const elQuiet = name === "noscript" || (!foreign && name !== "textarea" && (RCDATA.has(name) || RAWTEXT.has(name)));
+        const elForeign = name === "svg" || name === "math";
+        const effHidden = hide > 0 || elHide;
+        if (!quiet && !elQuiet && !effHidden && name === "a" && attrs.has("href")) {
+          const raw = attrs.get("href");
+          if (!inertHref(raw)) {
+            const key = resolveKey(raw, resolvedBase);
+            if (key !== null) prunedLinks.add(key);
+          }
+        }
+        if (BLOCK.has(name)) flush();
+        if (VOID.has(name) || ((foreign || elForeign) && t.selfClosing)) continue;
+        stack.push({ name, hide: elHide, chrome: elChrome, quiet: elQuiet, foreign: elForeign });
+        if (elHide) hide++;
+        if (elChrome) chrome++;
+        if (elQuiet) quiet++;
+        if (elForeign) foreign++;
+      }
+    }
+    popTo(0);
+    flush();
+  }
+
+  const keptPrices = priceTokensOf(keptText);
+  let uniquePrices = 0;
+  for (const p of prunedPrices) if (!keptPrices.has(p)) uniquePrices++;
+
+  const keptLinks = new Set(usableLinks.map((l) => l.key).filter(Boolean));
+  let uniqueLinks = 0;
+  for (const k of prunedLinks) if (!keptLinks.has(k)) uniqueLinks++;
+
+  const keptNorm = normalizeCompare(keptText);
+  let hasSubstantialSegment = false;
+  let uniqueTextChars = 0;
+  for (const seg of prunedSegments) {
+    const norm = normalizeCompare(seg);
+    if (norm.length < 10 || keptNorm.includes(norm)) continue;
+    const words = norm.split(" ");
+    if (words.length <= 2) continue;
+    const chars = countChars(norm);
+    if (chars >= 40 && words.length >= 6) hasSubstantialSegment = true;
+    uniqueTextChars += chars;
+  }
+
+  return {
+    count: ranges.length,
+    prunedVisibleChars,
+    uniquePrices,
+    uniqueLinks,
+    uniqueTextChars,
+    hasSubstantialSegment,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,7 +1755,7 @@ export const STRUCTURAL_CHECK_ONLY = Object.freeze({
  * `coreAppliedHtml` is whether core reports that it added any, if that is known.
  * @param {{ originalHtml: string, transformedHtml: string, assertions?: object, baseUrl?: string, configuredActions?: object[], coreAppliedHtml?: boolean }} input
  */
-export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, baseUrl = DEFAULT_BASE, configuredActions = [], coreAppliedHtml } = {}) {
+export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, baseUrl = DEFAULT_BASE, configuredActions = [], coreAppliedHtml, pruneResponsiveHidden = true } = {}) {
   const base = validBase(baseUrl);
   const findings = [];
   const results = [];
@@ -1585,7 +1792,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     return finish(findings, results, emptyActions, emptyAssets, { visibleCharsBefore: 0, visibleCharsAfter: 0 });
   }
   try {
-    original = readDocument(originalHtml, { baseUrl: base });
+    original = readDocument(originalHtml, { baseUrl: base, pruneResponsiveHidden: pruneResponsiveHidden !== false });
   } catch (error) {
     if (error?.code !== "unparseable_html") throw error;
     add("unparseable_html", "block", `The original HTML could not be tokenized (${error.message.replace(/^cannot parse HTML: /, "")}); nothing can be verified.`);
@@ -1791,6 +1998,35 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     }
   }
 
+  // ---- pruned desktop-hidden @media elements: count & unique-content safety check
+  const prunedResponsive =
+    pruneResponsiveHidden !== false &&
+    original.pruneRanges.length > 0 &&
+    originalHtml !== transformedHtml &&
+    removedAssets.stylesCount > 0
+      ? inspectPrunedRanges(originalHtml, original.pruneRanges, orig.cssHidingRules, original.resolvedBase, trans.text, usableLinks)
+      : null;
+  if (prunedResponsive) {
+    removedAssets.responsiveHiddenCount = prunedResponsive.count;
+    if (
+      prunedResponsive.uniquePrices > 0 ||
+      prunedResponsive.uniqueLinks > 0 ||
+      prunedResponsive.hasSubstantialSegment ||
+      prunedResponsive.uniqueTextChars >= 80
+    ) {
+      const details = [];
+      if (prunedResponsive.uniquePrices > 0) details.push(`${prunedResponsive.uniquePrices} price/figure${prunedResponsive.uniquePrices === 1 ? "" : "s"}`);
+      if (prunedResponsive.uniqueLinks > 0) details.push(`${prunedResponsive.uniqueLinks} link${prunedResponsive.uniqueLinks === 1 ? "" : "s"}`);
+      if (prunedResponsive.hasSubstantialSegment || prunedResponsive.uniqueTextChars >= 80) details.push(`${prunedResponsive.uniqueTextChars} chars of text`);
+      add(
+        "responsive_pruned_unique_content",
+        "review",
+        `Pruned desktop-hidden @media content had unique content absent from the kept page (${details.join(", ")}). Confirm nothing important is mobile-only, or re-run with --no-prune-responsive-hidden.`,
+      );
+    }
+  }
+  const visibleCharsBefore = prunedResponsive ? Math.max(0, orig.visibleChars - prunedResponsive.prunedVisibleChars) : orig.visibleChars;
+
   // ---- informational notes (never change the status)
   if (removedAssets.stylesheetLinks.length) {
     add(
@@ -1803,11 +2039,11 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
     const why = orig.coreReason === "no_change" ? "nothing to remove" : `core reason: ${orig.coreReason}`;
     add("transform_unchanged", "info", `The transformed HTML is identical to the original (the optimizer left the page untouched; ${why}).`);
   }
-  if (trans.visibleChars + 20 < orig.visibleChars && trans.visibleChars < orig.visibleChars * 0.98) {
+  if (trans.visibleChars + 20 < visibleCharsBefore && trans.visibleChars < visibleCharsBefore * 0.98) {
     add(
       "visible_text_reduced",
       "review",
-      `Visible text shrank from ${orig.visibleChars} to ${trans.visibleChars} chars; the transform should only remove non-visible weight.`,
+      `Visible text shrank from ${visibleCharsBefore} to ${trans.visibleChars} chars; the transform should only remove non-visible weight.`,
     );
   }
 
@@ -1906,7 +2142,7 @@ export function analyzeHtml({ originalHtml, transformedHtml, assertions = {}, ba
   }
 
   const analysis = finish(findings, results, actions, removedAssets, {
-    visibleCharsBefore: orig.visibleChars,
+    visibleCharsBefore,
     visibleCharsAfter: trans.visibleChars,
   });
   const questions = publisherQuestions(orig);

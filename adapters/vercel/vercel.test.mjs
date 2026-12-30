@@ -930,16 +930,20 @@ describe("vercel: README never recommends forcing Cache-Control: public", () => 
   });
 });
 
-describe("vercel: page source failures and ineligible prerendered pages", () => {
+describe("vercel: page source failures, prerendered s-maxage, and ineligible pages", () => {
   const NEXT_PRERENDERED = Object.freeze({
     "content-type": "text/html; charset=utf-8",
-    "cache-control": "s-maxage=31536000", // what Next emits for a static page.js: no `public`
+    "cache-control": "s-maxage=31536000", // what Next emits for a static page.js (positive s-maxage)
     etag: '"next-prerender"',
     vary: "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch",
     "x-nextjs-cache": "HIT",
     "x-nextjs-prerender": "1",
     "x-nextjs-stale-time": "300",
     "x-vercel-cache": "HIT",
+  });
+  const INELIGIBLE_NO_PUBLIC = Object.freeze({
+    ...NEXT_PRERENDERED,
+    "cache-control": "s-maxage=0",
   });
 
   test("fetchUpstream throwing (sync or async) rejects with the same error after one attempt", async () => {
@@ -994,7 +998,7 @@ describe("vercel: page source failures and ineligible prerendered pages", () => 
     }
   });
 
-  test("reader GET on a static prerendered page.js (s-maxage without public) passes through unchanged", async () => {
+  test("reader GET on a static prerendered page.js (positive s-maxage) is optimized, while s-maxage=0 passes through unchanged", async () => {
     const upstream = spy(async () => new Response(PRICING_HTML, { headers: NEXT_PRERENDERED }));
     const handlers = createHandler({ paths: ENROLLED_PATHS, upstream });
     const route = createHandleRequest({ paths: ENROLLED_PATHS, upstream });
@@ -1002,12 +1006,23 @@ describe("vercel: page source failures and ineligible prerendered pages", () => 
       ["handler", await handlers.GET(handlerRequest("/api/marque/pricing"))],
       ["routed", await route(makeRequest({ path: "/pricing", ua: READER_UA }))],
     ]) {
-      assert.equal(response.status, 200, label);
-      // Every header, including the cache-status ones removed only from optimized responses.
-      assert.deepEqual(Object.fromEntries(response.headers), { ...NEXT_PRERENDERED }, label);
-      assert.equal(await response.text(), PRICING_HTML, label);
+      await assertOptimized(response, "/pricing", label);
     }
     assert.equal(upstream.calls.length, 2, "one self-fetch each");
+
+    const zeroUpstream = spy(async () => new Response(PRICING_HTML, { headers: INELIGIBLE_NO_PUBLIC }));
+    const zeroHandlers = createHandler({ paths: ENROLLED_PATHS, upstream: zeroUpstream });
+    const zeroRoute = createHandleRequest({ paths: ENROLLED_PATHS, upstream: zeroUpstream });
+    for (const [label, response] of [
+      ["handler s-maxage=0", await zeroHandlers.GET(handlerRequest("/api/marque/pricing"))],
+      ["routed s-maxage=0", await zeroRoute(makeRequest({ path: "/pricing", ua: READER_UA }))],
+    ]) {
+      assert.equal(response.status, 200, label);
+      // Every header, including the cache-status ones removed only from optimized responses.
+      assert.deepEqual(Object.fromEntries(response.headers), { ...INELIGIBLE_NO_PUBLIC }, label);
+      assert.equal(await response.text(), PRICING_HTML, label);
+    }
+    assert.equal(zeroUpstream.calls.length, 2, "one self-fetch each");
   });
 });
 
@@ -1117,7 +1132,8 @@ describe("vercel: opt-in response analytics", () => {
   // [label, request path suffix, request headers, upstream, result, reason, body whose size is reported]
   const OUTCOMES = [
     ["nothing to remove", "", {}, html(MINIMAL), "original", "no_change", MINIMAL],
-    ["prerendered page.js without public", "", {}, html(PRICING_HTML, { "cache-control": "s-maxage=31536000" }), "original", "cache_control_not_public"],
+    ["s-maxage=0 without public", "", {}, html(PRICING_HTML, { "cache-control": "s-maxage=0" }), "original", "cache_control_not_public"],
+    ["max-age without public", "", {}, html(PRICING_HTML, { "cache-control": "max-age=300" }), "original", "cache_control_not_public"],
     ["private", "", {}, html(PRICING_HTML, { "cache-control": "private, no-store" }), "original", "cache_control_forbidden"],
     ["Set-Cookie", "", {}, html(PRICING_HTML, { "set-cookie": "a=b" }), "original", "response_set_cookie"],
     ["JSON", "", {}, html("{}", { "content-type": "application/json" }), "original", "not_html"],
@@ -2019,7 +2035,7 @@ describe("vercel: opt-in serving metrics", () => {
   test("no response changes, whatever the page, and nothing about the measurement leaks into a header", async () => {
     const page = { "content-type": HTML_TYPE, "cache-control": "public, max-age=300" };
     const stream = (start) => async () => new Response(new ReadableStream({ start }), { headers: page });
-    const big = PRICING_HTML.replace("</body>", `<p>${"x".repeat(1_100_000)}</p></body>`);
+    const big = PRICING_HTML.replace("</body>", `<p>${"x".repeat(core.DEFAULT_MAX_BYTES)}</p></body>`);
     const pages = {
       pricing: fetchOrigin,
       streamed: async () => new Response(slowBody(PRICING_HTML, async () => {}), { headers: page }),
@@ -2284,7 +2300,7 @@ describe("vercel: a page with nothing to remove still has a smaller Markdown ver
         "404": respondWith(CLEAN, { status: 404 }), "203": respondWith(CLEAN, { status: 203 }), "another charset": respondWith(CLEAN, { "content-type": "text/html; charset=iso-8859-1" }),
         "not HTML": respondWith(CLEAN, { "content-type": "text/plain" }), "SPA shell": respondWith(shell), "too little text": respondWith("<!doctype html><p>Plans</p>"),
         "truncated markup": respondWith(CLEAN.slice(0, CLEAN.lastIndexOf("<a href") + 4)), "invalid UTF-8": respondWith(Buffer.concat([Buffer.from(CLEAN), Buffer.from([0xff])])),
-        "over core's limit": respondWith(CLEAN.replace("</body>", `<p>${"x".repeat(1_100_000)}</p></body>`)), empty: respondWith(""),
+        "over core's limit": respondWith(CLEAN.replace("</body>", `<p>${"x".repeat(core.DEFAULT_MAX_BYTES)}</p></body>`)), empty: respondWith(""),
       };
       for (const metrics of [false, true]) {
         for (const [name, respond] of Object.entries(refused)) {

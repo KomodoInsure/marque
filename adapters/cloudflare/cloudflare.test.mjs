@@ -487,9 +487,9 @@ describe("cloudflare: Workers runtime portability", () => {
     assert.deepEqual(files, [
       "adapters/cloudflare/index.mjs",
       "analytics/index.mjs", "analytics/schema.mjs", "analytics/sinks.mjs",
-      "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs",
+      "core/actions.mjs", "core/agents.mjs", "core/html.mjs", "core/index.mjs", "core/markdown.mjs", "core/negotiation.mjs", "core/optimize.mjs", "core/policy.mjs", "core/reader.mjs", "core/responsive.mjs",
     ]);
-    assert.equal(files.length, 13);
+    assert.equal(files.length, 14);
     for (const file of graph) {
       const source = readFileSync(file, "utf8");
       // A JSDoc line may name a type as import("./x.mjs").T, which loads nothing.
@@ -805,7 +805,7 @@ describe("cloudflare: optional onDecision hook", () => {
     assert.ok(code.includes("const evidence = enrolled.length > 0 ? servingEvidence(request) : null;"));
     assert.ok(code.includes("const byAccept = markdown && markdownByAccept && evidence !== null;"));
     assert.ok(code.includes("const defensive = pickSet(evidence, SERVING_EVIDENCE_KEYS);"));
-    assert.ok(code.includes("const policy = { ...(markdown ? { markdown: true } : {}), ...(byAccept ? { markdownByAccept: true } : {}), ...defensive };"));
+    assert.ok(code.includes("const policy = { ...(markdown ? { markdown: true } : {}), ...(forReaders ? { markdownForReaders: true } : {}), ...(byAccept ? { markdownByAccept: true } : {}), ...defensive };"));
     assert.match(code, /hasPolicyOptions\s*\?\s*shouldOptimize\(request,\s*enrolled,\s*policy\)\s*:\s*shouldOptimize\(request,\s*enrolled\)/);
     assert.match(code, /if\s*\(\s*!observeAgents\s*&&\s*readerFamily\([^\n]*===\s*null\s*\)\s*return\s+null;/, "legacy counting stays reader-only");
     assert.match(code, /const\s+isTimed\s*=\s*metrics\s*&&\s*tracker\s*!==\s*null;/);
@@ -4641,5 +4641,65 @@ describe("cloudflare: site-configured actions", () => {
       // Uncommented, it is still a config the offline check accepts.
       assert.ok(inspectWranglerConfig(`${toml}\n[vars]\nMARQUE_ACTIONS = '${example}'\n`).ok);
     }
+  });
+});
+
+describe("cloudflare: opt-in markdownForReaders", () => {
+  const SITE = "https://kestrel.example";
+  const MARKDOWN_TYPE = "text/markdown; charset=utf-8";
+
+  test("markdownForReaders option and MARQUE_MARKDOWN_FOR_READERS env serve Markdown to named readers without Accept: text/markdown", async () => {
+    const worker = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, siteOrigin: SITE, markdown: true, markdownForReaders: true });
+    for (const [ua, accept] of [
+      [USER_AGENTS.readers["ChatGPT-User"], "text/html,application/xhtml+xml"],
+      [USER_AGENTS.readers["Claude-User"], "*/*"],
+      [USER_AGENTS.readers["Perplexity-User"], undefined],
+    ]) {
+      const headers = accept === undefined ? {} : { accept };
+      const res = await worker.fetch(makeRequest({ path: "/pricing", ua, headers }), {});
+      assert.equal(res.headers.get("content-type"), MARKDOWN_TYPE, `${ua} ${accept}`);
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.ok(res.headers.get("vary").includes("Accept") && res.headers.get("vary").includes("User-Agent"));
+    }
+
+    // Explicit refusal (q=0) and malformed Accept fall back to compact HTML.
+    for (const accept of ["text/markdown;q=0", "text/markdown;;"]) {
+      const res = await worker.fetch(makeRequest({ path: "/pricing", ua: USER_AGENTS.readers["Claude-User"], headers: { accept } }), {});
+      assert.match(res.headers.get("content-type"), /^text\/html/, accept);
+      await assertOptimized(res, "/pricing");
+    }
+
+    // Env overrides code option both ways.
+    const disabledByEnv = await worker.fetch(
+      makeRequest({ path: "/pricing", ua: USER_AGENTS.readers["ChatGPT-User"], headers: { accept: "text/html" } }),
+      { MARQUE_MARKDOWN_FOR_READERS: "false" },
+    );
+    assert.match(disabledByEnv.headers.get("content-type"), /^text\/html/);
+
+    const envOnly = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin });
+    const enabledByEnv = await envOnly.fetch(
+      makeRequest({ path: "/pricing", ua: USER_AGENTS.readers["Claude-User"], headers: { accept: "*/*" } }),
+      { MARQUE_MARKDOWN: "true", MARQUE_MARKDOWN_FOR_READERS: "true", MARQUE_SITE_ORIGIN: SITE },
+    );
+    assert.equal(enabledByEnv.headers.get("content-type"), MARKDOWN_TYPE);
+
+    // Unnamed client with Accept: */* is still bypassed even with markdownByAccept: true.
+    const withByAccept = createWorker({ paths: ENROLLED_PATHS, upstream: fetchOrigin, siteOrigin: SITE, markdown: true, markdownForReaders: true, markdownByAccept: true });
+    const unnamed = await withByAccept.fetch(makeRequest({ path: "/pricing", ua: "curl/8.7.1", headers: { accept: "*/*" } }), {});
+    assert.equal(unnamed.headers.get("cache-control"), "public, max-age=300");
+
+    // createHandleRequest supports markdownForReaders too.
+    const handle = createHandleRequest({ paths: ENROLLED_PATHS, upstream: fetchOrigin, siteOrigin: SITE, markdown: true, markdownForReaders: true });
+    const handled = await handle(makeRequest({ path: "/pricing", ua: USER_AGENTS.readers["ChatGPT-User"], headers: { accept: "text/html" } }));
+    assert.equal(handled.headers.get("content-type"), MARKDOWN_TYPE);
+  });
+
+  test("wrangler.toml keeps MARQUE_MARKDOWN_FOR_READERS commented out and README documents it", () => {
+    const toml = readFileSync(join(here, "wrangler.toml"), "utf8");
+    const readme = readFileSync(join(here, "README.md"), "utf8");
+    assert.ok(inspectWranglerConfig(toml).ok);
+    assert.match(toml, /^# MARQUE_MARKDOWN_FOR_READERS = "true"$/m);
+    assert.ok(!toml.replace(/#.*$/gm, "").includes("MARQUE_MARKDOWN_FOR_READERS"));
+    assert.ok(readme.includes("MARQUE_MARKDOWN_FOR_READERS") && readme.includes("markdownForReaders"));
   });
 });

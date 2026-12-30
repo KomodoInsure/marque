@@ -160,7 +160,7 @@ A request is optimized only when every condition below holds, otherwise the orig
 - **Markdown.** With `markdown: true`, that options object also gets `markdown: true`. Core alone reads `Accept` and picks `text/markdown; charset=utf-8` or compact HTML. Markdown is returned as UTF-8 text, never base64, under the same rules as any other rewrite. The options are unchanged while it is off.
 - **Actions.** With `actions`, that options object also gets `actions` and `url`, see [Site actions](#site-actions). Without any, neither key is present.
 - **Timing.** With `metrics: true` and a counted request, the options also get `onProcessingStart`, see [Serving metrics](#serving-metrics). A request in the [timing](#stage-timing) sample gets that and `onTimings`.
-- **Rewrite detection.** `isRewrittenResponse(result)` requires status `200`, `cache-control` containing `private` and `no-store` without `public`, and `vary` containing `User-Agent` or `*`. On a rewrite, the handler keeps core's `cache-control` and `vary` and deletes `CDN_CACHE_HEADERS`, `expires`, `age`, `pragma`, and `set-cookie` as defense in depth. It also deletes the origin's own headers under the reserved names `x-marque`, `x-marque-*`, `x-lab`, and `x-lab-*`, so that a page looks the same whether it was just made or comes from the [page cache](#page-cache). Unrewritten responses keep them. Outside the private partition, unrewritten responses keep their original `cache-control`.
+- **Rewrite detection.** `isRewrittenResponse(result)` requires status `200`, `cache-control` containing `private` and `no-store` without `public` or `s-maxage`, and `vary` containing `User-Agent` or `*`. On a rewrite, the handler keeps core's `cache-control` and `vary` and deletes `CDN_CACHE_HEADERS`, `expires`, `age`, `pragma`, and `set-cookie` as defense in depth. It also deletes the origin's own headers under the reserved names `x-marque`, `x-marque-*`, `x-lab`, and `x-lab-*`, so that a page looks the same whether it was just made or comes from the [page cache](#page-cache). Unrewritten responses keep them. Outside the private partition, unrewritten responses keep their original `cache-control`.
 
 ### Site actions
 
@@ -259,7 +259,7 @@ Each page then goes through the real handler twice, first as it is fetched and t
 
 ### Private partition invariant
 
-When `requireServiceAuth` is `true` (every OAC deployment) or the request carries `x-marque-variant: reader` or `observe`, every response leaving the handler carries `cache-control: private, no-store` with all `CDN_CACHE_HEADERS`, `expires`, `age`, and `pragma` removed. That applies to rewrites, unoptimized fallbacks (core decline or error, ineligible origin responses, HTML over 1 MiB, malformed or `no-transform` request `Cache-Control`, non-reader user-agents, bypass headers, viewer credentials), unfollowed 3xx redirects (preserving `location`), and raw encoded pass-through bodies.
+When `requireServiceAuth` is `true` (every OAC deployment) or the request carries `x-marque-variant: reader` or `observe`, every response leaving the handler carries `cache-control: private, no-store` with all `CDN_CACHE_HEADERS`, `expires`, `age`, and `pragma` removed. That applies to rewrites, unoptimized fallbacks (core decline or error, ineligible origin responses, HTML over 2 MiB, malformed or `no-transform` request `Cache-Control`, non-reader user-agents, bypass headers, viewer credentials), unfollowed 3xx redirects (preserving `location`), and raw encoded pass-through bodies.
 
 This guarantees that an unoptimized fallback or transient failure never stores public origin HTML under the `reader` or `observe` cache partition. Only local standalone mode (`requireServiceAuth: false` with neither variant) forwards origin `Cache-Control` and CDN headers untouched.
 
@@ -276,7 +276,7 @@ Buffered Function URLs cap the serialized JSON response envelope at 6,291,456 by
 - `toLambdaResponse` measures `Buffer.byteLength(JSON.stringify(response))` and returns `502 response-too-large` (`private, no-store`) above `LAMBDA_URL_MAX_ENVELOPE_BYTES = 6_000_000`. This catches both base64 expansion (4/3 growth on binary bodies) and JSON string escaping (`"` doubling to `\"`).
 - `maxResponseBytes` defaults to 4 MiB and caps at `MAX_RESPONSE_BYTES_LIMIT = 4_500_000`.
 - A declared `Content-Length` above `maxResponseBytes` cancels the body and returns `502 response-too-large`, and chunked streams overflowing `maxResponseBytes` abort mid-stream with the same error.
-- When `maxResponseBytes` is set below 1 MiB, core receives that tighter cap. HTML between core's 1 MiB cap and `maxResponseBytes` passes through unoptimized.
+- When `maxResponseBytes` is set below 2 MiB, core receives that tighter cap. HTML between core's 2 MiB cap and `maxResponseBytes` passes through unoptimized.
 
 ## Kestrel sample site coverage
 

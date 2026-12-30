@@ -5,6 +5,8 @@
 // findings can echo operator or page input. The human summary also neutralizes
 // HTML tags and absolute URLs, and redacts credential-bearing headers.
 
+import { suggestMaxBytes } from "./transport.mjs";
+
 // ANSI CSI / OSC / single-character escapes, then any remaining C0, DEL, C1.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
@@ -87,12 +89,13 @@ export function table(title, pairs) {
 /** A titled section, or nothing when it has no lines. */
 export const section = (title, lines) => (lines.length ? [...wrap(title, "", "  "), ...lines] : []);
 
-// --- Agent (only with --accept or --markdown-by-accept)
+// --- Agent (only with --accept, --markdown-by-accept or --markdown-for-readers)
 
 function deliveryText(a) {
   if (a.deliveryMode === "markdown_only") return "markdown_only: Markdown or original HTML, never compact HTML";
   if (a.deliveryMode === "reader") {
-    return `reader: ${a.allowMarkdown && a.prefersMarkdown ? "Markdown if it converts and is smaller, else compact HTML" : "compact HTML"}`;
+    const wantsMarkdown = a.allowMarkdown && (a.markdownForReaders ? a.rejectsMarkdown === false : a.prefersMarkdown);
+    return `reader: ${wantsMarkdown ? "Markdown if it converts and is smaller, else compact HTML" : "compact HTML"}`;
   }
   return `none: original HTML (${clean(a.deliveryReason ?? "unknown")})`;
 }
@@ -113,10 +116,16 @@ const MARKDOWN_ONLY_LIMITS =
 /** The local request, who core takes it for, and what that client may be served. */
 function agentSection(a) {
   if (!a) return [];
+  const mdMode = !a.allowMarkdown
+    ? "inactive (needs --markdown)"
+    : a.rejectsMarkdown
+      ? "readers (refused by Accept)"
+      : "readers (default unless refused)";
   return table("Agent (local classification)", [
     ["Local headers", localHeadersText(a)],
     ["Identity", `${clean(a.family ?? "unknown")} (${clean(a.kind)}, ${clean(a.verification)})`],
     ["Markdown pref", a.prefersMarkdown ? "yes" : "no"],
+    ...(a.markdownForReaders ? [["Markdown mode", mdMode]] : []),
     ["Delivery", deliveryText(a)],
     ["Limits", a.deliveryMode === "markdown_only" ? MARKDOWN_ONLY_LIMITS : ""],
   ]);
@@ -206,6 +215,7 @@ const keptItems = a => [
 const removedItems = x => counted([
   [x.scripts?.length, "script"], [x.stylesCount, "style block"], [x.inlineStyleAttrsCount, "style attribute"],
   [x.stylesheetLinks?.length, "stylesheet link"], [x.preloadLinksCount, "preload"],
+  [x.responsiveHiddenCount, "responsive hidden element"],
 ]);
 
 const isRewritten = d => d?.outcome === "optimized" && d.reason !== "not_smaller";
@@ -336,7 +346,7 @@ const RESPONSE_PROBLEMS = {
   response_signed: "The response is signed and must stay intact.",
   cache_control_malformed: "Cache-Control is malformed.",
   cache_control_forbidden: "Cache-Control contains private, no-store or no-transform.",
-  cache_control_not_public: "Cache-Control lacks public. Only mark content public if it is identical for everyone.",
+  cache_control_not_public: "Cache-Control lacks public or a positive s-maxage. Only mark content public if it is identical for everyone.",
   cdn_cache_control_malformed: "A CDN cache header is malformed.",
   cdn_cache_control_forbidden: "A CDN cache header forbids rewriting.",
   content_length_invalid: "Content-Length is invalid.",
@@ -344,11 +354,30 @@ const RESPONSE_PROBLEMS = {
   body_unavailable: "There is no readable body.",
 };
 
-function otherBlockers(decision, verbose) {
+function tooLargeBlocker(decision, headers) {
+  const maxBytes = isNum(decision?.maxBytes) && decision.maxBytes > 0 ? decision.maxBytes : null;
+  const rawLen = headers?.get("content-length");
+  const parsedLen = typeof rawLen === "string" && /^\d+$/.test(rawLen) ? Number(rawLen) : null;
+  const actualBytes = Number.isSafeInteger(parsedLen) ? parsedLen : null;
+  if (maxBytes === null) return RESPONSE_PROBLEMS.too_large;
+  const suggested = suggestMaxBytes(actualBytes, maxBytes, { exact: actualBytes !== null });
+  const cap = fmtInt(maxBytes);
+  const retry =
+    suggested !== null
+      ? `; retry with --max-bytes ${suggested}.`
+      : actualBytes !== null
+        ? " and the CLI maximum."
+        : ".";
+  return actualBytes !== null
+    ? `Content-Length (${fmtInt(actualBytes)} bytes) exceeds --max-bytes (${cap} bytes)${retry}`
+    : `Content-Length exceeds --max-bytes (${cap} bytes)${retry}`;
+}
+
+function otherBlockers(decision, headers, verbose) {
   const others = list(decision?.blockers).slice(1);
   if (!others.length) return [];
   return ["Other blockers", ...others.flatMap(code => {
-    const message = RESPONSE_PROBLEMS[code] ?? clean(code);
+    const message = code === "too_large" ? tooLargeBlocker(decision, headers) : (RESPONSE_PROBLEMS[code] ?? clean(code));
     return wrap(verbose ? `${message} [${clean(code)}]` : message, "  - ", "    ");
   })];
 }
@@ -407,6 +436,7 @@ function reviewNext(r) {
   const has = (...names) => names.some(name => codes.has(name));
   const actions = joinActions([
     has("responsive_duplicate_content") && "render each section once",
+    has("responsive_pruned_unique_content") && "confirm nothing important is mobile-only or re-run with --no-prune-responsive-hidden",
     has("possible_counter_placeholder") && "put final counts in the initial HTML",
     has("css_hidden_content_revealed", "unparsed_inline_hiding_css") && "guard retired copy with --forbid-text",
     has("partial_hydration_empty_mount", "empty_app_mount") && "confirm key text with --expect-text",
@@ -446,7 +476,7 @@ export function formatHuman(r, { verbose = false } = {}) {
   const optimized = verbose && headerMap(r.optimizedHeaders);
   if (optimized) sections.push(table("Local rewrite headers (simulated preview, not deployed)", allHeaderRows(optimized)));
   sections.push(resultSection(r, headers, verbose), configuredSection(r, verbose), availabilitySection(r, verbose), assertionSection(r, verbose), ...findingSections(r, verbose));
-  sections.push(otherBlockers(r.decision, verbose));
+  sections.push(otherBlockers(r.decision, headers, verbose));
   if (list(r.questions).length) {
     sections.push(["Questions for the publisher (do not affect the verdict)", ...r.questions.flatMap(({ code, question }) =>
       wrap(clean(question) + (verbose ? ` [${clean(code)}]` : ""), "  - ", "    "))]);

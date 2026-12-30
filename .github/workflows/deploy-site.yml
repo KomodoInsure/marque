@@ -31,16 +31,26 @@ jobs:
       - name: Build Vercel prebuilt output
         env:
           SITE_ORIGIN: ${{ vars.SITE_ORIGIN }}
+          POSTHOG_SITE_ID: ${{ vars.POSTHOG_SITE_ID }}
+          POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
+          POSTHOG_TOKEN_ENV: ${{ vars.POSTHOG_TOKEN_ENV }}
         run: |
           set -euo pipefail
           if [ -z "$SITE_ORIGIN" ]; then
             echo "SITE_ORIGIN repository variable is required (e.g. https://marque-site-seven.vercel.app)" >&2
             exit 1
           fi
-          node site/build.mjs \
-            --site-origin "$SITE_ORIGIN" \
-            --vercel \
-            --out-dir "$RUNNER_TEMP/marque-site"
+          args=(--site-origin "$SITE_ORIGIN" --vercel --out-dir "$RUNNER_TEMP/marque-site")
+          if [ -n "$POSTHOG_SITE_ID" ]; then
+            args+=(
+              --analytics-posthog
+              --posthog-site-id "$POSTHOG_SITE_ID"
+              --posthog-host "${POSTHOG_HOST:-us}"
+              --posthog-token-env "${POSTHOG_TOKEN_ENV:-POSTHOG_PROJECT_TOKEN}"
+              --analytics-env production
+            )
+          fi
+          node site/build.mjs "${args[@]}"
 
       - name: Deploy prebuilt output to Vercel
         env:

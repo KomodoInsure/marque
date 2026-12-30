@@ -464,7 +464,7 @@ describe("vercel overlay: adding Marque to a full Vercel build", () => {
       middlewarePath: DEFAULT_MIDDLEWARE_PATH, paths: ["/coverage/"],
       analytics: false, analyticsHttp: false, analyticsPostHog: false, analyticsEnv: "production", previewOidcSelfAccess: false, profile: false,
       observeAgents: false, markdownByAccept: false, trustVercelVerifiedBot: false, agentIpRanges: false,
-      markdown: false, metrics: false, siteOrigin: null, routesBefore: 14, routesAfter: 16, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
+      markdown: false, markdownForReaders: false, metrics: false, siteOrigin: null, routesBefore: 14, routesAfter: 16, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
       enrolledSummary: [{
         path: "/coverage/", source: "coverage/index.html", rawBytes: Buffer.byteLength(COVERAGE), compactBytes: Buffer.byteLength(COVERAGE_COMPACT),
         responseHeaders: SECURITY_LOWER,
@@ -897,7 +897,7 @@ describe("vercel overlay: running it again", () => {
         outputDir: site.out, stateFile: site.stateFile, enabled: false, changed: true, staleState: false, middlewarePath, paths: [],
         analytics: false, analyticsHttp: false, analyticsPostHog: false, analyticsEnv: "production", previewOidcSelfAccess: false, profile: false,
         observeAgents: false, markdownByAccept: false, trustVercelVerifiedBot: false, agentIpRanges: false,
-        markdown: false, metrics: false, siteOrigin: null, routesBefore: 17, routesAfter: 14, funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
+        markdown: false, markdownForReaders: false, metrics: false, siteOrigin: null, routesBefore: 17, routesAfter: 14, funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
       });
       assert.deepEqual(readFileSync(site.configFile), readFileSync(base.site.configFile));
       assert.deepEqual(capture(site.dir), previous);
@@ -2545,7 +2545,7 @@ describe("vercel overlay: buildNativeStaticOutput", () => {
       outputDir: site.out, markerFile: site.markerFile, emitted: true, cleaned: false, changed: true, enabled: true,
       middlewarePath: DEFAULT_MIDDLEWARE_PATH, paths: ["/coverage/"], analytics: false, analyticsHttp: false, analyticsPostHog: false, analyticsEnv: "production",
       observeAgents: false, markdownByAccept: false, trustVercelVerifiedBot: false, agentIpRanges: false,
-      previewOidcSelfAccess: false, profile: false, markdown: false, metrics: false, siteOrigin: null, overrideCount: 6, routesCount: 4, crons: CRONS, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
+      previewOidcSelfAccess: false, profile: false, markdown: false, markdownForReaders: false, metrics: false, siteOrigin: null, overrideCount: 6, routesCount: 4, crons: CRONS, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES,
       enrolledSummary: [{
         path: "/coverage/", source: "coverage/index.html", rawBytes: Buffer.byteLength(COVERAGE), compactBytes: Buffer.byteLength(COVERAGE_COMPACT), responseHeaders: SECURITY_LOWER,
       }],
@@ -3449,7 +3449,7 @@ describe("vercel overlay: command line", () => {
       for (const name of [
         "output-dir", "paths", "paths-file", "off", "analytics-json", "analytics-http", "analytics-posthog", "posthog-site-id", "posthog-host",
         "posthog-token-env", "posthog-host-env", "analytics-env", "preview-oidc-self-access", "profile",
-        "markdown", "metrics", "site-origin", "middleware-path", "quiet", "help",
+        "markdown", "markdown-for-readers", "metrics", "site-origin", "middleware-path", "quiet", "help",
       ]) assert.match(result.stdout, new RegExp(`^ {2}--${name}\\b`, "m"), name);
     }
     const child = cli("--help");
@@ -3464,5 +3464,30 @@ describe("vercel overlay: command line", () => {
     mkdirSync(path.dirname(link));
     symlinkSync(OVERLAY_FILE, link);
     assert.match(node([link, "--help"], work).stdout, /^usage: /);
+  });
+
+  test("--markdown-for-readers serves Markdown to named readers without Accept: text/markdown in overlay and native builds", async () => {
+    const site = cloneSite(base.site);
+    const result = await run("--output-dir", site.out, "--paths", "/coverage/", "--markdown", "--markdown-for-readers", "--site-origin", SITE_ORIGIN);
+    assert.deepEqual([result.status, result.stderr], [0, ""]);
+    const router = await createV3Router(site, API);
+
+    for (const [ua, accept] of [
+      [USER_AGENTS.readers["ChatGPT-User"], "text/html,application/xhtml+xml"],
+      [USER_AGENTS.readers["Claude-User"], "*/*"],
+      [USER_AGENTS.readers["Perplexity-User"], undefined],
+    ]) {
+      const headers = accept === undefined ? {} : { accept };
+      const res = await ask(router, "/coverage/", { ua, headers });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers["content-type"], "text/markdown; charset=utf-8", `${ua} ${accept}`);
+    }
+    for (const accept of ["text/markdown;q=0", "text/markdown;;"]) {
+      const res = await ask(router, "/coverage/", { ua: USER_AGENTS.readers["Claude-User"], headers: { accept } });
+      assert.equal(res.status, 200);
+      assert.match(res.headers["content-type"], /^text\/html/, accept);
+    }
+    const browser = await ask(router, "/coverage/", { ua: BROWSER_UA, headers: { accept: "*/*" } });
+    assertOriginal(browser);
   });
 });

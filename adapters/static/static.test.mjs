@@ -2828,4 +2828,40 @@ describe("static: opt-in agent observation and markdownByAccept", () => {
       assert.ok(readme.includes(text), text);
     }
   });
+
+  test("markdownForReaders: named readers get Markdown for text/html and */*, compact HTML for q=0/malformed, unnamed clients stay bypassed", async () => {
+    const FOR_READERS = { markdown: true, markdownForReaders: true };
+    // selectVariant unit checks
+    assert.equal(selectVariant(get(USER_AGENTS.readers["ChatGPT-User"], { accept: "text/html" }), ENROLLED_PATHS, FOR_READERS), markdownVariantPath("/pricing"));
+    assert.equal(selectVariant(get(USER_AGENTS.readers["Claude-User"], { accept: "*/*" }), ENROLLED_PATHS, FOR_READERS), markdownVariantPath("/pricing"));
+    assert.equal(selectVariant(get(USER_AGENTS.readers["Perplexity-User"], {}), ENROLLED_PATHS, FOR_READERS), markdownVariantPath("/pricing"));
+    assert.equal(selectVariant(get(USER_AGENTS.readers["Claude-User"], { accept: "text/markdown;q=0" }), ENROLLED_PATHS, FOR_READERS), variantPath("/pricing"));
+    assert.equal(selectVariant(get(USER_AGENTS.readers["Claude-User"], { accept: "text/markdown;;" }), ENROLLED_PATHS, FOR_READERS), variantPath("/pricing"));
+    assert.equal(selectVariant(get(UNNAMED_UA, { accept: "*/*" }), ENROLLED_PATHS, { ...FOR_READERS, markdownByAccept: true }), null);
+    assert.equal(selectVariant(get(USER_AGENTS.readers["Claude-User"], { accept: "*/*", "sec-fetch-mode": "navigate" }), ENROLLED_PATHS, FOR_READERS), null);
+    assert.equal(selectVariant(get(USER_AGENTS.readers["ChatGPT-User"], { accept: "text/html" }), ENROLLED_PATHS, { markdown: false, markdownForReaders: true }), variantPath("/pricing"));
+
+    // createDirHandler & createHandleRequest end-to-end
+    await withHandlers(installed, async (handlers) => {
+      for (const [name, make] of each(handlers)) {
+        const handle = await make({ ...FOR_READERS, markdownByAccept: true });
+        for (const [ua, headers] of [
+          [USER_AGENTS.readers["ChatGPT-User"], { accept: "text/html" }],
+          [USER_AGENTS.readers["Claude-User"], { accept: "*/*" }],
+          [USER_AGENTS.readers["Perplexity-User"], {}],
+        ]) {
+          assertVariantHeaders(await handle(get(ua, headers)), { type: "text/markdown", vary: NEGOTIATED });
+        }
+        for (const accept of ["text/markdown;q=0", "text/markdown;;"]) {
+          assertVariantHeaders(await handle(get(USER_AGENTS.readers["Claude-User"], { accept })), { vary: NEGOTIATED });
+        }
+        await assertOriginal(handle, get(UNNAMED_UA, { accept: "*/*" }), `${name}: unnamed */*`);
+        await assertOriginal(handle, get(USER_AGENTS.readers["Claude-User"], { accept: "*/*", "sec-fetch-mode": "navigate" }), `${name}: nav`);
+      }
+      // Missing .md file falls back to compact HTML.
+      await rm(file(handlers.dist, "index.md"));
+      const dirHandle = await handlers.dir(FOR_READERS);
+      assertVariantHeaders(await dirHandle(get(USER_AGENTS.readers["ChatGPT-User"], { accept: "text/html" })), { vary: NEGOTIATED });
+    });
+  });
 });

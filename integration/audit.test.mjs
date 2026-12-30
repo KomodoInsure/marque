@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { AUDIT_HELP, MAX_MAX_URLS, MAX_SITEMAP_BYTES, MAX_URL_LIST_BYTES, parseSitemap, runAudit } from "../cli/audit.mjs";
 import { DEFAULT_USER_AGENT, EXIT_CODES, HELP, runCheck, runCli } from "../cli/check.mjs";
+import { DEFAULT_MAX_BYTES } from "../core/policy.mjs";
 import * as F from "./check-fixtures/pages.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -532,7 +533,7 @@ describe("exit codes and usage", () => {
       [{ "b.html": pages.r, "c.html": pages.s, "x.html": native }, "blocked"],
       [{ "b.html": pages.r, "c.html": pages.s }, "review"],
       [{ "c.html": pages.s }, "bypass"],
-      [{ "a.html": pages.p, "big.html": `${pages.p}${" ".repeat(1024 * 1024)}` }, "error"],
+      [{ "a.html": pages.p, "big.html": `${pages.p}${" ".repeat(DEFAULT_MAX_BYTES)}` }, "error"],
     ];
     for (const [files, verdict] of cases) {
       const report = await run(files);
@@ -569,9 +570,21 @@ describe("exit codes and usage", () => {
     let out = "";
     assert.equal(await runCli(["audit", "--help"], { stdout: { write: s => (out += s) } }), 0);
     assert.equal(out, AUDIT_HELP);
-    for (const option of ["--urls", "--sitemap", "--dir", "--public", "--url-origin", "--markdown", "--markdown-by-accept", "--actions", "--user-agent", "--concurrency", "--max-urls", "--timeout-ms", "--max-bytes", "--json", "--emit-paths"]) {
+    for (const option of ["--urls", "--sitemap", "--dir", "--public", "--url-origin", "--markdown", "--markdown-for-readers", "--markdown-by-accept", "--actions", "--no-prune-responsive-hidden", "--user-agent", "--concurrency", "--max-urls", "--timeout-ms", "--max-bytes", "--json", "--emit-paths"]) {
       assert.match(out, new RegExp(`^ {2}${option}\\b`, "m"));
     }
+  });
+
+  test("--no-prune-responsive-hidden disables desktop responsive pruning across audited pages", async () => {
+    const framer =
+      '<!doctype html><html><head><title>Pricing</title><style>@media(min-width:1200px){.hidden-d{display:none!important}}@media(max-width:1199px){.hidden-m{display:none!important}}</style></head>' +
+      '<body><div class="hidden-m"><h1>Plans for growing teams</h1><p>Starter costs $19 per seat, per month.</p></div>' +
+      '<div class="hidden-d"><h1>Plans for growing teams</h1><p>Starter costs $19 per seat, per month.</p></div></body></html>';
+    const root = await site({ "pricing.html": framer });
+    const pruned = await audit(["--dir", root, "--public", "--json"]);
+    assert.deepEqual([pruned.code, pruned.report.verdict, pruned.report.recommendedPaths], [0, "pass", ["/pricing"]]);
+    const unpruned = await audit(["--dir", root, "--public", "--no-prune-responsive-hidden", "--json"]);
+    assert.deepEqual([unpruned.code, unpruned.report.verdict, unpruned.report.recommendedPaths], [2, "review", []]);
   });
 });
 
@@ -607,4 +620,54 @@ test("nothing from the page, its headers or its address leaks, and output is pla
   const { out } = await audit(["--dir", root, "--public"]);
   assert.match(out, /^ {2}"\/a%1B\[31m%09b"$/m);
   assert.doesNotMatch(out, ANSI_OR_CONTROL);
+});
+
+test("audit reports 2 MiB default cap and body_too_large sizes with --max-bytes retry hint", async () => {
+  const medium = PASS_HTML.replace("</body>", `<script>/*${"x".repeat(1_800_000)}*/</script></body>`);
+  const root = await site({ "medium.html": medium });
+  const okRun = await audit(["--dir", root, "--public", "--json"], { fetch: noFetch });
+  assert.deepEqual([okRun.code, okRun.report.verdict, okRun.report.options.maxBytes], [0, "pass", DEFAULT_MAX_BYTES]);
+
+  const list = await tempFile(`${SITE}/pass\n${SITE}/big-declared\n${SITE}/big-stream\n`);
+  const fetch = async href => {
+    if (href.endsWith("/pass")) return new Response(PASS_HTML, { headers: PUBLIC });
+    if (href.endsWith("/big-declared")) {
+      return new Response("<p>x</p>", { headers: { ...PUBLIC, "content-length": "2500000" } });
+    }
+    const body = new ReadableStream({
+      pull(c) {
+        c.enqueue(new Uint8Array(600_000).fill(0x61));
+      },
+    });
+    return new Response(body, { headers: PUBLIC });
+  };
+  const json = await audit(["--urls", list, "--json"], { fetch });
+  assert.equal(json.code, EXIT_CODES.error);
+  assert.equal(json.report.options.maxBytes, 2_097_152);
+  assert.deepEqual(pageOf(json.report, "/big-declared").tooLarge, {
+    maxBytes: 2_097_152,
+    actualBytes: 2_500_000,
+    suggestedMaxBytes: 3_145_728,
+  });
+  const streamed = pageOf(json.report, "/big-stream").tooLarge;
+  assert.equal(streamed.maxBytes, 2_097_152);
+  assert.ok(streamed.bytesRead > 2_097_152);
+  assert.equal(streamed.suggestedMaxBytes, 4_194_304);
+  assert.match(json.report.nextAction, /2 pages exceeded --max-bytes \(2,097,152 bytes\); retry with --max-bytes 4194304\./);
+
+  const human = await audit(["--urls", list], { fetch });
+  assert.equal(human.code, EXIT_CODES.error);
+  assert.ok(human.out.split("\n").every(line => line.length <= 80), human.out);
+  assert.match(flat(human.out), /\/big-declared \(body_too_large, 2,500,000 bytes > 2,097,152\)/);
+  assert.match(flat(human.out), /\/big-stream \(body_too_large, read 2,\d{3},\d{3}\+ bytes > 2,097,152\)/);
+  assert.match(flat(human.out), /2 pages exceeded --max-bytes \(2,097,152 bytes\); retry with --max-bytes 4194304\./);
+});
+
+test("--markdown-for-readers reaches every check and is recorded in options", async () => {
+  const root = await site({ "pricing.html": PASS_HTML });
+  const res = await audit(["--dir", root, "--public", "--markdown", "--markdown-for-readers", "--user-agent", "ChatGPT-User/1.0", "--json"]);
+  assert.equal(res.code, 0);
+  assert.equal(res.report.options.markdown, true);
+  assert.equal(res.report.options.markdownForReaders, true);
+  assert.equal(res.report.pages[0].markdown.served, true);
 });

@@ -5,6 +5,15 @@ import { HOSTS } from "./setup-plan.mjs";
 const escapeHtml = text => String(text).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const block = ({ title, note, code }) => `<section class="snippet"><div class="snippet-head"><h3>${escapeHtml(title)}</h3></div>${note ? `<p>${escapeHtml(note)}</p>` : ""}<pre tabindex="0"><code>${escapeHtml(code.trimEnd())}</code></pre></section>`;
 
+const FORMAT_TITLES = {
+  markdown: "Markdown + compact HTML",
+  accept: "Markdown for any client that asks",
+  html: "compact HTML only",
+};
+
+/** @param {ReturnType<import("./setup-plan.mjs").buildPlan>} plan */
+export const planTitle = plan => `${plan.host.name}, ${FORMAT_TITLES[plan.choices.format]}`;
+
 /** @param {ReturnType<import("./setup-plan.mjs").buildPlan>} plan */
 export function renderPlan(plan) {
   return [

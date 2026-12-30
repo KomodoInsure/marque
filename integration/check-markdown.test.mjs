@@ -371,8 +371,8 @@ describe("--markdown: assertions", () => {
     });
     for (const [from, to, reason] of [
       ["## Actions", "## Other", "markdown_action_missing"],
-      ["- Endpoint: `GET https://kestrel.example/quote`", "- Endpoint: `GET https://kestrel.example/other`", "markdown_endpoint_changed"],
-      ["- Endpoint: `GET", "- Endpoint: `POST", "markdown_method_changed"],
+      ["Endpoint: `GET https://kestrel.example/quote`", "Endpoint: `GET https://kestrel.example/other`", "markdown_endpoint_changed"],
+      ["Endpoint: `GET", "Endpoint: `POST", "markdown_method_changed"],
       ["| `plan` |", "| `plans` |", "markdown_field_dropped"],
       ["`unknown`: Unknown", "`other`: Unknown", "markdown_values_changed"],
       ["| text | yes |", "| text | no |", "markdown_required_changed"],
@@ -394,7 +394,7 @@ describe("--markdown: assertions", () => {
       return compareMarkdownActions({ analysis, markdown }).assertions[0];
     };
     const markdown = markdownOf(html);
-    const template = "- Query template: `GET https://kestrel.example/quote?seats={seats}&src=web&src=web&src=web{&who*}`";
+    const template = "Query template: `GET https://kestrel.example/quote?seats={seats}&src=web&src=web&src=web{&who*}`";
     assert.ok(markdown.includes(template), markdown);
     assert.deepEqual([run(markdown).ok, run(markdown).reason], [true, "action_contract_kept_in_markdown"]);
     for (const [from, to, reason] of [
@@ -702,7 +702,7 @@ describe("marque measure dispatcher", () => {
     await mkdir(join(copy, "core"));
     await writeFile(join(copy, "package.json"), '{"type":"module"}');
     for (const f of ["check", "analyze", "format", "headers", "transport"]) await copyFile(join(ROOT, `cli/${f}.mjs`), join(copy, `cli/${f}.mjs`));
-    for (const f of ["index", "reader", "agents", "policy", "optimize", "html", "actions", "markdown", "negotiation"]) {
+    for (const f of ["index", "reader", "agents", "policy", "optimize", "html", "responsive", "actions", "markdown", "negotiation"]) {
       await copyFile(join(ROOT, `core/${f}.mjs`), join(copy, `core/${f}.mjs`));
     }
     const html = join(copy, "page.html");

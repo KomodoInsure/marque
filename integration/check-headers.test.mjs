@@ -275,7 +275,12 @@ describe("diagnostics in the report", () => {
           "response_set_cookie", "cache_control_not_public", "cdn_cache_control_forbidden", "too_large",
         ]);
       } else {
-        for (const label of ["Set-Cookie", "Cache-Control lacks public", "CDN cache header", "exceeds --max-bytes"]) {
+        for (const label of [
+          "Set-Cookie",
+          "Cache-Control lacks public",
+          "CDN cache header",
+          "Content-Length (25,000,000 bytes) exceeds --max-bytes (2,097,152 bytes); retry with --max-bytes 25165824.",
+        ]) {
           assert.ok(out.replace(/\s+/g, " ").includes(label), out);
         }
       }
@@ -283,6 +288,15 @@ describe("diagnostics in the report", () => {
     const fixed = await runUrl(new Response(PAGE, { headers: PUBLIC }));
     assert.equal(fixed.code, EXIT_CODES.pass);
     assert.equal(fixed.report.decision.blockers, undefined);
+
+    const sMaxAge = await runUrl(new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "s-maxage=1800, stale-while-revalidate" } }));
+    assert.equal(sMaxAge.code, EXIT_CODES.pass);
+    assert.equal(sMaxAge.report.decision.reason, "optimized");
+
+    const zero = await runUrl(new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "s-maxage=0" } }));
+    assert.equal(zero.code, EXIT_CODES.bypass);
+    assert.equal(zero.report.decision.reason, "cache_control_not_public");
+    assert.match(zero.report.nextAction, /s-maxage/);
   });
 
   const assertReport = ({ code, report }, verdict, reason, status, responseHeaders, optimizedHeaders = null) => {
@@ -393,7 +407,7 @@ describe("review guidance", () => {
   const RESPONSIVE = "render each section once and adjust its layout with CSS";
   const COUNTER = "put final counts in the initial HTML or omit counters before hydration";
   const media = {
-    css: "@media (max-width:799px){.wide{display:none}}@media (min-width:800px){.narrow{display:none}}",
+    css: "@media (pointer:coarse){.wide{display:none}}@media (pointer:fine){.narrow{display:none}}",
     body: `<div class="wide"><h2>Plans for growing teams</h2></div><div class="narrow"><h2>Plans for growing teams</h2></div>`,
   };
   const counter = { css: "", body: `<div><span data-target="120">0K</span> <span>invoices processed</span></div>` };

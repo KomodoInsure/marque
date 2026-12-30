@@ -1304,3 +1304,101 @@ test("markdownByAccept clients get form actions in Markdown or the original page
   await assertOriginal(clientRequest({ agent: null }), page(large), large, kept("unchanged", "no_change", large), "large actions", options);
   assert.equal(calls, 0, "onOriginalHtml");
 });
+
+// --- markdownForReaders ------------------------------------------------------
+
+const FOR_READERS = { markdown: true, markdownForReaders: true };
+
+test("markdownForReaders: serves Markdown directly to named readers with text/html, */*, or missing Accept", async () => {
+  for (const [agent, accept] of [
+    ["ChatGPT-User/1.0", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"],
+    ["ChatGPT-User/1.0", "text/html"],
+    ["Claude-User/1.0", "*/*"],
+    ["Perplexity-User/1.0", undefined],
+    ["Claude-User/1.0", ""],
+    ["Claude-User/1.0", "text/markdown"],
+  ]) {
+    const { result, decision } = await decide(request({ agent, accept }), page(), FOR_READERS);
+    assert.equal(decision.outcome, "optimized", `${agent} ${accept}`);
+    assert.equal(decision.format, "markdown", `${agent} ${accept}`);
+    assert.equal(result.headers.get("content-type"), "text/markdown; charset=utf-8", `${agent} ${accept}`);
+    assert.equal(result.headers.get("cache-control"), "private, no-store");
+    assert.ok(result.headers.get("vary").includes("Accept") && result.headers.get("vary").includes("User-Agent"));
+    assert.equal(await result.text(), htmlToMarkdown(optimizeHtml(PAGE), { url: URL_, originalHtml: PAGE }));
+  }
+});
+
+test("markdownForReaders: off by default and does nothing when markdown is off", async () => {
+  for (const options of [
+    { markdown: true },
+    { markdown: true, markdownForReaders: false },
+    { markdown: true, markdownForReaders: "true" },
+    { markdown: false, markdownForReaders: true },
+    { markdown: undefined, markdownForReaders: true },
+  ]) {
+    const decisions = [];
+    const req = request({ agent: "ChatGPT-User/1.0", accept: "text/html" });
+    const res = page();
+    const result = await optimize(req, res, PATHS, { ...options, onDecision: d => decisions.push(d) });
+    const [decision] = decisions;
+    assert.equal(decision.outcome, "optimized", JSON.stringify(options));
+    assert.match(result.headers.get("content-type"), /^text\/html/, JSON.stringify(options));
+    if (options.markdown === true) assert.equal(decision.format, "html");
+    else assert.equal("format" in decision, false);
+  }
+});
+
+test("markdownForReaders: respects explicit Markdown refusal (q=0) and malformed Accept by falling back to compact HTML", async () => {
+  for (const accept of [
+    "text/markdown;q=0",
+    "text/markdown;q=0, */*",
+    "text/markdown;charset=utf-8;q=0",
+    "text/*;q=0",
+    "text/html, */*;q=0",
+    "text/markdown;;",
+    'text/html; a="unclosed',
+  ]) {
+    const { result, decision } = await decide(request({ agent: "Claude-User/1.0", accept }), page(), FOR_READERS);
+    assert.equal(decision.outcome, "optimized", accept);
+    assert.equal(decision.format, "html", accept);
+    assert.match(result.headers.get("content-type"), /^text\/html/, accept);
+    assert.ok(result.headers.get("vary").includes("Accept") && result.headers.get("vary").includes("User-Agent"));
+  }
+});
+
+test("markdownForReaders: never applies to browsers, crawlers, navigation requests, or unnamed markdownByAccept clients", async () => {
+  const BOTH = { markdown: true, markdownForReaders: true, markdownByAccept: true };
+  for (const [req, reason] of [
+    [request({ agent: "Mozilla/5.0", accept: "*/*" }), "markdown_not_preferred"],
+    [request({ agent: "curl/8.7.1", accept: "*/*" }), "markdown_not_preferred"],
+    [request({ agent: "curl/8.7.1", accept: "text/html" }), "markdown_not_preferred"],
+    [request({ agent: "GPTBot/1.0", accept: "*/*" }), "markdown_not_preferred"],
+    [request({ agent: "GPTBot/1.0", accept: "text/markdown" }), "crawler_not_eligible"],
+    [request({ agent: "Claude-Agent/1.0", accept: "text/markdown" }), "interactive_agent"],
+    [request({ agent: "Claude-User/1.0", accept: "*/*", input: { "Sec-Fetch-Mode": "navigate" } }), "navigation_request"],
+    [request({ agent: "Claude-User/1.0", accept: "*/*", input: { Cookie: "s=1" } }), "unsafe_request_header"],
+  ]) {
+    await assertOriginal(req, page(), PAGE, bypass(reason), reason, BOTH);
+  }
+  // Unnamed client with explicit Accept: text/markdown still works under markdownByAccept.
+  const { decision } = await decide(request({ agent: "curl/8.7.1", accept: "text/markdown" }), page(), BOTH);
+  assert.equal(decision.format, "markdown");
+});
+
+test("markdownForReaders: falls back to compact HTML when Markdown cannot convert or is not smaller", async () => {
+  const lost = html(HEAVY, HIDDEN);
+  const { result, decision } = await decide(request({ agent: "ChatGPT-User/1.0", accept: "text/html" }), page(lost), FOR_READERS);
+  assert.equal(decision.outcome, "optimized");
+  assert.equal(decision.format, "html");
+  assert.match(result.headers.get("content-type"), /^text\/html/);
+});
+
+test("a throwing markdownForReaders getter reports runtime_error and leaves the response unread", async () => {
+  const decisions = [];
+  const options = { markdown: true, onDecision: d => decisions.push(d), get markdownForReaders() { throw new Error("s3cr3t"); } };
+  const res = page();
+  assert.equal(await optimize(request({ agent: "Claude-User/1.0", accept: "*/*" }), res, PATHS, options), res);
+  assert.equal(res.bodyUsed, false);
+  assert.equal(await res.text(), PAGE);
+  assert.deepEqual(decisions, [{ outcome: "fallback", reason: "runtime_error", bytesBefore: null, bytesAfter: null, format: null }]);
+});

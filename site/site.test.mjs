@@ -24,7 +24,7 @@ import { planEstimate } from "./lib/plan-estimate.mjs";
 import { PRESETS } from "./lib/presets.mjs";
 import { describeRemoval, markAddition } from "./lib/removed.mjs";
 import { PAGES } from "./lib/render.mjs";
-import { FORMATS, HOSTS, SINKS, buildPlan, isOrigin, isPath, normalize, planAsText, unavailable } from "./lib/setup-plan.mjs";
+import { FORMATS, HOSTS, SINKS, buildPlan, choicesFromQuery, defaultFormat, isOrigin, isPath, normalize, planAsText, queryFromChoices, unavailable } from "./lib/setup-plan.mjs";
 import { CLIENTS, actionsAfterEdit, inspectPage, readActions, serve } from "./lib/simulate.mjs";
 import { createListener, startServer } from "./server.mjs";
 import worker from "./worker.mjs";
@@ -37,6 +37,8 @@ const ACTION_PATHS = JSON.parse(readFileSync(new URL("./actions.json", import.me
 
 const BROWSER = { "user-agent": CLIENTS.browser.userAgent, accept: CLIENTS.browser.accept, "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
 const READER = { "user-agent": "Claude-User/1.0", accept: "*/*" };
+const CHATGPT_READER = { "user-agent": "ChatGPT-User/1.0", accept: "text/html,application/xhtml+xml" };
+const READER_HTML_ONLY = { "user-agent": "Claude-User/1.0", accept: "text/html, text/markdown;q=0" };
 const READER_MARKDOWN = { "user-agent": "Claude-User/1.0", accept: "text/markdown, text/html;q=0.9" };
 
 let site;
@@ -79,10 +81,10 @@ describe("what each client gets", () => {
 
   for (const path of ENROLLED_PATHS) {
     const hasAction = ACTION_PATHS.includes(path);
-    test(`Claude-User gets a strictly smaller ${path}, ${hasAction ? "with the action" : "and no action"}`, async () => {
+    test(`Claude-User and ChatGPT-User get strictly smaller Markdown on ${path}, and compact HTML when refusing Markdown, ${hasAction ? "with the action" : "and no action"}`, async () => {
       const original = await get(path, BROWSER);
 
-      const compact = await get(path, READER);
+      const compact = await get(path, READER_HTML_ONLY);
       assert.equal(compact.status, 200);
       assert.equal(compact.headers["content-type"], "text/html; charset=utf-8");
       assert.equal(compact.headers["cache-control"], "private, no-store");
@@ -91,16 +93,18 @@ describe("what each client gets", () => {
       assert.doesNotMatch(compact.body, /<style|<script(?! type="application\/ld)/);
       assert.deepEqual(extractActions(compact.body, { url: `${site.url}${path}` }).actions.map(({ endpoint, method }) => [method, endpoint]), hasAction ? [["GET", `${site.url}${ESTIMATE}`]] : []);
 
-      const markdown = await get(path, READER_MARKDOWN);
-      assert.equal(markdown.status, 200);
-      assert.equal(markdown.headers["content-type"], "text/markdown; charset=utf-8");
-      assert.equal(markdown.headers["cache-control"], "private, no-store");
-      assert.ok(markdown.bytes < compact.bytes, `${markdown.bytes} < ${compact.bytes}`);
-      const actions = parseMarkdownActions(markdown.body);
-      assert.equal(actions.length, hasAction ? 1 : 0);
-      if (!hasAction) return;
-      assert.equal(actions[0].title, "Estimate a Kestrel plan");
-      assert.equal(actions[0].endpoint, `${site.url}${ESTIMATE}`);
+      for (const readerHeaders of [READER, CHATGPT_READER, READER_MARKDOWN]) {
+        const markdown = await get(path, readerHeaders);
+        assert.equal(markdown.status, 200);
+        assert.equal(markdown.headers["content-type"], "text/markdown; charset=utf-8");
+        assert.equal(markdown.headers["cache-control"], "private, no-store");
+        assert.ok(markdown.bytes < compact.bytes, `${markdown.bytes} < ${compact.bytes}`);
+        const actions = parseMarkdownActions(markdown.body);
+        assert.equal(actions.length, hasAction ? 1 : 0);
+        if (!hasAction) continue;
+        assert.equal(actions[0].title, "Estimate a Kestrel plan");
+        assert.equal(actions[0].endpoint, `${site.url}${ESTIMATE}`);
+      }
     });
   }
 
@@ -191,9 +195,10 @@ describe("what each client gets", () => {
     const browser = await get("/pricing-demo", BROWSER);
     assert.doesNotMatch(browser.body, /<form|<input|<select|plan-estimate|calculator|estimator/i);
     assert.doesNotMatch((await get("/js/demo.mjs")).body, /plan-estimate|fetch\(|<form|<input|<select/);
-    const compact = await get("/pricing-demo", READER);
+    const compact = await get("/pricing-demo", READER_HTML_ONLY);
     assert.ok(compact.body.includes(`${site.url}${ESTIMATE}?plan={free|starter|team}`));
-    const markdown = await get("/pricing-demo", READER_MARKDOWN);
+    const markdown = await get("/pricing-demo", READER);
+    assert.equal(markdown.headers["content-type"], "text/markdown; charset=utf-8");
     const [action] = parseMarkdownActions(markdown.body);
     assert.equal(action.endpoint, `${site.url}${ESTIMATE}`);
     const quote = await get(`${ESTIMATE}?plan=team&seats=18&billing=annual`);
@@ -206,11 +211,12 @@ describe("what each client gets", () => {
     const original = await get("/", BROWSER);
     const stated = name => Number(original.body.match(new RegExp(`data-${name}="([\\d,]+)"`))[1].replaceAll(",", ""));
     assert.equal(stated("original"), original.bytes);
-    assert.equal(stated("compact"), (await get("/", READER)).bytes);
-    assert.equal(stated("markdown"), (await get("/", READER_MARKDOWN)).bytes);
-    const demo = await Promise.all([BROWSER, READER, READER_MARKDOWN].map(headers => get("/pricing-demo", headers)));
+    assert.equal(stated("compact"), (await get("/", READER_HTML_ONLY)).bytes);
+    assert.equal(stated("markdown"), (await get("/", READER)).bytes);
+    const demo = await Promise.all([BROWSER, READER_HTML_ONLY, READER].map(headers => get("/pricing-demo", headers)));
     const savings = (before, after) => Math.round(100 * (1 - after / before));
-    assert.ok(original.body.includes(`<strong>${savings(original.bytes, stated("compact"))}% smaller</strong>`));
+    assert.ok(original.body.includes(`<strong>${savings(original.bytes, stated("markdown"))}% smaller</strong>`));
+    assert.match(original.body, /id="tab-readerMarkdown"[^>]*aria-selected="true"/);
     assert.ok(original.body.includes(`${savings(demo[0].bytes, demo[2].bytes)}% smaller ·`));
     for (const { bytes } of demo) assert.ok(original.body.includes(bytes.toLocaleString("en-US")), `the page names ${bytes}`);
   });
@@ -438,7 +444,39 @@ describe("the setup configurator", () => {
     assert.equal(new Set(plans.map(({ choices }) => choices.sink)).size, 7);
     assert.deepEqual([normalize({ host: "nginx", format: "accept", sink: "posthog" }).format, normalize({ host: "nginx", format: "accept", sink: "posthog" }).sink], ["html", "jsonl"]);
     assert.equal(normalize({ host: "aws", sink: "http" }).sink, "aws");
+    assert.equal(normalize().format, "markdown");
+    assert.equal(normalize({ actions: true }).format, "markdown");
+    assert.equal(normalize({ host: "cloudflare", format: "html" }).format, "html");
+    for (const host of ["nginx", "caddy"]) {
+      assert.equal(defaultFormat(host), "html");
+      const fallback = normalize({ host });
+      assert.deepEqual([fallback.format, fallback.adjusted], ["html", []], host);
+    }
     for (const plan of plans) assert.ok(plan.caveats.length > 0 && plan.rollback && planAsText(plan).includes(plan.guide.url), label(plan));
+  });
+
+  test("query parameters default to Markdown where supported and round-trip cleanly", async () => {
+    const fromQuery = search => {
+      const plan = buildPlan(choicesFromQuery(search));
+      return { choices: plan.choices, serialized: queryFromChoices(plan.choices).toString() };
+    };
+    const empty = fromQuery("");
+    assert.deepEqual([empty.choices.host, empty.choices.format, empty.choices.actions, empty.choices.adjusted, empty.serialized], ["cloudflare", "markdown", false, [], ""]);
+    const actionsOnly = fromQuery("?actions=on");
+    assert.deepEqual([actionsOnly.choices.host, actionsOnly.choices.format, actionsOnly.choices.actions, actionsOnly.choices.adjusted, actionsOnly.serialized], ["cloudflare", "markdown", true, [], "actions=on"]);
+    const htmlOnly = fromQuery("?format=html");
+    assert.deepEqual([htmlOnly.choices.format, htmlOnly.choices.adjusted, htmlOnly.serialized], ["html", [], "format=html"]);
+    const vercelAccept = fromQuery("?host=vercel&format=accept&actions=on");
+    assert.deepEqual([vercelAccept.choices.host, vercelAccept.choices.format, vercelAccept.choices.actions, vercelAccept.choices.adjusted, vercelAccept.serialized], ["vercel", "accept", true, [], "host=vercel&format=accept&actions=on"]);
+    const nginxDefault = fromQuery("?host=nginx");
+    assert.deepEqual([nginxDefault.choices.host, nginxDefault.choices.format, nginxDefault.choices.adjusted, nginxDefault.serialized], ["nginx", "html", [], "host=nginx"]);
+    const nginxMarkdown = fromQuery("?host=nginx&format=markdown");
+    assert.equal(nginxMarkdown.choices.format, "html");
+    assert.equal(nginxMarkdown.choices.adjusted.length, 1);
+    assert.equal(nginxMarkdown.serialized, "host=nginx");
+    const setupPage = await get("/setup", BROWSER);
+    assert.match(setupPage.body, /<h2 id="plan-title"[^>]*>Cloudflare Workers, Markdown \+ compact HTML<\/h2>/);
+    assert.ok(setupPage.body.includes("MARQUE_MARKDOWN = &quot;true&quot;"));
   });
 
   test("odd input never reaches a snippet", () => {
@@ -771,8 +809,10 @@ describe("the static build", () => {
     const ask = (path, headers) => worker.fetch(new Request(`https://marque.example${path}`, { headers }), env);
     const original = await (await ask("/", { "user-agent": BROWSER["user-agent"], accept: BROWSER.accept })).text();
     assert.equal(original, (await fromDisk("index.html")).toString("utf8"));
-    const compact = await (await ask("/", READER)).text();
+    const compact = await (await ask("/", READER_HTML_ONLY)).text();
     assert.ok(compact.length < original.length && compact.includes(ESTIMATE));
+    const directMarkdown = await ask("/", READER);
+    assert.equal(directMarkdown.headers.get("content-type"), "text/markdown; charset=utf-8");
     const markdown = await ask("/pricing-demo", READER_MARKDOWN);
     assert.equal(markdown.headers.get("content-type"), "text/markdown; charset=utf-8");
     assert.match(await markdown.text(), /https:\/\/marque\.example\/api\/plan-estimate/);
@@ -786,9 +826,9 @@ describe("the static build", () => {
     }, /Run node site\/build\.mjs first/);
   });
 
-  test("the Vercel output has Marque, the action's function and clean paths", async () => {
+  test("the Vercel output has Marque, markdownForReaders, the action's function and clean paths", async () => {
     assert.deepEqual(built.overlay.paths, [...ENROLLED_PATHS]);
-    assert.ok(built.overlay.markdown && built.overlay.markdownByAccept);
+    assert.ok(built.overlay.markdown && built.overlay.markdownForReaders && built.overlay.markdownByAccept);
     assert.deepEqual(built.overlay.actions.map(({ endpointStatus }) => endpointStatus), ACTION_PATHS.map(() => "function"));
     for (const { path, rawBytes, compactBytes, markdownBytes } of built.overlay.enrolledSummary) assert.ok(markdownBytes < compactBytes && compactBytes < rawBytes, path);
     const output = join(built.vercelDir, ".vercel/output");
@@ -796,6 +836,101 @@ describe("the static build", () => {
     assert.equal(config.overrides["pricing-demo.html"].path, "pricing-demo");
     const { default: estimate } = await import(pathToFileURL(join(output, "functions/api/plan-estimate.func/index.js")));
     assert.equal((await (estimate(new Request(`https://marque.example${ESTIMATE}?plan=team&seats=10`))).json()).dueEachPeriod, 490);
+  });
+
+  test("the Vercel output supports opt-in PostHog telemetry, observeAgents, metrics, and action invocation/outcome events", async () => {
+    const phOut = join(temp, "build-posthog");
+    const phBuilt = await buildSite({
+      siteOrigin: "https://komodo-marque.vercel.app",
+      outDir: phOut,
+      vercel: true,
+      analyticsPostHog: { siteId: "komodo-marque.vercel.app", host: "us", tokenEnv: "POSTHOG_PROJECT_TOKEN" },
+      analyticsEnv: "production",
+    });
+    assert.equal(phBuilt.overlay.markdownForReaders, true);
+    assert.equal(phBuilt.overlay.observeAgents, true);
+    assert.equal(phBuilt.overlay.trustVercelVerifiedBot, true);
+    assert.equal(phBuilt.overlay.metrics, true);
+    assert.deepEqual(phBuilt.overlay.analyticsPostHog, {
+      siteId: "komodo-marque.vercel.app",
+      host: "https://us.i.posthog.com",
+      hostEnv: null,
+      tokenEnv: "POSTHOG_PROJECT_TOKEN",
+    });
+    assert.deepEqual(phBuilt.overlay.actionIds, { [ESTIMATE]: "kestrel_plan_estimate" });
+
+    const entryPath = join(phBuilt.vercelDir, ".vercel/output/functions/api/plan-estimate.func/index.js");
+    const { default: handleEstimate } = await import(`${pathToFileURL(entryPath).href}?t=${Date.now()}`);
+
+    const captured = [];
+    const origFetch = globalThis.fetch;
+    const origToken = process.env.POSTHOG_PROJECT_TOKEN;
+    const origEnv = process.env.VERCEL_ENV;
+    globalThis.fetch = async (url, init) => {
+      captured.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ status: 1 }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+      // Non-production preview sends nothing for a production build.
+      process.env.POSTHOG_PROJECT_TOKEN = "phc_test_token_1234567890";
+      process.env.VERCEL_ENV = "preview";
+      const pendingPreview = [];
+      const previewRes = handleEstimate(
+        new Request(`https://komodo-marque.vercel.app${ESTIMATE}?plan=team&seats=18&billing=annual`, { headers: { "user-agent": "Claude-User/1.0" } }),
+        { waitUntil: p => pendingPreview.push(p) },
+      );
+      assert.equal(previewRes.status, 200);
+      await Promise.all(pendingPreview);
+      assert.equal(captured.length, 0);
+
+      // Production emits invocation + outcome ("success", "unavailable", "invalid").
+      process.env.VERCEL_ENV = "production";
+      const pending = [];
+      const okRes = handleEstimate(
+        new Request(`https://komodo-marque.vercel.app${ESTIMATE}?plan=team&seats=18&billing=annual`, { headers: { "user-agent": "Claude-User/1.0" } }),
+        { waitUntil: p => pending.push(p) },
+      );
+      assert.equal(okRes.status, 200);
+      assert.equal((await okRes.json()).totalPerYear, 8820);
+
+      const unavailRes = handleEstimate(
+        new Request(`https://komodo-marque.vercel.app${ESTIMATE}?plan=starter&seats=50`, { headers: { "user-agent": "ChatGPT-User/1.0" } }),
+        { waitUntil: p => pending.push(p) },
+      );
+      assert.equal(unavailRes.status, 200);
+      assert.equal((await unavailRes.json()).available, false);
+
+      const invalidRes = handleEstimate(
+        new Request(`https://komodo-marque.vercel.app${ESTIMATE}?plan=bad&seats=0`),
+        { waitUntil: p => pending.push(p) },
+      );
+      assert.equal(invalidRes.status, 400);
+
+      await Promise.all(pending);
+      assert.equal(captured.length, 6);
+      for (const item of captured) {
+        assert.equal(item.url, "https://us.i.posthog.com/i/v0/e/");
+        assert.equal(item.body.event, "marque_action");
+        assert.equal(item.body.properties.$process_person_profile, false);
+        assert.equal(item.body.properties.marque_site, "komodo-marque.vercel.app");
+        assert.equal(item.body.properties.marque_action, "kestrel_plan_estimate");
+        assert.equal(item.body.properties.marque_page, "/pricing-demo");
+        assert.equal(item.body.properties.marque_adapter, "vercel");
+      }
+      const stages = captured.map(({ body: { properties: p } }) => [p.marque_action_stage, p.marque_reader ?? null, p.marque_action_outcome ?? null]);
+      assert.deepEqual(stages, [
+        ["invocation", "Claude-User", null],
+        ["outcome", "Claude-User", "success"],
+        ["invocation", "ChatGPT-User", null],
+        ["outcome", "ChatGPT-User", "unavailable"],
+        ["invocation", null, null],
+        ["outcome", null, "invalid"],
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origToken === undefined) delete process.env.POSTHOG_PROJECT_TOKEN; else process.env.POSTHOG_PROJECT_TOKEN = origToken;
+      if (origEnv === undefined) delete process.env.VERCEL_ENV; else process.env.VERCEL_ENV = origEnv;
+    }
   });
 
   test("replaces only its own folder, and needs an exact origin", async () => {

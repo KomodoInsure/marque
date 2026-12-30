@@ -9,7 +9,7 @@
 // Standard Request/Response only. The HTML and Markdown work is core's: nothing here parses HTML.
 import * as core from "../../core/index.mjs";
 import { inspectRequestDelivery, optimize, prepareActions, UNSAFE_REQUEST_HEADERS } from "../../core/index.mjs";
-import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
+import { prefersMarkdown as corePrefersMarkdown, rejectsMarkdown as coreRejectsMarkdown } from "../../core/negotiation.mjs";
 import { CDN_CACHE_HEADERS, parseHtmlContentType } from "../../core/policy.mjs";
 import { READER_FAMILIES } from "../../core/reader.mjs";
 import { createActionExposureRecorder, createAnalyticsCollector, isReasonForResult } from "../../analytics/index.mjs";
@@ -110,13 +110,16 @@ export function bypassReason(deliveryReason, tracker, isCfAccess = false) {
  * from another copy of `@komodoinsure/marque/cache` is used as it is, too. One that was made
  * without `markdown` is safe: Markdown requests never reach the cache.
  */
-function compactCache(cache, markdown) {
+function compactCache(cache, markdown, markdownForReaders = false) {
   if (cache === undefined || cache === null || cache === false) return null;
   if (isCompactHtmlCache(cache)) return cache;
   const proto = typeof cache === "object" ? Object.getPrototypeOf(cache) : undefined;
   if (cache === true || proto === Object.prototype || proto === null) {
     return createCompactHtmlCache({
-      absentOnlyVaryHeaders: FRAMEWORK_HEADERS, ...(cache === true ? {} : cache), ...(markdown ? { markdown: true } : {}),
+      absentOnlyVaryHeaders: FRAMEWORK_HEADERS,
+      ...(cache === true ? {} : cache),
+      ...(markdown ? { markdown: true } : {}),
+      ...(markdown && markdownForReaders ? { markdownForReaders: true } : {}),
     });
   }
   throw new TypeError("marque: cache must be false, true, an options object, or a cache instance");
@@ -237,12 +240,13 @@ const varyOnAccept = (headers) => headers.set("vary", mergeVaryHeader(headers.ge
  * @throws {TypeError} on invalid options
  */
 export function createServingExtras({
-  markdown = false, metrics = false, observeAgents = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+  markdown = false, markdownForReaders = false, metrics = false, observeAgents = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
   actions, paths, reservedPath,
 } = {}) {
-  for (const [name, value] of Object.entries({ markdown, metrics, observeAgents })) {
+  for (const [name, value] of Object.entries({ markdown, markdownForReaders, metrics, observeAgents })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
+  const forReaders = markdown && markdownForReaders;
   const origin = assertSiteOrigin(siteOrigin);
   const preparedActions = prepareSiteActions(actions, { paths, origin, reservedPath });
   const configuredActionPaths = new Set(preparedActions.actions.map((action) => action.path));
@@ -412,7 +416,12 @@ export function createServingExtras({
 
   return {
     /** Whether this request asks for Markdown. Ask only about one core accepts: no other is ever converted. */
-    wantsMarkdown: (request) => markdown && attempt(() => prefers(request.headers.get("accept"))) === true,
+    wantsMarkdown: (request, isReader = false) => {
+      if (!markdown) return false;
+      const accept = attempt(() => request.headers.get("accept"));
+      if (isReader && forReaders) return coreRejectsMarkdown(accept) === false;
+      return attempt(() => prefers(accept)) === true;
+    },
 
     /** Paused, for one request. `tracker` is null for a request that is not counted, and then nothing is timed. */
     createStopwatch: (tracker) => (metrics && tracker ? createStopwatch(nowMs ?? monotonicNow) : IDLE_STOPWATCH),
@@ -493,7 +502,7 @@ export function createServingExtras({
     async representWithActions(request, page, paths, stopwatch, { isReader, wantsMarkdown, onActionDelivery, ...about }) {
       const coreRequest = wantsMarkdown ? askingForMarkdown(request) : request;
       const version = await versionByCore(coreRequest, page, paths, stopwatch, about, {
-        actions: preparedActions, ...(wantsMarkdown ? { markdown: true } : {}), ...(isReader ? {} : { markdownByAccept: true }),
+        actions: preparedActions, ...(wantsMarkdown ? { markdown: true } : {}), ...(isReader && forReaders ? { markdownForReaders: true } : {}), ...(isReader ? {} : { markdownByAccept: true }),
         ...(onActionDelivery ? { onActionDelivery } : {}),
       });
       if (markdown && version.served) varyOnAccept(version.served.response.headers);
@@ -580,6 +589,9 @@ export function resolveTarget(requestUrl, prefix, paths) {
  *   with the compact page as Markdown, and send `Accept` in `Vary` with every rewritten response. A page
  *   that does not convert, or gets no smaller, is served as compact HTML, or as it is when there was nothing
  *   to remove. The cache holds HTML only, so each Markdown answer loads the page again.
+ * @param {boolean} [options.markdownForReaders] off by default, and nothing without `markdown`: serve Markdown
+ *   directly to the three named readers even when Accept does not ask for it, unless Accept explicitly refuses
+ *   it (`q=0`) or is malformed. Never applies to browsers, crawlers or unnamed `markdownByAccept` clients
  * @param {boolean} [options.markdownByAccept] off by default, and nothing without `markdown`: also answer other
  *   clients whose Accept header prefers Markdown, unless they may be a browser or a crawler. They get Markdown
  *   or the original page, never compact HTML, and never touch the cache. marqueRewrites() needs it too
@@ -618,7 +630,7 @@ export function resolveTarget(requestUrl, prefix, paths) {
  */
 export function createHandler({
   paths, prefix = "/api/marque", upstream, loadPage, decodedUpstream, analytics, waitUntil, cache,
-  markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
+  markdown = false, markdownForReaders = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
   getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, actionIds,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p.startsWith("/"))) {
@@ -630,7 +642,7 @@ export function createHandler({
   }
   const active = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
   const extras = createServingExtras({
-    markdown, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, paths, reservedPath: prefix,
+    markdown, markdownForReaders, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, paths, reservedPath: prefix,
   });
   const readEvidence = createServingEvidenceReader({ getAgentEvidence, trustVercelVerifiedBot: active.trustVercelVerifiedBot });
   const enrolled = Object.freeze([...paths]);
@@ -642,7 +654,7 @@ export function createHandler({
   // Each event gets the evidence its request was judged by, unless the analytics has a source of its own.
   const hasAnalyticsEvidence = observeAgents && typeof collectorOptions?.getAgentEvidence === "function";
   const sharesEvidence = observeAgents && readEvidence !== null && !hasAnalyticsEvidence;
-  const pageCache = compactCache(cache, markdown);
+  const pageCache = compactCache(cache, markdown, markdownForReaders);
 
   // The request the reader actually made: original URL and headers, no bypass marker.
   function originalRequest(request, target) {
@@ -837,7 +849,7 @@ export function createHandler({
     // crawler user-agent, ...) goes to the real app so it gets the app's real answer.
     if (passthroughOnly || !delivery.ok) return serveOriginal(visit, bypassReason(delivery.reason, tracker, isCfAccess));
     const isReader = delivery.mode === "reader";
-    const wantsMarkdown = extras.wantsMarkdown(orig);
+    const wantsMarkdown = extras.wantsMarkdown(orig, isReader);
     // Core says that it does, but a site's own `prefersMarkdown` has the last word.
     if (!isReader && !wantsMarkdown) return serveOriginal(visit, "markdown_not_preferred");
     stopwatch.pause();

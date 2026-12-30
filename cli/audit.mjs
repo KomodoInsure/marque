@@ -14,12 +14,13 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeEntities } from "../core/html.mjs";
+import { DEFAULT_MAX_BYTES } from "../core/policy.mjs";
 import { isActionSite, readConfiguredActions, redactUrlPath } from "./analyze.mjs";
 import {
   DEFAULT_TIMEOUT_MS, DEFAULT_USER_AGENT, EXIT_CODES, UsageError, buildPlan, check, loadActionsConfig, parseArgs, parseIntStrict, withSavings,
 } from "./check.mjs";
 import { change, clean, fmtInt, formatJson, plural, reviewsOf, sanitize, section, table, wrap } from "./format.mjs";
-import { DEFAULT_FILE_URL, TransportError, fetchText, loadTextFile, parseTargetUrl, readTextStream } from "./transport.mjs";
+import { DEFAULT_FILE_URL, TransportError, fetchText, loadTextFile, parseTargetUrl, readTextStream, suggestMaxBytes } from "./transport.mjs";
 
 export const DEFAULT_CONCURRENCY = 4;
 export const MAX_CONCURRENCY = 8;
@@ -58,13 +59,19 @@ Input (exactly one):
 
 Options:
   --markdown           Also check the Markdown a reader can ask for
+  --markdown-for-readers
+                       With --markdown, serve Markdown to named readers even
+                       without Accept: text/markdown
   --markdown-by-accept With --markdown, also for clients that are not named readers
   --actions <file>     JSON array of the site's configured actions
+  --no-prune-responsive-hidden
+                       Keep responsive copies hidden by width @media
+                       display:none rules (disable desktop pruning)
   --user-agent <ua>    Reader User-Agent (default "${DEFAULT_USER_AGENT}")
   --concurrency <n>    Pages checked at once, 1..${MAX_CONCURRENCY} (default ${DEFAULT_CONCURRENCY})
   --max-urls <n>       Pages checked in total, 1..${MAX_MAX_URLS} (default ${DEFAULT_MAX_URLS})
   --timeout-ms <ms>    Limit per request (default ${DEFAULT_TIMEOUT_MS})
-  --max-bytes <n>      Max bytes per page, as in marque check
+  --max-bytes <n>      Max bytes per page (default ${DEFAULT_MAX_BYTES})
   --json               JSON report on stdout
   --emit-paths         Only the JSON array of passing paths on stdout, with a
                        one-line summary on stderr (--json always includes it)
@@ -88,7 +95,9 @@ Examples:
 const VALUE_OPTIONS = new Set([
   "urls", "sitemap", "dir", "url-origin", "actions", "user-agent", "concurrency", "max-urls", "timeout-ms", "max-bytes",
 ]);
-const FLAG_OPTIONS = new Set(["public", "markdown", "markdown-by-accept", "json", "emit-paths", "help"]);
+const FLAG_OPTIONS = new Set([
+  "public", "markdown", "markdown-for-readers", "markdown-by-accept", "no-prune-responsive-hidden", "json", "emit-paths", "help",
+]);
 
 function parseOptions(argv) {
   const values = new Map();
@@ -153,7 +162,7 @@ function buildAuditPlan({ values, flags }) {
   const base = origin ?? new URL("/", DEFAULT_FILE_URL);
   const args = mode === "dir" ? ["--file=page.html", "--public", `--url=${base.href}`] : [base.href];
   for (const name of ["user-agent", "timeout-ms", "max-bytes"]) if (values.has(name)) args.push(`--${name}=${values.get(name)}`);
-  for (const name of ["markdown", "markdown-by-accept"]) if (flags.has(name)) args.push(`--${name}`);
+  for (const name of ["markdown", "markdown-for-readers", "markdown-by-accept", "no-prune-responsive-hidden"]) if (flags.has(name)) args.push(`--${name}`);
   return {
     mode,
     source: mode === "sitemap" ? parseSitemapSource(values.get("sitemap")) : values.get(mode),
@@ -430,7 +439,7 @@ const savings = (bytesBefore, after) => {
 };
 
 /** What the audit keeps of one `marque check` report: codes and counts only. */
-function summarizePage(path, report, { markdown }) {
+function summarizePage(path, report, { markdown, maxBytes }) {
   const verdict = VERDICTS.includes(report.verdict) ? report.verdict : "error";
   const rewritten = verdict === "pass" || verdict === "review" || verdict === "blocked";
   const bytesBefore = report.decision?.bytesBefore ?? null;
@@ -438,12 +447,44 @@ function summarizePage(path, report, { markdown }) {
   for (const { code, severity } of report.findings ?? []) findings.set(`${severity} ${code}`, { code, severity });
   const top = report.findings?.find(f => f.severity === "block") ?? reviewsOf(report)[0];
   const { matched, deliveredHtml, deliveredMarkdown } = report.configuredActions ?? {};
+  const isTooLarge =
+    report.error?.code === "body_too_large" ||
+    report.decision?.reason === "too_large" ||
+    report.decision?.blockers?.includes("too_large");
+  let tooLarge = null;
+  if (isTooLarge && typeof maxBytes === "number") {
+    const rawLen = report.responseHeaders?.["content-length"];
+    const parsedLen = typeof rawLen === "string" && /^\d+$/.test(rawLen) ? Number(rawLen) : null;
+    const actualBytes =
+      typeof report.error?.actualBytes === "number"
+        ? report.error.actualBytes
+        : Number.isSafeInteger(parsedLen) && parsedLen > maxBytes
+          ? parsedLen
+          : null;
+    const bytesRead =
+      typeof report.error?.bytesRead === "number"
+        ? report.error.bytesRead
+        : report.decision?.reason === "too_large" && typeof bytesBefore === "number" && bytesBefore > maxBytes
+          ? bytesBefore
+          : null;
+    const suggestedMaxBytes =
+      typeof report.error?.suggestedMaxBytes === "number"
+        ? report.error.suggestedMaxBytes
+        : suggestMaxBytes(actualBytes ?? bytesRead, maxBytes, { exact: actualBytes !== null });
+    tooLarge = {
+      maxBytes,
+      ...(actualBytes !== null && { actualBytes }),
+      ...(bytesRead !== null && { bytesRead }),
+      ...(suggestedMaxBytes !== null && { suggestedMaxBytes }),
+    };
+  }
   return {
     path,
     verdict,
     status: report.status ?? null,
     reason: rewritten ? null : (report.error?.code ?? report.decision?.reason ?? "unknown"),
     ...(report.decision?.blockers && { blockers: report.decision.blockers }),
+    ...(tooLarge && { tooLarge }),
     topFinding: top?.code ?? null,
     bytesBefore,
     html: rewritten ? savings(bytesBefore, markdown ? report.markdown.htmlBytesAfter : report.decision.bytesAfter) : null,
@@ -531,8 +572,32 @@ function overallVerdict(counts) {
   return ["error", "pass", "blocked", "review"].find(verdict => counts[verdict] > 0) ?? "bypass";
 }
 
-function nextActionFor({ counts, simulated, recommendedPaths, uncheckedPaths }) {
-  const errors = counts.error > 0 ? "Some pages could not be checked: fix those errors and re-run. " : "";
+function tooLargeGuidance(pages, maxBytes) {
+  const oversized = (pages ?? []).filter(page => page.tooLarge);
+  if (oversized.length === 0) return null;
+  const cap = fmtInt(maxBytes ?? oversized[0].tooLarge.maxBytes);
+  const suggested = oversized.reduce(
+    (max, page) => (typeof page.tooLarge.suggestedMaxBytes === "number" ? Math.max(max, page.tooLarge.suggestedMaxBytes) : max),
+    0,
+  );
+  const overCliMax = oversized.some(page => typeof page.tooLarge.suggestedMaxBytes !== "number");
+  const count = plural(oversized.length, "page");
+  if (suggested > 0 && !overCliMax) return `${count} exceeded --max-bytes (${cap} bytes); retry with --max-bytes ${suggested}.`;
+  if (suggested > 0) return `${count} exceeded --max-bytes (${cap} bytes); retry with --max-bytes ${suggested} for those under the CLI maximum.`;
+  return `${count} exceeded --max-bytes (${cap} bytes) and the CLI maximum.`;
+}
+
+function nextActionFor({ counts, simulated, recommendedPaths, uncheckedPaths, pages, options }) {
+  const tooLarge = tooLargeGuidance(pages, options?.maxBytes);
+  const otherErrors = (pages ?? []).filter(page => page.verdict === "error" && !page.tooLarge).length;
+  let errors = "";
+  if (counts.error > 0) {
+    if (tooLarge && otherErrors === 0) errors = `${tooLarge} `;
+    else if (tooLarge) errors = `Some pages could not be checked: ${tooLarge} Fix the other errors and re-run. `;
+    else errors = "Some pages could not be checked: fix those errors and re-run. ";
+  } else if (tooLarge) {
+    errors = `${tooLarge} `;
+  }
   if (recommendedPaths.length === 0 && uncheckedPaths > 0) return `${errors}Nothing to enroll yet: raise --max-urls or audit one origin at a time, so that every page with a path is checked.`;
   if (recommendedPaths.length === 0) return `${errors}Nothing to enroll yet: run marque check on a page to see what holds it back.`;
   const confirm = simulated
@@ -554,7 +619,7 @@ async function runPlan(plan, io) {
     if (!(err instanceof TransportError)) throw err;
     return { ...report, error: { code: err.code, message: err.message }, nextAction: "Nothing was audited: fix the error above and re-run." };
   }
-  const { markdown, markdownByAccept } = plan.page;
+  const { markdown, markdownForReaders, markdownByAccept } = plan.page;
   const results = await mapLimit(pages, plan.concurrency, page => auditPage(plan, page, actions, io));
   const summaries = results.map(({ summary }) => summary).sort(rankPages);
   const counts = Object.fromEntries(VERDICTS.map(verdict => [verdict, summaries.filter(page => page.verdict === verdict).length]));
@@ -562,7 +627,7 @@ async function runPlan(plan, io) {
   Object.assign(report, {
     verdict,
     exitCode: EXIT_CODES[verdict],
-    options: { markdown, markdownByAccept, actions: actions !== undefined, concurrency: plan.concurrency, maxUrls: plan.maxUrls },
+    options: { markdown, markdownForReaders, markdownByAccept, actions: actions !== undefined, concurrency: plan.concurrency, maxUrls: plan.maxUrls, maxBytes: plan.page.maxBytes },
     counts,
     totals: {
       rewritten: totalsOf(summaries, markdown),
@@ -632,15 +697,28 @@ function totalsSection({ rewritten, passing }) {
   return table("Decoded bytes, before -> after", [...rows(rewritten, "rewritten"), ...rows(passing, "passing")]);
 }
 
+function pageNote(page) {
+  const why = page.blockers?.join(", ") ?? page.reason ?? page.topFinding;
+  if (!why) return [];
+  if (!page.tooLarge) return [`(${clean(why)})`];
+  const { actualBytes, bytesRead, maxBytes } = page.tooLarge;
+  const detail =
+    typeof actualBytes === "number"
+      ? `${fmtInt(actualBytes)} bytes > ${fmtInt(maxBytes)}`
+      : typeof bytesRead === "number"
+        ? `read ${fmtInt(bytesRead)}+ bytes > ${fmtInt(maxBytes)}`
+        : `cap ${fmtInt(maxBytes)}`;
+  return `(${clean(why)}, ${detail})`.split(" ");
+}
+
 function pagesSection(pages, markdown) {
   const row = (verdict, html, md) => `  ${verdict.padEnd(9)}${html.padEnd(9)}${markdown ? md.padEnd(10) : ""}`;
   return [
     "Pages (most bytes saved first)",
     `${row("Verdict", "HTML", "Markdown")}Path`,
     ...pages.flatMap(page => {
-      const why = page.blockers?.join(", ") ?? page.reason ?? page.topFinding;
       const first = row(page.verdict, percent(page.html), percent(page.markdown));
-      return wrap([clean(page.path), ...(why ? [`(${clean(why)})`] : [])], first, `${" ".repeat(first.length)}  `);
+      return wrap([clean(page.path), ...pageNote(page)], first, `${" ".repeat(first.length)}  `);
     }),
   ];
 }

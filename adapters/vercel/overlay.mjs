@@ -641,6 +641,8 @@ function removeOverlay(output, { baseConfigBytes, priorConfigBytes, previousFunc
  * @param {boolean} [options.observeAgents] route every agent core knows to the function, so that events can say which
  *   agent made a request. No response changes. With every kind of analytics off it does nothing, and the summary's
  *   `observeAgents` is false
+ * @param {boolean} [options.markdownForReaders] with `markdown`, serve Markdown directly to the three named readers
+ *   even when Accept does not ask for it, unless Accept refuses it (`q=0`) or is malformed
  * @param {boolean} [options.markdownByAccept] with `markdown`, also route requests whose Accept header names text/markdown
  * @param {boolean} [options.trustVercelVerifiedBot] with `observeAgents`, take the word of Vercel's request headers for
  *   which bot it verified. Only for a deployment that Vercel itself serves
@@ -664,7 +666,7 @@ function removeOverlay(output, { baseConfigBytes, priorConfigBytes, previousFunc
  */
 export async function overlayBuildOutput({
   outputDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
-  previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null, observeAgents = false,
+  previewOidcSelfAccess = false, profile = false, markdown = false, markdownForReaders = false, metrics = false, siteOrigin = null, observeAgents = false,
   markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, actions, actionIds, middlewarePath = DEFAULT_MIDDLEWARE_PATH, quiet = false,
 } = {}) {
   if (typeof outputDir !== "string" || outputDir === "") throw new TypeError("marque: outputDir is required");
@@ -673,7 +675,7 @@ export async function overlayBuildOutput({
   const resolvedAnalyticsEnv = analyticsEnv === undefined ? "production" : analyticsEnv;
   if (!EVENT_ENVIRONMENTS.includes(resolvedAnalyticsEnv)) throw new TypeError(`marque: analyticsEnv must be one of ${EVENT_ENVIRONMENTS.join(", ")}`);
   assertMiddlewarePath(middlewarePath);
-  for (const [name, value] of Object.entries({ previewOidcSelfAccess, markdown, metrics })) {
+  for (const [name, value] of Object.entries({ previewOidcSelfAccess, markdown, markdownForReaders, metrics })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
   const origin = assertSiteOrigin(siteOrigin);
@@ -700,12 +702,12 @@ export async function overlayBuildOutput({
     analytics: enabled && analytics === true, analyticsHttp: enabled && analyticsHttp === true,
     analyticsPostHog: enabled && posthog !== null ? { ...posthog } : false, analyticsEnv: resolvedAnalyticsEnv,
     previewOidcSelfAccess: enabled && previewOidcSelfAccess, profile: enabled && profile === true,
-    markdown: enabled && markdown, metrics: enabled && isMeasured, siteOrigin: origin, ...summarizeObservation(observation, enabled), routesBefore, routesAfter: routesBefore,
+    markdown: enabled && markdown, markdownForReaders: enabled && markdown && markdownForReaders, metrics: enabled && isMeasured, siteOrigin: origin, ...summarizeObservation(observation, enabled), routesBefore, routesAfter: routesBefore,
     funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
   };
   const finish = (changes) => {
     Object.assign(summary, changes);
-    if (!quiet) console.log(describeOverlay(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
+    if (!quiet) console.log(describeOverlay(summary, { markdownForReaders, metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
     return summary;
   };
 
@@ -777,7 +779,7 @@ export async function overlayBuildOutput({
   }
   const bundle = createFunctionBundle({
     pages, responseHeaders, markdownHeaders, analytics: analytics === true, analyticsHttp: analyticsHttp === true, analyticsPostHog: posthog,
-    analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, previewOidcSelfAccess, markdown, metrics: isMeasured, ...observation.options, deliveredActions, actionIds: ids,
+    analyticsEnv: resolvedAnalyticsEnv, profile: profile === true, previewOidcSelfAccess, markdown, markdownForReaders, metrics: isMeasured, ...observation.options, deliveredActions, actionIds: ids,
     middlewarePath, generator: "adapters/vercel/overlay.mjs",
   });
 
@@ -1037,6 +1039,7 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
  * @param {boolean} [options.previewOidcSelfAccess]
  * @param {boolean} [options.profile]
  * @param {boolean} [options.markdown]
+ * @param {boolean} [options.markdownForReaders]
  * @param {boolean} [options.metrics]
  * @param {string | null} [options.siteOrigin]
  * @param {boolean} [options.observeAgents]
@@ -1058,13 +1061,13 @@ function replaceNativeOutput({ vercelDir, outputDir, markerFile }, { hadOutput, 
  */
 export async function buildNativeStaticOutput({
   siteDir, staticDir, paths = [], enabled = true, analytics = false, analyticsHttp = false, analyticsPostHog = false, analyticsEnv,
-  previewOidcSelfAccess = false, profile = false, markdown = false, metrics = false, siteOrigin = null, observeAgents = false,
+  previewOidcSelfAccess = false, profile = false, markdown = false, markdownForReaders = false, metrics = false, siteOrigin = null, observeAgents = false,
   markdownByAccept = false, trustVercelVerifiedBot = false, agentIpRanges = null, actions, actionIds, middlewarePath = DEFAULT_MIDDLEWARE_PATH, headerRules = [], assetRoutes = [], crons = [], quiet = false,
 } = {}) {
   for (const [name, dir] of Object.entries({ siteDir, staticDir })) {
     if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new TypeError(`marque: ${name} must be an absolute path`);
   }
-  for (const [name, value] of Object.entries({ enabled, analytics, analyticsHttp, previewOidcSelfAccess, profile, markdown, metrics, quiet })) {
+  for (const [name, value] of Object.entries({ enabled, analytics, analyticsHttp, previewOidcSelfAccess, profile, markdown, markdownForReaders, metrics, quiet })) {
     if (typeof value !== "boolean") throw new TypeError(`marque: ${name} must be true or false`);
   }
   const origin = assertSiteOrigin(siteOrigin);
@@ -1096,14 +1099,14 @@ export async function buildNativeStaticOutput({
     analytics: enabled && analytics, analyticsHttp: enabled && analyticsHttp,
     analyticsPostHog: enabled && posthog !== null ? { ...posthog } : false, analyticsEnv: resolvedAnalyticsEnv,
     previewOidcSelfAccess: enabled && previewOidcSelfAccess, profile: enabled && profile,
-    markdown: enabled && markdown, metrics: enabled && hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog }), siteOrigin: origin,
+    markdown: enabled && markdown, markdownForReaders: enabled && markdown && markdownForReaders, metrics: enabled && hasActiveMetrics({ metrics, analytics, analyticsHttp, analyticsPostHog: posthog }), siteOrigin: origin,
     ...summarizeObservation(observation, enabled),
     overrideCount: 0, routesCount: 0, crons: checkedCrons,
     funcBytes: 0, funcGzipBytes: 0, edgeLimitBytes: EDGE_BUNDLE_LIMIT_BYTES, enrolledSummary: [],
   };
   const finish = (changes) => {
     Object.assign(summary, changes);
-    if (!quiet) console.log(describeNative(summary, { metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
+    if (!quiet) console.log(describeNative(summary, { markdownForReaders, metrics, observeAgents, markdownByAccept, trustVercelVerifiedBot, agentIpRanges, actionIds: ids }));
     return summary;
   };
 
@@ -1160,7 +1163,7 @@ export async function buildNativeStaticOutput({
       writeFileSync(stagedConfig, `${json({ version: 3, routes: [...assets, ...siteHeaders, filesystem], overrides, crons: [] })}\n`);
       overlay = await overlayBuildOutput({
         outputDir: staged, paths: enrolled, analytics, analyticsHttp, analyticsPostHog: posthog, analyticsEnv: resolvedAnalyticsEnv,
-        previewOidcSelfAccess, profile, markdown, metrics, siteOrigin: origin, ...observation.options, actions: prepared, actionIds: ids, middlewarePath, quiet: true,
+        previewOidcSelfAccess, profile, markdown, markdownForReaders, metrics, siteOrigin: origin, ...observation.options, actions: prepared, actionIds: ids, middlewarePath, quiet: true,
       });
       routes = withoutSiteHeaders(parseConfig(readFileSync(stagedConfig)).routes, {
         middlewarePath, assets, siteHeaders, enrolled, filesystem, signalOptions: observation.signals,
@@ -1264,6 +1267,8 @@ ${POSTHOG_USAGE}
 ${ACTIONS_USAGE}
   --observe-agents         let analytics events say which known agent made a request (off by default). Routes those
                            agents to the function. No response changes. Without analytics this has no effect
+  --markdown-for-readers   with --markdown, serve Markdown directly to the three named readers even when
+                           Accept does not ask for text/markdown, unless Accept refuses it with q=0 (off by default)
   --markdown-by-accept     with --markdown, also route requests whose Accept header names text/markdown (off by default)
   --trust-vercel-verified-bot
                            with --observe-agents, take the word of Vercel's request headers for which bot it verified
@@ -1277,7 +1282,7 @@ const FLAGS = {
   "analytics-json": { type: "boolean" }, "analytics-http": { type: "boolean" }, "analytics-env": { type: "string" }, ...POSTHOG_FLAGS,
   "preview-oidc-self-access": { type: "boolean" }, profile: { type: "boolean" }, markdown: { type: "boolean" },
   metrics: { type: "boolean" }, "site-origin": { type: "string" }, actions: { type: "string" }, "action-ids": { type: "string" }, "middleware-path": { type: "string" },
-  "observe-agents": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
+  "observe-agents": { type: "boolean" }, "markdown-for-readers": { type: "boolean" }, "markdown-by-accept": { type: "boolean" }, "trust-vercel-verified-bot": { type: "boolean" },
   quiet: { type: "boolean" }, help: { type: "boolean", short: "h" },
 };
 
@@ -1331,6 +1336,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       previewOidcSelfAccess: flags["preview-oidc-self-access"],
       profile: flags.profile,
       markdown: flags.markdown,
+      markdownForReaders: flags["markdown-for-readers"],
       metrics: flags.metrics,
       siteOrigin: flags["site-origin"],
       actions,
@@ -1342,7 +1348,7 @@ export async function main(argv = process.argv.slice(2), log = console) {
       quiet: true,
     });
     if (!flags.quiet) log.log(describeOverlay(summary, {
-      metrics: flags.metrics, observeAgents: flags["observe-agents"], markdownByAccept: flags["markdown-by-accept"],
+      markdownForReaders: flags["markdown-for-readers"], metrics: flags.metrics, observeAgents: flags["observe-agents"], markdownByAccept: flags["markdown-by-accept"],
       trustVercelVerifiedBot: flags["trust-vercel-verified-bot"], actionIds: resolveActionIds(actionIds),
     }));
     return 0;

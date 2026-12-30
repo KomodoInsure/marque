@@ -126,7 +126,16 @@ test("unsupported requests and responses pass through unchanged", async () => {
     { output: { "Cache-Control": "public, no-store" } },
     { output: { "Cache-Control": "public, no-transform" } },
     { output: { "Cache-Control": "max-age=60" } },
-    { output: { "Cache-Control": "s-maxage=60, publicity" } },
+    { output: { "Cache-Control": "max-age=60, publicity" } },
+    { output: { "Cache-Control": "s-maxage=0, publicity" } },
+    { output: { "Cache-Control": "s-maxage=00" } },
+    { output: { "Cache-Control": "s-maxage=abc" } },
+    { output: { "Cache-Control": 's-maxage="60"' } },
+    { output: { "Cache-Control": 's-maxage="60"x' } },
+    { output: { "Cache-Control": "s-maxage=60, private" } },
+    { output: { "Cache-Control": "s-maxage=60, no-store" } },
+    { output: { "Cache-Control": "s-maxage=60, no-transform" } },
+    { output: { "Cache-Control": "s-maxage=60, s-maxage=0" } },
     { output: { "Cache-Control": "" } },
     { output: { "Content-Type": "application/json" } },
     { output: { "Content-Type": "text/plain" } },
@@ -201,7 +210,16 @@ test("a non-UTF-8 <meta charset> without a header charset passes through", async
 });
 
 test("Cache-Control parsing is case-insensitive and directive based", async () => {
-  for (const policy of ["PUBLIC, max-age=60", "max-age=60,public", "public", 's-maxage=60, public, stale-while-revalidate=30', 'public, no-cache="a, private"']) {
+  for (const policy of [
+    "PUBLIC, max-age=60",
+    "max-age=60,public",
+    "public",
+    "s-maxage=1800, stale-while-revalidate",
+    "s-maxage=1",
+    "S-MAXAGE=60, max-age=0",
+    "s-maxage=60, public, stale-while-revalidate=30",
+    'public, no-cache="a, private"',
+  ]) {
     const result = await run({ output: { "Cache-Control": policy } });
     assert.equal(result.headers.get("cache-control"), "private, no-store", policy);
   }
@@ -337,8 +355,12 @@ test("streamed bodies within maxBytes are rewritten", async () => {
   assert.ok(!text.includes("/app.js"));
 });
 
-test("default limit is 1 MiB", async () => {
-  const big = html.replace("</main>", `<p>${"x".repeat(1_048_576)}</p></main>`);
+test("default limit is 2 MiB", async () => {
+  const overOneMib = html.replace("</main>", `<p>${"x".repeat(1_500_000)}</p></main>`);
+  const rewritten = await optimize(request(), page({ body: overOneMib }), PATHS);
+  assert.equal(rewritten.headers.get("cache-control"), "private, no-store");
+  assert.ok(!(await rewritten.text()).includes("/app.js"));
+  const big = html.replace("</main>", `<p>${"x".repeat(2_097_152)}</p></main>`);
   await assertPassthrough(request(), page({ body: big }), big);
   await assertPassthrough(request(), streamResponse([big]), big);
 });
@@ -677,7 +699,7 @@ test("undecoded gzip/zstd/Brotli streams are abandoned on the first chunk, not b
     assert.equal(result, response, label);
     assert.equal(result.bodyUsed, false, label);
     // One chunk consumed; response.clone()'s tee reads at most one chunk ahead
-    // on its own. Buffering to the 1 MiB default would take 256+ pulls.
+    // on its own. Buffering to the 2 MiB default would take 512+ pulls.
     assert.ok(pulls <= 2, `${label}: ${pulls} pulls`);
     await result.body.cancel();
   }
@@ -733,9 +755,9 @@ test("auto-decoded fetch() responses that keep Content-Encoding: gzip or br are 
 
 test("an auto-decoded body that expands past maxBytes passes through unread", async () => {
   for (const encoding of ["gzip", "br"]) {
-    const big = html.replace("</main>", `<p>${"x".repeat(1_048_576)}</p></main>`);
+    const big = html.replace("</main>", `<p>${"x".repeat(2_097_152)}</p></main>`);
     const { response, encodedLength } = await fetchEncoded(encoding, big);
-    assert.ok(encodedLength < 1_048_576, "compressed size is under the limit");
+    assert.ok(encodedLength < 2_097_152, "compressed size is under the limit");
     const result = await optimize(request(), response, PATHS);
     assert.equal(result, response, encoding);
     assert.equal(result.bodyUsed, false);

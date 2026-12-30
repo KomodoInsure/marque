@@ -79,10 +79,12 @@ every assertion holds and nothing needs review.
 | `--url <http(s)-url>` | File mode only. Virtual URL used for path and canonical resolution, never fetched. Default `https://example.invalid/check` |
 | `--user-agent <ua>` | Reader User-Agent. Default `Claude-User/1.0` |
 | `--timeout-ms <ms>` | URL fetch timeout, `100..60000`, default `10000` |
-| `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (1 MiB) |
+| `--max-bytes <n>` | Response cap. Default `core.DEFAULT_MAX_BYTES` (2 MiB) |
 | `--markdown` | Checks what a reader that asks for Markdown would get (see [Markdown](#markdown)) |
+| `--markdown-for-readers` | With `--markdown`, turns on core's `markdownForReaders` so named readers get Markdown even without `Accept: text/markdown` (unless their `Accept` refuses it with `q=0` or is malformed) |
 | `--accept <value>` | File mode only. Simulates the client's `Accept` header, in place of the one `--markdown` implies. Never sent anywhere, and never echoed in the report (see [Other agents](#other-agents)) |
 | `--actions <file>` | JSON array of your site's configured actions. Adds those for this path, checks that they arrive and says [how early](#how-early-an-action-is-complete) (see [Configured actions](#configured-actions)) |
+| `--no-prune-responsive-hidden` | Disables default pruning of elements hidden at desktop width (`1440px`) by pure viewport-width `@media` `display: none` rules in inline `<style>` blocks |
 | `--markdown-by-accept` | Turns on core's `markdownByAccept`. Needs `--markdown` to serve Markdown to a client that is not a named reader (see [Other agents](#other-agents)) |
 | `--expect-text <text>` | Text that must survive the rewrite. Matches any substring of the visible text after the rewrite, with whitespace normalized |
 | `--forbid-text <text>` | Text that must not appear after the rewrite. Matches any substring of the visible text, with whitespace normalized. Best for unambiguous retired copy, because a short value can match inside another number or phrase |
@@ -125,10 +127,14 @@ marque check --file ./pricing.html --public --markdown --preview-out ./pricing.m
 ```
 
 With `--markdown`, the check asks core for the page as a reader sending
-`Accept: text/markdown` would, with core's `markdown` option on. The conversion
-runs locally: URL mode still sends the same single `GET` with only a
-`User-Agent`. It doesn't show that your adapter has the `markdown` option on. To
-see what a live page serves, use [`marque measure`](#marque-measure).
+`Accept: text/markdown` would, with core's `markdown` option on. Add
+`--markdown-for-readers` to check core's `markdownForReaders: true` mode, where
+named readers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`) receive Markdown
+even without `Accept: text/markdown` (for example with `--accept "text/html"` or
+`--accept "*/*"`) unless `Accept` explicitly refuses Markdown (`text/markdown;q=0`)
+or is malformed. The conversion runs locally: URL mode still sends the same single
+`GET` with only a `User-Agent`. It doesn't show that your adapter has the `markdown`
+option on. To see what a live page serves, use [`marque measure`](#marque-measure).
 
 - **Sizes.** The report shows the Markdown and the compact HTML, each compared
   with the original page.
@@ -597,9 +603,11 @@ example after Brotli. `HTML bytes` (`bytesBefore` and `bytesAfter`) counts
 decoded HTML, so the two numbers aren't comparable.
 
 `removedAssets` covers removed scripts, `<style>` blocks (`stylesCount`),
-inline `style` attributes (`inlineStyleAttrsCount`), stylesheet links and
-preload links. The human `Removed` line shows the `<style>` count as
-`style blocks` and leaves out anything with a zero count. Inline `style`
+inline `style` attributes (`inlineStyleAttrsCount`), stylesheet links,
+preload links, and pruned responsive-hidden elements (`responsiveHiddenCount`,
+present when greater than zero). The human `Removed` line shows the `<style>`
+count as `style blocks`, pruned responsive elements as `responsive hidden
+elements`, and leaves out anything with a zero count. Inline `style`
 attributes appear only as a count, and their values are never printed.
 
 `decision` is core's own `onDecision` snapshot (`source: "core"`), passed
@@ -695,13 +703,17 @@ general CSS warning when a more specific one covers it. Every finding and its co
 `--verbose` and `--json`.
 
 - `review` / `responsive_duplicate_content`: the same headings appear more than
-  once, or the same blocks of text do when no headings repeat. The page probably
-  ships separate desktop, tablet and mobile copies and hides the extras with
-  CSS. Marque strips stylesheets and scripts from the compact page, so a reader
-  may see every copy. Marque doesn't evaluate layout CSS, and the copies can
-  differ, so it never guesses which one to keep or deletes any. Fix it at the
-  source: put one copy of each section's content in the HTML, and use CSS to
-  style that copy into a different layout for each screen size.
+  once, or the same blocks of text do when no headings repeat. The page ships
+  separate responsive copies hidden by CSS that Marque did not prune (for
+  example non-width `@media`, complex selectors, `visibility: hidden`, or when
+  `--no-prune-responsive-hidden` is set). Fix it at the source: put one copy
+  of each section's content in the HTML, and use CSS to style that copy into a
+  different layout for each screen size.
+- `review` / `responsive_pruned_unique_content`: elements pruned at desktop
+  width (`1440px`) by pure viewport-width `@media` `display: none` rules
+  contained unique prices/figures, links, or substantial text absent from the
+  kept desktop output. Verify nothing important is mobile-only, or re-run with
+  `--no-prune-responsive-hidden`.
 - `review` / `possible_counter_placeholder`: the server HTML holds a zero such
   as `0K` where a script probably animates up to the real number. Marque strips
   that script from the compact page, so a reader may see the initial zero.
@@ -723,7 +735,10 @@ general CSS warning when a more specific one covers it. Every finding and its co
   styles are removed. Rules that can't hide any of the page's text are not
   reported: those for print, for a pseudo-element such as `::before` or a
   scrollbar, and those for an element whose classes, ids and attributes appear
-  nowhere on the page. Simple rules (`.x`, `#x`, `p.x`, `p#x`) are evaluated:
+  nowhere on the page. Pure viewport-width `@media` `display: none` blocks with
+  simple single selectors (`.class`, `#id`, `tag`) that Marque deterministically
+  evaluated at `1440px` are not reported unless `--no-prune-responsive-hidden`
+  is passed. Simple top-level rules (`.x`, `#x`, `p.x`, `p#x`) are evaluated:
   `!important`, then specificity, then order decide which one applies, so a tab
   hidden by `.pane` counts as shown if a later `.active` sets `display: block`.
   A rule that sets `display` to `var()` or an unknown value never shows anything.
@@ -804,7 +819,7 @@ enroll the one that answers `200`.
 | Option | Notes |
 |---|---|
 | `--url-origin <origin>` | `--dir` only. The site's public origin, such as `https://example.com`. Never fetched. Needed with `--actions`, and then it must be `https:`, or `http:` on a loopback host |
-| `--markdown`, `--markdown-by-accept`, `--user-agent <ua>`, `--timeout-ms <ms>`, `--max-bytes <n>` | As in [`marque check`](#options), for every page. The timeout also covers fetching the sitemap |
+| `--markdown`, `--markdown-for-readers`, `--markdown-by-accept`, `--user-agent <ua>`, `--timeout-ms <ms>`, `--max-bytes <n>` | As in [`marque check`](#options), for every page. The timeout also covers fetching the sitemap |
 | `--actions <file>` | The site's [configured actions](#configured-actions), read once. A refused file stops the audit before any request. A page that is itself an action's endpoint is an `error` (`page_is_action_endpoint`), and so is a live page that has an action but is on plain `http:` (`actions_need_https`). The report counts the entries that match no audited page and gives their positions, from 0 |
 | `--concurrency <n>` | Pages checked at once, `1..8`, default `4` |
 | `--max-urls <n>` | Pages checked in total, `1..200`, default `50` |

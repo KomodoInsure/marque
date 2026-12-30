@@ -59,6 +59,9 @@ function analyticsOptions(analytics) {
  *   with the compact page as Markdown, and send `Accept` in `Vary` with every compact response. A page that
  *   does not convert, or gets no smaller, is served as compact HTML, or by the static file when there was
  *   nothing to remove
+ * @param {boolean} [options.markdownForReaders] off by default, and nothing without `markdown`: serve Markdown
+ *   directly to the three named readers even when Accept does not ask for it, unless Accept explicitly refuses
+ *   it (`q=0`) or is malformed
  * @param {boolean} [options.markdownByAccept] off by default, and nothing without `markdown`: also answer other
  *   clients whose Accept header prefers Markdown, unless they may be a browser or a crawler. They get Markdown,
  *   or the static file, never compact HTML. The routes must bring their requests here
@@ -96,7 +99,7 @@ function analyticsOptions(analytics) {
  */
 export function createMiddleware({
   paths, loadPage, analytics, waitUntil, internalPath = `/${DEFAULT_MIDDLEWARE_PATH}`, responseHeaders,
-  markdown = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
+  markdown = false, markdownForReaders = false, markdownByAccept = false, observeAgents = false, trustVercelVerifiedBot = false,
   getAgentEvidence = null, metrics = false, siteOrigin = null, nowMs, readRegion, htmlToMarkdown, prefersMarkdown, actions, actionIds,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) throw new TypeError("marque: createMiddleware needs a non-empty array of exact paths");
@@ -113,7 +116,7 @@ export function createMiddleware({
 
   const active = assertObservationOptions({ markdown, markdownByAccept, observeAgents, trustVercelVerifiedBot });
   const extras = createServingExtras({
-    markdown, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
+    markdown, markdownForReaders, metrics, observeAgents, siteOrigin, nowMs, readRegion, htmlToMarkdown, prefersMarkdown,
     actions, paths: enrolled, reservedPath: internalPath,
   });
   const headersFor = new Map(enrolled.map((path) =>
@@ -197,7 +200,7 @@ export function createMiddleware({
     // Nothing sent from here has a validator, so only the static file can answer a conditional request.
     if (hasConditionalHeader(request)) return continueBecause("request_bypass");
     const isReader = delivery.mode === "reader";
-    const wantsMarkdown = extras.wantsMarkdown(request);
+    const wantsMarkdown = extras.wantsMarkdown(request, isReader);
     // Core says that it does, but a site's own `prefersMarkdown` has the last word.
     if (!isReader && !wantsMarkdown) return continueBecause("markdown_not_preferred");
     stopwatch.pause();

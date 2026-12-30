@@ -15,7 +15,7 @@ const REASONS = {
   markdown_unavailable: "This client may only get Markdown, and the page has no smaller Markdown version.",
   markdown_not_preferred: "This client didn't ask for Markdown.",
   empty_body: "There is no page yet.",
-  too_large: "The page is over 1 MiB, Marque's default limit.",
+  too_large: "The page is over 2 MiB, Marque's default limit.",
 };
 
 let preset = PRESETS[0];

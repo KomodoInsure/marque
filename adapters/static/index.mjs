@@ -13,7 +13,7 @@ import {
 import { inspectHtml } from "../../core/html.mjs";
 import { extractActions, inspectRequestDelivery, isReader, optimize, optimizeHtml, prepareActions } from "../../core/index.mjs";
 import { htmlToMarkdown as coreHtmlToMarkdown, inspectMarkdown } from "../../core/markdown.mjs";
-import { prefersMarkdown as corePrefersMarkdown } from "../../core/negotiation.mjs";
+import { prefersMarkdown as corePrefersMarkdown, rejectsMarkdown as coreRejectsMarkdown } from "../../core/negotiation.mjs";
 import { formatCanonicalLink, mergeRobotsTag } from "../../core/optimize.mjs";
 
 export const DEFAULT_OUT_DIR = "_marque";
@@ -84,13 +84,19 @@ export function markdownVariantPath(p, outDir = DEFAULT_OUT_DIR) {
 /**
  * Whether this request asks for Markdown. Core owns the Accept rules. When an
  * override is not a function, throws or gives no clear yes, the answer is HTML.
+ * With `markdownForReaders: true`, a named reader (`mode === "reader"`) gets
+ * Markdown unless its Accept header explicitly refuses it (`q=0`) or is malformed.
  */
-function wantsMarkdown(request, options) {
+function wantsMarkdown(request, mode, options) {
   if (options?.markdown !== true) return false;
+  const accept = request.headers.get("accept");
+  if (mode === "reader" && options?.markdownForReaders === true) {
+    return coreRejectsMarkdown(accept) === false;
+  }
   const prefers = options.prefersMarkdown ?? corePrefersMarkdown;
   if (typeof prefers !== "function") return false;
   try {
-    return prefers(request.headers.get("accept")) === true;
+    return prefers(accept) === true;
   } catch {
     return false;
   }
@@ -182,7 +188,7 @@ function negotiate(request, paths, options) {
     if ([...COARSE_HEADERS, ...CONDITIONAL_HEADERS].some(h => headers.has(h))) return original("request_bypass");
     const { pathname } = new URL(request.url);
     if (!isEnrollablePath(pathname)) return original("request_bypass");
-    const markdown = wantsMarkdown(request, options) ? ["markdown"] : [];
+    const markdown = wantsMarkdown(request, mode, options) ? ["markdown"] : [];
     const formats = mode === "reader" ? [...markdown, "html"] : markdown;
     return formats.length > 0 ? { pathname, formats } : original("request_bypass");
   } catch {
@@ -206,7 +212,7 @@ function negotiate(request, paths, options) {
  * interactive agent or a crawler. It never gets an index.html path.
  * @param {Request} request
  * @param {string[]} paths
- * @param {{ markdown?: boolean, markdownByAccept?: boolean, prefersMarkdown?: (accept: string | null) => boolean, getAgentEvidence?: (request: Request) => object | null }} [options]
+ * @param {{ markdown?: boolean, markdownForReaders?: boolean, markdownByAccept?: boolean, prefersMarkdown?: (accept: string | null) => boolean, getAgentEvidence?: (request: Request) => object | null }} [options]
  *   prefersMarkdown defaults to core's. getAgentEvidence is as in createDirHandler
  * @returns {string | null}
  */
@@ -974,11 +980,11 @@ function buildRequest(origin, p) {
  * `actionIds` maps an action's endpoint path to an alias, such as `{ "/api/availability": "check_stock" }`. With
  * `analytics`, each served page that Marque added such an action to then adds one marque.action.v1 `exposure` event
  * with the alias, never the endpoint. It replaces `analytics.actionIds`. Invalid entries are ignored.
- * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, actions?: object[] | object, actionIds?: Record<string, string> | Map<string, string>, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null }} options
+ * @param {{ paths: string[], upstream: (request: Request) => Promise<Response>, origin?: string, siteOrigin?: string | null, actions?: object[] | object, actionIds?: Record<string, string> | Map<string, string>, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownForReaders?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean, htmlToMarkdown?: (html: string, options: { url?: string, originalHtml?: string, path?: string, actions?: object }) => string | null }} options
  * @returns {Promise<(request: Request) => Promise<Response>>}
  */
 export async function createHandleRequest({
-  paths, upstream, origin, siteOrigin = null, analytics, markdown = false, metrics = false, prefersMarkdown, htmlToMarkdown,
+  paths, upstream, origin, siteOrigin = null, analytics, markdown = false, markdownForReaders = false, metrics = false, prefersMarkdown, htmlToMarkdown,
   markdownByAccept = false, observeAgents = false, getAgentEvidence, actions, actionIds,
 }) {
   if (typeof upstream !== "function") throw new TypeError("createHandleRequest: upstream is required");
@@ -1003,7 +1009,7 @@ export async function createHandleRequest({
   async function handleRequest(request) {
     const tracker = collector ? collector.startRequest(request) : null;
     const startedNs = startClock(tracker, metrics);
-    const selected = negotiate(request, configured, { markdown, markdownByAccept, prefersMarkdown, evidenceFor });
+    const selected = negotiate(request, configured, { markdown, markdownForReaders, markdownByAccept, prefersMarkdown, evidenceFor });
     for (const format of selected.formats) {
       const body = (format === "markdown" ? markdownVariants : variants).get(selected.pathname);
       if (typeof body !== "string") continue;
@@ -1092,11 +1098,11 @@ function createAddedActionsReader(dist, outDir) {
  * `actionIds` is as in createHandleRequest too, for a folder built with `actions`, which this
  * handler needs no other setting for. The server snippets count no actions, and neither do
  * the events made from their access logs.
- * @param {{ distDir: string, outDir?: string, paths: string[], actionIds?: Record<string, string> | Map<string, string>, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean }} options
+ * @param {{ distDir: string, outDir?: string, paths: string[], actionIds?: Record<string, string> | Map<string, string>, analytics?: ((event: object) => unknown) | object | null | false, markdown?: boolean, markdownForReaders?: boolean, markdownByAccept?: boolean, metrics?: boolean, observeAgents?: boolean, getAgentEvidence?: (request: Request) => object | null, prefersMarkdown?: (accept: string | null) => boolean }} options
  * @returns {(request: Request) => Promise<Response>}
  */
 export function createDirHandler({
-  distDir, outDir = DEFAULT_OUT_DIR, paths, analytics, markdown = false, metrics = false, prefersMarkdown,
+  distDir, outDir = DEFAULT_OUT_DIR, paths, analytics, markdown = false, markdownForReaders = false, metrics = false, prefersMarkdown,
   markdownByAccept = false, observeAgents = false, getAgentEvidence, actionIds,
 }) {
   const dist = path.resolve(distDir);
@@ -1116,7 +1122,7 @@ export function createDirHandler({
     }
     const tracker = collector ? collector.startRequest(request) : null;
     const startedNs = startClock(tracker, metrics);
-    const selected = negotiate(request, paths, { markdown, markdownByAccept, prefersMarkdown, evidenceFor });
+    const selected = negotiate(request, paths, { markdown, markdownForReaders, markdownByAccept, prefersMarkdown, evidenceFor });
     for (const format of selected.formats) {
       const file = variantFile(dist, outDir, pathname, format);
       if (!inside(outRoot, file) || !(await isFile(file))) continue;

@@ -19,8 +19,9 @@ import { fileURLToPath } from "node:url";
 
 import { EXIT_CODES, runCheck } from "../cli/check.mjs";
 import { analyzeHtml } from "../cli/analyze.mjs";
-import { optimizeHtml } from "../core/index.mjs";
+import { DEFAULT_MAX_BYTES, optimizeHtml } from "../core/index.mjs";
 import { formatHuman, formatJson } from "../cli/format.mjs";
+import { MAX_MAX_BYTES, suggestMaxBytes } from "../cli/transport.mjs";
 import * as F from "./check-fixtures/pages.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -58,10 +59,10 @@ async function exists(path) {
 }
 
 /** In-process run. Returns { code, out, err, report } (report parsed when --json). */
-async function check(argv) {
+async function check(argv, io = {}) {
   let out = "";
   let err = "";
-  const code = await runCheck(argv, { stdout: { write: s => (out += s) }, stderr: { write: s => (err += s) } });
+  const code = await runCheck(argv, { ...io, stdout: { write: s => (out += s) }, stderr: { write: s => (err += s) } });
   let report = null;
   if (argv.includes("--json")) report = JSON.parse(out);
   return { code, out, err, report };
@@ -1348,8 +1349,8 @@ describe("inline style attribute reporting", () => {
     assert.equal(piped.out.trimEnd(), html.trimEnd());
   });
 
-  test("CLI still asks for review when a removed @media rule hid content", async () => {
-    const head = "<style>@media (min-width: 600px) { .mobile-only { display: none } }</style>";
+  test("CLI still asks for review when a removed non-width @media rule hid content", async () => {
+    const head = "<style>@media (prefers-color-scheme: dark) { .mobile-only { display: none } }</style>";
     const file = await fixtureFile(page(`${PRICE}<p class="mobile-only">Tap to compare plans.</p>`, head), "summary-risk");
     const r = await cli(["check", "--file", file, "--public"]);
     assert.equal(r.code, EXIT_CODES.review, r.out + r.err);
@@ -1360,6 +1361,21 @@ describe("inline style attribute reporting", () => {
     const verbose = await cli(["check", "--file", file, "--public", "--verbose"]);
     assert.match(verbose.out, /^ {2}\[review\] unparsed_inline_hiding_css$/m);
     assertNoLeak(r.out, r.err, verbose.out, verbose.err);
+  });
+
+  test("CLI prunes pure width @media display:none by default and keeps it under --no-prune-responsive-hidden", async () => {
+    const head = "<style>@media (min-width: 600px) { .mobile-only { display: none } }</style>";
+    const file = await fixtureFile(page(`${PRICE}<p class="mobile-only">Pro costs $49 per month.</p>`, head), "summary-width-media");
+    const pruned = await cli(["check", "--file", file, "--public"]);
+    assert.equal(pruned.code, EXIT_CODES.pass, pruned.out + pruned.err);
+    assert.match(pruned.out, /1 responsive hidden element/);
+
+    const optOut = await cli(["check", "--file", file, "--public", "--no-prune-responsive-hidden"]);
+    assert.equal(optOut.code, EXIT_CODES.review, optOut.out + optOut.err);
+    assert.match(optOut.out, /^marque check: REVIEW \(exit 2\)/);
+    assert.doesNotMatch(optOut.out, /responsive hidden element/);
+    const verbose = await cli(["check", "--file", file, "--public", "--no-prune-responsive-hidden", "--verbose"]);
+    assert.match(verbose.out, /^ {2}\[review\] unparsed_inline_hiding_css$/m);
   });
 });
 
@@ -1667,5 +1683,118 @@ describe("--expect-action", () => {
     assert.equal((await check(["check", "--file", path, "--expect-action", " "])).code, EXIT_CODES.usage);
     const human = await check(["check", "--file", path, "--public", "--url", PAGE_URL, "--expect-action", "POST:/plan-fit/result"]);
     assert.match(human.out, /FAIL {2}expect-action "POST:\/plan-fit\/result" \(action method mismatch\)/);
+  });
+});
+
+describe("2 MiB default cap and body_too_large / too_large diagnostics", () => {
+  test("suggestMaxBytes computes valid retry caps and returns null above the CLI maximum", () => {
+    assert.equal(suggestMaxBytes(1_824_522, 1_048_576, { exact: true }), 2_097_152);
+    assert.equal(suggestMaxBytes(2_500_000, 2_097_152, { exact: true }), 3_145_728);
+    assert.equal(suggestMaxBytes(5_000, 1_000, { exact: true }), 5_000);
+    assert.equal(suggestMaxBytes(MAX_MAX_BYTES + 1, 2_097_152, { exact: true }), null);
+    assert.equal(suggestMaxBytes(2_113_536, 2_097_152, { exact: false }), 4_194_304);
+    assert.equal(suggestMaxBytes(1_200, 1_000, { exact: false }), 2_000);
+    assert.equal(suggestMaxBytes(MAX_MAX_BYTES + 1, MAX_MAX_BYTES, { exact: false }), null);
+  });
+
+  test("1.8 MB page passes by default (2 MiB cap), while > 2 MiB file reports size, cap and --max-bytes hint", async () => {
+    assert.equal(DEFAULT_MAX_BYTES, 2_097_152);
+    const mediumHtml = F.PRICING_HTML.replace("</body>", `<script>/*${"x".repeat(1_850_000)}*/</script></body>`);
+    const mediumFile = await fixtureFile(mediumHtml, "medium.html");
+    const passed = await check(["check", "--file", mediumFile, "--public", "--json"]);
+    assert.equal(passed.code, EXIT_CODES.pass);
+    assert.equal(passed.report.verdict, "pass");
+    assert.ok(passed.report.decision.bytesBefore > 1_800_000);
+
+    const overHtml = F.PRICING_HTML.replace("</body>", `<script>/*${"x".repeat(2_300_000)}*/</script></body>`);
+    const overBytes = Buffer.byteLength(overHtml, "utf8");
+    const overFile = await fixtureFile(overHtml, "over-2mib.html");
+    const failed = await check(["check", "--file", overFile, "--public", "--json"]);
+    assert.equal(failed.code, EXIT_CODES.error);
+    assert.equal(failed.report.error.code, "body_too_large");
+    assert.equal(failed.report.error.maxBytes, 2_097_152);
+    assert.equal(failed.report.error.actualBytes, overBytes);
+    assert.equal(failed.report.error.suggestedMaxBytes, 3_145_728);
+    assert.match(failed.report.error.message, /2,097,152 bytes/);
+    assert.match(failed.report.error.message, /--max-bytes 3145728/);
+    assert.match(failed.report.nextAction, /--max-bytes 3145728/);
+    assert.ok(!failed.out.includes("over-2mib.html"), "file path never leaks");
+
+    const human = await check(["check", "--file", overFile, "--public"]);
+    assert.equal(human.code, EXIT_CODES.error);
+    assert.match(flat(human.out), /body_too_large: file size \(2,\d{3},\d{3} bytes\) exceeds --max-bytes \(2,097,152 bytes\); retry with --max-bytes 3145728/);
+    assert.match(flat(human.out), /re-run with --max-bytes 3145728/);
+  });
+
+  test("URL declared Content-Length and streamed body_too_large include cap, size/bytes read and retry hint without leaking", async () => {
+    const secret = "SECRET-BODY-TOKEN-991";
+    const declaredFetch = async () =>
+      new Response(`<p>${secret}</p>`, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "public, max-age=300",
+          "content-length": "2500000",
+          "x-internal": secret,
+        },
+      });
+    const declared = await check(["check", `${KESTREL}/pricing`, "--json"], { fetch: declaredFetch });
+    assert.equal(declared.code, EXIT_CODES.error);
+    assert.equal(declared.report.error.code, "body_too_large");
+    assert.equal(declared.report.error.maxBytes, 2_097_152);
+    assert.equal(declared.report.error.actualBytes, 2_500_000);
+    assert.equal(declared.report.error.suggestedMaxBytes, 3_145_728);
+    assert.match(declared.report.error.message, /declared Content-Length \(2,500,000 bytes\) exceeds --max-bytes \(2,097,152 bytes\); retry with --max-bytes 3145728/);
+    assert.match(declared.report.nextAction, /--max-bytes 3145728/);
+    assert.ok(!declared.out.includes(secret));
+
+    const overCliMaxFetch = async () =>
+      new Response("<p>x</p>", {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "public, max-age=300",
+          "content-length": String(MAX_MAX_BYTES + 1024),
+        },
+      });
+    const huge = await check(["check", `${KESTREL}/pricing`, "--json"], { fetch: overCliMaxFetch });
+    assert.equal(huge.code, EXIT_CODES.error);
+    assert.equal(huge.report.error.code, "body_too_large");
+    assert.equal(huge.report.error.suggestedMaxBytes, undefined);
+    assert.match(huge.report.error.message, /CLI maximum/);
+    assert.doesNotMatch(huge.report.error.message, /retry with --max-bytes/);
+
+    const streamedFetch = async () => {
+      let chunks = 0;
+      const body = new ReadableStream({
+        pull(c) {
+          chunks++;
+          c.enqueue(new TextEncoder().encode(chunks === 1 ? `<p>${secret}</p>` + "a".repeat(600) : "b".repeat(600)));
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" },
+      });
+    };
+    const streamed = await check(["check", `${KESTREL}/pricing`, "--max-bytes", "1000", "--json"], { fetch: streamedFetch });
+    assert.equal(streamed.code, EXIT_CODES.error);
+    assert.equal(streamed.report.error.code, "body_too_large");
+    assert.equal(streamed.report.error.maxBytes, 1000);
+    assert.equal(streamed.report.error.actualBytes, undefined);
+    assert.ok(streamed.report.error.bytesRead > 1000);
+    assert.equal(streamed.report.error.suggestedMaxBytes, 2000);
+    assert.match(streamed.report.error.message, /body exceeded --max-bytes \(1,000 bytes\) after reading 1,\d{3} bytes; retry with --max-bytes 2000/);
+    assert.ok(!streamed.out.includes(secret));
+  });
+
+  test("simulated file bypass with too_large Content-Length reports cap, declared length and retry hint", async () => {
+    const path = await fixtureFile(F.PRICING_HTML, "small-with-cl.html");
+    const r = await check(["check", "--file", path, "--public", "--header", "Content-Length: 5000000", "--json"]);
+    assert.equal(r.code, EXIT_CODES.bypass);
+    assert.equal(r.report.decision.reason, "too_large");
+    assert.equal(r.report.decision.maxBytes, 2_097_152);
+    assert.match(r.report.nextAction, /declared Content-Length \(5,000,000 bytes\) exceeds --max-bytes \(2,097,152 bytes\); retry with --max-bytes 5242880/);
+    assert.match(r.report.nextAction, /\[too_large\]$/);
   });
 });
