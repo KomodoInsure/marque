@@ -1,14 +1,14 @@
 # Releasing Marque
 
 Marque is published to npm as `@komodoinsure/marque`, and you can also build
-reproducible offline release artifacts locally. These are the files for `0.6.1`,
+reproducible offline release artifacts locally. These are the files for `0.6.2`,
 licensed under `AGPL-3.0-only`:
 
 | Artifact | Command | Output | Use |
 | --- | --- | --- | --- |
-| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.6.1.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, Marque logos, host icons, CI |
-| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/komodoinsure-marque-0.6.1.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository (or verify alongside npm), then `npx marque check`, `npx marque audit`, `npx marque report` or `@komodoinsure/marque/vercel/overlay` in its build script |
-| The same files, packed by npm | `npm pack` | `komodoinsure-marque-0.6.1.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
+| Curated source archive | `npm run release:source` | `release/dist/marque-source-0.6.2.tar.gz` and `.tar.gz.sha256` | The full self-hosted tree: core, cache, analytics, CLI, adapters, integration suite, agent-discovery and agent-observation examples, contributing guide, Marque logos, host icons, CI |
+| Reproducible npm package: core + cache + analytics + CLI + build-only Vercel overlay | `npm run release:package` | `release/dist/komodoinsure-marque-0.6.2.tgz` and `.tgz.sha256` | Vendor and pin in a separate site repository (or verify alongside npm), then `npx marque check`, `npx marque audit`, `npx marque report` or `@komodoinsure/marque/vercel/overlay` in its build script |
+| The same files, packed by npm | `npm pack` | `komodoinsure-marque-0.6.2.tgz` | A quick local `npm install`. Its bytes depend on the npm version, so it has no checksum file |
 
 The builds read the working tree and need no network access, dependencies or
 credentials. `release/dist/` and `*.tgz` are git-ignored.
@@ -19,8 +19,8 @@ credentials. `release/dist/` and `*.tgz` are git-ignored.
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run release:source            # fails closed, writing nothing, if any curated file is missing
-npm run release:package           # release/dist/komodoinsure-marque-0.6.1.tgz, fails closed the same way
-npm pack                          # optional: komodoinsure-marque-0.6.1.tgz in the current directory, packed by npm
+npm run release:package           # release/dist/komodoinsure-marque-0.6.2.tgz, fails closed the same way
+npm pack                          # optional: komodoinsure-marque-0.6.2.tgz in the current directory, packed by npm
 ```
 
 Every curated file is required, including the whole CLI (`cli/check.mjs`, `audit.mjs`,
@@ -132,11 +132,11 @@ What that guarantees:
 
 ```sh
 cd release/dist
-shasum -a 256 -c marque-source-0.6.1.tar.gz.sha256 komodoinsure-marque-0.6.1.tgz.sha256     # macOS
-sha256sum -c marque-source-0.6.1.tar.gz.sha256 komodoinsure-marque-0.6.1.tgz.sha256         # Linux
+shasum -a 256 -c marque-source-0.6.2.tar.gz.sha256 komodoinsure-marque-0.6.2.tgz.sha256     # macOS
+sha256sum -c marque-source-0.6.2.tar.gz.sha256 komodoinsure-marque-0.6.2.tgz.sha256         # Linux
 
-mkdir -p /tmp/marque-check && tar -xzf marque-source-0.6.1.tar.gz -C /tmp/marque-check
-cd /tmp/marque-check/marque-source-0.6.1
+mkdir -p /tmp/marque-check && tar -xzf marque-source-0.6.2.tar.gz -C /tmp/marque-check
+cd /tmp/marque-check/marque-source-0.6.2
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm test
 npm run demo
@@ -175,7 +175,7 @@ and `MARQUE_NODE_REDIS_MODULE` to an installed node-redis package.
 
 ```sh
 mkdir site && cd site && npm init -y
-npm install --offline --ignore-scripts --no-audit --no-fund /path/to/komodoinsure-marque-0.6.1.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund /path/to/komodoinsure-marque-0.6.2.tgz
 node -e 'import("@komodoinsure/marque").then((m) => console.log(Object.keys(m)))'
 node -e 'import("@komodoinsure/marque/cache").then((m) => console.log(typeof m.createCompactHtmlCache))'     # function
 node -e 'import("@komodoinsure/marque/cache/redis").then((m) => console.log(typeof m.createRedisCacheStore))' # function
@@ -240,13 +240,13 @@ the source archive.
 ## Vendor and pin the package in a separate site repository
 
 A site repository can carry the package file itself and install it without a registry.
-Copy `komodoinsure-marque-0.6.1.tgz` and `komodoinsure-marque-0.6.1.tgz.sha256` from `release/dist/` into its `vendor/`
+Copy `komodoinsure-marque-0.6.2.tgz` and `komodoinsure-marque-0.6.2.tgz.sha256` from `release/dist/` into its `vendor/`
 directory and verify them there:
 
 ```sh
 cd vendor
-shasum -a 256 -c komodoinsure-marque-0.6.1.tgz.sha256     # macOS
-sha256sum -c komodoinsure-marque-0.6.1.tgz.sha256         # Linux
+shasum -a 256 -c komodoinsure-marque-0.6.2.tgz.sha256     # macOS
+sha256sum -c komodoinsure-marque-0.6.2.tgz.sha256         # Linux
 cd ..
 ```
 
@@ -255,7 +255,7 @@ Pin the file by path in the site's `package.json`:
 ```json
 {
   "dependencies": {
-    "@komodoinsure/marque": "file:./vendor/komodoinsure-marque-0.6.1.tgz"
+    "@komodoinsure/marque": "file:./vendor/komodoinsure-marque-0.6.2.tgz"
   }
 }
 ```
@@ -282,14 +282,14 @@ changes. To upgrade, add the new version's two files, change the path in `packag
 The pinned package has everything `@komodoinsure/marque/vercel/overlay` needs, so a Vercel site's build script can
 [call it](../adapters/vercel/README.md#calling-it-from-a-build-script) with no Marque checkout.
 
-### Upgrading from 0.6.0 to 0.6.1
+### Upgrading from 0.6.0 to 0.6.2
 
 Marque is now published to npm under the scoped package name `@komodoinsure/marque`.
 Update imports from `"marque"` and `"marque/..."` to `"@komodoinsure/marque"` and
 `"@komodoinsure/marque/..."`, and update any `node_modules/marque/...` paths to
 `node_modules/@komodoinsure/marque/...`. The `marque` CLI binary name is unchanged.
 
-For offline vendoring, replace `marque-0.6.0.tgz` with `komodoinsure-marque-0.6.1.tgz`
+For offline vendoring, replace `marque-0.6.0.tgz` with `komodoinsure-marque-0.6.2.tgz`
 and its `.sha256`, update the dependency key to `"@komodoinsure/marque"`, and refresh
 the lockfile.
 
@@ -424,7 +424,7 @@ flags, or the `analyticsPostHog` option. `0.2.0` does not know them.
 
 Marque is licensed under `AGPL-3.0-only`. The package includes the full text in `LICENSE` and the host
 icon credits in `assets/hosts/README.md`. The matching source is
-`marque-source-0.6.1.tar.gz` with its `.sha256`, built from the same tree by
+`marque-source-0.6.2.tar.gz` with its `.sha256`, built from the same tree by
 `npm run release:source`. Keep it with the package it matches.
 
 ## What the source archive contains
@@ -482,4 +482,4 @@ also refuses `"private": true` or a missing `"publishConfig": { "access": "publi
 1. Bump `version` in `package.json` and run `npm install --package-lock-only --offline`.
 2. `npm test` and the extract-and-verify commands above pass on a current Node 22 patch release.
 3. `npm run release:source` and `npm run release:package`, each run twice (same Node), give the same SHA-256.
-4. Push a matching `v<version>` tag to trigger `.github/workflows/publish.yml` (npm Trusted Publishing with OIDC provenance), or run `npm publish --dry-run --ignore-scripts --access public` locally to inspect before publishing. Hand over `marque-source-<version>.tar.gz`, `komodoinsure-marque-<version>.tgz` and their `.sha256` files together for offline operators.
+4. Merge the version bump to `main` (or push a matching `v<version>` tag) to trigger `.github/workflows/publish.yml` (npm Trusted Publishing with OIDC provenance; skips automatically if the version is already on npm), or run `npm publish --dry-run --ignore-scripts --access public` locally to inspect before publishing. Hand over `marque-source-<version>.tar.gz`, `komodoinsure-marque-<version>.tgz` and their `.sha256` files together for offline operators.

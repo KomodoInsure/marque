@@ -31,10 +31,10 @@ You can also pack it from a source checkout and install the tarball offline:
 ```sh
 # in the marque source checkout
 npm pack --dry-run                         # inspect included files
-npm pack                                   # writes komodoinsure-marque-0.6.1.tgz
+npm pack                                   # writes komodoinsure-marque-0.6.2.tgz
 
 # in your project
-npm install /path/to/marque/komodoinsure-marque-0.6.1.tgz
+npm install /path/to/marque/komodoinsure-marque-0.6.2.tgz
 ```
 
 The package contains:

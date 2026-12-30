@@ -1,4 +1,4 @@
-// Release engineering contract for Marque 0.6.1: package metadata, the npm
+// Release engineering contract for Marque 0.6.2: package metadata, the npm
 // core + cache + analytics + CLI + Vercel overlay tarball (from npm pack and from the reproducible release:package),
 // the curated reproducible source archive and the CI workflow.
 //
@@ -55,7 +55,7 @@ import { createActionEvent, createEvent, serializeActionEvent, serializeEvent } 
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PKG = "@komodoinsure/marque";
-const VERSION = "0.6.1";
+const VERSION = "0.6.2";
 const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
 const PACKAGE = `komodoinsure-marque-${VERSION}.tgz`;
