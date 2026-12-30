@@ -1,8 +1,8 @@
 // Add Marque to a Vercel Build Output API v3 folder that `vercel build` or a framework already wrote,
 // or take it out again. Node 22+, no dependencies, no network.
 //
-//   node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/
-//   node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --off    # rollback
+//   node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/
+//   node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --off    # rollback
 //
 // It changes two things in the output folder:
 //   config.json                          Marque's routes are added; everything else keeps its value

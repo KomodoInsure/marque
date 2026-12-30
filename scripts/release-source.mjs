@@ -450,7 +450,6 @@ export function validateReleaseMetadata(rootDir) {
   const pkg = readJson(requireRootFile(rootDir, "package.json"), "package.json");
   const lock = readJson(requireRootFile(rootDir, "package-lock.json"), "package-lock.json");
   if (pkg.license !== "AGPL-3.0-only") throw new ReleaseError(`package.json license must be "AGPL-3.0-only", got ${JSON.stringify(pkg.license)}`);
-  if (pkg.private !== true) throw new ReleaseError(`package.json must stay "private": true (no public npm publication)`);
   const version = pkg.version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
     throw new ReleaseError(`package.json version is not a release version: ${JSON.stringify(version)}`);

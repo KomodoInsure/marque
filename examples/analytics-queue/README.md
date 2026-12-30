@@ -109,9 +109,9 @@ project, and add the event to the queue directly:
 
 ```js
 import { createClient } from "redis";
-import { createAnalyticsCollector } from "marque/analytics";
-import { createQueueSink } from "marque/analytics/queue";
-import { createRedisQueue } from "marque/analytics/redis";
+import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";
+import { createQueueSink } from "@komodoinsure/marque/analytics/queue";
+import { createRedisQueue } from "@komodoinsure/marque/analytics/redis";
 
 const client = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disableOfflineQueue: true });
 client.on("error", () => console.warn("marque queue: Redis connection failed")); // without this, Node exits
@@ -230,7 +230,7 @@ on `queue_overloaded`. Bad events (`400`, `409`, `413`, `415`) are still dead-le
 once.
 
 These are the defaults of this command only. `createQueueWorker` and `createQueueDeliverer`
-in `marque/analytics/queue` default to 5 deliveries and a cap of 60000 ms, so raise them, or
+in `@komodoinsure/marque/analytics/queue` default to 5 deliveries and a cap of 60000 ms, so raise them, or
 set `maxDeliveries: null`, in your own code.
 [More horizons](../../analytics/QUEUE.md#size-the-retry-horizon).
 
@@ -266,7 +266,7 @@ The two programs do not take the same events:
 
 **To queue action events**, put them in the stream another way: from a server with
 [`createQueueSink` and `createRedisQueue`](#b-from-a-node-server), or over HTTP with an ingress of
-your own built on [`marque/analytics/ingress`](../../analytics/ingress.mjs), with a `store` that adds
+your own built on [`@komodoinsure/marque/analytics/ingress`](../../analytics/ingress.mjs), with a `store` that adds
 to the queue.
 
 **Then point the worker at a collector that takes them.** Start the reference collector with

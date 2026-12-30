@@ -1,7 +1,7 @@
 # PostHog dashboard for reader delivery
 
 One command creates, and later updates, a PostHog dashboard with twelve insights for the events
-that [`marque/analytics/posthog`](../../analytics/POSTHOG.md) sends. It works through `hog`,
+that [`@komodoinsure/marque/analytics/posthog`](../../analytics/POSTHOG.md) sends. It works through `hog`,
 the PostHog CLI, and holds no credentials of its own.
 
 | Panel | Shows |

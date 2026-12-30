@@ -107,7 +107,7 @@ export function bypassReason(deliveryReason, tracker, isCfAccess = false) {
 /**
  * The `cache` option as a cache, or null when off. A request with a framework
  * header is never optimized, so a page may name those headers in `Vary`. A cache
- * from another copy of `marque/cache` is used as it is, too. One that was made
+ * from another copy of `@komodoinsure/marque/cache` is used as it is, too. One that was made
  * without `markdown` is safe: Markdown requests never reach the cache.
  */
 function compactCache(cache, markdown, markdownForReaders = false) {

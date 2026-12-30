@@ -135,7 +135,7 @@ once older deployments no longer serve traffic.
 
 In the site's project, install `pg` and the [Marque package](../../release/README.md). Copy
 `ingress-handler.mjs` to `api/marque-events.mjs` and `forwarder.mjs` to `api/marque-forward.mjs`.
-Change their imports from `../../analytics/<name>.mjs` to `marque/analytics/<name>`. Then add to
+Change their imports from `../../analytics/<name>.mjs` to `@komodoinsure/marque/analytics/<name>`. Then add to
 `vercel.json`:
 
 ```json
@@ -160,7 +160,7 @@ crons:
 
 ```sh
 vercel build --prod
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ --analytics-http
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ --analytics-http
 vercel deploy --prebuilt --prod
 ```
 
@@ -249,7 +249,7 @@ the forwarder dead-letters it as `poison` and never sends it.
 **Do not send action events to this ingress.** Use one of these instead:
 
 - To buffer them: [Redis or Valkey](../../analytics/QUEUE.md#redis-and-valkey), or AWS SQS or SNS with
-  `marque/analytics/aws`. Both carry the whole event and have no columns for it.
+  `@komodoinsure/marque/analytics/aws`. Both carry the whole event and have no columns for it.
 - To deliver them directly: `createHttpSink` to a collector that takes them, or `createPostHogSink`. The
   [reference file collector](../analytics-collector/README.md#configured-actions) does with
   `--include-actions`, and answers `400` without it.

@@ -1,6 +1,6 @@
 # Durable analytics queue
 
-`marque/analytics/queue` buffers accepted analytics events (`marque.response.v1`, `marque.agent_observation.v1`, and `marque.action.v1`) in a queue you run until your collector confirms delivery. Collector outages won't drop queued events up to your queue's capacity and retention limits. Queueing is opt-in, and queue failures never affect served responses. (The [Postgres outbox](#events-for-configured-actions) does not accept `marque.action.v1`.)
+`@komodoinsure/marque/analytics/queue` buffers accepted analytics events (`marque.response.v1`, `marque.agent_observation.v1`, and `marque.action.v1`) in a queue you run until your collector confirms delivery. Collector outages won't drop queued events up to your queue's capacity and retention limits. Queueing is opt-in, and queue failures never affect served responses. (The [Postgres outbox](#events-for-configured-actions) does not accept `marque.action.v1`.)
 
 Events can still be lost:
 
@@ -11,14 +11,14 @@ Events can still be lost:
 
 | Import | What it is |
 |---|---|
-| `marque/analytics/queue` | The envelope, producer, delivery helper and polling worker. Web APIs only |
-| `marque/analytics/redis` | A driver for Redis 6.2+ and Valkey. You pass in the client |
-| `marque/analytics/aws` | Drivers for SQS and SNS, and a Lambda handler for SQS batches |
-| `marque/analytics/postgres` | A Postgres outbox and a forwarder for cron jobs. You pass in the client. No `marque.action.v1` |
-| `marque/analytics/ingress` | An authenticated HTTP endpoint that stores events. Web and Node handlers |
+| `@komodoinsure/marque/analytics/queue` | The envelope, producer, delivery helper and polling worker. Web APIs only |
+| `@komodoinsure/marque/analytics/redis` | A driver for Redis 6.2+ and Valkey. You pass in the client |
+| `@komodoinsure/marque/analytics/aws` | Drivers for SQS and SNS, and a Lambda handler for SQS batches |
+| `@komodoinsure/marque/analytics/postgres` | A Postgres outbox and a forwarder for cron jobs. You pass in the client. No `marque.action.v1` |
+| `@komodoinsure/marque/analytics/ingress` | An authenticated HTTP endpoint that stores events. Web and Node handlers |
 
 The worker delivers through a sink: `createHttpSink` for your own collector, or the opt-in
-`createPostHogSink` from `marque/analytics/posthog` ([`POSTHOG.md`](./POSTHOG.md)).
+`createPostHogSink` from `@komodoinsure/marque/analytics/posthog` ([`POSTHOG.md`](./POSTHOG.md)).
 
 To run it without writing code, use the ingress and worker in
 [`examples/analytics-queue/`](../examples/analytics-queue/). The
@@ -131,7 +131,7 @@ If a step was missed:
 ### Events for configured actions
 
 A site that publishes events for its [configured actions](../README.md#optional-configured-actions),
-with `createActionPublisher` from `marque/analytics`, sends `marque.action.v1`: one small, flat event
+with `createActionPublisher` from `@komodoinsure/marque/analytics`, sends `marque.action.v1`: one small, flat event
 for each `exposure`, `invocation`, `outcome` or `conversion`. It names the action by the alias you
 chose, never by its endpoint.
 
@@ -152,7 +152,7 @@ SQS and SNS need no change,** and one queue can hold all three schemas:
   duplicate. Retries, dead letters and replays keep the key and the event.
 
 **Postgres does not store `marque.action.v1`.** The table and its reports are made for responses and
-observations, and no migration changes that. `marque/analytics/postgres` refuses the event before it
+observations, and no migration changes that. `@komodoinsure/marque/analytics/postgres` refuses the event before it
 sends anything to the database:
 
 | Where | What you see |
@@ -184,8 +184,8 @@ too old, the event is dead-lettered with `poison` set: upgrade, then replay as d
 ## Producer
 
 ```js
-import { createAnalyticsCollector } from "marque/analytics";
-import { createQueueSink } from "marque/analytics/queue";
+import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";
+import { createQueueSink } from "@komodoinsure/marque/analytics/queue";
 
 const collector = createAnalyticsCollector({
   paths: ["/pricing"],
@@ -233,8 +233,8 @@ is.
 ## Polling worker
 
 ```js
-import { createHttpSink } from "marque/analytics/http";
-import { createQueueWorker } from "marque/analytics/queue";
+import { createHttpSink } from "@komodoinsure/marque/analytics/http";
+import { createQueueWorker } from "@komodoinsure/marque/analytics/queue";
 
 const worker = createQueueWorker({
   queue, // a driver with its own connection and consumer name
@@ -337,7 +337,7 @@ event that was never started also takes its claim off `deliveryCount`. The event
 is `{ id, body, deliveryCount }`:
 
 ```js
-import { createQueueDeliverer } from "marque/analytics/queue";
+import { createQueueDeliverer } from "@komodoinsure/marque/analytics/queue";
 
 const deliverer = createQueueDeliverer({ sink });
 const { acknowledgedIds, failedIds, results } = await deliverer.deliverBatch(messages, { concurrency: 4 });
@@ -351,7 +351,7 @@ Remove only `acknowledgedIds`. Everything else, including dead letters you gave 
 `createSqsBatchHandler` wraps this for Lambda and reports partial batch failures:
 
 ```js
-import { createSqsBatchHandler } from "marque/analytics/aws";
+import { createSqsBatchHandler } from "@komodoinsure/marque/analytics/aws";
 
 export const handler = createSqsBatchHandler({ sink }); // returns { batchItemFailures: [...] }
 ```
@@ -374,7 +374,7 @@ has the steps.
 
 ```js
 import { createClient } from "redis"; // node-redis 5 or later, your own dependency
-import { createRedisQueue } from "marque/analytics/redis";
+import { createRedisQueue } from "@komodoinsure/marque/analytics/redis";
 
 const client = createClient({ url: process.env.MARQUE_QUEUE_REDIS_URL, disableOfflineQueue: true });
 client.on("error", () => console.warn("marque queue: Redis connection failed")); // without this, Node exits
@@ -496,7 +496,7 @@ has the SQL, both functions and the operator commands ready to adapt.
 ### Create the table
 
 ```js
-import { createPostgresGrantsSql, createPostgresSchemaSql } from "marque/analytics/postgres";
+import { createPostgresGrantsSql, createPostgresSchemaSql } from "@komodoinsure/marque/analytics/postgres";
 
 console.log(createPostgresSchemaSql()); // run once, as the owner
 console.log(createPostgresGrantsSql()); // then this, once both roles exist
@@ -524,7 +524,7 @@ This does not change a table that already exists. **For one that does,** print t
 it, and run it yourself as the table's owner:
 
 ```js
-import { createPostgresAgentObservationMigrationSql } from "marque/analytics/postgres";
+import { createPostgresAgentObservationMigrationSql } from "@komodoinsure/marque/analytics/postgres";
 
 console.log(createPostgresAgentObservationMigrationSql()); // { schema, table } if you renamed them
 ```
@@ -549,8 +549,8 @@ agent is only in `canonical_event`.
 
 ```js
 import pg from "pg"; // your own dependency
-import { createAnalyticsIngressHandler } from "marque/analytics/ingress";
-import { createPostgresQueue } from "marque/analytics/postgres";
+import { createAnalyticsIngressHandler } from "@komodoinsure/marque/analytics/ingress";
+import { createPostgresQueue } from "@komodoinsure/marque/analytics/postgres";
 
 const client = new pg.Pool({ connectionString: process.env.MARQUE_POSTGRES_INGRESS_URL });
 client.on("error", () => console.warn("marque queue: Postgres connection failed")); // without this, Node exits
@@ -577,8 +577,8 @@ This one takes a Web `Request`. `createNodeIngressHandler` takes the same option
 ### Forward them from a cron job
 
 ```js
-import { createHttpSink } from "marque/analytics/http";
-import { createPostgresForwarder, createPostgresQueue } from "marque/analytics/postgres";
+import { createHttpSink } from "@komodoinsure/marque/analytics/http";
+import { createPostgresForwarder, createPostgresQueue } from "@komodoinsure/marque/analytics/postgres";
 
 const queue = createPostgresQueue({ client, consumer: "cron", environment: "production" }); // a client with the worker role
 const sink = createHttpSink({

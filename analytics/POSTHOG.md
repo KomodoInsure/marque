@@ -2,7 +2,7 @@
 
 `createPostHogSink` sends `marque.response.v1` events directly to a PostHog project from your server or Edge function, along with [`marque.agent_observation.v1`](#marque_agent_observation) and [`marque.action.v1`](#marque_action) when enabled. It uses `fetch` directly (no PostHog SDK or extra dependencies) and is loaded only when imported explicitly as one [analytics destination](./README.md#record-events) among several.
 
-Import it from its own package path, `marque/analytics/posthog`. In a source checkout that is
+Import it from its own package path, `@komodoinsure/marque/analytics/posthog`. In a source checkout that is
 `./analytics/posthog.mjs` from the repository root.
 
 The linked host guides and dashboard examples are in the
@@ -14,8 +14,8 @@ somewhere else too, run [your own collector](./README.md#run-your-own-collector)
 ## Quick start
 
 ```js
-import { createAnalyticsCollector } from "marque/analytics";
-import { createPostHogSink, POSTHOG_HOSTS } from "marque/analytics/posthog";
+import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";
+import { createPostHogSink, POSTHOG_HOSTS } from "@komodoinsure/marque/analytics/posthog";
 
 const sink = createPostHogSink({
   host: POSTHOG_HOSTS.us, // or POSTHOG_HOSTS.eu, or your own https: host
@@ -45,7 +45,7 @@ On Vercel you do not have to wire the sink yourself. Builds made with `overlay.m
 queue, cron job or ingestion route:
 
 ```sh
-node node_modules/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
+node node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs --output-dir .vercel/output --paths /pricing/ \
   --analytics-posthog --posthog-site-id site.example --posthog-host us \
   --posthog-token-env POSTHOG_PROJECT_TOKEN --analytics-env production
 ```
@@ -131,7 +131,7 @@ same PostHog `uuid` every time.
 ### With a Postgres outbox and a scheduled function
 
 A serverless site can keep its queue in Postgres and empty it from a cron job.
-`marque/analytics/postgres` has the table, the queue driver and a forwarder that ends by itself.
+`@komodoinsure/marque/analytics/postgres` has the table, the queue driver and a forwarder that ends by itself.
 You bring the client, here [`pg`](https://node-postgres.com). Run the SQL from
 `createPostgresSchemaSql()` once, as the owner.
 
@@ -139,9 +139,9 @@ The site stores each event:
 
 ```js
 import pg from "pg";
-import { createAnalyticsCollector } from "marque/analytics";
-import { createPostgresQueue } from "marque/analytics/postgres";
-import { createQueueSink } from "marque/analytics/queue";
+import { createAnalyticsCollector } from "@komodoinsure/marque/analytics";
+import { createPostgresQueue } from "@komodoinsure/marque/analytics/postgres";
+import { createQueueSink } from "@komodoinsure/marque/analytics/queue";
 
 const client = new pg.Pool({ connectionString: process.env.MARQUE_POSTGRES_URL });
 const queue = createPostgresQueue({ client, environment: "production" });
@@ -152,8 +152,8 @@ The cron job, with its own `client`, forwards what is due and reports a
 [heartbeat](#worker-heartbeat):
 
 ```js
-import { createPostgresForwarder, createPostgresQueue } from "marque/analytics/postgres";
-import { createPostHogSink, POSTHOG_HOSTS } from "marque/analytics/posthog";
+import { createPostgresForwarder, createPostgresQueue } from "@komodoinsure/marque/analytics/postgres";
+import { createPostHogSink, POSTHOG_HOSTS } from "@komodoinsure/marque/analytics/posthog";
 
 const sink = createPostHogSink({
   host: POSTHOG_HOSTS.us,
@@ -321,7 +321,7 @@ An older version of Marque's analytics refuses an event with `metrics` as `inval
 So:
 
 1. Update everything that receives events first: collectors, queue workers and forwarders, the
-   PostHog sink in them, **and the HTTP ingress** (`marque/analytics/ingress`). They still take base
+   PostHog sink in them, **and the HTTP ingress** (`@komodoinsure/marque/analytics/ingress`). They still take base
    v1 events.
 2. With a Postgres outbox from an earlier version, run the migration SQL that [QUEUE.md](./QUEUE.md) documents,
    from `createPostgresAgentObservationMigrationSql()`, before you turn on `observeAgents`. The old table cannot store `marque.agent_observation.v1`, and **Marque never migrates
@@ -398,7 +398,7 @@ Marque only shows an action, so `exposure` is the one stage it can report. Your 
 the rest itself:
 
 ```js
-import { createActionEvent } from "marque/analytics";
+import { createActionEvent } from "@komodoinsure/marque/analytics";
 
 await sink(createActionEvent({
   environment: "production", adapter: "custom", page: "/pricing",
@@ -467,7 +467,7 @@ To send events through a client of your own, use the same mapping. All three fun
 input:
 
 ```js
-import { derivePostHogEventUuid, toPostHogEvent, toPostHogWorkerHealthEvent } from "marque/analytics/posthog";
+import { derivePostHogEventUuid, toPostHogEvent, toPostHogWorkerHealthEvent } from "@komodoinsure/marque/analytics/posthog";
 
 await toPostHogEvent(event, { siteId: "site.example", idempotencyKey }); // everything but api_key
 await toPostHogWorkerHealthEvent(snapshot, { idempotencyKey }); // snapshot from createWorkerHealthSnapshot()
@@ -535,7 +535,7 @@ event sent while it is set fails as `invalid_test_run_id`.
 
 A login page or a proxy also answers `200`, so the status is not enough. An event is delivered
 only when a `200` has a JSON body with `status` `"Ok"`, or `1` from older self-hosted versions,
-and its events are not over quota. The last column is what [`marque/analytics/queue`](./QUEUE.md#what-happens-to-each-event)
+and its events are not over quota. The last column is what [`@komodoinsure/marque/analytics/queue`](./QUEUE.md#what-happens-to-each-event)
 does with the item:
 
 | Response | `reason` | Queue action |

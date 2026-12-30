@@ -1,4 +1,4 @@
-// Release engineering contract for Marque 0.6.0: package metadata, the npm
+// Release engineering contract for Marque 0.6.2: package metadata, the npm
 // core + cache + analytics + CLI + Vercel overlay tarball (from npm pack and from the reproducible release:package),
 // the curated reproducible source archive and the CI workflow.
 //
@@ -54,10 +54,11 @@ import {
 import { createActionEvent, createEvent, serializeActionEvent, serializeEvent } from "../analytics/schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const VERSION = "0.6.0";
+const PKG = "@komodoinsure/marque";
+const VERSION = "0.6.2";
 const PREFIX = `marque-source-${VERSION}`;
 const ARCHIVE = `${PREFIX}.tar.gz`;
-const PACKAGE = `marque-${VERSION}.tgz`;
+const PACKAGE = `komodoinsure-marque-${VERSION}.tgz`;
 const SCRIPTS = ["scripts/release-source.mjs", "scripts/release-package.mjs"];
 const NPM_OFFLINE = ["--offline", "--ignore-scripts", "--no-audit", "--no-fund"];
 /** Set when this suite runs inside an extracted source archive (no nested re-extraction). */
@@ -497,7 +498,7 @@ const VERCEL_SOURCE_ONLY = ["README.md", "CACHE.md", "prebuilt.mjs", "handler.mj
 
 /** Check the marque package installed in `consumer`: every entry point on its own, with unrelated modules hidden, and the CLI. */
 async function checkInstalledPackage(t, consumer) {
-  const installed = path.join(consumer, "node_modules", "marque");
+  const installed = path.join(consumer, "node_modules", ...PKG.split("/"));
 
   /** Run `fn` with some installed files or directories renamed away. */
   const withHidden = (dirs, fn) => {
@@ -547,11 +548,11 @@ async function checkInstalledPackage(t, consumer) {
     assert.ok(firstSteps.includes("## Package and source guides\n"));
   });
 
-  await t.test("marque and marque/core load the Web-API core without cli/, cache/, analytics/ or adapters/", () => {
+  await t.test("@komodoinsure/marque and @komodoinsure/marque/core load the Web-API core without cli/, cache/, analytics/ or adapters/", () => {
     const script = `${OFFLINE}
       const out = {};
-      for (const spec of ["marque", "marque/core"]) out[spec] = Object.keys(await import(spec)).sort();
-      const { classifyAgent, htmlToMarkdown, inspectRequestDelivery, optimizeHtml, prefersMarkdown } = await import("marque");
+      for (const spec of ["@komodoinsure/marque", "@komodoinsure/marque/core"]) out[spec] = Object.keys(await import(spec)).sort();
+      const { classifyAgent, htmlToMarkdown, inspectRequestDelivery, optimizeHtml, prefersMarkdown } = await import("@komodoinsure/marque");
       out.html = optimizeHtml(${JSON.stringify(FIXTURE_HTML)});
       out.prefers = ["text/markdown", "text/html"].map(prefersMarkdown);
       out.markdown = htmlToMarkdown(out.html, { url: "https://site.example/pricing" });
@@ -563,8 +564,8 @@ async function checkInstalledPackage(t, consumer) {
       });
       console.log(JSON.stringify(out));`;
     const out = withHidden(["cli", "cache", "analytics", "adapters"], () => evaluate(script, "consumer import"));
-    assert.deepEqual(out.marque, CORE_EXPORTS);
-    assert.deepEqual(out["marque/core"], CORE_EXPORTS);
+    assert.deepEqual(out["@komodoinsure/marque"], CORE_EXPORTS);
+    assert.deepEqual(out["@komodoinsure/marque/core"], CORE_EXPORTS);
     assert.ok(!out.html.includes("<script") && !out.html.includes("<style") && !out.html.includes("site.css"), out.html);
     assert.ok(out.html.includes("$15 per seat per month"), out.html);
     assert.deepEqual(out.prefers, [true, false], "prefersMarkdown picks Markdown only when Accept asks for it");
@@ -576,7 +577,7 @@ async function checkInstalledPackage(t, consumer) {
 
     // An operator's declared action is prepared, previewed and added to both formats by core alone.
     const actionsScript = `${OFFLINE}
-      const { optimize, prepareActions, previewActions } = await import("marque");
+      const { optimize, prepareActions, previewActions } = await import("@komodoinsure/marque");
       const page = ${JSON.stringify(ACTIONS_HTML)}, url = "https://site.example/products";
       const empty = [undefined, []].map((config) => {
         const prepared = prepareActions(config);
@@ -616,10 +617,10 @@ async function checkInstalledPackage(t, consumer) {
     }
   });
 
-  await t.test("marque/cache loads without cli/, analytics/, adapters/ or the Redis store and answers a second reader from memory", () => {
+  await t.test("@komodoinsure/marque/cache loads without cli/, analytics/, adapters/ or the Redis store and answers a second reader from memory", () => {
     const script = `${OFFLINE}${VISIT}
-      const { optimize } = await import("marque");
-      const { createCompactHtmlCache, createLayeredCacheStore, createMemoryCacheStore, isCacheStore } = await import("marque/cache");
+      const { optimize } = await import("@komodoinsure/marque");
+      const { createCompactHtmlCache, createLayeredCacheStore, createMemoryCacheStore, isCacheStore } = await import("@komodoinsure/marque/cache");
       const cache = createCompactHtmlCache();
       const first = await visit(cache), second = await visit(cache);
       const layered = createLayeredCacheStore({ backend: createMemoryCacheStore() });
@@ -635,11 +636,11 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual(rejected, ["TypeError", "TypeError", "TypeError"], "bad options are refused");
   });
 
-  await t.test("marque/cache/redis loads without cli/, analytics/ or adapters/ and shares a page through a fake client", () => {
+  await t.test("@komodoinsure/marque/cache/redis loads without cli/, analytics/ or adapters/ and shares a page through a fake client", () => {
     const script = `${OFFLINE}${VISIT}
-      const { optimize } = await import("marque");
-      const { createCompactHtmlCache, isCacheStore } = await import("marque/cache");
-      const { createRedisCacheStore, isRedisCacheStore } = await import("marque/cache/redis");
+      const { optimize } = await import("@komodoinsure/marque");
+      const { createCompactHtmlCache, isCacheStore } = await import("@komodoinsure/marque/cache");
+      const { createRedisCacheStore, isRedisCacheStore } = await import("@komodoinsure/marque/cache/redis");
       const scripts = [], token = ["seed", "0", "0", "0"];
       let page = [];
       const sendCommand = async ([command, source, keyCount, ...rest]) => {
@@ -671,9 +672,9 @@ async function checkInstalledPackage(t, consumer) {
   // Each opt-in transport is hidden from the others: an entry point loads only if nothing in its graph imports a hidden one.
   const without = (...names) => ["cli", "cache", "adapters", ...names.map((name) => `analytics/${name}.mjs`)];
 
-  await t.test("marque/analytics validates events without cli/, cache/ or any transport, and re-exports none", () => {
+  await t.test("@komodoinsure/marque/analytics validates events without cli/, cache/ or any transport, and re-exports none", () => {
     const script = `${OFFLINE}
-      const analytics = await import("marque/analytics");
+      const analytics = await import("@komodoinsure/marque/analytics");
       const { createAnalyticsCollector, parseEventLine, validateEvent } = analytics;
       const parsed = parseEventLine(JSON.stringify(event));
       console.log(JSON.stringify({
@@ -695,7 +696,7 @@ async function checkInstalledPackage(t, consumer) {
 
     // Action events are a schema of their own, built and checked by the same entry point.
     const actionsScript = `${OFFLINE}
-      const analytics = await import("marque/analytics");
+      const analytics = await import("@komodoinsure/marque/analytics");
       const { canonicalizeActionEvent, createActionEvent, parseAnalyticsEventLine, serializeAnalyticsEvent, validateActionEvent, validateAnalyticsEvent } = analytics;
       const input = { ts: "2026-12-01T09:00:00Z", adapter: "custom", page: "/products", action: "check_stock", reader: "Claude-User" };
       const exposure = createActionEvent({ ...input, stage: "exposure", format: "markdown" });
@@ -729,9 +730,9 @@ async function checkInstalledPackage(t, consumer) {
     }
   });
 
-  await t.test("marque/analytics/http loads without cli/, cache/ or the queue modules", () => {
+  await t.test("@komodoinsure/marque/analytics/http loads without cli/, cache/ or the queue modules", () => {
     const script = `${OFFLINE}
-      const sink = await import("marque/analytics/http");
+      const sink = await import("@komodoinsure/marque/analytics/http");
       const deliver = sink.createHttpSink({ url: () => undefined, token: () => undefined });
       const { reason, attempts } = await deliver(event);
       console.log(JSON.stringify({ exports: Object.keys(sink).sort(), reason, attempts }));`;
@@ -742,9 +743,9 @@ async function checkInstalledPackage(t, consumer) {
     });
   });
 
-  await t.test("marque/analytics/queue loads without cli/, cache/ or a driver and stores an envelope in any queue", () => {
+  await t.test("@komodoinsure/marque/analytics/queue loads without cli/, cache/ or a driver and stores an envelope in any queue", () => {
     const script = `${OFFLINE}
-      const { createQueueEnvelope, createQueueSink, parseQueueEnvelope } = await import("marque/analytics/queue");
+      const { createQueueEnvelope, createQueueSink, parseQueueEnvelope } = await import("@komodoinsure/marque/analytics/queue");
       const { idempotencyKey } = createQueueEnvelope(event, { idempotencyKey: "installed-key-1" });
       const items = [];
       const queue = { name: "memory", enqueue: async (item) => ({ ok: true, messageId: String(items.push(item)) }) };
@@ -757,10 +758,10 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual(out.stored.event, out.event);
   });
 
-  await t.test("marque/analytics/redis loads without cli/, cache/ or the HTTP and AWS modules and needs only sendCommand", () => {
+  await t.test("@komodoinsure/marque/analytics/redis loads without cli/, cache/ or the HTTP and AWS modules and needs only sendCommand", () => {
     const script = `${OFFLINE}
-      const { createRedisQueue } = await import("marque/analytics/redis");
-      const { createQueueSink } = await import("marque/analytics/queue");
+      const { createRedisQueue } = await import("@komodoinsure/marque/analytics/redis");
+      const { createQueueSink } = await import("@komodoinsure/marque/analytics/queue");
       const commands = [];
       const queue = createRedisQueue({ sendCommand: async (args) => { commands.push(args); return [1, "1-0"]; } });
       const { ok, messageId } = await createQueueSink({ queue })(event);
@@ -771,10 +772,10 @@ async function checkInstalledPackage(t, consumer) {
     assert.equal(JSON.parse(commands[0].at(-1)).schema, "marque.queue.v1");
   });
 
-  await t.test("marque/analytics/aws loads without cli/, cache/, the HTTP and Redis modules or an AWS SDK", () => {
+  await t.test("@komodoinsure/marque/analytics/aws loads without cli/, cache/, the HTTP and Redis modules or an AWS SDK", () => {
     const script = `${OFFLINE}
-      const { createAwsQueue, createSqsQueue } = await import("marque/analytics/aws");
-      const { createQueueSink } = await import("marque/analytics/queue");
+      const { createAwsQueue, createSqsQueue } = await import("@komodoinsure/marque/analytics/aws");
+      const { createQueueSink } = await import("@komodoinsure/marque/analytics/queue");
       const sent = [];
       const options = { queueUrl: ${JSON.stringify(SQS_URL)}, sendMessage: async (params) => ({ MessageId: "sqs-" + sent.push(params) }) };
       const results = [];
@@ -787,9 +788,9 @@ async function checkInstalledPackage(t, consumer) {
     assert.equal(sdk, "ERR_MODULE_NOT_FOUND", "no AWS SDK is installed");
   });
 
-  await t.test("marque/analytics/postgres loads with only the event schema and the queue and needs only a query function", () => {
+  await t.test("@komodoinsure/marque/analytics/postgres loads with only the event schema and the queue and needs only a query function", () => {
     const script = `${OFFLINE}
-      const { createPostgresForwarder, createPostgresGrantsSql, createPostgresQueue, createPostgresSchemaSql } = await import("marque/analytics/postgres");
+      const { createPostgresForwarder, createPostgresGrantsSql, createPostgresQueue, createPostgresSchemaSql } = await import("@komodoinsure/marque/analytics/postgres");
       const statements = [];
       const query = async (text, params) => { statements.push({ text, params }); return { rows: [{ id: "1" }] }; };
       const committed = await createPostgresQueue({ query, environment: "production" }).commit("installed-key-1", null, event);
@@ -811,9 +812,9 @@ async function checkInstalledPackage(t, consumer) {
     assert.equal(forwarder, "function");
   });
 
-  await t.test("marque/analytics/ingress loads with only the HTTP sink's helpers and stores an authenticated event", () => {
+  await t.test("@komodoinsure/marque/analytics/ingress loads with only the HTTP sink's helpers and stores an authenticated event", () => {
     const script = `${OFFLINE}
-      const { createAnalyticsIngressHandler, createNodeIngressHandler } = await import("marque/analytics/ingress");
+      const { createAnalyticsIngressHandler, createNodeIngressHandler } = await import("@komodoinsure/marque/analytics/ingress");
       const commits = [];
       const handle = createAnalyticsIngressHandler({
         store: { commit: async (key, line, stored) => { commits.push({ key, line, stored }); return { status: "created" }; } },
@@ -837,9 +838,9 @@ async function checkInstalledPackage(t, consumer) {
     assert.equal(node, "function");
   });
 
-  await t.test("marque/analytics/posthog loads with only the event schema and the HTTP sink's helpers and sends a personless event through an injected fetch", () => {
+  await t.test("@komodoinsure/marque/analytics/posthog loads with only the event schema and the HTTP sink's helpers and sends a personless event through an injected fetch", () => {
     const script = `${OFFLINE}
-      const { createPostHogSink, derivePostHogEventUuid } = await import("marque/analytics/posthog");
+      const { createPostHogSink, derivePostHogEventUuid } = await import("@komodoinsure/marque/analytics/posthog");
       const requests = [];
       const options = {
         host: "https://posthog.example",
@@ -868,18 +869,18 @@ async function checkInstalledPackage(t, consumer) {
     assert.deepEqual([body.properties.$process_person_profile, body.properties.marque_site], [false, "site.example"]);
   });
 
-  await t.test("marque/vercel/overlay loads with only core/, the event schema and its own five modules", () => {
+  await t.test("@komodoinsure/marque/vercel/overlay loads with only core/, the event schema and its own five modules", () => {
     const script = `${OFFLINE}
-      const { overlayBuildOutput, buildNativeStaticOutput, findOutputStaticSource } = await import("marque/vercel/overlay");
+      const { overlayBuildOutput, buildNativeStaticOutput, findOutputStaticSource } = await import("@komodoinsure/marque/vercel/overlay");
       console.log(JSON.stringify([typeof overlayBuildOutput, typeof buildNativeStaticOutput, typeof findOutputStaticSource]));`;
     const hidden = ["cli", "cache", ...["index", "sinks", "http", "queue", "redis", "aws", "postgres", "ingress", "posthog"].map((name) => `analytics/${name}.mjs`)];
-    assert.deepEqual(withHidden(hidden, () => evaluate(script, "import marque/vercel/overlay")), ["function", "function", "function"]);
+    assert.deepEqual(withHidden(hidden, () => evaluate(script, "import @komodoinsure/marque/vercel/overlay")), ["function", "function", "function"]);
   });
 
   await t.test("the installed package has the guide to actions that its README and the overlay's --help name", () => {
     const guide = "adapters/vercel/PREBUILT-ACTIONS.md";
     assert.ok(readFileSync(path.join(installed, guide)).equals(readFileSync(path.join(ROOT, guide))), `installed ${guide} is byte-identical`);
-    const help = ok(run(process.execPath, ["node_modules/marque/adapters/vercel/overlay.mjs", "--help"], { cwd: consumer }), "overlay.mjs --help");
+    const help = ok(run(process.execPath, ["node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs", "--help"], { cwd: consumer }), "overlay.mjs --help");
     assert.ok(help.stdout.includes("PREBUILT-ACTIONS.md"), help.stdout);
     assert.ok(readFileSync(path.join(installed, "README.md"), "utf8").includes(`](${guide})`), `installed README.md links to ${guide}`);
     for (const name of VERCEL_SOURCE_ONLY) assert.ok(!existsSync(path.join(installed, "adapters", "vercel", name)), `installed package must not have adapters/vercel/${name}`);
@@ -927,7 +928,7 @@ async function checkInstalledPackage(t, consumer) {
     const listOutput = () => readdirSync(path.dirname(outputDir), { recursive: true }).sort();
     const before = listOutput();
     const overlay = (options) => evaluate(`${OFFLINE}
-      const { overlayBuildOutput } = await import("marque/vercel/overlay");
+      const { overlayBuildOutput } = await import("@komodoinsure/marque/vercel/overlay");
       console.log(JSON.stringify(await overlayBuildOutput(${JSON.stringify({ outputDir, quiet: true, ...options })})));`, "overlayBuildOutput");
 
     const added = overlay({ paths: ["/pricing/"], analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true });
@@ -958,7 +959,7 @@ async function checkInstalledPackage(t, consumer) {
     mkdirSync(siteDir);
     write(staticDir, "pricing/index.html", FIXTURE_HTML);
     const build = (options) => evaluate(`${OFFLINE}
-      const { buildNativeStaticOutput } = await import("marque/vercel/overlay");
+      const { buildNativeStaticOutput } = await import("@komodoinsure/marque/vercel/overlay");
       console.log(JSON.stringify(await buildNativeStaticOutput(${JSON.stringify({ siteDir, staticDir, quiet: true, ...options })})));`, "buildNativeStaticOutput");
 
     const built = build({ paths: ["/pricing/"], analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true });
@@ -984,7 +985,7 @@ async function checkInstalledPackage(t, consumer) {
     const options = { paths: ["/pricing/"], analyticsPostHog: POSTHOG_OPTIONS, analyticsEnv: "test", quiet: true };
     // The build runs with a token set: checkPostHogDelivery() then shows that the function never took it along.
     const built = evaluate(`${OFFLINE}
-      const { overlayBuildOutput, buildNativeStaticOutput } = await import("marque/vercel/overlay");
+      const { overlayBuildOutput, buildNativeStaticOutput } = await import("@komodoinsure/marque/vercel/overlay");
       const overlay = await overlayBuildOutput(${JSON.stringify({ ...options, outputDir: overlayDir })});
       const native = await buildNativeStaticOutput(${JSON.stringify({ ...options, siteDir, staticDir })});
       console.log(JSON.stringify([overlay, native].map(({ outputDir, analyticsHttp, analyticsPostHog }) => ({ outputDir, analyticsHttp, analyticsPostHog }))));`, "PostHog builds", {
@@ -1316,9 +1317,11 @@ test("package.json and package-lock.json release invariants", () => {
   const pkg = readJson(path.join(ROOT, "package.json"));
   const lock = readJson(path.join(ROOT, "package-lock.json"));
 
-  assert.equal(pkg.name, "marque");
+  assert.equal(pkg.name, PKG);
   assert.equal(pkg.version, VERSION);
-  assert.equal(pkg.private, true, "0.6.0 is a private self-hosted release: never publish to npm");
+  assert.equal(pkg.private, undefined, "publishable npm package must not set private");
+  assert.deepEqual(pkg.publishConfig, { access: "public" });
+  assert.equal(pkg.repository?.url, "git+https://github.com/KomodoInsure/marque.git");
   assert.equal(pkg.license, "AGPL-3.0-only");
   assert.equal(pkg.type, "module");
   assert.match(pkg.engines.node, /^>=\s*(\d+)/);
@@ -1390,7 +1393,7 @@ test("package.json and package-lock.json release invariants", () => {
   assert.equal(pkg.scripts["verify:edge"], "node adapters/cloudflare/verify.mjs");
   assert.ok(!("prepublish" in pkg.scripts) && !("prepare" in pkg.scripts) && !("postinstall" in pkg.scripts));
 
-  assert.equal(lock.name, "marque");
+  assert.equal(lock.name, PKG);
   assert.equal(lock.version, VERSION);
   assert.equal(lock.packages[""].version, VERSION);
   assert.equal(lock.packages[""].license, "AGPL-3.0-only");
@@ -1404,7 +1407,7 @@ test("npm pack ships only the core, cache, analytics, CLI and Vercel overlay and
     const pack = ok(run("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", dir], { env }), "npm pack");
     const [info] = JSON.parse(pack.stdout);
     const tgz = path.join(dir, info.filename);
-    assert.equal(info.filename, `marque-${VERSION}.tgz`);
+    assert.equal(info.filename, PACKAGE);
     const files = info.files.map((f) => f.path).sort();
 
     for (const f of ["LICENSE", "README.md", "package.json", "core/README.md", ...CORE_FILES, "CONTRIBUTING.md", ...PACKAGED_ASSETS, ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES, ...VERCEL_OVERLAY_PACKAGE_FILES]) {
@@ -2025,7 +2028,7 @@ test("release:package is byte-for-byte reproducible and holds exactly what npm p
     const pack = ok(run("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { env }), "npm pack --dry-run");
     const packed = JSON.parse(pack.stdout)[0].files.map((f) => f.path).sort();
     const manifest = collectPackageFiles();
-    assert.deepEqual([manifest.name, manifest.version, manifest.prefix], ["marque", VERSION, "package"]);
+    assert.deepEqual([manifest.name, manifest.version, manifest.prefix], [PKG, VERSION, "package"]);
     assert.deepEqual(manifest.files.map((f) => f.path), packed);
     assert.deepEqual(files, packed);
 
@@ -2108,8 +2111,10 @@ test("release:package fails closed on missing files, bad metadata, stray pattern
     withText("package-lock.json", null, () => refuses(/missing: package-lock\.json$/m, "without package-lock.json"));
 
     const metadata = [
-      ["name", (p) => (p.name = "other"), /name must be "marque"/],
-      ["private", (p) => (p.private = false), /"private": true/],
+      ["name", (p) => (p.name = "other"), /name must be "@komodoinsure\/marque"/],
+      ["private", (p) => (p.private = true), /must not set "private": true/],
+      ["publishConfig", (p) => (p.publishConfig = { access: "restricted" }), /publishConfig\.access must be "public"/],
+      ["no publishConfig", (p) => delete p.publishConfig, /publishConfig\.access must be "public"/],
       ["license", (p) => (p.license = "MIT"), /AGPL-3\.0-only/],
       ["type", (p) => (p.type = "commonjs"), /type must be "module"/],
       ["version mismatch", (p) => (p.version = "9.9.9"), /package-lock\.json version/],
@@ -2322,7 +2327,7 @@ test("a separate project vendors, pins and reinstalls the release:package tarbal
   try {
     const consumer = path.join(dir, "consumer");
     const vendor = path.join(consumer, "vendor");
-    writeConsumer(consumer, { dependencies: { marque: `file:./vendor/${PACKAGE}` } });
+    writeConsumer(consumer, { dependencies: { [PKG]: `file:./vendor/${PACKAGE}` } });
     const release = buildPackageRelease({ outDir: path.join(dir, "release") });
     mkdirSync(vendor);
     for (const name of [PACKAGE, `${PACKAGE}.sha256`]) copyFileSync(path.join(dir, "release", name), path.join(vendor, name));
@@ -2334,8 +2339,8 @@ test("a separate project vendors, pins and reinstalls the release:package tarbal
     ok(npm("install"), "npm install --offline (vendored)");
     const lockText = readFileSync(path.join(consumer, "package-lock.json"), "utf8");
     const { packages } = JSON.parse(lockText);
-    assert.deepEqual(Object.keys(packages).sort(), ["", "node_modules/marque"], "the lockfile holds marque and nothing else");
-    const { version, resolved, integrity } = packages["node_modules/marque"];
+    assert.deepEqual(Object.keys(packages).sort(), ["", `node_modules/${PKG}`], "the lockfile holds @komodoinsure/marque and nothing else");
+    const { version, resolved, integrity } = packages[`node_modules/${PKG}`];
     const bytes = readFileSync(path.join(vendor, PACKAGE));
     assert.deepEqual([version, resolved, integrity], [VERSION, `file:vendor/${PACKAGE}`, `sha512-${createHash("sha512").update(bytes).digest("base64")}`]);
 
@@ -2343,14 +2348,14 @@ test("a separate project vendors, pins and reinstalls the release:package tarbal
     rmSync(modules, { recursive: true });
     ok(npm("ci"), "npm ci --offline (vendored)");
     assert.equal(readFileSync(path.join(consumer, "package-lock.json"), "utf8"), lockText, "npm ci keeps the lockfile");
-    const installed = path.join(modules, "marque");
+    const installed = path.join(modules, ...PKG.split("/"));
     assert.ok(readFileSync(path.join(installed, "LICENSE")).equals(ROOT_LICENSE), "installed LICENSE is byte-identical");
     const shipped = readdirSync(installed, { recursive: true, withFileTypes: true }).filter((e) => e.isFile());
     assert.deepEqual(shipped.map((e) => path.relative(installed, path.join(e.parentPath, e.name)).split(path.sep).join("/")).sort(), release.files, "every packed file is installed");
     await checkInstalledPackage(t, consumer);
 
     // A vendored file that no longer matches the lockfile is refused.
-    writeFileSync(path.join(vendor, PACKAGE), buildTarGz([{ path: "package.json", data: JSON.stringify({ name: "marque", version: VERSION }) }], "package"));
+    writeFileSync(path.join(vendor, PACKAGE), buildTarGz([{ path: "package.json", data: JSON.stringify({ name: PKG, version: VERSION }) }], "package"));
     rmSync(modules, { recursive: true });
     const swapped = npm("ci");
     assert.notEqual(swapped.status, 0, "npm ci refuses a swapped tarball");
@@ -2643,7 +2648,7 @@ test("source archive extracts cleanly and runs offline", async (t) => {
     const consumer = path.join(work, "consumer");
     writeConsumer(consumer);
     ok(run("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", tgz], { cwd: consumer, env }), "npm install --offline (extracted tarball)");
-    const imported = ok(run(process.execPath, ["--input-type=module", "-e", 'console.log(JSON.stringify(Object.keys(await import("marque")).sort()))'], { cwd: consumer }), "import marque (extracted tarball)");
+    const imported = ok(run(process.execPath, ["--input-type=module", "-e", 'console.log(JSON.stringify(Object.keys(await import("@komodoinsure/marque")).sort()))'], { cwd: consumer }), "import @komodoinsure/marque (extracted tarball)");
     assert.deepEqual(JSON.parse(imported.stdout), CORE_EXPORTS);
   } finally {
     rmSync(out, { recursive: true, force: true });
@@ -2709,16 +2714,16 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   }
   // Every package export is imported on its own, with the modules it must not need hidden.
   for (const subpath of Object.keys(readJson(path.join(ROOT, "package.json")).exports).filter((name) => name !== "./package.json")) {
-    assert.match(code, new RegExp(`^\\s*smoke ${path.posix.join("marque", subpath)} "[^"]*\\bcli\\b[^"]*" ['"]`, "m"), `ci.yml smoke-tests marque ${subpath}`);
+    assert.match(code, new RegExp(`^\\s*smoke ${path.posix.join(PKG, subpath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} "[^"]*\\bcli\\b[^"]*" ['"]`, "m"), `ci.yml smoke-tests ${PKG} ${subpath}`);
   }
-  assert.match(code, /^\s*smoke marque\/cache "[^"]*\bcache\/redis\.mjs\b[^"]*" '/m, "marque/cache loads with the Redis store hidden");
-  const smokes = [...code.matchAll(/^\s*smoke (marque\S*) "([^"]*)" ['"]/gm)].map(([, entry, paths]) => [entry, paths.split(" ")]);
+  assert.match(code, /^\s*smoke @komodoinsure\/marque\/cache "[^"]*\bcache\/redis\.mjs\b[^"]*" '/m, "@komodoinsure/marque/cache loads with the Redis store hidden");
+  const smokes = [...code.matchAll(/^\s*smoke (@komodoinsure\/marque\S*) "([^"]*)" ['"]/gm)].map(([, entry, paths]) => [entry, paths.split(" ")]);
   for (const [entry, hidden] of smokes) {
-    if (entry !== "marque/vercel/overlay") assert.ok(hidden.includes("adapters"), `${entry} loads with adapters/ hidden`);
-    if (!/^marque\/(?:analytics|vercel)\b/.test(entry)) continue;
-    for (const name of ["postgres", "ingress", "posthog"]) if (entry !== `marque/analytics/${name}`) assert.ok(hidden.includes(`analytics/${name}.mjs`), `${entry} loads with analytics/${name}.mjs hidden`);
+    if (entry !== `${PKG}/vercel/overlay`) assert.ok(hidden.includes("adapters"), `${entry} loads with adapters/ hidden`);
+    if (!/^@komodoinsure\/marque\/(?:analytics|vercel)\b/.test(entry)) continue;
+    for (const name of ["postgres", "ingress", "posthog"]) if (entry !== `${PKG}/analytics/${name}`) assert.ok(hidden.includes(`analytics/${name}.mjs`), `${entry} loads with analytics/${name}.mjs hidden`);
   }
-  const overlaySmoke = code.slice(code.indexOf("smoke marque/vercel/overlay "));
+  const overlaySmoke = code.slice(code.indexOf(`smoke ${PKG}/vercel/overlay `));
   assert.match(overlaySmoke, /^[^\n]*\n[^\n]*"buildNativeStaticOutput"/, "ci.yml checks both Vercel builders");
   assert.doesNotMatch(code, /test:(?:cache|analytics):redis|redis-live\.mjs|\.live\.mjs/, "ci.yml runs no live-server tests");
   // The pilot rehearsal is its own step in the checkout, before the archive exists, and runs again in the extracted tree below.
@@ -2765,7 +2770,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
   for (const f of ["core/actions.mjs", "core/agents.mjs", "core/markdown.mjs", "core/negotiation.mjs", ...CACHE_FILES, ...ANALYTICS_FILES, ...CLI_FILES]) assert.ok(pack.includes(`package/${f}`), `pack smoke test requires package/${f}`);
   assert.ok(pack.includes(`const expected = [${CORE_EXPORTS.map((name) => `"${name}"`).join(", ")}];`), "pack smoke test expects exactly CORE_EXPORTS");
   for (const call of ["m.prepareActions(null)", 'm.previewActions(prepared, "/products"']) assert.ok(pack.includes(call), `pack smoke test calls ${call}`);
-  const analyticsSmoke = pack.slice(pack.indexOf("smoke marque/analytics "), pack.indexOf("smoke marque/analytics/http "));
+  const analyticsSmoke = pack.slice(pack.indexOf(`smoke ${PKG}/analytics `), pack.indexOf(`smoke ${PKG}/analytics/http `));
   for (const check of ['m.ACTION_EVENT_SCHEMA === "marque.action.v1"', "m.validateActionEvent(exposure).ok", "m.parseAnalyticsEventLine(m.serializeAnalyticsEvent(exposure))", 'm.createActionEvent({ ...exposure, action: "/api/availability" }) === null']) {
     assert.ok(analyticsSmoke.includes(check), `marque/analytics smoke test checks action events: ${check}`);
   }
@@ -2830,7 +2835,7 @@ test("CI workflow is offline, read-only and covers the release checks", () => {
     'cmp -s "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/pkg-b/$pkg"',
     'diff "$RUNNER_TEMP/pack/files.txt" "$RUNNER_TEMP/pkg-files.txt"',
     'cp "$RUNNER_TEMP/pkg-a/$pkg" "$RUNNER_TEMP/pkg-a/$pkg.sha256" vendor/',
-    '"marque":"file:./vendor/%s"',
+    '"@komodoinsure/marque":"file:./vendor/%s"',
     `npm install ${NPM_OFFLINE.join(" ")}`,
     "rm -rf node_modules",
     `npm ci ${NPM_OFFLINE.join(" ")}`,

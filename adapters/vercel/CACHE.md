@@ -4,7 +4,7 @@ The cache keeps compact pages, so a repeat visit by an AI reader needs neither a
 
 - **It follows the origin's headers.** A page is stored only when its own `Cache-Control` says a shared cache may store it. Anything ambiguous is served but not stored.
 - **It never serves an expired page on its own authority.** The origin must confirm it with a `304` first, and origin errors reach the reader.
-- **It needs no backing service and has no dependencies.** The code lives in the top-level [`cache/`](../../cache/README.md) folder (`marque/cache`), uses standard Web APIs and contains nothing specific to Vercel or Next.js. The Redis/Valkey store is a separate, opt-in import, `marque/cache/redis`. `adapters/vercel/cache.mjs` only re-exports `cache/index.mjs`, so existing imports keep working.
+- **It needs no backing service and has no dependencies.** The code lives in the top-level [`cache/`](../../cache/README.md) folder (`@komodoinsure/marque/cache`), uses standard Web APIs and contains nothing specific to Vercel or Next.js. The Redis/Valkey store is a separate, opt-in import, `@komodoinsure/marque/cache/redis`. `adapters/vercel/cache.mjs` only re-exports `cache/index.mjs`, so existing imports keep working.
 
 Readers always receive `Cache-Control: private, no-store`, so no browser or CDN cache keeps the compact page. Browsers never reach this code.
 
@@ -26,7 +26,7 @@ export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
 | omitted, `false`, `null` | Off |
 | `true` | A new in-memory cache with the defaults |
 | an options object | A new cache with these options, such as a shared `store` |
-| a `createCompactHtmlCache()` result | Your own cache, which you can also purge and inspect. It may come from another installed copy of `marque/cache` |
+| a `createCompactHtmlCache()` result | Your own cache, which you can also purge and inspect. It may come from another installed copy of `@komodoinsure/marque/cache` |
 
 Anything else, including an unknown option or a value out of range, throws a `TypeError` at startup.
 
@@ -65,7 +65,7 @@ console.log(fetches); // 2
 Pass a `store` to let every instance use the pages that one of them fetched, and to make one purge count for all:
 
 ```js
-import { createRedisCacheStore } from "marque/cache/redis";
+import { createRedisCacheStore } from "@komodoinsure/marque/cache/redis";
 
 // `client` is your own connected Redis or Valkey client. Do not reuse the one for an analytics queue.
 const store = createRedisCacheStore({ client });
@@ -82,7 +82,7 @@ export const { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = createHandler({
 
 Marque does not install or connect a Redis client. Any other store that meets the [store contract](../../cache/README.md) works too.
 
-**On Vercel and Next.js, pass options like these rather than a cache you made.** `createHandler` then sets `absentOnlyVaryHeaders: FRAMEWORK_HEADERS` for you. It also works when `marque/cache` is installed separately from a copied `adapters/vercel/`.
+**On Vercel and Next.js, pass options like these rather than a cache you made.** `createHandler` then sets `absentOnlyVaryHeaders: FRAMEWORK_HEADERS` for you. It also works when `@komodoinsure/marque/cache` is installed separately from a copied `adapters/vercel/`.
 
 - **`frontCache: true`** also keeps copies in the instance's memory. The shared store confirms each copy before every use, so this saves transferring the page, not the round trip, and a purge anywhere holds for the next request everywhere. The store must have `validate()`.
 - **`version`** keeps deployments apart. A new one starts empty, and a purge in one never affects another. Where the variable is not set, `version` is `"1"`. Use `namespace` to keep several sites apart in one store.
@@ -283,7 +283,7 @@ For numbers across instances, use [response analytics](../../analytics/README.md
 
 ## Use it in another adapter
 
-Import `createCompactHtmlCache` from `marque/cache`, or from `cache/index.mjs` in a copied folder.
+Import `createCompactHtmlCache` from `@komodoinsure/marque/cache`, or from `cache/index.mjs` in a copied folder.
 
 ```js
 const { response, rewritten, cacheStatus } = await cache.resolve({

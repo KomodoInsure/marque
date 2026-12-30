@@ -25,7 +25,7 @@ Run this with Node.js 22+ from a checkout or any project with Marque installed. 
 
 ```sh
 node --input-type=module <<'JS'
-import { previewActions } from "marque";
+import { previewActions } from "@komodoinsure/marque";
 
 const stock = {
   path: "/desks", title: "Check stock", endpoint: "/stock",
@@ -42,9 +42,9 @@ That outputs `GET https://shop.example/stock?store={store}` along with the two s
 
 ## Package and source guides
 
-Marque isn't published to public npm; [pack it locally from source](core/README.md#install-and-packaging). The npm tarball includes the core optimizer, cache, analytics, CLI, Vercel build overlay, and their guides: [core API](core/README.md), [cache](cache/README.md), [analytics](analytics/README.md), [CLI](cli/README.md), [rehearsals](cli/REHEARSE.md), [experiments](cli/EXPERIMENT.md), [live measurement](cli/MEASURE.md), and [Vercel overlay actions](adapters/vercel/PREBUILT-ACTIONS.md). With the package installed, use `./node_modules/.bin/marque` in place of `node cli/check.mjs`.
+Install `@komodoinsure/marque` from npm (`npm install @komodoinsure/marque`), or [pack it locally from source](core/README.md#install-and-packaging). The npm package includes the core optimizer, cache, analytics, CLI, Vercel build overlay, and their guides: [core API](core/README.md), [cache](cache/README.md), [analytics](analytics/README.md), [CLI](cli/README.md), [rehearsals](cli/REHEARSE.md), [experiments](cli/EXPERIMENT.md), [live measurement](cli/MEASURE.md), and [Vercel overlay actions](adapters/vercel/PREBUILT-ACTIONS.md). With the package installed, use `./node_modules/.bin/marque` in place of `node cli/check.mjs`.
 
-Full host adapters, examples, integration fixtures, and release scripts live in the source archive (`marque-source-<version>.tar.gz`). To check which version you have installed: `node -p 'require("marque/package.json").version'`.
+Full host adapters, examples, integration fixtures, and release scripts live in the source archive (`marque-source-<version>.tar.gz`). To check which version you have installed: `node -p 'require("@komodoinsure/marque/package.json").version'`.
 
 ## Check a page
 
@@ -72,7 +72,7 @@ Pick one host integration per page. Every adapter runs the same core optimizer.
 | Host | How it runs |
 | --- | --- |
 | [<img src="assets/hosts/cloudflare.svg" alt="" width="24" height="24"> Cloudflare Workers](adapters/cloudflare/README.md) | Worker intercepts the exact routes you enroll. |
-| [<img src="assets/hosts/vercel.svg" alt="" width="24" height="24"> Vercel](adapters/vercel/README.md)<br>[<img src="assets/hosts/nextjs.svg" alt="" width="24" height="24"> Next.js](adapters/vercel/README.md) | Rewrites route assistants to a handler. Static sites serve prebuilt compact pages via Vercel Routing Middleware, either from a fresh prebuilt output or as a [build-only overlay](adapters/vercel/README.md#augmenting-an-existing-vercel-build-overlaymjs--marqueverceloverlay) on an existing Build Output API v3 folder. |
+| [<img src="assets/hosts/vercel.svg" alt="" width="24" height="24"> Vercel](adapters/vercel/README.md)<br>[<img src="assets/hosts/nextjs.svg" alt="" width="24" height="24"> Next.js](adapters/vercel/README.md) | Rewrites route assistants to a handler. Static sites serve prebuilt compact pages via Vercel Routing Middleware, either from a fresh prebuilt output or as a [build-only overlay](adapters/vercel/README.md#augmenting-an-existing-vercel-build-overlaymjs--komodoinsuremarqueverceloverlay) on an existing Build Output API v3 folder. |
 | [<img src="assets/hosts/aws.svg" alt="" width="24" height="24"> AWS CloudFront + Lambda](adapters/aws/README.md) | CloudFront routes assistant requests to a regional Lambda. |
 | [<img src="assets/hosts/nginx.svg" alt="" width="24" height="24"> nginx](adapters/static/README.md)<br>[<img src="assets/hosts/caddy.svg" alt="" width="24" height="24"> Caddy](adapters/static/README.md)<br>[<img src="assets/hosts/nodejs.svg" alt="" width="24" height="24"> Node.js](adapters/static/README.md) | Server selects prebuilt compact files generated at deploy time. |
 | [Custom Web handler](core/README.md) | Your handler calls `optimize()` directly. |
@@ -150,7 +150,7 @@ Every host requires your public origin for configured actions, even with Markdow
 
 With [reporting](#reporting) enabled, you can map endpoint paths to short aliases (such as `{"/api/availability":"check_stock"}`) so Marque records an `exposure` event whenever it injects an action. Configure the map with `MARQUE_ACTION_IDS` / `actionIds` on Cloudflare, `ActionIds` on AWS, `--action-ids` / `actionIds` on Vercel, `actionIds` on Node.js, or `onActionDelivery` in a custom handler. (nginx, Caddy, and Cloudflare Analytics Engine don't support action events.)
 
-Your own endpoint records `invocation`, `outcome`, and `conversion` using `createActionEvent` from `marque/analytics`. The four counts are independent totals with no user IDs, not a per-visitor funnel. See [action events](analytics/README.md#action-events).
+Your own endpoint records `invocation`, `outcome`, and `conversion` using `createActionEvent` from `@komodoinsure/marque/analytics`. The four counts are independent totals with no user IDs, not a per-visitor funnel. See [action events](analytics/README.md#action-events).
 
 ## Other agents
 
@@ -178,8 +178,8 @@ Without a cache, dynamic hosts re-optimize on every assistant request. Static an
 
 | Cache | Setup |
 | --- | --- |
-| Per-instance memory | `createHandler({ cache: true })` on Vercel, or `createCompactHtmlCache()` from `marque/cache` in a custom handler |
-| Shared Redis 6.2+ / Valkey | `createRedisCacheStore` from `marque/cache/redis` with your own client, passed as `{ store }` (add `frontCache: true` for validated local copies) |
+| Per-instance memory | `createHandler({ cache: true })` on Vercel, or `createCompactHtmlCache()` from `@komodoinsure/marque/cache` in a custom handler |
+| Shared Redis 6.2+ / Valkey | `createRedisCacheStore` from `@komodoinsure/marque/cache/redis` with your own client, passed as `{ store }` (add `frontCache: true` for validated local copies) |
 | AWS Lambda memory | `ReaderCache=true` (optionally [preload pages with the build](adapters/aws/README.md#preload-pages)) |
 
 If a shared store fails, Marque falls back to your origin. Vercel and custom caches store compact HTML only; pass `markdown: true` to `createCompactHtmlCache()` in custom handlers that serve Markdown so Markdown requests bypass it (Vercel handles this automatically; AWS keeps separate HTML and Markdown caches).
@@ -193,11 +193,11 @@ Turn on reporting to emit one `marque.response.v1` event per assistant request (
 | Destination | When to use | Setup |
 | --- | --- | --- |
 | Logs / host analytics | Simplest option | JSON lines (`jsonLog: true`, `AnalyticsJson=true` on AWS), callback, Cloudflare Analytics Engine, or nginx/Caddy logs via `access-log.mjs` |
-| Direct HTTPS collector | Losing events during an outage is acceptable | `marque/analytics/http` with the [example collector](examples/analytics-collector/README.md) |
+| Direct HTTPS collector | Losing events during an outage is acceptable | `@komodoinsure/marque/analytics/http` with the [example collector](examples/analytics-collector/README.md) |
 | Redis / Valkey queue | Events must survive collector outages | [Queue ingress and worker](examples/analytics-queue/README.md) (run on a dedicated non-evicting server; see [queue guide](analytics/QUEUE.md)) |
-| AWS SQS / SNS | Durable delivery on AWS | [`AnalyticsDurable=true`](adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) or `marque/analytics/aws`; delivers to your collector or [PostHog](analytics/POSTHOG.md#from-aws-through-sqs) |
-| Postgres outbox | Existing Postgres or serverless stack | [`marque/analytics/postgres`](analytics/QUEUE.md#postgres-outbox-and-authenticated-ingress) + `marque/analytics/ingress` |
-| PostHog | Existing PostHog project | [`marque/analytics/posthog`](analytics/POSTHOG.md) directly, behind a queue, or via `--analytics-posthog` on [Vercel static/overlay builds](adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog) |
+| AWS SQS / SNS | Durable delivery on AWS | [`AnalyticsDurable=true`](adapters/aws/README.md#durable-analytics-with-sqs-and-optional-sns) or `@komodoinsure/marque/analytics/aws`; delivers to your collector or [PostHog](analytics/POSTHOG.md#from-aws-through-sqs) |
+| Postgres outbox | Existing Postgres or serverless stack | [`@komodoinsure/marque/analytics/postgres`](analytics/QUEUE.md#postgres-outbox-and-authenticated-ingress) + `@komodoinsure/marque/analytics/ingress` |
+| PostHog | Existing PostHog project | [`@komodoinsure/marque/analytics/posthog`](analytics/POSTHOG.md) directly, behind a queue, or via `--analytics-posthog` on [Vercel static/overlay builds](adapters/vercel/README.md#direct-posthog-delivery---analytics-posthog--analyticsposthog) |
 
 Observed agents (`marque.agent_observation.v1`) and counted actions (`marque.action.v1`) are kept separate from assistant totals. Setting `metrics: true` adds response format, processing time, and host-known region/compressed size (`null` when unavailable; not supported for nginx/Caddy logs). Run `npm run demo:analytics` to see sample output offline, or read the [analytics guide](analytics/README.md).
 

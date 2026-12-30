@@ -3098,7 +3098,7 @@ describe("vercel overlay: installed in node_modules", () => {
   const HTTP_OPTIONS = { paths: ["/coverage/"], analyticsHttp: true, analyticsEnv: "test", previewOidcSelfAccess: true };
 
   function installPackage(root) {
-    writeTree(root, { "package.json": JSON.stringify({ name: "marque", version: "0.0.0", type: "module", exports: { "./vercel/overlay": "./adapters/vercel/overlay.mjs" } }) });
+    writeTree(root, { "package.json": JSON.stringify({ name: "@komodoinsure/marque", version: "0.0.0", type: "module", exports: { "./vercel/overlay": "./adapters/vercel/overlay.mjs" } }) });
     for (const rel of PACKAGE_FILES) {
       mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
       cpSync(path.join(REPO_ROOT, rel), path.join(root, rel));
@@ -3106,11 +3106,11 @@ describe("vercel overlay: installed in node_modules", () => {
     return root;
   }
 
-  /** The full site in `root`/`name`, with the package where `real` says and node_modules/marque leading to it. */
+  /** The full site in `root`/`name`, with the package where `real` says and node_modules/@komodoinsure/marque leading to it. */
   function installSite(root, name, real) {
     const site = siteAt(path.join(root, name));
     cpSync(base.site.dir, site.dir, { recursive: true, verbatimSymlinks: true });
-    const installed = path.join(site.dir, "node_modules", "marque");
+    const installed = path.join(site.dir, "node_modules", "@komodoinsure", "marque");
     const packageDir = real ? path.join(root, real) : installed;
     installPackage(packageDir);
     if (real) {
@@ -3123,14 +3123,14 @@ describe("vercel overlay: installed in node_modules", () => {
   const LAYOUTS = {
     "npm: a real folder": ["site", null],
     "pnpm: a link to a store outside the site": ["site2", "store/marque"],
-    "pnpm: a link to the site's own virtual store": ["site3", "site3/node_modules/.pnpm/marque@0.0.0/node_modules/marque"],
+    "pnpm: a link to the site's own virtual store": ["site3", "site3/node_modules/.pnpm/@komodoinsure+marque@0.0.0/node_modules/@komodoinsure/marque"],
   };
 
   /** Import the package by name in a fresh process started in `cwd`, and call it. */
   function callInstalled(cwd, options, name = "overlayBuildOutput") {
     const script = `
       globalThis.fetch = () => { throw new Error("network"); };
-      const { ${name}: run } = await import("marque/vercel/overlay");
+      const { ${name}: run } = await import("@komodoinsure/marque/vercel/overlay");
       try {
         console.log(JSON.stringify({ summary: await run({ quiet: true, ...${JSON.stringify(options)} }) }));
       } catch (error) {
@@ -3171,7 +3171,7 @@ describe("vercel overlay: installed in node_modules", () => {
         await overlay(expected, HTTP_OPTIONS);
         const original = capture(path.join(site.dir, ".vercel"));
         const augmented = capture(path.join(expected.dir, ".vercel"));
-        const cli = (...args) => node(["node_modules/marque/adapters/vercel/overlay.mjs", "--output-dir", ".vercel/output", ...args], site.dir);
+        const cli = (...args) => node(["node_modules/@komodoinsure/marque/adapters/vercel/overlay.mjs", "--output-dir", ".vercel/output", ...args], site.dir);
 
         const { summary } = callInstalled(site.dir, { outputDir: ".vercel/output", ...HTTP_OPTIONS });
         assert.equal(summary.changed, true);

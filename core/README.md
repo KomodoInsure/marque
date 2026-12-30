@@ -7,8 +7,8 @@ By default it rewrites enrolled public pages for three user-initiated AI readers
 The runtime is plain ESM with no dependencies and no `node:*` imports. It uses only standard Web APIs (`Request`, `Response`, `Headers`, `URL`, `ReadableStream`, `TextEncoder`, `TextDecoder`, and `performance` for [`onTimings`](#stage-timings-ontimings)), so the same code runs on Node 22+, Cloudflare Workers, Vercel Edge Functions, Bun and AWS Lambda. It is deterministic and makes no network or model calls.
 
 ```js
-import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, extractActions, prepareActions, prefersMarkdown } from "marque";
-// Equivalent subpath export: "marque/core", or "./core/index.mjs" in a source checkout.
+import { isReader, shouldOptimize, optimize, optimizeHtml, htmlToMarkdown, extractActions, prepareActions, prefersMarkdown } from "@komodoinsure/marque";
+// Equivalent subpath export: "@komodoinsure/marque/core", or "./core/index.mjs" in a source checkout.
 
 const paths = ["/pricing", "/guides/migration"];
 export default {
@@ -20,45 +20,51 @@ export default {
 
 ## Install and packaging
 
-`marque` `0.6.0` isn't published to the public npm registry (`package.json` sets `"private": true`). Pack it from a source checkout and install the tarball, which works offline.
+Install `@komodoinsure/marque` from npm:
+
+```sh
+npm install @komodoinsure/marque
+```
+
+You can also pack it from a source checkout and install the tarball offline:
 
 ```sh
 # in the marque source checkout
 npm pack --dry-run                         # inspect included files
-npm pack                                   # writes marque-0.6.0.tgz
+npm pack                                   # writes komodoinsure-marque-0.6.2.tgz
 
 # in your project
-npm install /path/to/marque/marque-0.6.0.tgz
+npm install /path/to/marque/komodoinsure-marque-0.6.2.tgz
 ```
 
-The tarball contains:
+The package contains:
 
 - The core: `core/*.mjs` (`index`, `reader`, `agents`, `policy`, `optimize`, `html`, `responsive`, `actions`, `markdown`, `negotiation`), excluding tests and `core/scripts/`.
-- The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"marque/cache/redis"`.
-- Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"marque/analytics/http"`, `"marque/analytics/queue"`, `"marque/analytics/redis"`, `"marque/analytics/aws"`, `"marque/analytics/postgres"`, `"marque/analytics/ingress"` and `"marque/analytics/posthog"`.
-- The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"marque/vercel/overlay"` subpath.
+- The optional compact-page cache: `cache/*.mjs` (`index`, `policy`, `memory`, `front`, `redis`), excluding tests, `cache/conformance.mjs` and `cache/redis-live.mjs`, exposed at the `"@komodoinsure/marque/cache"` subpath. The Redis and Valkey store has its own opt-in subpath, `"@komodoinsure/marque/cache/redis"`.
+- Optional analytics: `analytics/*.mjs`, excluding tests and `analytics/posthog-dashboard.mjs`, exposed at the `"@komodoinsure/marque/analytics"` subpath. Each delivery, storage or receiving module has its own opt-in subpath: `"@komodoinsure/marque/analytics/http"`, `"@komodoinsure/marque/analytics/queue"`, `"@komodoinsure/marque/analytics/redis"`, `"@komodoinsure/marque/analytics/aws"`, `"@komodoinsure/marque/analytics/postgres"`, `"@komodoinsure/marque/analytics/ingress"` and `"@komodoinsure/marque/analytics/posthog"`.
+- The build-only Vercel overlay: exactly five files under `adapters/vercel/` (`overlay.mjs`, `prebuilt-bundle.mjs`, `prebuilt-runtime.mjs`, `rewrites.mjs`, `contracts.mjs`), exposed at the `"@komodoinsure/marque/vercel/overlay"` subpath.
 - The `marque` CLI, with `check`, `audit`, `rehearse`, `experiment`, `report` and `measure`. The executable is `./cli/check.mjs`, and its helpers ship with it.
 
 It also includes `core/README.md`, `cache/README.md`, `analytics/README.md`, `analytics/QUEUE.md`, `analytics/POSTHOG.md`, `cli/README.md`, `cli/MEASURE.md`, `cli/REHEARSE.md`, `cli/EXPERIMENT.md`, root `README.md`, `CONTRIBUTING.md`, `package.json`, `LICENSE`, the three Marque logo files in `assets/`, and the host icons in `assets/hosts/`, with attribution in `assets/hosts/README.md`.
 
 Tests, store conformance suites and live-service test harnesses are left out. Apart from the five overlay files, so are the host adapters (`adapters/`), integration fixtures and tests (`integration/`), release tooling (`scripts/`, `release/`) and prototypes (`examples/`). Those are only in the source archive and checkout, so paths into them don't exist in an installed package.
 
-`package.json` maps both `"marque"` and `"marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same 26 exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
+`package.json` maps both `"@komodoinsure/marque"` and `"@komodoinsure/marque/core"` strictly to `core/index.mjs`, so either specifier exposes the same 26 exports and never imports `cache/`, `analytics/`, `adapters/`, `cli/`, or `node:*`. The other subpaths load independently:
 
 | Import | File | Provides |
 | --- | --- | --- |
-| `"marque/cache"` | `cache/index.mjs` | `createCompactHtmlCache`, `createMemoryCacheStore`, `createLayeredCacheStore`. It never loads the Redis store below |
-| `"marque/cache/redis"` | `cache/redis.mjs` | `createRedisCacheStore`, a shared store for Redis 6.2+ and Valkey. You supply the client |
-| `"marque/analytics"` | `analytics/index.mjs` | The event collector and schema. It never loads any of the opt-in analytics modules below |
-| `"marque/analytics/http"` | `analytics/http.mjs` | `createHttpSink` |
-| `"marque/analytics/queue"` | `analytics/queue.mjs` | `createQueueSink`, `createQueueWorker`, for any queue driver |
-| `"marque/analytics/redis"` | `analytics/redis.mjs` | `createRedisQueue`, a Redis or Valkey Streams driver. You supply the client |
-| `"marque/analytics/aws"` | `analytics/aws.mjs` | `createSqsQueue`, `createSnsQueue` and a Lambda batch handler. With your own send callback, the AWS SDK is never loaded |
-| `"marque/analytics/postgres"` | `analytics/postgres.mjs` | `createPostgresQueue`, an event log and outbox for Postgres 10+, `createPostgresForwarder`, which delivers its events to a sink, and `createPostgresSchemaSql` and `createPostgresGrantsSql` for setup. You supply the client |
-| `"marque/analytics/ingress"` | `analytics/ingress.mjs` | `createAnalyticsIngressHandler` for Web requests and `createNodeIngressHandler` for Node's `(req, res)`. Both receive authenticated events over HTTP and pass them to a durable store you supply |
-| `"marque/analytics/posthog"` | `analytics/posthog.mjs` | `createPostHogSink`, which sends events to a PostHog project without the PostHog SDK, plus an optional worker heartbeat |
-| `"marque/vercel/overlay"` | `adapters/vercel/overlay.mjs` | `overlayBuildOutput`, which adds Marque to an existing Vercel Build Output folder or removes it, and `buildNativeStaticOutput`, for a static site that Vercel builds itself. Build-time only, and needs Node 22+ |
-| `"marque/package.json"` | `package.json` | The package manifest |
+| `"@komodoinsure/marque/cache"` | `cache/index.mjs` | `createCompactHtmlCache`, `createMemoryCacheStore`, `createLayeredCacheStore`. It never loads the Redis store below |
+| `"@komodoinsure/marque/cache/redis"` | `cache/redis.mjs` | `createRedisCacheStore`, a shared store for Redis 6.2+ and Valkey. You supply the client |
+| `"@komodoinsure/marque/analytics"` | `analytics/index.mjs` | The event collector and schema. It never loads any of the opt-in analytics modules below |
+| `"@komodoinsure/marque/analytics/http"` | `analytics/http.mjs` | `createHttpSink` |
+| `"@komodoinsure/marque/analytics/queue"` | `analytics/queue.mjs` | `createQueueSink`, `createQueueWorker`, for any queue driver |
+| `"@komodoinsure/marque/analytics/redis"` | `analytics/redis.mjs` | `createRedisQueue`, a Redis or Valkey Streams driver. You supply the client |
+| `"@komodoinsure/marque/analytics/aws"` | `analytics/aws.mjs` | `createSqsQueue`, `createSnsQueue` and a Lambda batch handler. With your own send callback, the AWS SDK is never loaded |
+| `"@komodoinsure/marque/analytics/postgres"` | `analytics/postgres.mjs` | `createPostgresQueue`, an event log and outbox for Postgres 10+, `createPostgresForwarder`, which delivers its events to a sink, and `createPostgresSchemaSql` and `createPostgresGrantsSql` for setup. You supply the client |
+| `"@komodoinsure/marque/analytics/ingress"` | `analytics/ingress.mjs` | `createAnalyticsIngressHandler` for Web requests and `createNodeIngressHandler` for Node's `(req, res)`. Both receive authenticated events over HTTP and pass them to a durable store you supply |
+| `"@komodoinsure/marque/analytics/posthog"` | `analytics/posthog.mjs` | `createPostHogSink`, which sends events to a PostHog project without the PostHog SDK, plus an optional worker heartbeat |
+| `"@komodoinsure/marque/vercel/overlay"` | `adapters/vercel/overlay.mjs` | `overlayBuildOutput`, which adds Marque to an existing Vercel Build Output folder or removes it, and `buildNativeStaticOutput`, for a static site that Vercel builds itself. Build-time only, and needs Node 22+ |
+| `"@komodoinsure/marque/package.json"` | `package.json` | The package manifest |
 
 The CLI (`marque check`, `marque report` and `marque measure`) is reachable only through the `marque` bin and is not in `exports`. The package has zero runtime dependencies and no native add-ons.
 
@@ -304,7 +310,7 @@ As in a browser, submitting a `GET` form replaces any query in its `action`, so 
 Some pages offer an action only through script, such as an availability check whose `<form>` has no `action`. If the server answers a plain `GET` with the same result, you can declare it. Marque adds it to the rewritten page as an ordinary form in compact HTML, or as an entry under `## Actions` in Markdown, with the same endpoint, fields and allowed values. The original page doesn't change. Without `actions`, or with `null`, nothing is added.
 
 ```js
-import { optimize, prepareActions } from "marque";
+import { optimize, prepareActions } from "@komodoinsure/marque";
 
 const paths = ["/products"];
 const actions = prepareActions([{
@@ -435,7 +441,7 @@ can lose the endpoint, parameter names and allowed values of a lookup.
 so you can pass it to the assistant in a separate field.
 
 ```js
-import { optimize, prepareActions } from "marque";
+import { optimize, prepareActions } from "@komodoinsure/marque";
 
 export function createPageReader(siteOrigin, paths, declarations) {
   const actions = prepareActions(declarations, { paths });
